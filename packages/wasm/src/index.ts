@@ -559,6 +559,18 @@ export class WorkbookEngine {
     this.#call((live) => live.delete_rows(sheet, atRow, count, nowMs));
   }
 
+  delete_row_spans(sheet: number, spans: Uint32Array, nowMs = Date.now()): void {
+    this.#call((live) => live.delete_row_spans(sheet, spans, nowMs));
+  }
+
+  undo_depth(): number {
+    return this.#call((live) => live.undo_depth());
+  }
+
+  format_like(sheet: number, row: number, col: number, value: number): string {
+    return this.#call((live) => live.format_like(sheet, row, col, value));
+  }
+
   insert_cols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {
     this.#call((live) => live.insert_cols(sheet, atCol, count, nowMs));
   }

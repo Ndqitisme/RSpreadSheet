@@ -141,8 +141,16 @@ export class WorkbookEngine {
     /**
      * Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted,
      * cascading across other active column filters (as in Excel).
+     *
+     * Groups cells by `(StyleId, StringId)` / `(StyleId, f64::to_bits)` prior to SSF formatting
+     * so scanning 200,000 rows with repeated status/category text formats each distinct value once.
      */
     column_values(sheet: number, col: number): string;
+    /**
+     * Computes Phase-1 pagination metrics, scale, paper dimensions, print area, and `rowBreaks` / `colBreaks`
+     * in `< 10ms` with **0 bytes of cell JSON**, honoring both `AutoFilter` and `LocalFilterView` hidden rows.
+     */
+    compute_print_plan_json(sheet: number, override_json: string): string;
     /**
      * Conditional formats of a sheet as JSON `ConditionalFormat[]`, the one applied first at the
      * start. Formulas are written as in [`Self::data_validations`].
@@ -160,6 +168,11 @@ export class WorkbookEngine {
      * Keeps a copy of `range` for [`Self::paste`]. Pasting cut cells moves them.
      */
     copy_range(sheet: number, range: Uint32Array | number[], cut: boolean): void;
+    /**
+     * Counts non-empty cells (having a non-ghost value or a formula) inside `range` in `O(used ∩ range)`,
+     * enabling the UI to check `count > 1` before showing the Excel Merge multi-value confirmation prompt.
+     */
+    count_non_empty_in_range(sheet: number, range: Uint32Array | number[]): number;
     /**
      * `[top, left, bottom, right]` of the filled block around a cell, as Ctrl+Shift+* selects it.
      */
@@ -182,6 +195,11 @@ export class WorkbookEngine {
      * row visibility if it was currently active).
      */
     delete_local_filter_view(sheet: number, view_id: string): boolean;
+    /**
+     * Deletes several separate stretches of rows as one edit. `spans` holds the first and last visual
+     * index of each, from top to bottom.
+     */
+    delete_row_spans(sheet: number, spans: Uint32Array | number[], now_ms: number): void;
     /**
      * Deletes `count` rows starting at visual index `at_row` on `sheet`, shrinking formula ranges
      * (or producing `#REF!` when entire referenced spans are deleted) and updating CRDT/Undo & spatials.
@@ -282,6 +300,10 @@ export class WorkbookEngine {
      */
     flash_fill(sheet: number, start_row: number, start_col: number, end_row: number, end_col: number): string;
     /**
+     * `value` in the number format of a cell, or nothing when the cell has none.
+     */
+    format_like(sheet: number, row: number, col: number, value: number): string;
+    /**
      * Returns the formatted display string of cell `(sheet, row, col)` according to its Excel SSF
      * format and the active `NumberCulture` (`"vi-VN"` or `"en-US"`).
      */
@@ -311,6 +333,10 @@ export class WorkbookEngine {
      * column widths, hidden rows/columns, and row/column insertions/deletions stay pixel-exact.
      */
     get_sheet_drawings_json(sheet: number): string;
+    /**
+     * Returns the persisted [`PageSetup`] of `sheet` (0-based index) as compact JSON.
+     */
+    get_sheet_page_setup_json(sheet: number): string;
     /**
      * Returns worksheet view flags as JSON: `{"showGridlines":bool,"showFormulas":bool}`.
      */
@@ -361,6 +387,13 @@ export class WorkbookEngine {
      * answer to an empty state vector) and `peer_id` is the id the server gave this user.
      */
     static join_room(locale_id: string, peer_id: number, delta: Uint8Array | number[], now_ms: number): WorkbookEngine;
+    /**
+     * Monotonic per-sheet layout geometry epoch incrementing ONLY when row heights, column widths,
+     * row/column visibility (including AutoFilter & LocalFilterView), row/column count, merged
+     * regions, `PageSetup`, or `used_visual_bounds` boundary change — remaining constant across
+     * cell value/formula edits inside the already-used region.
+     */
+    layout_geometry_epoch(sheet: number): number;
     /**
      * Lists all local filter views saved on `sheet` as JSON:
      * `[{"id": string, "name": string, "active": bool, "criteriaCount": number, "hiddenCount": number}]`.
@@ -455,6 +488,9 @@ export class WorkbookEngine {
     randomize_range(sheet: number, r1: number, c1: number, r2: number, c2: number, seed: number): string;
     /**
      * JSON array of `CellSnapshot`s for the cells of a range that hold data or formatting.
+     *
+     * Bounded to `MAX_RANGE_SNAPSHOT_CELLS` (`65,536`) and `MAX_RANGE_SNAPSHOT_BYTES` (`16 MiB`)
+     * so accidental whole-sheet calls on huge workbooks never OOM-trap the 32-bit WASM heap.
      */
     range_snapshot(sheet: number, range: Uint32Array | number[]): string;
     /**
@@ -497,6 +533,11 @@ export class WorkbookEngine {
      * Returns the raw WASM linear-memory pointer to the most recently encoded `RSF1` frame buffer.
      */
     render_buffer_ptr(): number;
+    /**
+     * Renders only the requested 1-based page range `start_page..=end_page` directly from Rust into
+     * standalone Light-Paper (`#FFFFFF` paper, `#22252A` ink) vector HTML/SVG.
+     */
+    render_print_pages_html(sheet: number, start_page: number, end_page: number, title: string, override_json: string): string;
     /**
      * Encodes a zero-copy Little-Endian `RSF1` v1 viewport render command buffer for `sheet`
      * and returns the encoded byte length (read via `render_buffer_ptr()` in WASM linear memory).
@@ -629,6 +670,10 @@ export class WorkbookEngine {
      */
     set_sheet_hidden(sheet: number, hidden: boolean, now_ms: number): void;
     /**
+     * Patches and persists `sheet`'s [`PageSetup`] (with full Undo/Redo, CRDT sync, and `.xlsx` / `RSWB` persistence).
+     */
+    set_sheet_page_setup_json(sheet: number, json: string, now_ms: number): void;
+    /**
      * Toggles Excel Show Formulas mode (`Ctrl+\``) on `sheet` (persisted in `.xlsx`, local-only in CRDT).
      */
     set_sheet_show_formulas(sheet: number, show: boolean): boolean;
@@ -738,6 +783,10 @@ export class WorkbookEngine {
      * restoring cell values & formulas and recalculating the DAG.
      */
     undo(now_ms: number): boolean;
+    /**
+     * Position in the undo history: an edit that can be undone moves it up, an undo down.
+     */
+    undo_depth(): number;
     /**
      * Splits every merged range touching `range`. Returns `false` when there is none.
      */
@@ -863,14 +912,17 @@ export interface InitOutput {
     readonly workbookengine_column_sort_order: (a: number, b: number, c: number) => number;
     readonly workbookengine_column_stats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_column_values: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_compute_print_plan_json: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_conditional_formats: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_convert_text_to_numbers: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_copy_range: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly workbookengine_count_non_empty_in_range: (a: number, b: number, c: number, d: number) => number;
     readonly workbookengine_current_region: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_data_validations: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_defined_names: (a: number) => [number, number];
     readonly workbookengine_delete_cols: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_delete_local_filter_view: (a: number, b: number, c: number, d: number) => number;
+    readonly workbookengine_delete_row_spans: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_delete_rows: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly workbookengine_delete_sheet: (a: number, b: number) => number;
     readonly workbookengine_describe_data: (a: number, b: number, c: number, d: number) => [number, number];
@@ -890,12 +942,14 @@ export interface InitOutput {
     readonly workbookengine_filter_condition: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_find: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_flash_fill: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly workbookengine_format_like: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
     readonly workbookengine_get_media_bytes: (a: number, b: number) => [number, number];
     readonly workbookengine_get_media_mime: (a: number, b: number) => [number, number];
     readonly workbookengine_get_sheet_drawings_json: (a: number, b: number) => [number, number];
+    readonly workbookengine_get_sheet_page_setup_json: (a: number, b: number) => [number, number];
     readonly workbookengine_get_sheet_view_flags: (a: number, b: number) => [number, number];
     readonly workbookengine_get_timezone_offset_minutes: (a: number) => number;
     readonly workbookengine_goal_seek: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
@@ -909,6 +963,7 @@ export interface InitOutput {
     readonly workbookengine_is_column_filtered: (a: number, b: number, c: number) => number;
     readonly workbookengine_is_row_hidden: (a: number, b: number, c: number) => number;
     readonly workbookengine_join_room: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly workbookengine_layout_geometry_epoch: (a: number, b: number) => number;
     readonly workbookengine_list_filter_views: (a: number, b: number) => [number, number];
     readonly workbookengine_load_bytes: (a: number, b: number, c: number) => [number, number, number];
     readonly workbookengine_merge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -935,6 +990,7 @@ export interface InitOutput {
     readonly workbookengine_remove_duplicates: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly workbookengine_rename_sheet: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_render_buffer_ptr: (a: number) => number;
+    readonly workbookengine_render_print_pages_html: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly workbookengine_render_viewport: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly workbookengine_replace: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number];
     readonly workbookengine_row_at: (a: number, b: number, c: number) => number;
@@ -966,6 +1022,7 @@ export interface InitOutput {
     readonly workbookengine_set_row_height: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_selection: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly workbookengine_set_sheet_hidden: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_set_sheet_page_setup_json: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_sheet_show_formulas: (a: number, b: number, c: number) => number;
     readonly workbookengine_set_sheet_show_gridlines: (a: number, b: number, c: number) => number;
     readonly workbookengine_set_sheet_tab_color: (a: number, b: number, c: number, d: number) => [number, number];
@@ -988,6 +1045,7 @@ export interface InitOutput {
     readonly workbookengine_take_last_paste_notice_json: (a: number) => [number, number];
     readonly workbookengine_trim_whitespace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_undo: (a: number, b: number) => number;
+    readonly workbookengine_undo_depth: (a: number) => number;
     readonly workbookengine_unmerge: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly workbookengine_unsupported_content_json: (a: number) => [number, number];
     readonly workbookengine_used_bounds: (a: number, b: number) => [number, number];

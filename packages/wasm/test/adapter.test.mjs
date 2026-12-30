@@ -180,8 +180,9 @@ test('sorting across merged cells is refused and changes nothing', async () => {
   const book = await open();
   fill(book, [['H'], ['2'], ['1'], ['0']]);
   book.mergeRange(0, range(1, 0, 2, 0));
+  assert.deepEqual(column(book, 0, 4), ['H', '2', '', '0']);
   assert.throws(() => book.sortColumn(0, 0, 'asc'), { code: 'WASM_SORT_MERGED_CELLS' });
-  assert.deepEqual(column(book, 0, 4), ['H', '2', '1', '0']);
+  assert.deepEqual(column(book, 0, 4), ['H', '2', '', '0']);
 });
 
 test('filter hides rows on screen, in the layout and in the saved file', async () => {

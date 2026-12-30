@@ -59,6 +59,8 @@ pub enum WasmEngineError {
     PasteDoesNotFit,
     /// Cut cells were deleted before they were pasted.
     CutCellsGone,
+    /// Cutting and moving across rows hidden by AutoFilter or a Filter View is rejected to protect hidden data.
+    CutMoveAcrossFilteredRows,
     /// A series of that kind cannot start from the first cell.
     SeriesNeedsStart,
     /// A series over a single cell has no end.
@@ -106,6 +108,7 @@ impl WasmEngineError {
             Self::LastVisibleSheet => "WASM_LAST_VISIBLE_SHEET",
             Self::PasteDoesNotFit => "WASM_PASTE_DOES_NOT_FIT",
             Self::CutCellsGone => "WASM_CUT_CELLS_GONE",
+            Self::CutMoveAcrossFilteredRows => "WASM_CUT_FILTERED_ROWS",
             Self::SeriesNeedsStart => "WASM_SERIES_START",
             Self::SeriesNeedsStop => "WASM_SERIES_STOP",
             Self::SeriesNeedsNumber => "WASM_SERIES_NUMBER",
@@ -205,6 +208,10 @@ impl fmt::Display for WasmEngineError {
             Self::CutCellsGone => write!(
                 f,
                 "[{code}] Các ô đã cắt không còn trong bảng tính; cắt lại, sau đó dán / The cut cells are no longer in the workbook; cut again, then paste."
+            ),
+            Self::CutMoveAcrossFilteredRows => write!(
+                f,
+                "[{code}] Không thể cắt hoặc di chuyển vùng ô chứa dòng đang ẩn bởi bộ lọc; xóa bộ lọc hoặc chọn vùng các dòng hiển thị liền kề, sau đó thực hiện lại / Cannot cut or move a range across rows hidden by a filter; clear the filter or select contiguous visible rows, then try again."
             ),
             Self::SeriesNeedsStart => write!(
                 f,

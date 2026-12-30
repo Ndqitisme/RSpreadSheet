@@ -2,16 +2,19 @@
 //!
 //! Avoids both `O(cells)` CRDT `CollabReplica::bootstrap_from_workbook` and full `Workbook::clone()`
 //! snapshots when editing loaded workbooks offline. Each transaction records only the pre-mutation
-//! state of touched cells, styles, comments, hyperlinks, axis metrics, merges, auto-filters,
-//! conditional formatting / data validation rules, and defined names (deduplicated per target key
-//! within an open transaction group).
+//! state of touched cells, styles, comments, hyperlinks, axis metrics, compact row-visibility bitsets,
+//! merges, auto-filters, conditional formatting / data validation rules, defined names, page setup,
+//! and lightweight structural/sheet deltas.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use rspreadsheet_calc::ExprAst;
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, CellComment, CellCoord, CellValue, ColId, ConditionalFormatRule,
-    DataValidationRule, DefinedName, Hyperlink, MergedRegion, RowId, RuleId, SheetId, StyleId,
-    VisualRect,
+    AutoFilterState, AxisMetric, CellComment, CellCoord, CellExtra, CellValue, ColId,
+    ConditionalFormatRule, DataValidationRule, DefinedName, Hyperlink, IndexRun, MergedRegion,
+    PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StyleId,
+    TableDef, VisualRect, Workbook,
 };
 
 /// Saved pre-mutation content (value or live/verbatim formula) of a single cell.
@@ -34,6 +37,65 @@ pub(crate) enum SavedCellContent {
         array_ref: Option<VisualRect>,
         unshifted: bool,
     },
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DeletedCellSnapshot {
+    pub row: RowId,
+    pub col: ColId,
+    pub content: SavedCellContent,
+    pub style: StyleId,
+    pub extra: Option<CellExtra>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DeletedRowsSnapshot {
+    pub sheet: SheetId,
+    /// Where the deleted rows were, one run per stretch of neighbours.
+    pub runs: Vec<IndexRun>,
+    pub rows: Vec<(RowId, AxisMetric)>,
+    pub appended_padding_rows: Vec<RowId>,
+    pub cells: Vec<DeletedCellSnapshot>,
+    pub pre_shrink_asts: Vec<(CellCoord, Arc<ExprAst>)>,
+    pub prev_anchored_asts: Vec<(CellCoord, Option<ExprAst>)>,
+    pub page_setup: PageSetup,
+    pub merges: Vec<MergedRegion>,
+    pub auto_filter: Option<AutoFilterState>,
+    pub conditional_formats: Vec<ConditionalFormatRule>,
+    pub data_validations: Vec<DataValidationRule>,
+    pub tables: Vec<TableDef>,
+    pub drawings: Vec<SheetDrawing>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DeletedColsSnapshot {
+    pub sheet: SheetId,
+    /// Where the deleted cols were, one run per stretch of neighbours.
+    pub runs: Vec<IndexRun>,
+    pub cols: Vec<(ColId, AxisMetric)>,
+    pub appended_padding_cols: Vec<ColId>,
+    pub cells: Vec<DeletedCellSnapshot>,
+    pub pre_shrink_asts: Vec<(CellCoord, Arc<ExprAst>)>,
+    pub prev_anchored_asts: Vec<(CellCoord, Option<ExprAst>)>,
+    pub page_setup: PageSetup,
+    pub merges: Vec<MergedRegion>,
+    pub auto_filter: Option<AutoFilterState>,
+    pub conditional_formats: Vec<ConditionalFormatRule>,
+    pub data_validations: Vec<DataValidationRule>,
+    pub tables: Vec<TableDef>,
+    pub drawings: Vec<SheetDrawing>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct DeletedSheetSnapshot {
+    pub at_idx: usize,
+    pub store: SheetStore,
+    pub prev_active_sheet: SheetId,
+    pub local_defined_names: Vec<(usize, DefinedName)>,
+    pub cell_formulas: Vec<(CellCoord, SavedCellContent)>,
+    /// Formulas of other sheets that refer to this one: they read `#REF!` once it is gone.
+    pub formulas_elsewhere: Vec<(CellCoord, SavedCellContent)>,
+    pub view_flags: Option<(bool, bool)>,
 }
 
 /// Atomic pre-mutation delta entry captured inside a [`LocalUndoTx`].
@@ -65,6 +127,13 @@ pub(crate) enum LocalUndoEntry {
         col: ColId,
         prev_metric: AxisMetric,
     },
+    /// Compact 4-bit-per-row visibility bitset (`hidden | hidden_by_hand<<1 | hidden_by_filter<<2`)
+    /// replacing 100,000+ individual `RowMetric` entries during AutoFilter operations.
+    BulkRowVisibility {
+        sheet: SheetId,
+        row_count: u32,
+        prev_packed: Vec<u64>,
+    },
     AutoFilter {
         sheet: SheetId,
         prev_filter: Option<AutoFilterState>,
@@ -88,6 +157,118 @@ pub(crate) enum LocalUndoEntry {
         lower_name: String,
         prev_defined: Option<(usize, DefinedName)>,
     },
+    PageSetup {
+        sheet: SheetId,
+        prev_setup: Box<PageSetup>,
+    },
+    SheetRename {
+        seq: u64,
+        sheet: SheetId,
+        prev_name: String,
+    },
+    SheetOrder {
+        seq: u64,
+        prev_order: Vec<SheetId>,
+    },
+    SheetProps {
+        seq: u64,
+        sheet: SheetId,
+        prev_visible: SheetVisibility,
+        prev_tab_color: Option<u32>,
+    },
+    RemoveAddedSheet {
+        seq: u64,
+        sheet: SheetId,
+        prev_active_sheet: SheetId,
+    },
+    RestoreDeletedSheet {
+        seq: u64,
+        snapshot: Box<DeletedSheetSnapshot>,
+    },
+    RemoveInsertedRows {
+        seq: u64,
+        sheet: SheetId,
+        at_row: u32,
+        rows: Vec<RowId>,
+    },
+    ReinsertRows {
+        seq: u64,
+        sheet: SheetId,
+        at_row: u32,
+        rows: Vec<RowId>,
+    },
+    RestoreDeletedRows {
+        seq: u64,
+        snapshot: Box<DeletedRowsSnapshot>,
+    },
+    ReapplyDeleteRows {
+        seq: u64,
+        sheet: SheetId,
+        padding_count: u32,
+        rows: Vec<RowId>,
+    },
+    RemoveInsertedCols {
+        seq: u64,
+        sheet: SheetId,
+        at_col: u32,
+        cols: Vec<ColId>,
+    },
+    ReinsertCols {
+        seq: u64,
+        sheet: SheetId,
+        at_col: u32,
+        cols: Vec<ColId>,
+    },
+    RestoreDeletedCols {
+        seq: u64,
+        snapshot: Box<DeletedColsSnapshot>,
+    },
+    ReapplyDeleteCols {
+        seq: u64,
+        sheet: SheetId,
+        padding_count: u32,
+        cols: Vec<ColId>,
+    },
+    /// Formulas of defined names and rules, rewritten because the cells they point at moved.
+    RuleTexts {
+        seq: u64,
+        texts: RuleTexts,
+    },
+}
+
+/// Whose formulas a [`RuleTexts`] entry holds.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum RuleOwner {
+    /// Scope and name.
+    Name(Option<SheetId>, String),
+    Format(SheetId, RuleId),
+    Validation(SheetId, RuleId),
+}
+
+pub(crate) type RuleTexts = Vec<(RuleOwner, Vec<String>)>;
+
+/// Exchanges the formulas in `texts` with those in `wb`, so that doing it twice changes nothing.
+pub(crate) fn swap_rule_texts(wb: &mut Workbook, texts: &mut RuleTexts) {
+    for (owner, saved) in texts {
+        let live = match owner {
+            RuleOwner::Name(scope, name) => wb
+                .defined_names
+                .iter_mut()
+                .find(|n| n.scope == *scope && n.name == *name)
+                .map(|n| vec![&mut n.formula]),
+            RuleOwner::Format(sheet, id) => wb
+                .sheet_mut(*sheet)
+                .and_then(|s| s.conditional_formats.iter_mut().find(|r| r.id == *id))
+                .map(|r| r.kind.formulas_mut()),
+            RuleOwner::Validation(sheet, id) => wb
+                .sheet_mut(*sheet)
+                .and_then(|s| s.data_validations.iter_mut().find(|r| r.id == *id))
+                .map(|r| r.kind.formulas_mut()),
+        };
+        for (live, saved) in live.into_iter().flatten().zip(saved) {
+            std::mem::swap(live, saved);
+        }
+    }
 }
 
 /// Deduplication key ensuring an open transaction captures only the initial pre-transaction state
@@ -100,11 +281,14 @@ pub(crate) enum UndoTargetKey {
     CellHyperlink(CellCoord),
     RowMetric(SheetId, RowId),
     ColMetric(SheetId, ColId),
+    SheetRowVisibility(SheetId),
     AutoFilter(SheetId),
     SheetMerges(SheetId),
     ConditionalFormat(SheetId, RuleId),
     DataValidation(SheetId, RuleId),
     DefinedName(Option<SheetId>, String),
+    PageSetup(SheetId),
+    Structural(u64),
 }
 
 impl LocalUndoEntry {
@@ -116,6 +300,7 @@ impl LocalUndoEntry {
             Self::CellHyperlink { coord, .. } => UndoTargetKey::CellHyperlink(*coord),
             Self::RowMetric { sheet, row, .. } => UndoTargetKey::RowMetric(*sheet, *row),
             Self::ColMetric { sheet, col, .. } => UndoTargetKey::ColMetric(*sheet, *col),
+            Self::BulkRowVisibility { sheet, .. } => UndoTargetKey::SheetRowVisibility(*sheet),
             Self::AutoFilter { sheet, .. } => UndoTargetKey::AutoFilter(*sheet),
             Self::SheetMerges { sheet, .. } => UndoTargetKey::SheetMerges(*sheet),
             Self::ConditionalFormat { sheet, id, .. } => {
@@ -125,6 +310,56 @@ impl LocalUndoEntry {
             Self::DefinedName {
                 scope, lower_name, ..
             } => UndoTargetKey::DefinedName(*scope, lower_name.clone()),
+            Self::PageSetup { sheet, .. } => UndoTargetKey::PageSetup(*sheet),
+            Self::SheetRename { seq, .. }
+            | Self::SheetOrder { seq, .. }
+            | Self::SheetProps { seq, .. }
+            | Self::RemoveAddedSheet { seq, .. }
+            | Self::RestoreDeletedSheet { seq, .. }
+            | Self::RemoveInsertedRows { seq, .. }
+            | Self::ReinsertRows { seq, .. }
+            | Self::RestoreDeletedRows { seq, .. }
+            | Self::ReapplyDeleteRows { seq, .. }
+            | Self::RemoveInsertedCols { seq, .. }
+            | Self::ReinsertCols { seq, .. }
+            | Self::RestoreDeletedCols { seq, .. }
+            | Self::ReapplyDeleteCols { seq, .. }
+            | Self::RuleTexts { seq, .. } => UndoTargetKey::Structural(*seq),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_structural(&self) -> bool {
+        matches!(
+            self,
+            Self::SheetRename { .. }
+                | Self::SheetOrder { .. }
+                | Self::SheetProps { .. }
+                | Self::RemoveAddedSheet { .. }
+                | Self::RestoreDeletedSheet { .. }
+                | Self::RemoveInsertedRows { .. }
+                | Self::ReinsertRows { .. }
+                | Self::RestoreDeletedRows { .. }
+                | Self::ReapplyDeleteRows { .. }
+                | Self::RemoveInsertedCols { .. }
+                | Self::ReinsertCols { .. }
+                | Self::RestoreDeletedCols { .. }
+                | Self::ReapplyDeleteCols { .. }
+                | Self::RuleTexts { .. }
+        )
+    }
+
+    #[inline]
+    pub(crate) fn exceeds_baseline_cell_budget(&self) -> bool {
+        match self {
+            Self::RemoveAddedSheet { .. } | Self::RestoreDeletedSheet { .. } => true,
+            Self::RestoreDeletedRows { snapshot, .. } => {
+                snapshot.cells.len() > LocalDeltaUndo::MAX_TRACKED_BASELINE_ENTRIES
+            }
+            Self::RestoreDeletedCols { snapshot, .. } => {
+                snapshot.cells.len() > LocalDeltaUndo::MAX_TRACKED_BASELINE_ENTRIES
+            }
+            _ => false,
         }
     }
 }
@@ -152,12 +387,72 @@ pub(crate) struct LocalDeltaUndo {
     baseline_entries: Vec<LocalUndoEntry>,
     baseline_seen: HashSet<UndoTargetKey>,
     baseline_freezes: HashMap<SheetId, (u32, u32)>,
+    init_p0_axes: HashMap<SheetId, (u64, u64)>,
+    init_formula_values: HashMap<CellCoord, CellValue>,
+    baseline_dropped: bool,
+    next_structural_seq: u64,
     group_depth: u32,
+    /// Steps dropped from the bottom of `undo_stack`.
+    evicted: u32,
 }
 
 impl LocalDeltaUndo {
     const MAX_DEPTH: usize = 128;
-    pub(crate) const MAX_BASELINE_ENTRIES: usize = 500_000;
+    /// Small bounded pre-LAN delta cap (~1 MiB). Once exceeded or when a structural offline edit
+    /// occurs, `baseline_entries` is freed immediately (`baseline_dropped = true`) instead of
+    /// leaking unbounded RAM or promoting 25M-cell workbooks into `CollabReplica`.
+    const MAX_TRACKED_BASELINE_ENTRIES: usize = 16_384;
+
+    pub(crate) fn from_loaded_workbook(
+        wb: &Workbook,
+        init_formula_values: HashMap<CellCoord, CellValue>,
+    ) -> Self {
+        let mut init_p0_axes = HashMap::with_capacity(wb.sheets.len());
+        for sh in &wb.sheets {
+            let max_r = sh
+                .rows
+                .as_slice()
+                .iter()
+                .filter(|r| r.peer_id() == 0)
+                .map(|r| r.seq())
+                .max()
+                .unwrap_or(0);
+            let max_c = sh
+                .cols
+                .as_slice()
+                .iter()
+                .filter(|c| c.peer_id() == 0)
+                .map(|c| c.seq())
+                .max()
+                .unwrap_or(0);
+            init_p0_axes.insert(sh.id, (max_r, max_c));
+        }
+        Self {
+            init_p0_axes,
+            init_formula_values,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn alloc_structural_seq(&mut self) -> u64 {
+        self.next_structural_seq = self.next_structural_seq.wrapping_add(1);
+        self.next_structural_seq
+    }
+
+    /// Frees accumulated pre-LAN baseline delta tracking so offline editing never leaks RAM;
+    /// if LAN collaboration is later started, `CollabReplica` bootstraps directly from `self.wb`.
+    pub(crate) fn drop_baseline(&mut self) {
+        self.baseline_entries.clear();
+        self.baseline_entries.shrink_to_fit();
+        self.baseline_seen.clear();
+        self.baseline_seen.shrink_to_fit();
+        self.baseline_freezes.clear();
+        self.init_p0_axes.clear();
+        self.init_formula_values.clear();
+        self.init_formula_values.shrink_to_fit();
+        self.baseline_dropped = true;
+    }
 
     /// Opens (or nests) a grouped undo transaction.
     #[inline]
@@ -186,12 +481,29 @@ impl LocalDeltaUndo {
                 .contains(&UndoTargetKey::CellContent(coord))
     }
 
+    /// Returns `true` if `SheetRowVisibility(sheet)` has NOT yet been captured in the active transaction.
+    #[inline]
+    pub(crate) fn needs_capture_row_visibility(&self, sheet: SheetId) -> bool {
+        self.group_depth == 0
+            || !self
+                .active_seen
+                .contains(&UndoTargetKey::SheetRowVisibility(sheet))
+    }
+
     /// Records a pre-mutation [`LocalUndoEntry`]. If no group is currently open (`group_depth == 0`),
     /// commits it immediately as a single-entry transaction.
     pub(crate) fn record_entry(&mut self, entry: LocalUndoEntry) {
-        let base_key = entry.target_key();
-        if self.baseline_seen.insert(base_key) {
-            self.baseline_entries.push(entry.clone());
+        if !self.baseline_dropped {
+            if entry.exceeds_baseline_cell_budget()
+                || self.baseline_entries.len() >= Self::MAX_TRACKED_BASELINE_ENTRIES
+            {
+                self.drop_baseline();
+            } else if !entry.is_structural() {
+                let base_key = entry.target_key();
+                if self.baseline_seen.insert(base_key) {
+                    self.baseline_entries.push(entry.clone());
+                }
+            }
         }
         if self.group_depth == 0 {
             let tx = LocalUndoTx {
@@ -217,15 +529,37 @@ impl LocalDeltaUndo {
     }
 
     #[inline]
+    pub(crate) fn init_p0_axes(&self) -> &HashMap<SheetId, (u64, u64)> {
+        &self.init_p0_axes
+    }
+
+    #[inline]
+    pub(crate) fn init_formula_values(&self) -> &HashMap<CellCoord, CellValue> {
+        &self.init_formula_values
+    }
+
+    #[inline]
+    pub(crate) fn is_baseline_dropped(&self) -> bool {
+        self.baseline_dropped
+    }
+
+    #[inline]
     pub(crate) fn record_baseline_freeze(&mut self, sheet: SheetId, prev_rows: u32, prev_cols: u32) {
-        self.baseline_freezes
-            .entry(sheet)
-            .or_insert((prev_rows, prev_cols));
+        if !self.baseline_dropped {
+            self.baseline_freezes
+                .entry(sheet)
+                .or_insert((prev_rows, prev_cols));
+        }
     }
 
     #[inline]
     pub(crate) fn undo_stack(&self) -> &[LocalUndoTx] {
         &self.undo_stack
+    }
+
+    /// Steps between the opened file and now, those too old to undo included.
+    pub(crate) fn depth(&self) -> u32 {
+        self.evicted + self.undo_stack.len() as u32
     }
 
     #[inline]
@@ -235,12 +569,18 @@ impl LocalDeltaUndo {
 
     #[inline]
     pub(crate) fn has_local_changes(&self) -> bool {
-        !self.baseline_entries.is_empty() || !self.baseline_freezes.is_empty()
+        self.baseline_dropped
+            || !self.baseline_entries.is_empty()
+            || !self.baseline_freezes.is_empty()
+            || !self.undo_stack.is_empty()
+            || !self.active_tx.is_empty()
     }
 
+    /// Offline single-user editing NEVER auto-promotes to `CollabReplica` (preventing 32-bit WASM OOM
+    /// on multi-million-cell workbooks). `CollabReplica` is bootstrapped only on explicit LAN sync.
     #[inline]
-    pub(crate) fn should_promote_to_collab(&self) -> bool {
-        self.baseline_entries.len() >= Self::MAX_BASELINE_ENTRIES
+    pub(crate) const fn should_promote_to_collab(&self) -> bool {
+        false
     }
 
     fn flush_active_to_undo(&mut self) {
@@ -257,7 +597,11 @@ impl LocalDeltaUndo {
             return;
         }
         if self.undo_stack.len() >= Self::MAX_DEPTH {
-            self.undo_stack.remove(0);
+            let evicted = self.undo_stack.remove(0);
+            self.evicted += 1;
+            if !self.baseline_dropped && evicted.entries.iter().any(LocalUndoEntry::is_structural) {
+                self.drop_baseline();
+            }
         }
         self.undo_stack.push(tx);
         self.redo_stack.clear();
@@ -267,7 +611,13 @@ impl LocalDeltaUndo {
     pub(crate) fn pop_undo(&mut self) -> Option<LocalUndoTx> {
         self.flush_active_to_undo();
         self.group_depth = 0;
-        self.undo_stack.pop()
+        let popped = self.undo_stack.pop();
+        if let Some(ref tx) = popped {
+            if !self.baseline_dropped && tx.entries.iter().any(LocalUndoEntry::is_structural) {
+                self.drop_baseline();
+            }
+        }
+        popped
     }
 
     #[inline]
@@ -308,6 +658,9 @@ impl LocalDeltaUndo {
         self.baseline_entries.clear();
         self.baseline_seen.clear();
         self.baseline_freezes.clear();
+        self.init_p0_axes.clear();
+        self.init_formula_values.clear();
+        self.baseline_dropped = false;
         self.group_depth = 0;
         depth
     }

@@ -200,6 +200,7 @@ impl PasteOptions {
 impl WorkbookEngine {
     /// Keeps a copy of `range` for [`Self::paste`]. Pasting cut cells moves them.
     pub fn copy_range(&mut self, sheet: u16, range: &[u32], cut: bool) {
+        self.settle_loaded_spills();
         self.clip = rect_from(range).and_then(|rect| self.read_clip(sheet, rect, cut));
     }
 
@@ -568,7 +569,7 @@ fn pasted_span(selected: u32, copied: u32) -> Option<u32> {
 }
 
 /// Calls `visit` for every reference in `ast`.
-pub(super) fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
+pub(crate) fn for_each_reference(ast: &mut ExprAst, mut visit: impl FnMut(&mut ExprAst)) {
     let mut stack = vec![ast];
     while let Some(node) = stack.pop() {
         match node {
@@ -625,16 +626,18 @@ impl Move {
 impl WorkbookEngine {
     fn read_clip(&self, sheet: u16, rect: VisualRect, cut: bool) -> Option<Clip> {
         let store = self.wb.sheets.get(sheet as usize)?;
-        let used = store.used_visual_bounds();
         let whole_cols = rect.top_row == 0 && rect.bottom_row + 1 >= store.rows.len();
         let whole_rows = rect.left_col == 0 && rect.right_col + 1 >= store.cols.len();
         let mut rect = rect;
         // Whole rows and columns are copied up to the last cell in use.
-        if whole_cols {
-            rect.bottom_row = used.map_or(0, |u| u.bottom_row);
-        }
-        if whole_rows {
-            rect.right_col = used.map_or(0, |u| u.right_col);
+        if whole_cols || whole_rows {
+            let used = store.used_visual_bounds();
+            if whole_cols {
+                rect.bottom_row = used.map_or(0, |u| u.bottom_row);
+            }
+            if whole_rows {
+                rect.right_col = used.map_or(0, |u| u.right_col);
+            }
         }
         let filtering = self.is_filtering(sheet);
         let is_hidden = |row: u32| {
@@ -912,7 +915,6 @@ impl WorkbookEngine {
             return Ok(target.to_vec());
         };
         let store = &self.wb.sheets[sheet as usize];
-        let used = store.used_visual_bounds();
         // Over whole rows and columns, one line repeats down to the last cell in use.
         let selected_span = |whole: bool, copied_whole: bool, span: u32, copied: u32, last: u32| {
             if whole && copied == 1 && !copied_whole {
@@ -925,6 +927,9 @@ impl WorkbookEngine {
         };
         let all_rows = selected.top_row == 0 && selected.bottom_row + 1 >= store.rows.len();
         let all_cols = selected.left_col == 0 && selected.right_col + 1 >= store.cols.len();
+        let used = (all_rows || all_cols)
+            .then(|| store.used_visual_bounds())
+            .flatten();
         let rows = selected_span(
             all_rows,
             clip.whole_cols,
@@ -1314,6 +1319,39 @@ impl WorkbookEngine {
     }
 
 
+    fn rect_has_filter_hidden_rows(&mut self, sheet_idx: usize, rect: VisualRect) -> bool {
+        if self.filter_views.has_any_active() {
+            self.ensure_spatials_synced();
+        }
+        let Some(store) = self.wb.sheets.get(sheet_idx) else {
+            return false;
+        };
+        let has_lfv = self.filter_views.active_view_for(store.id).is_some();
+        let has_af = store.is_filtering();
+        if !has_lfv && !has_af {
+            return false;
+        }
+        if store.rows.is_empty() {
+            return false;
+        }
+        let hi = rect.bottom_row.min(store.rows.len() - 1);
+        if rect.top_row > hi {
+            return false;
+        }
+        let sp = self.spatials.get(sheet_idx);
+        (rect.top_row..=hi).any(|r| {
+            let Some(rid) = store.rows.id_at(r) else {
+                return false;
+            };
+            let m = store.rows.metric_of(rid);
+            if has_lfv {
+                sp.is_some_and(|s| s.is_row_hidden(r)) && !m.hidden_by_hand
+            } else {
+                m.hidden_by_filter || (m.hidden && !m.hidden_by_hand)
+            }
+        })
+    }
+
     /// Moves the cells of `range`. References to them follow, wherever they are.
     fn move_cells(
         &mut self,
@@ -1352,6 +1390,11 @@ impl WorkbookEngine {
         let result = flat_rect(area).to_vec();
         if from == to && area == rect {
             return Ok(result);
+        }
+        if self.rect_has_filter_hidden_rows(source as usize, rect)
+            || self.rect_has_filter_hidden_rows(sheet as usize, area)
+        {
+            return Err(WasmEngineError::CutMoveAcrossFilteredRows);
         }
         self.make_room(sheet, area, now_ms)?;
         let Some(clip) = self.read_clip(source, rect, true) else {
@@ -1767,6 +1810,7 @@ impl WorkbookEngine {
         let (Some(src), Some(dst)) = (rect_from(source), rect_from(target)) else {
             return Ok(());
         };
+        self.settle_loaded_spills();
         self.make_room(sheet, dst, now_ms)?;
         let Some(clip) = self
             .read_clip(sheet, src, false)

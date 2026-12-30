@@ -310,10 +310,7 @@ impl WorkbookEngine {
     /// language and passes their positions to [`Self::sort_range`].
     #[must_use]
     pub fn sort_texts(&self, sheet: u16, range: &[u32], cols: &[u32]) -> Vec<String> {
-        self.text_ids(sheet, rect_from(range), cols)
-            .into_keys()
-            .map(|id| self.wb.strings.get(id).to_string())
-            .collect()
+        self.text_ids(sheet, rect_from(range), cols).1
     }
 
     /// Sorts the rows of `range`, which has no header row. `levels` holds `column, by, descending,
@@ -481,13 +478,14 @@ impl WorkbookEngine {
         texts > 0 && (styled || (others == 0 && differs))
     }
 
-    /// Texts in the given columns, with their position in this order.
+    /// Texts in the given columns with their position in the list next to them. Its order depends on
+    /// the texts alone: the recovery journal replays ranks on a workbook that numbered them otherwise.
     fn text_ids(
         &self,
         sheet: u16,
         rect: Option<VisualRect>,
         cols: &[u32],
-    ) -> BTreeMap<rspreadsheet_model::StringId, usize> {
+    ) -> (BTreeMap<rspreadsheet_model::StringId, usize>, Vec<String>) {
         let mut ids = BTreeMap::new();
         if let (Some(store), Some(rect)) = (self.wb.sheets.get(sheet as usize), rect) {
             for &col in cols {
@@ -499,10 +497,15 @@ impl WorkbookEngine {
                 });
             }
         }
-        for (i, position) in ids.values_mut().enumerate() {
-            *position = i;
+        let mut texts: Vec<String> = ids
+            .keys()
+            .map(|&id| self.wb.strings.get(id).to_string())
+            .collect();
+        texts.sort_unstable();
+        for (&id, position) in &mut ids {
+            *position = texts.partition_point(|text| text.as_str() < self.wb.strings.get(id));
         }
-        ids
+        (ids, texts)
     }
 
     /// Height of the merged cells in `rect` when they cut it into equal blocks of rows, 1 when there
@@ -593,9 +596,12 @@ impl WorkbookEngine {
                 descending: descending == 1,
             })
             .collect();
-        let by_value: Vec<u32> =
-            levels.iter().filter(|l| l.by == SortBy::Value).map(|l| l.col).collect();
-        let texts = self.text_ids(sheet, Some(rect), &by_value);
+        let by_value: Vec<u32> = levels
+            .iter()
+            .filter(|l| l.by == SortBy::Value)
+            .map(|l| l.col)
+            .collect();
+        let (texts, _) = self.text_ids(sheet, Some(rect), &by_value);
 
         let store = &self.wb.sheets[sheet as usize];
         let height =
@@ -1151,8 +1157,7 @@ impl WorkbookEngine {
     /// Inserts one blank row before each of the given positions (ascending) in a single pass.
     fn insert_rows_at(&mut self, sheet: u16, at: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {
         #[cfg(feature = "collab")]
-        {
-            self.ensure_collab_bootstrapped();
+        if self.use_collab_for_mutation() {
             let now = sanitize_now_ms(now_ms);
             let sheet_id = self.require_sheet_id(sheet)?;
             self.register_row(sheet, at.last().map_or(0, |r| r.saturating_sub(1)), now)?;
@@ -1165,8 +1170,8 @@ impl WorkbookEngine {
                 now,
             )?;
             self.show_moved_rows();
+            return Ok(());
         }
-        #[cfg(not(feature = "collab"))]
         for row in at.iter().rev() {
             self.insert_rows(sheet, *row, 1, now_ms);
         }
@@ -1175,8 +1180,7 @@ impl WorkbookEngine {
 
     fn delete_row_set(&mut self, sheet: u16, rows: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {
         #[cfg(feature = "collab")]
-        {
-            self.ensure_collab_bootstrapped();
+        if self.use_collab_for_mutation() {
             let now = sanitize_now_ms(now_ms);
             let sheet_id = self.require_sheet_id(sheet)?;
             self.register_row(sheet, rows.last().copied().unwrap_or(0), now)?;
@@ -1191,11 +1195,10 @@ impl WorkbookEngine {
                 now,
             )?;
             self.show_moved_rows();
+            return Ok(());
         }
-        #[cfg(not(feature = "collab"))]
-        for row in rows.iter().rev() {
-            self.delete_rows(sheet, *row, 1, now_ms);
-        }
+        let spans: Vec<u32> = rows.iter().flat_map(|&row| [row, row]).collect();
+        self.delete_row_spans(sheet, &spans, now_ms);
         Ok(())
     }
 

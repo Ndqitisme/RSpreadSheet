@@ -2,7 +2,15 @@
 //!
 //! Rows and columns are given as flat `[first, last]` pairs.
 
+#[cfg(feature = "collab")]
+use std::cmp::Ordering;
+
+#[cfg(feature = "collab")]
+use rspreadsheet_model::formula_refs::AxisRef;
+
 use super::*;
+#[cfg(feature = "collab")]
+use crate::local_undo::{swap_rule_texts, LocalUndoEntry, RuleOwner, RuleTexts};
 
 /// Average width of a character at the default font size, and the text padding inside a cell.
 const CHAR_WIDTH_PX: f64 = 7.5;
@@ -163,7 +171,7 @@ impl WorkbookEngine {
             let store = &self.wb.sheets[sheet as usize];
             if let Some(state) = &store.auto_filter {
                 let rows = r.top_row + 1..=r.bottom_row;
-                let tests = column_tests(store, state, &rows);
+                let tests = column_tests(&self.wb, store, state, &rows);
                 filtered_out.extend(
                     indices(spans, store.rows.len())
                         .filter(|row| rows.contains(row))
@@ -301,7 +309,7 @@ impl WorkbookEngine {
     }
 
     /// Height of the tallest text of each row that has any, wrapped at the width of its column.
-    fn text_heights(&self, sheet: u16, spans: &[u32]) -> HashMap<u32, f64> {
+    pub(super) fn text_heights(&self, sheet: u16, spans: &[u32]) -> HashMap<u32, f64> {
         let store = &self.wb.sheets[sheet as usize];
         let mut heights = HashMap::new();
         let Some(used) = store.used_visual_bounds() else {
@@ -366,13 +374,34 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
         #[cfg(feature = "collab")]
-        return self.edit_sheets(
-            LocalMutation::MoveSheet {
-                sheet: sheet_id,
-                target_idx: to as usize,
-            },
-            now_ms,
-        );
+        {
+            if self.use_collab_for_mutation() {
+                return self.edit_sheets(
+                    LocalMutation::MoveSheet {
+                        sheet: sheet_id,
+                        target_idx: to as usize,
+                    },
+                    now_ms,
+                );
+            }
+            self.update_calc_clock(now_ms);
+            let prev_order: Vec<SheetId> = self.wb.sheets.iter().map(|s| s.id).collect();
+            let target_idx = (to as usize).min(self.wb.sheets.len().saturating_sub(1));
+            if (sheet as usize) != target_idx {
+                let seq = self.local_undo.alloc_structural_seq();
+                self.local_undo
+                    .record_entry(LocalUndoEntry::SheetOrder { seq, prev_order });
+                let moved = self.wb.sheets.remove(sheet as usize);
+                self.wb
+                    .sheets
+                    .insert((to as usize).min(self.wb.sheets.len()), moved);
+                self.reproject_all_live_formulas();
+                let _ = self.calc.recalculate_all(&mut self.wb);
+                self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+                self.rebuild_all_spatials();
+            }
+            Ok(())
+        }
         #[cfg(not(feature = "collab"))]
         {
             let _ = (sheet_id, now_ms);
@@ -405,13 +434,32 @@ impl WorkbookEngine {
             SheetVisibility::Visible
         };
         #[cfg(feature = "collab")]
-        return self.edit_sheets(
-            LocalMutation::SetSheetVisible {
-                sheet: sheet_id,
-                visible,
-            },
-            now_ms,
-        );
+        {
+            if self.use_collab_for_mutation() {
+                return self.edit_sheets(
+                    LocalMutation::SetSheetVisible {
+                        sheet: sheet_id,
+                        visible,
+                    },
+                    now_ms,
+                );
+            }
+            self.update_calc_clock(now_ms);
+            let cur_vis = self.wb.sheets[sheet as usize].visible;
+            let cur_color = self.wb.sheets[sheet as usize].tab_color_argb;
+            if cur_vis != visible {
+                let seq = self.local_undo.alloc_structural_seq();
+                self.local_undo.record_entry(LocalUndoEntry::SheetProps {
+                    seq,
+                    sheet: sheet_id,
+                    prev_visible: cur_vis,
+                    prev_tab_color: cur_color,
+                });
+                self.wb.sheets[sheet as usize].visible = visible;
+                self.rebuild_all_spatials();
+            }
+            Ok(())
+        }
         #[cfg(not(feature = "collab"))]
         {
             let _ = now_ms;
@@ -428,13 +476,31 @@ impl WorkbookEngine {
     ) -> Result<(), WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
         #[cfg(feature = "collab")]
-        return self.edit_sheets(
-            LocalMutation::SetSheetTabColor {
-                sheet: sheet_id,
-                argb,
-            },
-            now_ms,
-        );
+        {
+            if self.use_collab_for_mutation() {
+                return self.edit_sheets(
+                    LocalMutation::SetSheetTabColor {
+                        sheet: sheet_id,
+                        argb,
+                    },
+                    now_ms,
+                );
+            }
+            self.update_calc_clock(now_ms);
+            let cur_vis = self.wb.sheets[sheet as usize].visible;
+            let cur_color = self.wb.sheets[sheet as usize].tab_color_argb;
+            if cur_color != argb {
+                let seq = self.local_undo.alloc_structural_seq();
+                self.local_undo.record_entry(LocalUndoEntry::SheetProps {
+                    seq,
+                    sheet: sheet_id,
+                    prev_visible: cur_vis,
+                    prev_tab_color: cur_color,
+                });
+                self.wb.sheets[sheet as usize].tab_color_argb = argb;
+            }
+            Ok(())
+        }
         #[cfg(not(feature = "collab"))]
         {
             let _ = (sheet_id, now_ms);
@@ -477,8 +543,7 @@ impl WorkbookEngine {
         self.update_calc_clock(now_ms);
         let now = sanitize_now_ms(now_ms);
         #[cfg(feature = "collab")]
-        {
-            self.ensure_collab_bootstrapped();
+        if self.use_collab_for_mutation() {
             self.collab.begin_transaction();
             let result = self.copy_sheet(from, sheet, name.clone(), now);
             self.collab.commit_transaction();
@@ -488,6 +553,8 @@ impl WorkbookEngine {
                 self.collab
                     .sync_baseline_unknown_parts(self.wb.unknown_parts.clone());
             }
+        } else {
+            self.duplicate_sheet_offline_unbootstrapped(from, sheet, &name)?;
         }
         #[cfg(not(feature = "collab"))]
         {
@@ -607,8 +674,7 @@ impl WorkbookEngine {
                     rewritten =
                         rspreadsheet_model::rewrite_table_name_in_formula(&rewritten, old_tbl, new_tbl);
                 }
-                if let Ok(mut rec) = self.bind_formula_with_locale_fallback(coord, &rewritten, true)
-                {
+                if let Ok(mut rec) = self.bind_stored_formula(coord, &rewritten) {
                     rec.is_cse_array = is_cse_array;
                     rec.is_legacy_implicit = is_legacy_implicit;
                     rec.loaded_is_dynamic_array = loaded_da;
@@ -655,6 +721,265 @@ impl WorkbookEngine {
         self.rebuild_all_spatials();
         let at = self.wb.sheets.iter().position(|s| s.name == name);
         Ok(at.unwrap_or(sheet as usize) as u16)
+    }
+
+    #[cfg(feature = "collab")]
+    fn duplicate_sheet_offline_unbootstrapped(
+        &mut self,
+        from: SheetId,
+        sheet: u16,
+        name: &str,
+    ) -> Result<(), WasmEngineError> {
+        self.flush_pending_loaded_spill_ghosts(None);
+        let prev_active = self.wb.active_sheet;
+        let orig_name = self.wb.sheets[sheet as usize].name.clone();
+        let formulas: Vec<_> = self
+            .bound_formulas
+            .iter()
+            .filter(|(at, _)| at.sheet == from)
+            .map(|(&at, rec)| {
+                let ast_opt = self.calc.ast_of(rec.fid).cloned();
+                let text = Self::canonical_formula_from_calc(&self.calc, &self.wb, at.sheet, rec.fid)
+                    .or_else(|| rec.installed_a1.clone())
+                    .unwrap_or_default();
+                (
+                    at,
+                    ast_opt,
+                    text,
+                    rec.is_cse_array,
+                    rec.is_legacy_implicit,
+                    rec.loaded_is_dynamic_array,
+                    rec.loaded_array_ref,
+                )
+            })
+            .collect();
+        let verbatim_on_sheet: Vec<_> = self
+            .verbatim_formulas
+            .iter()
+            .filter(|(at, _)| at.sheet == from)
+            .map(|(&at, vrec)| {
+                (
+                    at,
+                    vrec.xml_formula.clone(),
+                    vrec.is_dynamic_array,
+                    vrec.is_cse_array,
+                    vrec.array_ref,
+                    vrec.unshifted,
+                )
+            })
+            .collect();
+
+        let id = self.wb.add_sheet(name.to_string())?;
+        let next_drawing_id = self
+            .wb
+            .sheets
+            .iter()
+            .flat_map(|s| &s.drawings)
+            .map(|d| d.id.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let next_table_id = self
+            .wb
+            .sheets
+            .iter()
+            .flat_map(|s| &s.tables)
+            .map(|t| t.id.saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        let mut used_table_names_lower: Vec<String> = self
+            .wb
+            .sheets
+            .iter()
+            .flat_map(|s| &s.tables)
+            .map(|t| t.name.to_ascii_lowercase())
+            .collect();
+        let mut table_map: Vec<(u32, u32, String, String)> = Vec::new();
+        let mut copy = self.wb.sheets[sheet as usize].clone();
+        (copy.id, copy.name) = (id, name.to_string());
+        copy.visible = SheetVisibility::Visible;
+        // Copied as values, the cells an array spills into would block the copied array.
+        for ghost in self.collect_live_spill_ghost_coords() {
+            if ghost.sheet == from {
+                copy.set_value(ghost.row, ghost.col, CellValue::Empty);
+            }
+        }
+        for (offset, table) in copy.tables.iter_mut().enumerate() {
+            let old_id = table.id;
+            let new_id = next_table_id.saturating_add(offset as u32);
+            let old_name = table.name.clone();
+            let new_name = rspreadsheet_model::allocate_unique_table_name(
+                &old_name,
+                new_id,
+                &mut used_table_names_lower,
+            );
+            table.id = new_id;
+            table.name = new_name.clone();
+            table.display_name = new_name.clone();
+            for col in &mut table.columns {
+                if let Some(ref mut f) = col.calculated_column_formula {
+                    *f = rspreadsheet_model::rewrite_table_name_in_formula(f, &old_name, &new_name);
+                }
+                if let Some(ref mut f) = col.totals_row_formula {
+                    *f = rspreadsheet_model::rewrite_table_name_in_formula(f, &old_name, &new_name);
+                }
+            }
+            table_map.push((old_id, new_id, old_name, new_name));
+        }
+        for (offset, d) in copy.drawings.iter_mut().enumerate() {
+            d.id = next_drawing_id.saturating_add(offset as u32);
+        }
+        copy.raw_ext_lst = None;
+        for ext in copy.data_bar_exts.values_mut() {
+            ext.x14_id = None;
+        }
+        let stale_formula_cells: Vec<(RowId, ColId)> = copy
+            .iter_populated_cells()
+            .into_iter()
+            .filter_map(|(_, _, r, c, v)| v.formula.map(|_| (r, c)))
+            .collect();
+        for (r, c) in stale_formula_cells {
+            copy.set_formula(r, c, None);
+        }
+        for rule in &mut copy.conditional_formats {
+            for formula in rule.kind.formulas_mut() {
+                *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, name);
+            }
+        }
+        for rule in &mut copy.data_validations {
+            for formula in rule.kind.formulas_mut() {
+                *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, name);
+            }
+        }
+        self.wb.sheets.pop();
+        self.wb.sheets.insert(sheet as usize + 1, copy);
+        copy_preserved_sheet_protection(&mut self.wb, from, id);
+        let local_names: Vec<_> = self
+            .wb
+            .defined_names
+            .iter()
+            .filter(|dn| dn.scope == Some(from))
+            .cloned()
+            .collect();
+        for mut dn in local_names {
+            dn.scope = Some(id);
+            dn.formula = rewrite_sheet_refs_in_formula(&dn.formula, &orig_name, name);
+            self.wb.set_defined_name(dn);
+        }
+
+        for (at, ast_opt, text, is_cse_array, is_legacy_implicit, loaded_da, loaded_rect) in
+            formulas
+        {
+            let coord = CellCoord::new(id, at.row, at.col);
+            let mut rewritten = if let Some(mut ast) = ast_opt {
+                super::clip::for_each_reference(&mut ast, |node| match node {
+                    ExprAst::CellRef(cr)
+                        if cr.sheet == rspreadsheet_calc::ast::BoundSheet::Local(from) =>
+                    {
+                        cr.sheet = rspreadsheet_calc::ast::BoundSheet::Current;
+                    }
+                    ExprAst::RangeRef(rr)
+                        if rr.sheet == rspreadsheet_calc::ast::BoundSheet::Local(from) =>
+                    {
+                        rr.sheet = rspreadsheet_calc::ast::BoundSheet::Current;
+                    }
+                    ExprAst::StructuredRef(sr)
+                        if sr.table_sheet.is_none() || sr.table_sheet == Some(from) =>
+                    {
+                        let matched = sr
+                            .table_id
+                            .and_then(|tid| {
+                                table_map.iter().find(|(old_id, _, _, _)| *old_id == tid)
+                            })
+                            .or_else(|| {
+                                (!sr.table_name.is_empty()).then(|| {
+                                    table_map.iter().find(|(_, _, old_nm, _)| {
+                                        rspreadsheet_model::excel_names_eq_ignore_case(
+                                            old_nm,
+                                            sr.table_name.as_ref(),
+                                        )
+                                    })
+                                })?
+                            });
+                        if let Some(&(_, new_id, _, ref new_name)) = matched {
+                            sr.table_id = Some(new_id);
+                            if sr.table_sheet == Some(from) {
+                                sr.table_sheet = Some(id);
+                            }
+                            if !sr.table_name.is_empty() {
+                                sr.table_name = new_name.clone().into_boxed_str();
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+                format_expr_ast(
+                    &self.wb,
+                    id,
+                    &ast,
+                    FormulaDialect::DisplayWithCulture(NumberCulture::EN_US),
+                    &NumberCulture::EN_US,
+                )
+            } else {
+                rewrite_sheet_refs_in_formula(&text, &orig_name, name)
+            };
+            for (_, _, old_tbl, new_tbl) in &table_map {
+                rewritten =
+                    rspreadsheet_model::rewrite_table_name_in_formula(&rewritten, old_tbl, new_tbl);
+            }
+            if let Ok(mut rec) = self.bind_stored_formula(coord, &rewritten) {
+                rec.is_cse_array = is_cse_array;
+                rec.is_legacy_implicit = is_legacy_implicit;
+                rec.loaded_is_dynamic_array = loaded_da;
+                rec.loaded_array_ref = loaded_rect;
+                let fid = rec.fid;
+                self.calc
+                    .set_legacy_implicit_intersection(fid, is_legacy_implicit);
+                self.bound_formulas.insert(coord, rec);
+                if let Some(store) = self.wb.sheet_mut(id) {
+                    store.set_formula(at.row, at.col, Some(fid));
+                }
+            } else {
+                self.register_verbatim_formula(
+                    coord,
+                    rewritten,
+                    loaded_da,
+                    is_cse_array,
+                    loaded_rect,
+                    false,
+                );
+            }
+        }
+        for (at, xml_formula, is_dynamic_array, is_cse_array, array_ref, unshifted) in
+            verbatim_on_sheet
+        {
+            let coord = CellCoord::new(id, at.row, at.col);
+            let mut rewritten = rewrite_sheet_refs_in_formula(&xml_formula, &orig_name, name);
+            for (_, _, old_tbl, new_tbl) in &table_map {
+                rewritten =
+                    rspreadsheet_model::rewrite_table_name_in_formula(&rewritten, old_tbl, new_tbl);
+            }
+            let fid = self.register_verbatim_formula(
+                coord,
+                rewritten,
+                is_dynamic_array,
+                is_cse_array,
+                array_ref,
+                unshifted,
+            );
+            if let Some(store) = self.wb.sheet_mut(id) {
+                store.set_formula(at.row, at.col, fid);
+            }
+        }
+
+        let seq = self.local_undo.alloc_structural_seq();
+        self.local_undo.record_entry(LocalUndoEntry::RemoveAddedSheet {
+            seq,
+            sheet: id,
+            prev_active_sheet: prev_active,
+        });
+        let _ = self.calc.recalculate_all(&mut self.wb);
+        self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
+        Ok(())
     }
 
     #[cfg(feature = "collab")]
@@ -833,7 +1158,7 @@ impl WorkbookEngine {
 /// Rewrites explicit references to local `orig_name` inside a copied sheet's formula
 /// (`'O''Brien'!A1` -> `'O''Brien (2)'!A1`) without touching external workbook references
 /// (`[1]Sheet1!A1` or `[1]Sheet1!A1:Sheet1!B2`).
-pub(super) fn rewrite_sheet_refs_in_formula(
+pub(crate) fn rewrite_sheet_refs_in_formula(
     formula: &str,
     orig_name: &str,
     new_name: &str,
@@ -887,6 +1212,275 @@ pub(super) fn rewrite_sheet_refs_in_formula(
         }
     }
     rebuilt
+}
+
+/// Cell the relative references of each rule on a sheet are written for; `true` for a validation.
+#[cfg(feature = "collab")]
+pub(crate) type RuleBases = HashMap<(bool, RuleId), (u32, u32)>;
+
+#[cfg(feature = "collab")]
+impl WorkbookEngine {
+    pub(crate) fn rule_bases(&self, sheet: SheetId) -> RuleBases {
+        let Some(store) = self.wb.sheet(sheet) else {
+            return RuleBases::new();
+        };
+        let formats = store.conditional_formats.iter();
+        let validations = store.data_validations.iter();
+        formats
+            .map(|r| ((false, r.id), &r.ranges))
+            .chain(validations.map(|r| ((true, r.id), &r.ranges)))
+            .filter_map(|(key, ranges)| {
+                Some((key, rspreadsheet_model::rule_base_cell(ranges, store)?))
+            })
+            .collect()
+    }
+
+    /// Puts what `rewrite` makes of every formula of a name or rule in place, and returns the formulas
+    /// it replaced.
+    pub(crate) fn rewrite_rule_formulas(
+        &mut self,
+        rewrite: impl Fn(&Workbook, &RuleOwner, &str) -> String,
+    ) -> RuleTexts {
+        let wb = &self.wb;
+        let mut texts = RuleTexts::new();
+        let mut add = |owner: RuleOwner, formulas: Vec<&mut String>| {
+            let new: Vec<String> = formulas.iter().map(|f| rewrite(wb, &owner, f)).collect();
+            if new.iter().zip(&formulas).any(|(new, old)| new != *old) {
+                texts.push((owner, new));
+            }
+        };
+        for name in &wb.defined_names {
+            let owner = RuleOwner::Name(name.scope, name.name.clone());
+            add(owner, vec![&mut name.formula.clone()]);
+        }
+        for sheet in &wb.sheets {
+            for rule in &sheet.conditional_formats {
+                let owner = RuleOwner::Format(sheet.id, rule.id);
+                add(owner, rule.kind.clone().formulas_mut());
+            }
+            for rule in &sheet.data_validations {
+                let owner = RuleOwner::Validation(sheet.id, rule.id);
+                add(owner, rule.kind.clone().formulas_mut());
+            }
+        }
+        swap_rule_texts(&mut self.wb, &mut texts);
+        texts
+    }
+
+    pub(crate) fn record_rule_texts(&mut self, texts: RuleTexts) {
+        if texts.is_empty() {
+            return;
+        }
+        let seq = self.local_undo.alloc_structural_seq();
+        self.local_undo
+            .record_entry(LocalUndoEntry::RuleTexts { seq, texts });
+    }
+
+    /// Follows rows (or columns) of `edited` that moved, in the formulas of names and rules. `place`
+    /// maps an old index to the new one, and says whether that row is still there; `bases` are the
+    /// rules' cells before the move.
+    pub(crate) fn shifted_rule_formulas(
+        &mut self,
+        edited: SheetId,
+        rows: bool,
+        bases: &RuleBases,
+        place: &dyn Fn(u32) -> (u32, bool),
+    ) -> RuleTexts {
+        let moved = self.rule_bases(edited);
+        self.rewrite_rule_formulas(|wb, owner, formula| {
+            let (home, key) = match owner {
+                RuleOwner::Name(..) => (None, None),
+                RuleOwner::Format(sheet, id) => (Some(*sheet), Some((false, *id))),
+                RuleOwner::Validation(sheet, id) => (Some(*sheet), Some((true, *id))),
+            };
+            let axis = |cell: &(u32, u32)| if rows { cell.0 } else { cell.1 };
+            let base = |cells: &RuleBases| Some(axis(cells.get(&key?)?));
+            let bases = if home == Some(edited) {
+                base(bases).zip(base(&moved))
+            } else {
+                // Nothing moved around a rule of another sheet.
+                key.map(|_| (0, 0))
+            };
+            let shift = FormulaShift {
+                wb,
+                home,
+                edited,
+                rows,
+                bases,
+                place: Some(place),
+            };
+            shift.apply(formula)
+        })
+    }
+
+    /// Turns the references into `sheet`, which is about to be deleted, into `#REF!`.
+    pub(crate) fn break_rule_formulas(&mut self, sheet: SheetId) -> RuleTexts {
+        self.rewrite_rule_formulas(|wb, owner, formula| {
+            let home = match owner {
+                RuleOwner::Name(home, _) => *home,
+                RuleOwner::Format(home, _) | RuleOwner::Validation(home, _) => Some(*home),
+            };
+            if home == Some(sheet) {
+                return formula.to_owned();
+            }
+            let shift = FormulaShift {
+                wb,
+                home,
+                edited: sheet,
+                rows: true,
+                bases: None,
+                place: None,
+            };
+            shift.apply(formula)
+        })
+    }
+
+    pub(crate) fn shift_rule_formulas(
+        &mut self,
+        edited: SheetId,
+        rows: bool,
+        bases: &RuleBases,
+        place: &dyn Fn(u32) -> (u32, bool),
+    ) {
+        let texts = self.shifted_rule_formulas(edited, rows, bases, place);
+        self.record_rule_texts(texts);
+    }
+}
+
+/// See [`WorkbookEngine::shifted_rule_formulas`]. The results match what the shared workbook makes of
+/// the same edit (`project_formula` in `rspreadsheet-collab`).
+#[cfg(feature = "collab")]
+struct FormulaShift<'a> {
+    wb: &'a Workbook,
+    home: Option<SheetId>,
+    edited: SheetId,
+    rows: bool,
+    /// Index of the cell relative references count from, before and after. A name has none, and its
+    /// relative references stay as they are.
+    bases: Option<(u32, u32)>,
+    /// `None` when the whole sheet goes.
+    place: Option<&'a dyn Fn(u32) -> (u32, bool)>,
+}
+
+#[cfg(feature = "collab")]
+impl FormulaShift<'_> {
+    fn apply(&self, formula: &str) -> String {
+        use rspreadsheet_model::formula_refs::{
+            is_external_sheet_piece, split_formula_refs, FormulaPiece,
+        };
+        let pieces = split_formula_refs(formula);
+        let mut out = String::with_capacity(formula.len());
+        let mut sheet = self.home;
+        let mut external = false;
+        let mut i = 0;
+        while i < pieces.len() {
+            let start = i;
+            if let FormulaPiece::Sheet(name) = &pieces[i] {
+                // The second sheet of `[1]A!B1:A!B2` belongs to the other workbook too.
+                external = is_external_sheet_piece(name) || (external && i > 0);
+                sheet = name
+                    .strip_suffix('!')
+                    .and_then(|name| self.wb.sheet_id_by_name(name));
+                i += 1;
+            } else if !(external && pieces[i] == FormulaPiece::Text(":")) {
+                external = false;
+                sheet = self.home;
+            }
+            let (mut refs, len) = match pieces.get(i..).unwrap_or_default() {
+                [a @ FormulaPiece::Cell { .. }, FormulaPiece::Text(":"), b @ FormulaPiece::Cell { .. }, ..] => {
+                    (vec![a.clone(), b.clone()], 3)
+                }
+                [a @ (FormulaPiece::Cell { .. }
+                | FormulaPiece::Rows { .. }
+                | FormulaPiece::Cols { .. }), ..] => (vec![a.clone()], 1),
+                _ => (vec![], usize::from(i == start)),
+            };
+            i += len;
+            let mut ends: Vec<&mut AxisRef> = refs
+                .iter_mut()
+                .flat_map(|piece| match piece {
+                    FormulaPiece::Cell { row, .. } if self.rows => vec![row],
+                    FormulaPiece::Cell { col, .. } if !self.rows => vec![col],
+                    FormulaPiece::Rows { from, to, .. } if self.rows => vec![from, to],
+                    FormulaPiece::Cols { from, to, .. } if !self.rows => vec![from, to],
+                    _ => vec![],
+                })
+                .collect();
+            let before: Vec<AxisRef> = ends.iter().map(|end| **end).collect();
+            let after = match sheet {
+                Some(_) if external || len == 0 => Some(before.clone()),
+                Some(sheet) if sheet == self.edited && self.place.is_none() => None,
+                Some(sheet) if !ends.is_empty() => self.moved(sheet, &before),
+                _ => Some(before.clone()),
+            };
+            match after {
+                None => out.push_str("#REF!"),
+                Some(after) if after != before => {
+                    for (end, to) in ends.iter_mut().zip(after) {
+                        **end = to;
+                    }
+                    if let FormulaPiece::Sheet(name) = &pieces[start] {
+                        out.push_str(name);
+                    }
+                    let texts: Vec<String> = refs.iter().map(ToString::to_string).collect();
+                    out.push_str(&texts.join(":"));
+                }
+                Some(_) => pieces[start..i]
+                    .iter()
+                    .for_each(|piece| out.push_str(&piece.to_string())),
+            }
+        }
+        out
+    }
+
+    /// New ends of one reference into `sheet`; `None` when what it pointed at is gone.
+    fn moved(&self, sheet: SheetId, ends: &[AxisRef]) -> Option<Vec<AxisRef>> {
+        let max = if self.rows {
+            EXCEL_MAX_ROWS
+        } else {
+            EXCEL_MAX_COLS
+        };
+        if self.bases.is_none() && ends.iter().any(|&(_, pinned)| !pinned) {
+            return Some(ends.to_vec());
+        }
+        let place = |index| match self.place {
+            Some(place) if sheet == self.edited => place(index),
+            _ => (index, true),
+        };
+        if let &[(a, true), (b, true)] = ends {
+            let ((first, _), (last, alive)) = (place(a.min(b)), place(a.max(b)));
+            let last = if alive { last } else { last.checked_sub(1)? };
+            return (first <= last && last < max).then(|| vec![(first, true), (last, true)]);
+        }
+        ends.iter()
+            .enumerate()
+            .map(|(nth, &(index, pinned))| {
+                let (at, alive) = place(index);
+                if pinned {
+                    return match alive {
+                        true => Some((at, true)),
+                        false if ends.len() == 1 => None,
+                        false => Some((at.checked_sub(nth as u32)?, true)),
+                    };
+                }
+                let (from, to) = self.bases?;
+                let offset = if Some(sheet) != self.home || sheet != self.edited {
+                    i64::from(index) - i64::from(from)
+                } else {
+                    // Deleted neighbours in between do not count.
+                    let (base, base_alive) = place(from);
+                    let distance = i64::from(at) - i64::from(base);
+                    match index.cmp(&from) {
+                        Ordering::Equal => 0,
+                        Ordering::Greater => distance + i64::from(!base_alive),
+                        Ordering::Less => distance - i64::from(!alive),
+                    }
+                };
+                Some((u32::try_from(i64::from(to) + offset).ok()?, false))
+            })
+            .collect::<Option<Vec<_>>>()
+            .filter(|ends| ends.iter().all(|&(index, _)| index < max))
+    }
 }
 
 /// Lines one paragraph takes at `per_line` characters, breaking between words.

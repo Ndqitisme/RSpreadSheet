@@ -2197,7 +2197,7 @@ fn push_beam(
  * ============================================================================ */
 
 #[derive(Clone, Debug)]
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -2207,28 +2207,28 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn get(&self, key: &str) -> Option<&JsonVal> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         match self {
             Self::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_u32(&self) -> Option<u32> {
+    pub(crate) fn as_u32(&self) -> Option<u32> {
         match self {
             Self::Num(n) if n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX) => {
                 Some(*n as u32)
@@ -2238,7 +2238,7 @@ impl JsonVal {
         }
     }
 
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Num(n) if n.is_finite() => Some(*n),
             Self::Str(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
@@ -2261,6 +2261,10 @@ impl JsonVal {
             Self::Arr(_) | Self::Obj(_) => String::new(),
         }
     }
+}
+
+pub(crate) fn parse_json_str(input: &str) -> Option<JsonVal> {
+    JsonParser::parse(input)
 }
 
 struct JsonParser<'a> {
@@ -2817,6 +2821,7 @@ fn local_stable_range_from_visual(store: &SheetStore, rect: VisualRect) -> Stabl
 }
 
 fn build_local_column_tests<'a>(
+    wb: &rspreadsheet_model::Workbook,
     store: &SheetStore,
     criteria: &'a [LocalFilterCriterion],
     rows: &std::ops::RangeInclusive<u32>,
@@ -2825,7 +2830,7 @@ fn build_local_column_tests<'a>(
         .iter()
         .filter_map(|crit| {
             let col = store.cols.index_of(crit.col)?;
-            Some((col, build_column_test(store, col, &crit.kind, rows)))
+            Some((col, build_column_test(wb, store, col, &crit.kind, rows)))
         })
         .collect()
 }
@@ -4638,7 +4643,7 @@ impl WorkbookEngine {
             return 0;
         }
         let rows = first..=last;
-        let tests = build_local_column_tests(store, criteria, &rows);
+        let tests = build_local_column_tests(&self.wb, store, criteria, &rows);
         if tests.is_empty() {
             return 0;
         }
@@ -4689,7 +4694,7 @@ impl WorkbookEngine {
                 let last = resolved.bottom_row.min(max_row);
                 if first <= last {
                     let rows = first..=last;
-                    let tests = build_local_column_tests(store, &view.criteria, &rows);
+                    let tests = build_local_column_tests(&self.wb, store, &view.criteria, &rows);
                     for r in rows {
                         let hidden_by_hand = store
                             .rows

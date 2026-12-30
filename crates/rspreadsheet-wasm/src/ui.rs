@@ -9,9 +9,9 @@
 mod clip;
 mod clip_rules;
 mod series;
-mod structure;
+pub(crate) mod structure;
 
-pub(crate) use clip::Clip;
+pub(crate) use clip::{for_each_reference, Clip};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,7 +26,8 @@ use rspreadsheet_model::{
     AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra, CellView,
     ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingKind, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId, MergedRegion,
-    RuleId, SortOrder, StableRange, StyleId, UnderlineStyle, VerticalAlign, resolve_stable_range,
+    PageSetup, RuleId, SortOrder, StableRange, StyleId, UnderlineStyle, VerticalAlign,
+    resolve_stable_range,
 };
 use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
@@ -139,7 +140,7 @@ fn translate_sorted_row_formula(
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::{FreezePanes, Record, RecordKey};
 
-use super::filter::{column_tests, row_passes};
+use super::filter::{column_tests, evaluate_column_test_refs_mask, row_passes};
 use super::*;
 
 /// Smallest row height and column width a user can set.
@@ -214,6 +215,12 @@ impl ViewState {
 pub(crate) enum SheetEdit {
     Style(CellCoord, CellStyle),
     Row(SheetId, RowId, AxisMetric),
+    BulkRowVisibility {
+        sheet: SheetId,
+        start_row: u32,
+        row_count: u32,
+        next_packed: Vec<u64>,
+    },
     Col(SheetId, ColId, AxisMetric),
     Freeze(SheetId, u32, u32),
     AutoFilter(SheetId, Option<AutoFilterState>),
@@ -224,6 +231,81 @@ pub(crate) enum SheetEdit {
     Validation(SheetId, RuleId, Option<DataValidationRule>),
     Hyperlink(CellCoord, Option<Hyperlink>),
     Name(Option<SheetId>, String, Option<DefinedName>),
+    PageSetup(SheetId, Box<PageSetup>),
+}
+
+#[cfg(feature = "collab")]
+#[inline]
+pub(crate) fn pack_row_vis_nibble(m: AxisMetric) -> u64 {
+    u64::from(m.hidden)
+        | (u64::from(m.hidden_by_hand) << 1)
+        | (u64::from(m.hidden_by_filter) << 2)
+}
+
+#[inline]
+pub(crate) fn unpack_row_vis_nibble(packed: &[u64], idx: u32) -> (bool, bool, bool) {
+    let word = packed.get((idx / 16) as usize).copied().unwrap_or(0);
+    let nib = (word >> ((idx % 16) * 4)) & 0xF;
+    ((nib & 1) != 0, (nib & 2) != 0, (nib & 4) != 0)
+}
+
+#[cfg(feature = "collab")]
+pub(crate) fn capture_sheet_row_visibility_packed(store: &SheetStore) -> Vec<u64> {
+    let len = store.rows.len();
+    let mut packed = vec![0u64; (len as usize).div_ceil(16)];
+    let custom_cnt = store.rows.custom_metric_count();
+    if custom_cnt == 0 {
+        return packed;
+    }
+    if custom_cnt.saturating_mul(4) < len as usize {
+        for rid in store.rows.custom_metric_ids() {
+            if let Some(idx) = store.rows.index_of(rid) {
+                let nib = pack_row_vis_nibble(store.rows.metric_of(rid));
+                if nib != 0 {
+                    let i = idx as usize;
+                    packed[i / 16] |= nib << ((i % 16) * 4);
+                }
+            }
+        }
+    } else {
+        for (idx, &rid) in store.rows.as_slice().iter().enumerate() {
+            let nib = pack_row_vis_nibble(store.rows.metric_of(rid));
+            if nib != 0 {
+                packed[idx / 16] |= nib << ((idx % 16) * 4);
+            }
+        }
+    }
+    packed
+}
+
+pub(crate) fn apply_packed_row_visibility(
+    store: &mut SheetStore,
+    start_row: u32,
+    row_count: u32,
+    packed: &[u64],
+) {
+    let max_len = store.rows.len();
+    if start_row >= max_len || row_count == 0 {
+        return;
+    }
+    let count = row_count.min(max_len - start_row);
+    for off in 0..count {
+        let (h, h_hand, h_filt) = unpack_row_vis_nibble(packed, off);
+        if !h && !h_hand && !h_filt && store.rows.custom_metric_count() == 0 {
+            continue;
+        }
+        let Some(rid) = store.rows.id_at(start_row + off) else {
+            break;
+        };
+        let cur = store.rows.metric_of(rid);
+        if cur.hidden != h || cur.hidden_by_hand != h_hand || cur.hidden_by_filter != h_filt {
+            let mut next = cur;
+            next.hidden = h;
+            next.hidden_by_hand = h_hand;
+            next.hidden_by_filter = h_filt;
+            store.rows.set_metric(rid, next);
+        }
+    }
 }
 
 /// Contents and formatting of one cell, detached from its position.
@@ -783,8 +865,16 @@ fn replace_with_matcher(
     Some(out)
 }
 
+#[inline]
+pub(crate) fn is_plain_text_display_style(style: &CellStyle) -> bool {
+    match effective_num_fmt_code(style).map(str::trim) {
+        None => true,
+        Some(code) => code.eq_ignore_ascii_case("General") || code == "@",
+    }
+}
+
 /// Text a cell shows.
-fn shown_text(
+pub(crate) fn shown_text(
     wb: &Workbook,
     culture: &NumberCulture,
     view: &CellView,
@@ -844,7 +934,7 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
             .and_then(|af| {
                 let rect = resolve_stable_range(&af.range, &store.rows, &store.cols)?;
                 let rows = rect.top_row + 1..=rect.bottom_row;
-                let tests = column_tests(store, af, &rows);
+                let tests = column_tests(wb, store, af, &rows);
                 Some((rows, tests))
             });
         for (row, rid) in store.rows.iter() {
@@ -1944,14 +2034,29 @@ impl WorkbookEngine {
     }
 
     /// JSON array of `CellSnapshot`s for the cells of a range that hold data or formatting.
+    ///
+    /// Bounded to `MAX_RANGE_SNAPSHOT_CELLS` (`65,536`) and `MAX_RANGE_SNAPSHOT_BYTES` (`16 MiB`)
+    /// so accidental whole-sheet calls on huge workbooks never OOM-trap the 32-bit WASM heap.
     #[must_use]
     pub fn range_snapshot(&self, sheet: u16, range: &[u32]) -> String {
+        const MAX_RANGE_SNAPSHOT_CELLS: usize = 65_536;
+        const MAX_RANGE_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
         let mut cells = Vec::new();
         if let (Some(store), Some(rect)) = (self.wb.sheets.get(sheet as usize), rect_from(range)) {
-            store.for_each_cell_in_visual_rect(rect, |r, c, _, _, _| cells.push((r, c)));
+            store.for_each_cell_in_visual_rect(rect, |r, c, _, _, _| {
+                if cells.len() <= MAX_RANGE_SNAPSHOT_CELLS {
+                    cells.push((r, c));
+                }
+            });
+        }
+        if cells.len() > MAX_RANGE_SNAPSHOT_CELLS {
+            cells.truncate(MAX_RANGE_SNAPSHOT_CELLS);
         }
         let mut out = String::from("[");
         for (i, (r, c)) in cells.into_iter().enumerate() {
+            if out.len() >= MAX_RANGE_SNAPSHOT_BYTES {
+                break;
+            }
             if i > 0 {
                 out.push(',');
             }
@@ -1961,34 +2066,110 @@ impl WorkbookEngine {
         out
     }
 
+    /// `value` in the number format of a cell, or nothing when the cell has none.
+    #[must_use]
+    pub fn format_like(&self, sheet: u16, row: u32, col: u32, value: f64) -> String {
+        let style = self.wb.sheets.get(sheet as usize).and_then(|store| {
+            let (rid, cid) = store.cell_ids_at(row, col)?;
+            Some(self.wb.styles.get(store.get_cell(rid, cid).style))
+        });
+        match style.and_then(effective_num_fmt_code) {
+            Some(code) if code != "@" && !code.trim().eq_ignore_ascii_case("General") => {
+                format_excel_value(value, code, &self.culture, self.wb.date_system_1904).text
+            }
+            _ => String::new(),
+        }
+    }
+
     /// `[filled, numeric, sum, min, max]` over the union of `ranges`.
     /// Skips rows hidden by `AutoFilter`, `LocalFilterView`, or manual row hiding so Status Bar
     /// aggregates match Excel and `SUBTOTAL(109)` / `SUBTOTAL(103)` 1:1.
     #[must_use]
     pub fn aggregates(&self, sheet: u16, ranges: &[u32]) -> Vec<f64> {
-        let rects = rects_from(ranges);
+        let Some(store) = self.wb.sheets.get(sheet as usize) else {
+            return vec![0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
+        };
+        let Some(used) = store.used_visual_bounds() else {
+            return vec![0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
+        };
+        let rects: Vec<VisualRect> = rects_from(ranges)
+            .into_iter()
+            .filter_map(|r| {
+                let top = r.top_row.max(used.top_row);
+                let left = r.left_col.max(used.left_col);
+                let bottom = r.bottom_row.min(used.bottom_row);
+                let right = r.right_col.min(used.right_col);
+                (top <= bottom && left <= right)
+                    .then(|| VisualRect::normalized(top, left, bottom, right))
+            })
+            .collect();
+        if rects.is_empty() {
+            return vec![0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
+        }
+
+        let sp = self.spatials.get(sheet as usize);
+        let spatial_exact = self
+            .spatial_stamps
+            .get(sheet as usize)
+            .is_some_and(|&stamp| {
+                stamp
+                    == (
+                        store.id,
+                        store.rows.metric_epoch(),
+                        store.cols.metric_epoch(),
+                        store.frozen_rows,
+                        store.frozen_cols,
+                    )
+            })
+            && sp.is_some();
+
+        let is_row_hidden = |r: u32, rid: RowId| -> bool {
+            if spatial_exact {
+                sp.is_some_and(|s| s.is_row_hidden(r))
+            } else {
+                sp.is_some_and(|s| s.is_row_hidden(r)) || store.rows.metric_of(rid).hidden
+            }
+        };
+
+        let any_overlap = rects.len() > 1
+            && rects
+                .iter()
+                .enumerate()
+                .any(|(i, a)| rects[i + 1..].iter().any(|b| a.intersects(*b)));
+
+        if !any_overlap {
+            let (mut filled, mut numeric, mut sum) = (0.0, 0.0, 0.0);
+            let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &rect in &rects {
+                store.aggregate_visual_rect_visible(
+                    rect,
+                    is_row_hidden,
+                    &mut filled,
+                    &mut numeric,
+                    &mut sum,
+                    &mut min,
+                    &mut max,
+                );
+            }
+            return vec![filled, numeric, round_15_significant(sum), min, max];
+        }
+
         let mut seen = HashSet::new();
         let (mut filled, mut numeric, mut sum) = (0.0, 0.0, 0.0);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-        let sp = self.spatials.get(sheet as usize);
-        if let Some(store) = self.wb.sheets.get(sheet as usize) {
-            for &rect in &rects {
-                store.for_each_cell_in_visual_rect(rect, |r, c, rid, _, view| {
-                    if sp.is_some_and(|s| s.is_row_hidden(r)) || store.rows.metric_of(rid).hidden {
-                        return;
-                    }
-                    if view.value.is_empty() || (rects.len() > 1 && !seen.insert((r, c))) {
-                        return;
-                    }
-                    filled += 1.0;
-                    if let CellValue::Number(n) = view.value {
-                        numeric += 1.0;
-                        sum += n;
-                        min = min.min(n);
-                        max = max.max(n);
-                    }
-                });
-            }
+        for &rect in &rects {
+            store.for_each_cell_in_visual_rect(rect, |r, c, rid, _, view| {
+                if is_row_hidden(r, rid) || view.value.is_empty() || !seen.insert((r, c)) {
+                    return;
+                }
+                filled += 1.0;
+                if let CellValue::Number(n) = view.value {
+                    numeric += 1.0;
+                    sum += n;
+                    min = min.min(n);
+                    max = max.max(n);
+                }
+            });
         }
         vec![filled, numeric, round_15_significant(sum), min, max]
     }
@@ -2074,6 +2255,40 @@ impl WorkbookEngine {
         self.merge_native(sheet, range, now_ms).map_err(js_err)
     }
 
+    /// Counts non-empty cells (having a non-ghost value or a formula) inside `range` in `O(used ∩ range)`,
+    /// enabling the UI to check `count > 1` before showing the Excel Merge multi-value confirmation prompt.
+    #[must_use]
+    pub fn count_non_empty_in_range(&self, sheet: u16, range: &[u32]) -> u32 {
+        let (Some(store), Some(req)) = (self.wb.sheets.get(sheet as usize), rect_from(range))
+        else {
+            return 0;
+        };
+        let Some(used) = store.used_visual_bounds() else {
+            return 0;
+        };
+        if !req.intersects(used) {
+            return 0;
+        }
+        let clamped = VisualRect::normalized(
+            req.top_row.max(used.top_row),
+            req.left_col.max(used.left_col),
+            req.bottom_row.min(used.bottom_row),
+            req.right_col.min(used.right_col),
+        );
+        let mut count = 0u32;
+        store.for_each_cell_in_visual_rect(clamped, |_, _, rid, cid, view| {
+            let is_ghost = view.formula.is_none()
+                && (self.calc.is_spill_ghost((store.id, rid, cid)).is_some()
+                    || self
+                        .pending_loaded_spill_ghosts
+                        .contains(&CellCoord::new(store.id, rid, cid)));
+            if view.formula.is_some() || (!is_ghost && !view.value.is_empty()) {
+                count = count.saturating_add(1);
+            }
+        });
+        count
+    }
+
     /// Splits every merged range touching `range`. Returns `false` when there is none.
     pub fn unmerge(&mut self, sheet: u16, range: &[u32], now_ms: f64) -> Result<bool, JsValue> {
         self.unmerge_native(sheet, range, now_ms).map_err(js_err)
@@ -2114,55 +2329,253 @@ impl WorkbookEngine {
 
     /// Distinct displayed values of a filter column as JSON `FilterValueEntry[]`, unsorted,
     /// cascading across other active column filters (as in Excel).
+    ///
+    /// Groups cells by `(StyleId, StringId)` / `(StyleId, f64::to_bits)` prior to SSF formatting
+    /// so scanning 200,000 rows with repeated status/category text formats each distinct value once.
     #[must_use]
     pub fn column_values(&self, sheet: u16, col: u32) -> String {
-        // Number of rows with the value, and whether the filter lets it through.
-        let mut values: BTreeMap<String, (u32, bool)> = BTreeMap::new();
-        if let (Some(rows), Some(store)) = (
+        let (Some(rows), Some(store)) = (
             self.data_rows(sheet),
             self.wb.sheets.get(sheet as usize),
-        ) {
-            let tests = store
-                .auto_filter
-                .as_ref()
-                .map_or_else(Vec::new, |af| column_tests(store, af, &rows));
-            let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
-            let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
-                tests.iter().filter(|(c, _)| *c != col).collect();
-            for r in rows {
-                let passes_others = other_tests.iter().all(|(c, t)| {
-                    let shown = self.display_at(store, r, *c);
-                    let sid = store
-                        .cell_ids_at(r, *c)
-                        .map_or(StyleId::DEFAULT, |(rid, cid)| store.get_style(rid, cid));
-                    t.passes(
-                        &store.get_value_at(r, *c),
-                        self.wb.styles.get(sid),
-                        &shown,
-                        self.wb.date_system_1904,
-                    )
-                });
-                if !passes_others {
-                    continue;
+        ) else {
+            return "[]".to_string();
+        };
+        if store.rows.is_empty() {
+            return "[]".to_string();
+        }
+        let r_start = *rows.start();
+        let r_end = (*rows.end()).min(store.rows.len() - 1);
+        if r_start > r_end {
+            return "[]".to_string();
+        }
+        let row_range = r_start..=r_end;
+        let tests = store
+            .auto_filter
+            .as_ref()
+            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &row_range));
+        let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
+        let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
+            tests.iter().filter(|(c, _)| *c != col).collect();
+
+        let other_mask = (!other_tests.is_empty()).then(|| {
+            evaluate_column_test_refs_mask(
+                &self.wb,
+                &self.culture,
+                store,
+                &other_tests,
+                r_start,
+                r_end,
+            )
+        });
+        let total_passing_rows: u32 = match &other_mask {
+            None => r_end - r_start + 1,
+            Some(mask) => mask.iter().map(|w| w.count_ones()).sum(),
+        };
+        if total_passing_rows == 0 {
+            return "[]".to_string();
+        }
+
+        let str_pool_len = self.wb.strings.len();
+        let use_flat_sid = str_pool_len <= 2_000_000;
+        let mut flat_sid_counts: Vec<u32> = if use_flat_sid {
+            vec![0u32; str_pool_len]
+        } else {
+            Vec::new()
+        };
+        let mut seen_default_sids: Vec<rspreadsheet_model::StringId> = Vec::new();
+
+        let mut blank_count = 0u32;
+        let mut bool_counts = [0u32; 2];
+        let mut err_counts: HashMap<(StyleId, CellError), u32> = HashMap::new();
+        let mut styled_text_counts: HashMap<(StyleId, rspreadsheet_model::StringId), u32> =
+            HashMap::new();
+        let mut num_counts: HashMap<(StyleId, u64), u32> = HashMap::new();
+        let mut rich_empty_counts: HashMap<(StyleId, String), u32> = HashMap::new();
+
+        let mut visited_passing = 0u32;
+        if col < store.cols.len() {
+            let col_rect = VisualRect::normalized(r_start, col, r_end, col);
+            store.for_each_cell_in_visual_rect(col_rect, |vr, _, rid, cid, view| {
+                if let Some(ref mask) = other_mask {
+                    let idx = (vr - r_start) as usize;
+                    if ((mask[idx >> 6] >> (idx & 63)) & 1) == 0 {
+                        return;
+                    }
                 }
-                let text = self.display_at(store, r, col);
-                let sid = store
-                    .cell_ids_at(r, col)
-                    .map_or(StyleId::DEFAULT, |(rid, cid)| store.get_style(rid, cid));
-                let passes = self_test.is_none_or(|test| {
-                    test.passes(
-                        &store.get_value_at(r, col),
-                        self.wb.styles.get(sid),
-                        &text,
-                        self.wb.date_system_1904,
-                    )
+                visited_passing += 1;
+                match view.value {
+                    CellValue::Empty => {
+                        if view.has_extra {
+                            if let Some(runs) =
+                                store.get_extra(rid, cid).and_then(|e| e.rich_text.as_deref())
+                            {
+                                let s: String = runs.iter().map(|run| run.text.as_str()).collect();
+                                if s.is_empty() {
+                                    blank_count += 1;
+                                } else {
+                                    *rich_empty_counts.entry((view.style, s)).or_insert(0) += 1;
+                                }
+                                return;
+                            }
+                        }
+                        blank_count += 1;
+                    }
+                    CellValue::Text(sid) if use_flat_sid && view.style == StyleId::DEFAULT => {
+                        let slot = &mut flat_sid_counts[sid.0 as usize];
+                        if *slot == 0 {
+                            seen_default_sids.push(sid);
+                        }
+                        *slot += 1;
+                    }
+                    CellValue::Text(sid) => {
+                        *styled_text_counts.entry((view.style, sid)).or_insert(0) += 1;
+                    }
+                    CellValue::Number(n) => {
+                        let bits = if n == 0.0 {
+                            0.0_f64.to_bits()
+                        } else {
+                            n.to_bits()
+                        };
+                        *num_counts.entry((view.style, bits)).or_insert(0) += 1;
+                    }
+                    CellValue::Bool(b) => {
+                        bool_counts[usize::from(b)] += 1;
+                    }
+                    CellValue::Error(err) => {
+                        *err_counts.entry((view.style, err)).or_insert(0) += 1;
+                    }
+                }
+            });
+        }
+        blank_count += total_passing_rows.saturating_sub(visited_passing);
+
+        // Zero-allocation direct JSON streaming fast-path when all cells are plain `StyleId::DEFAULT`
+        // strings / blanks (every `StringId` in `wb.strings` is already 1-to-1 deduplicated!).
+        if styled_text_counts.is_empty()
+            && num_counts.is_empty()
+            && rich_empty_counts.is_empty()
+            && bool_counts == [0, 0]
+            && err_counts.is_empty()
+        {
+            for &sid in &seen_default_sids {
+                if self.wb.strings.get(sid).is_empty() {
+                    blank_count += flat_sid_counts[sid.0 as usize];
+                }
+            }
+            let est = (seen_default_sids.len() + usize::from(blank_count > 0)).saturating_mul(48) + 2;
+            let mut out = String::with_capacity(est);
+            out.push('[');
+            let mut first = true;
+            let default_style = self.wb.styles.get(StyleId::DEFAULT);
+            let mut emit = |text: &str, val: &CellValue, cnt: u32| {
+                if cnt == 0 {
+                    return;
+                }
+                let selected = self_test.is_none_or(|test| {
+                    test.passes(val, default_style, text, self.wb.date_system_1904)
                 });
-                let entry = values.entry(text).or_default();
-                entry.0 += 1;
-                entry.1 |= passes;
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let mut json = JsonFields::open(&mut out);
+                push_json_str(json.key("displayText"), text);
+                let _ = write!(json.key("count"), "{cnt}");
+                let _ = write!(json.key("selected"), "{selected}");
+                json.close();
+            };
+            if blank_count > 0 {
+                emit("", &CellValue::Empty, blank_count);
+            }
+            for &sid in &seen_default_sids {
+                let raw = self.wb.strings.get(sid);
+                if !raw.is_empty() {
+                    emit(raw, &CellValue::Text(sid), flat_sid_counts[sid.0 as usize]);
+                }
+            }
+            out.push(']');
+            return out;
+        }
+
+        let mut values: BTreeMap<String, (u32, bool)> = BTreeMap::new();
+        let mut add_group = |text: String, val: &CellValue, style_id: StyleId, cnt: u32| {
+            if cnt == 0 {
+                return;
+            }
+            let passes = self_test.is_none_or(|test| {
+                test.passes(
+                    val,
+                    self.wb.styles.get(style_id),
+                    &text,
+                    self.wb.date_system_1904,
+                )
+            });
+            let entry = values.entry(text).or_default();
+            entry.0 += cnt;
+            entry.1 |= passes;
+        };
+
+        for &sid in &seen_default_sids {
+            let cnt = flat_sid_counts[sid.0 as usize];
+            let raw = self.wb.strings.get(sid);
+            if raw.is_empty() {
+                blank_count += cnt;
+            } else {
+                add_group(raw.to_string(), &CellValue::Text(sid), StyleId::DEFAULT, cnt);
             }
         }
-        let mut out = String::from("[");
+        if blank_count > 0 {
+            add_group(
+                String::new(),
+                &CellValue::Empty,
+                StyleId::DEFAULT,
+                blank_count,
+            );
+        }
+        for (b_idx, &cnt) in bool_counts.iter().enumerate() {
+            if cnt > 0 {
+                let b = b_idx != 0;
+                add_group(
+                    (if b { "TRUE" } else { "FALSE" }).to_string(),
+                    &CellValue::Bool(b),
+                    StyleId::DEFAULT,
+                    cnt,
+                );
+            }
+        }
+        for ((st_id, err), cnt) in err_counts {
+            add_group(
+                err.as_str().to_string(),
+                &CellValue::Error(err),
+                st_id,
+                cnt,
+            );
+        }
+        for ((st_id, text), cnt) in rich_empty_counts {
+            add_group(text, &CellValue::Empty, st_id, cnt);
+        }
+        for ((st_id, sid), cnt) in styled_text_counts {
+            let style = self.wb.styles.get(st_id);
+            let raw = self.wb.strings.get(sid);
+            let text = if st_id == StyleId::DEFAULT || is_plain_text_display_style(style) {
+                raw.to_string()
+            } else {
+                let code = effective_num_fmt_code(style).unwrap_or("General");
+                format_excel_text(raw, code).text
+            };
+            add_group(text, &CellValue::Text(sid), st_id, cnt);
+        }
+        for ((st_id, bits), cnt) in num_counts {
+            let n = f64::from_bits(bits);
+            let style = self.wb.styles.get(st_id);
+            let code = effective_num_fmt_code(style).unwrap_or("General");
+            let text =
+                format_excel_value(n, code, &self.culture, self.wb.date_system_1904).text;
+            add_group(text, &CellValue::Number(n), st_id, cnt);
+        }
+
+        let mut out = String::with_capacity(values.len().saturating_mul(48) + 2);
+        out.push('[');
         for (i, (text, (count, selected))) in values.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -2323,18 +2736,61 @@ impl WorkbookEngine {
         if !self.use_collab_for_mutation() {
             return self.apply_edit_local_unbootstrapped(edit);
         }
+        if let SheetEdit::BulkRowVisibility {
+            sheet,
+            start_row,
+            row_count,
+            next_packed,
+        } = edit
+        {
+            let mut updates = Vec::new();
+            if let Some(store) = self.wb.sheet(sheet) {
+                for off in 0..row_count {
+                    let Some(rid) = store.rows.id_at(start_row + off) else {
+                        break;
+                    };
+                    let cur = store.rows.metric_of(rid);
+                    let (h, h_hand, h_filt) = unpack_row_vis_nibble(&next_packed, off);
+                    if cur.hidden != h
+                        || cur.hidden_by_hand != h_hand
+                        || cur.hidden_by_filter != h_filt
+                    {
+                        let mut m = cur;
+                        m.hidden = h;
+                        m.hidden_by_hand = h_hand;
+                        m.hidden_by_filter = h_filt;
+                        updates.push((rid, m));
+                    }
+                }
+            }
+            for (rid, metric) in updates {
+                self.collab.try_apply_local_mutation(
+                    &mut self.wb,
+                    LocalMutation::SetRowMetric {
+                        sheet,
+                        row: rid,
+                        metric,
+                    },
+                    now,
+                )?;
+            }
+            self.rule_cache.invalidate_sheet(sheet);
+            return Ok(());
+        }
         let touched_sheet = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 Some(at.sheet)
             }
             SheetEdit::Row(s, ..)
+            | SheetEdit::BulkRowVisibility { sheet: s, .. }
             | SheetEdit::Col(s, ..)
             | SheetEdit::Freeze(s, ..)
             | SheetEdit::AutoFilter(s, _)
             | SheetEdit::Merge(s, _)
             | SheetEdit::Unmerge(s, _)
             | SheetEdit::ConditionalFormat(s, ..)
-            | SheetEdit::Validation(s, ..) => Some(*s),
+            | SheetEdit::Validation(s, ..)
+            | SheetEdit::PageSetup(s, _) => Some(*s),
             SheetEdit::Name(scope, ..) => *scope,
         };
         let mutation = match edit {
@@ -2345,6 +2801,7 @@ impl WorkbookEngine {
                 style,
             },
             SheetEdit::Row(sheet, row, metric) => LocalMutation::SetRowMetric { sheet, row, metric },
+            SheetEdit::BulkRowVisibility { .. } => return Ok(()),
             SheetEdit::Col(sheet, col, metric) => LocalMutation::SetColMetric { sheet, col, metric },
             SheetEdit::Freeze(sheet, rows, cols) => LocalMutation::SetFreeze {
                 sheet,
@@ -2374,6 +2831,10 @@ impl WorkbookEngine {
             SheetEdit::Name(scope, name, defined) => LocalMutation::SetRecord {
                 key: RecordKey::defined_name(scope, &name),
                 record: defined.map(Record::DefinedName),
+            },
+            SheetEdit::PageSetup(sheet, setup) => LocalMutation::SetRecord {
+                key: RecordKey::PageSetup(sheet),
+                record: Some(Record::PageSetup(setup)),
             },
         };
         self.collab
@@ -2407,13 +2868,15 @@ impl WorkbookEngine {
                 return Ok(());
             }
             SheetEdit::Row(s, ..)
+            | SheetEdit::BulkRowVisibility { sheet: s, .. }
             | SheetEdit::Col(s, ..)
             | SheetEdit::Freeze(s, ..)
             | SheetEdit::AutoFilter(s, _)
             | SheetEdit::Merge(s, _)
             | SheetEdit::Unmerge(s, _)
             | SheetEdit::ConditionalFormat(s, ..)
-            | SheetEdit::Validation(s, ..) => *s,
+            | SheetEdit::Validation(s, ..)
+            | SheetEdit::PageSetup(s, _) => *s,
         };
         let style_id = match &edit {
             SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
@@ -2426,6 +2889,14 @@ impl WorkbookEngine {
             SheetEdit::Style(at, _) => store.set_style(at.row, at.col, style_id),
             SheetEdit::Row(_, row, metric) => {
                 store.rows.set_metric(row, metric);
+            }
+            SheetEdit::BulkRowVisibility {
+                start_row,
+                row_count,
+                next_packed,
+                ..
+            } => {
+                apply_packed_row_visibility(store, start_row, row_count, &next_packed);
             }
             SheetEdit::Col(_, col, metric) => {
                 store.cols.set_metric(col, metric);
@@ -2444,6 +2915,9 @@ impl WorkbookEngine {
             SheetEdit::Validation(_, id, rule) => {
                 store.data_validations.retain(|r| r.id != id);
                 store.data_validations.extend(rule);
+            }
+            SheetEdit::PageSetup(_, setup) => {
+                store.page_setup = *setup;
             }
             SheetEdit::Name(..) => {}
             SheetEdit::Merge(_, region) => {
@@ -2853,6 +3327,7 @@ impl WorkbookEngine {
         let used = self.wb.sheets[sheet as usize].used_visual_bounds();
         let mut styles: BTreeMap<(u32, u32), CellStyle> = BTreeMap::new();
         let mut new_checkboxes = Vec::new();
+        let mut wrapped_rows = Vec::new();
         for line in patches.lines() {
             let mut parts = line.split('\t');
             let nums: Vec<u32> = parts
@@ -2873,8 +3348,12 @@ impl WorkbookEngine {
                 rect.right_col = rect.right_col.min(u.right_col);
             }
             let checks = keys.contains(&("check", "1"));
+            let wraps = keys.contains(&("wrap", "1"));
             let store = &self.wb.sheets[sheet as usize];
             for row in rect.top_row..=rect.bottom_row {
+                if wraps {
+                    wrapped_rows.push(row);
+                }
                 for col in rect.left_col..=rect.right_col {
                     let view = store
                         .cell_ids_at(row, col)
@@ -2909,13 +3388,38 @@ impl WorkbookEngine {
             }
             edits.push(SheetEdit::Style(coord, style));
         }
+        wrapped_rows.sort_unstable();
+        wrapped_rows.dedup();
+        let mut wrapped_spans = Vec::with_capacity(wrapped_rows.len() * 2);
+        for &r in &wrapped_rows {
+            let len = wrapped_spans.len();
+            if len >= 2 && wrapped_spans[len - 1] + 1 == r {
+                wrapped_spans[len - 1] = r;
+            } else {
+                wrapped_spans.push(r);
+                wrapped_spans.push(r);
+            }
+        }
         self.push_taller_rows(sheet, tallest, &mut edits)?;
-        if new_checkboxes.is_empty() {
+        if new_checkboxes.is_empty() && wrapped_spans.is_empty() {
             return self.apply_edits(edits, now_ms);
         }
         self.edit_cells(now_ms, |engine, now| {
             for edit in edits {
                 engine.apply_edit(edit, now)?;
+            }
+            if !wrapped_spans.is_empty() {
+                let needed_heights = engine.text_heights(sheet, &wrapped_spans);
+                for (row, px) in needed_heights {
+                    let needed = px.round() as u16;
+                    let at = engine.coord_at(sheet, row, 0)?;
+                    let mut metric = engine.wb.sheets[sheet as usize].rows.metric_of(at.row);
+                    if metric.size_px < needed {
+                        metric.size_px = needed;
+                        metric.explicitly_sized = true;
+                        engine.apply_edit(SheetEdit::Row(at.sheet, at.row, metric), now)?;
+                    }
+                }
             }
             let mut touched = Vec::with_capacity(new_checkboxes.len());
             for (row, col) in new_checkboxes {
@@ -2970,10 +3474,92 @@ impl WorkbookEngine {
         if taken {
             return Ok(false);
         }
+
         let top = self.coord_at(sheet, rect.top_row, rect.left_col)?;
         let bottom = self.coord_at(sheet, rect.bottom_row, rect.right_col)?;
         let region = MergedRegion::new(top.row, top.col, bottom.row, bottom.col);
-        self.apply_edits(vec![SheetEdit::Merge(top.sheet, region)], now_ms)?;
+
+        let top_is_empty = {
+            let store = &self.wb.sheets[sheet as usize];
+            let view = store.get_cell(top.row, top.col);
+            let is_ghost = view.formula.is_none()
+                && (self.calc.is_spill_ghost((store.id, top.row, top.col)).is_some()
+                    || self.pending_loaded_spill_ghosts.contains(&top));
+            view.formula.is_none() && (is_ghost || view.value.is_empty())
+        };
+
+        let mut non_empty_subordinates: Vec<(u32, u32)> = Vec::new();
+        {
+            let store = &self.wb.sheets[sheet as usize];
+            store.for_each_cell_in_visual_rect(rect, |r, c, rid, cid, view| {
+                if r == rect.top_row && c == rect.left_col {
+                    return;
+                }
+                let is_ghost = view.formula.is_none()
+                    && (self.calc.is_spill_ghost((store.id, rid, cid)).is_some()
+                        || self
+                            .pending_loaded_spill_ghosts
+                            .contains(&CellCoord::new(store.id, rid, cid)));
+                if view.formula.is_some() || (!is_ghost && !view.value.is_empty()) {
+                    non_empty_subordinates.push((r, c));
+                }
+            });
+        }
+
+        if non_empty_subordinates.is_empty() {
+            self.apply_edits(vec![SheetEdit::Merge(top.sheet, region)], now_ms)?;
+            return Ok(true);
+        }
+
+        non_empty_subordinates.sort_unstable();
+        let promoted = top_is_empty
+            .then(|| non_empty_subordinates.first().copied())
+            .flatten()
+            .map(|(r, c)| self.read_record(sheet, r, c));
+
+        self.edit_cells(now_ms, |engine, now| {
+            let mut touched = Vec::with_capacity(non_empty_subordinates.len() + 1);
+            if let Some(donor) = promoted {
+                if let Some(formula) = &donor.formula {
+                    if let Some((is_da, is_cse, array_ref, was_unshifted)) = donor.verbatim_meta {
+                        engine.write_verbatim_formula_cell_with_meta(
+                            top,
+                            formula,
+                            donor.value,
+                            is_da,
+                            is_cse,
+                            array_ref,
+                            was_unshifted,
+                            now,
+                        )?;
+                    } else {
+                        let (is_cse, loaded_da, loaded_rect) =
+                            donor.bound_meta.unwrap_or((false, false, None));
+                        engine.write_internal_formula_cell(
+                            top.sheet,
+                            rect.top_row,
+                            rect.left_col,
+                            formula,
+                            donor.value,
+                            is_cse,
+                            loaded_da,
+                            loaded_rect,
+                            now,
+                        )?;
+                    }
+                } else {
+                    engine.write_plain_cell_value(top, donor.value, None, now)?;
+                }
+                touched.push(top);
+            }
+            for (sub_r, sub_c) in non_empty_subordinates {
+                let sub_coord = engine.coord_at(sheet, sub_r, sub_c)?;
+                engine.write_plain_cell_value(sub_coord, CellValue::Empty, None, now)?;
+                touched.push(sub_coord);
+            }
+            engine.apply_edit(SheetEdit::Merge(top.sheet, region), now)?;
+            Ok(touched)
+        })?;
         Ok(true)
     }
 
@@ -3145,8 +3731,8 @@ impl WorkbookEngine {
         store.is_some_and(SheetStore::is_filtering)
     }
 
-    /// Queues row metric changes so that the filter hides the rows for which `hide` returns true.
-    /// Rows hidden by hand stay hidden whatever the filter says.
+    /// Queues a compact packed row-visibility update so that the filter hides the rows for which
+    /// `hide` returns true. Rows hidden by hand stay hidden whatever the filter says.
     pub(crate) fn push_row_visibility(
         &self,
         edits: &mut Vec<SheetEdit>,
@@ -3155,20 +3741,55 @@ impl WorkbookEngine {
         hide: impl Fn(u32) -> bool,
     ) {
         let store = &self.wb.sheets[sheet as usize];
+        let start_row = *rows.start();
+        let end_row = (*rows.end()).min(store.rows.len().saturating_sub(1));
+        if store.rows.is_empty() || start_row > end_row {
+            return;
+        }
+        let row_count = end_row - start_row + 1;
+        let mut next_packed = vec![0u64; (row_count as usize).div_ceil(16)];
         let filtering = self.is_filtering(sheet);
-        for row in rows {
-            let Some(rid) = store.rows.id_at(row) else {
+        let has_custom_metrics = store.rows.custom_metric_count() > 0;
+        let default_metric = rspreadsheet_model::AxisMetric::default_for(store.rows.default_size_px());
+        let row_slice = store.rows.as_slice();
+        let mut any_changed = false;
+
+        for off in 0..row_count {
+            let row = start_row + off;
+            let Some(&rid) = row_slice.get(row as usize) else {
                 break;
             };
-            let current = store.rows.metric_of(rid);
-            let mut metric = current;
+            let current = if has_custom_metrics {
+                store.rows.metric_of(rid)
+            } else {
+                default_metric
+            };
             let filtered_out = hide(row);
-            metric.hidden_by_hand = current.hidden && (current.hidden_by_hand || !filtering);
-            metric.hidden_by_filter = filtered_out;
-            metric.hidden = metric.hidden_by_hand || filtered_out;
-            if metric != current {
-                edits.push(SheetEdit::Row(store.id, rid, metric));
+            let hidden_by_hand = current.hidden && (current.hidden_by_hand || !filtering);
+            let hidden_by_filter = filtered_out;
+            let hidden = hidden_by_hand || filtered_out;
+            if current.hidden != hidden
+                || current.hidden_by_hand != hidden_by_hand
+                || current.hidden_by_filter != hidden_by_filter
+            {
+                any_changed = true;
             }
+            let nib = u64::from(hidden)
+                | (u64::from(hidden_by_hand) << 1)
+                | (u64::from(hidden_by_filter) << 2);
+            if nib != 0 {
+                let idx = off as usize;
+                next_packed[idx / 16] |= nib << ((idx % 16) * 4);
+            }
+        }
+
+        if any_changed {
+            edits.push(SheetEdit::BulkRowVisibility {
+                sheet: store.id,
+                start_row,
+                row_count,
+                next_packed,
+            });
         }
     }
 
@@ -3185,6 +3806,7 @@ impl WorkbookEngine {
         if query.is_empty() {
             return Ok(0);
         }
+        self.settle_loaded_spills();
         let store = &self.wb.sheets[sheet as usize];
         let matcher = NeedleMatcher::compile(query, match_case);
         let mut scratch = UnicodeFoldScratch::default();

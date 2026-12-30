@@ -48,13 +48,13 @@ panic = "abort"
 strip = "debuginfo"
 
 [profile.wasm-release.package.rspreadsheet-locale]
-opt-level = 3
+opt-level = "z"
 
 [profile.wasm-release.package.rspreadsheet-layout]
-opt-level = 3
+opt-level = "z"
 
 [profile.wasm-release.package.miniz_oxide]
-opt-level = 3
+opt-level = "z"
 
 [profile.viewer-wasm]
 inherits = "release"

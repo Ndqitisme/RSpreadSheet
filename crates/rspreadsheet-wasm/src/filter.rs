@@ -6,10 +6,13 @@ use std::fmt::Write as _;
 use rspreadsheet_calc::WildcardMatcher;
 use rspreadsheet_locale::serial_to_ymdhms;
 use rspreadsheet_model::{
-    AutoFilterState, ColumnFilterKind, ComparisonOperator, FilterCondition,
+    AutoFilterState, CellView, ColumnFilterKind, ComparisonOperator, FilterCondition, StringId,
+    StyleId,
 };
 
-use super::ui::{JsonFields, SheetEdit, push_css_color, push_json_str, shown_text_at};
+use super::ui::{
+    JsonFields, SheetEdit, is_plain_text_display_style, push_css_color, push_json_str, shown_text,
+};
 use super::*;
 
 /// Names of comparisons in calls from JavaScript, the same as in `<customFilter operator>`.
@@ -44,6 +47,9 @@ impl ColumnKind {
 pub(crate) enum ColumnTest<'a> {
     Values {
         allowed: &'a HashSet<String>,
+        allowed_sids: HashSet<StringId>,
+        allow_bool_true: bool,
+        allow_bool_false: bool,
         include_blanks: bool,
         dates: &'a [Vec<u16>],
     },
@@ -125,6 +131,200 @@ impl CellTest {
 }
 
 impl ColumnTest<'_> {
+    pub(crate) fn passes_view(
+        &self,
+        wb: &Workbook,
+        culture: &NumberCulture,
+        store: &SheetStore,
+        cell_ids: (RowId, ColId),
+        view: &CellView,
+        sid_bits: Option<&[u64]>,
+    ) -> bool {
+        let (rid, cid) = cell_ids;
+        if let Self::Color {
+            cell_color,
+            color_rgb,
+        } = self
+        {
+            let style = wb.styles.get(view.style);
+            let actual = if *cell_color {
+                style.bg_argb
+            } else {
+                style.fg_argb
+            };
+            return actual.map(|c| c & 0x00FF_FFFF) == *color_rgb;
+        }
+
+        let style = wb.styles.get(view.style);
+        let plain_style = view.style == StyleId::DEFAULT || is_plain_text_display_style(style);
+
+        match (self, &view.value) {
+            (Self::Values { include_blanks, .. }, CellValue::Empty) => {
+                if !view.has_extra {
+                    return *include_blanks;
+                }
+                match store.get_extra(rid, cid).and_then(|e| e.rich_text.as_deref()) {
+                    None => *include_blanks,
+                    Some(_) => {
+                        let shown = shown_text(wb, culture, view, store.get_extra(rid, cid));
+                        self.passes(&view.value, style, &shown, wb.date_system_1904)
+                    }
+                }
+            }
+            (
+                Self::Values {
+                    allowed_sids,
+                    include_blanks,
+                    ..
+                },
+                CellValue::Text(sid),
+            ) if plain_style => {
+                let raw = wb.strings.get(*sid);
+                if raw.is_empty() {
+                    *include_blanks
+                } else if let Some(bits) = sid_bits {
+                    let idx = sid.0 as usize;
+                    bits.get(idx >> 6)
+                        .is_some_and(|w| ((w >> (idx & 63)) & 1) != 0)
+                } else {
+                    allowed_sids.contains(sid)
+                }
+            }
+            (
+                Self::Values {
+                    allow_bool_true,
+                    allow_bool_false,
+                    ..
+                },
+                CellValue::Bool(b),
+            ) => {
+                if *b {
+                    *allow_bool_true
+                } else {
+                    *allow_bool_false
+                }
+            }
+            (Self::Values { allowed, .. }, CellValue::Error(err)) => {
+                allowed.contains(err.as_str())
+            }
+            (Self::Custom { tests, any }, CellValue::Text(sid)) if plain_style => {
+                let raw = wb.strings.get(*sid);
+                if *any {
+                    tests.iter().any(|t| t.passes(&view.value, raw))
+                } else {
+                    tests.iter().all(|t| t.passes(&view.value, raw))
+                }
+            }
+            _ => {
+                let extra = if view.has_extra {
+                    store.get_extra(rid, cid)
+                } else {
+                    None
+                };
+                let shown = shown_text(wb, culture, view, extra);
+                self.passes(&view.value, style, &shown, wb.date_system_1904)
+            }
+        }
+    }
+
+    pub(crate) fn passes_cell(
+        &self,
+        wb: &Workbook,
+        culture: &NumberCulture,
+        store: &SheetStore,
+        row: u32,
+        col: u32,
+    ) -> bool {
+        if let Self::Color {
+            cell_color,
+            color_rgb,
+        } = self
+        {
+            let sid = store
+                .cell_ids_at(row, col)
+                .map_or(StyleId::DEFAULT, |(rid, cid)| store.get_style(rid, cid));
+            let style = wb.styles.get(sid);
+            let actual = if *cell_color {
+                style.bg_argb
+            } else {
+                style.fg_argb
+            };
+            return actual.map(|c| c & 0x00FF_FFFF) == *color_rgb;
+        }
+
+        let Some((rid, cid)) = store.cell_ids_at(row, col) else {
+            return match self {
+                Self::Values { include_blanks, .. } => *include_blanks,
+                _ => self.passes(
+                    &CellValue::Empty,
+                    wb.styles.get(StyleId::DEFAULT),
+                    "",
+                    wb.date_system_1904,
+                ),
+            };
+        };
+
+        let view = store.get_cell(rid, cid);
+        let style = wb.styles.get(view.style);
+        let plain_style = view.style == StyleId::DEFAULT || is_plain_text_display_style(style);
+
+        match (self, &view.value) {
+            (Self::Values { include_blanks, .. }, CellValue::Empty) => {
+                match store.get_extra(rid, cid).and_then(|e| e.rich_text.as_deref()) {
+                    None => *include_blanks,
+                    Some(_) => {
+                        let shown = shown_text(wb, culture, &view, store.get_extra(rid, cid));
+                        self.passes(&view.value, style, &shown, wb.date_system_1904)
+                    }
+                }
+            }
+            (
+                Self::Values {
+                    allowed_sids,
+                    include_blanks,
+                    ..
+                },
+                CellValue::Text(sid),
+            ) if plain_style => {
+                let raw = wb.strings.get(*sid);
+                if raw.is_empty() {
+                    *include_blanks
+                } else {
+                    allowed_sids.contains(sid)
+                }
+            }
+            (
+                Self::Values {
+                    allow_bool_true,
+                    allow_bool_false,
+                    ..
+                },
+                CellValue::Bool(b),
+            ) => {
+                if *b {
+                    *allow_bool_true
+                } else {
+                    *allow_bool_false
+                }
+            }
+            (Self::Values { allowed, .. }, CellValue::Error(err)) => {
+                allowed.contains(err.as_str())
+            }
+            (Self::Custom { tests, any }, CellValue::Text(sid)) if plain_style => {
+                let raw = wb.strings.get(*sid);
+                if *any {
+                    tests.iter().any(|t| t.passes(&view.value, raw))
+                } else {
+                    tests.iter().all(|t| t.passes(&view.value, raw))
+                }
+            }
+            _ => {
+                let shown = shown_text(wb, culture, &view, store.get_extra(rid, cid));
+                self.passes(&view.value, style, &shown, wb.date_system_1904)
+            }
+        }
+    }
+
     pub(crate) fn passes(
         &self,
         value: &CellValue,
@@ -137,6 +337,7 @@ impl ColumnTest<'_> {
                 allowed,
                 include_blanks,
                 dates,
+                ..
             } => {
                 if shown.is_empty() {
                     return *include_blanks;
@@ -188,6 +389,7 @@ fn top_bound(mut numbers: Vec<f64>, count: f64, percent: bool, bottom: bool) -> 
 
 /// Prepares one column filter condition for testing the data rows `rows`.
 pub(crate) fn build_column_test<'a>(
+    wb: &Workbook,
     store: &SheetStore,
     col: u32,
     kind: &'a ColumnFilterKind,
@@ -215,11 +417,22 @@ pub(crate) fn build_column_test<'a>(
             allowed,
             include_blanks,
             dates,
-        } => ColumnTest::Values {
-            allowed,
-            include_blanks: *include_blanks,
-            dates,
-        },
+        } => {
+            let mut allowed_sids = HashSet::with_capacity(allowed.len());
+            for s in allowed {
+                if let Some(sid) = wb.strings.lookup(s) {
+                    allowed_sids.insert(sid);
+                }
+            }
+            ColumnTest::Values {
+                allowed,
+                allowed_sids,
+                allow_bool_true: allowed.contains("TRUE"),
+                allow_bool_false: allowed.contains("FALSE"),
+                include_blanks: *include_blanks,
+                dates,
+            }
+        }
         ColumnFilterKind::Custom { conditions, any } => ColumnTest::Custom {
             tests: conditions.iter().map(CellTest::new).collect(),
             any: *any,
@@ -259,6 +472,7 @@ pub(crate) fn build_column_test<'a>(
 
 /// Prepares the filters of `state` for testing the data rows `rows`.
 pub(crate) fn column_tests<'a>(
+    wb: &Workbook,
     store: &SheetStore,
     state: &'a AutoFilterState,
     rows: &std::ops::RangeInclusive<u32>,
@@ -268,7 +482,7 @@ pub(crate) fn column_tests<'a>(
         let Some(col) = store.cols.index_of(filter.col) else {
             continue;
         };
-        out.push((col, build_column_test(store, col, &filter.kind, rows)));
+        out.push((col, build_column_test(wb, store, col, &filter.kind, rows)));
     }
     out
 }
@@ -280,21 +494,102 @@ pub(crate) fn row_passes(
     tests: &[(u32, ColumnTest<'_>)],
     row: u32,
 ) -> bool {
-    tests.iter().all(|(col, test)| {
-        let shown = shown_text_at(wb, culture, store, row, *col);
-        let style_id = store
-            .cell_ids_at(row, *col)
-            .map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
-                store.get_style(rid, cid)
-            });
-        let style = wb.styles.get(style_id);
-        test.passes(
-            &store.get_value_at(row, *col),
-            style,
-            &shown,
+    tests
+        .iter()
+        .all(|(col, test)| test.passes_cell(wb, culture, store, row, *col))
+}
+
+/// Evaluates a slice of `(col, ColumnTest)` filters across `start_row..=end_row` in one contiguous
+/// column-chunk pass per active filter, returning a packed bitset (`bit == 1` => row passes).
+pub(crate) fn evaluate_column_test_refs_mask(
+    wb: &Workbook,
+    culture: &NumberCulture,
+    store: &SheetStore,
+    tests: &[&(u32, ColumnTest<'_>)],
+    start_row: u32,
+    end_row: u32,
+) -> Vec<u64> {
+    if start_row > end_row {
+        return Vec::new();
+    }
+    let row_count = (end_row - start_row + 1) as usize;
+    let words = row_count.div_ceil(64);
+    let mut pass_mask = vec![u64::MAX; words];
+    let rem = row_count & 63;
+    if rem != 0 {
+        if let Some(last) = pass_mask.last_mut() {
+            *last = (1u64 << rem) - 1;
+        }
+    }
+    if tests.is_empty() {
+        return pass_mask;
+    }
+
+    let str_len = wb.strings.len();
+    let mut col_mask = vec![0u64; words];
+
+    for &&(col, ref test) in tests {
+        let blank_passes = test.passes(
+            &CellValue::Empty,
+            wb.styles.get(StyleId::DEFAULT),
+            "",
             wb.date_system_1904,
-        )
-    })
+        );
+        col_mask.fill(if blank_passes { u64::MAX } else { 0u64 });
+        if rem != 0 && blank_passes {
+            if let Some(last) = col_mask.last_mut() {
+                *last = (1u64 << rem) - 1;
+            }
+        }
+
+        let sid_bits = match test {
+            ColumnTest::Values { allowed_sids, .. }
+                if !allowed_sids.is_empty() && str_len <= 4_000_000 =>
+            {
+                let mut bits = vec![0u64; str_len.div_ceil(64)];
+                for &sid in allowed_sids {
+                    let idx = sid.0 as usize;
+                    if let Some(w) = bits.get_mut(idx >> 6) {
+                        *w |= 1u64 << (idx & 63);
+                    }
+                }
+                Some(bits)
+            }
+            _ => None,
+        };
+
+        if col < store.cols.len() {
+            let rect = VisualRect::normalized(start_row, col, end_row, col);
+            store.for_each_cell_in_visual_rect(rect, |vr, _, rid, cid, view| {
+                let idx = (vr - start_row) as usize;
+                let word_idx = idx >> 6;
+                if ((pass_mask[word_idx] >> (idx & 63)) & 1) == 0 {
+                    return;
+                }
+                let cell_ok = test.passes_view(
+                    wb,
+                    culture,
+                    store,
+                    (rid, cid),
+                    &view,
+                    sid_bits.as_deref(),
+                );
+                if cell_ok != blank_passes {
+                    if cell_ok {
+                        col_mask[word_idx] |= 1u64 << (idx & 63);
+                    } else {
+                        col_mask[word_idx] &= !(1u64 << (idx & 63));
+                    }
+                }
+            });
+        }
+
+        for (dst, &src) in pass_mask.iter_mut().zip(col_mask.iter()) {
+            *dst &= src;
+        }
+    }
+
+    pass_mask
 }
 
 #[wasm_bindgen]
@@ -375,24 +670,13 @@ impl WorkbookEngine {
             let tests = store
                 .auto_filter
                 .as_ref()
-                .map_or_else(Vec::new, |af| column_tests(store, af, &rows));
+                .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &rows));
             let other_tests: Vec<&(u32, ColumnTest<'_>)> =
                 tests.iter().filter(|(c, _)| *c != col).collect();
             for r in rows {
-                let passes_others = other_tests.iter().all(|(c, t)| {
-                    let shown = self.display_at(store, r, *c);
-                    let sid = store
-                        .cell_ids_at(r, *c)
-                        .map_or(rspreadsheet_model::StyleId::DEFAULT, |(rid, cid)| {
-                            store.get_style(rid, cid)
-                        });
-                    t.passes(
-                        &store.get_value_at(r, *c),
-                        self.wb.styles.get(sid),
-                        &shown,
-                        self.wb.date_system_1904,
-                    )
-                });
+                let passes_others = other_tests
+                    .iter()
+                    .all(|(c, t)| t.passes_cell(&self.wb, &self.culture, store, r, *c));
                 if !passes_others {
                     continue;
                 }
@@ -649,6 +933,22 @@ impl WorkbookEngine {
         }
     }
 
+    /// The filter of `sheet` after `change`, `None` when no column filter went away. Deleting what a
+    /// filter hangs on has to show the rows it hides first: nothing could show them afterwards.
+    pub(crate) fn filter_state_if(
+        &self,
+        sheet: u16,
+        change: impl FnOnce(&mut AutoFilterState, RowId),
+    ) -> Option<AutoFilterState> {
+        let store = self.wb.sheets.get(sheet as usize)?;
+        let mut state = store.auto_filter.clone()?;
+        let before = state.column_filters.len();
+        let rect =
+            rspreadsheet_model::resolve_stable_range(&state.range, &store.rows, &store.cols)?;
+        change(&mut state, store.rows.id_at(rect.top_row)?);
+        (state.column_filters.len() < before).then_some(state)
+    }
+
     /// Stores `state` and hides exactly the rows it does not let through.
     pub(crate) fn apply_filter_state(
         &mut self,
@@ -660,11 +960,25 @@ impl WorkbookEngine {
         let sheet_id = store.id;
         let mut edits = Vec::new();
         if let Some(rect) = rspreadsheet_model::resolve_stable_range(&state.range, &store.rows, &store.cols) {
-            let rows = rect.top_row + 1..=rect.bottom_row;
-            let tests = column_tests(store, &state, &rows);
-            self.push_row_visibility(&mut edits, sheet, rows, |row| {
-                !row_passes(&self.wb, &self.culture, store, &tests, row)
-            });
+            let r_start = rect.top_row + 1;
+            let r_end = rect.bottom_row.min(store.rows.len().saturating_sub(1));
+            if r_start <= r_end {
+                let rows = r_start..=r_end;
+                let tests = column_tests(&self.wb, store, &state, &rows);
+                let test_refs: Vec<&(u32, ColumnTest<'_>)> = tests.iter().collect();
+                let pass_mask = evaluate_column_test_refs_mask(
+                    &self.wb,
+                    &self.culture,
+                    store,
+                    &test_refs,
+                    r_start,
+                    r_end,
+                );
+                self.push_row_visibility(&mut edits, sheet, rows, |row| {
+                    let idx = (row - r_start) as usize;
+                    ((pass_mask[idx >> 6] >> (idx & 63)) & 1) == 0
+                });
+            }
         }
         edits.push(SheetEdit::AutoFilter(sheet_id, Some(state)));
         self.apply_edits(edits, now_ms)

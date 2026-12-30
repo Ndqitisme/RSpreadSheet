@@ -332,3 +332,195 @@ fn bench_e_xlsx_write_10k_rows() {
         bytes.len()
     );
 }
+
+#[test]
+#[ignore = "Release macro-benchmark suite; run with --release -- --ignored --nocapture"]
+fn bench_large_sheet_hotpaths() {
+    bench_dataset_b_autofilter_200k();
+    if let Ok(path) = std::env::var("RS_BENCH_XLSX_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            bench_external_xlsx_readonly(trimmed);
+        }
+    }
+}
+
+fn measure_engine_hotpaths(label: &str, eng: &mut WorkbookEngine) {
+    let t_ub_cold = Instant::now();
+    let ub0 = eng.used_bounds(0);
+    let dt_ub_cold = t_ub_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let t_ub_hot = Instant::now();
+    for _ in 0..100 {
+        black_box(eng.used_bounds(0));
+    }
+    let dt_ub_hot = t_ub_hot.elapsed().as_secs_f64() * 1000.0 / 100.0;
+
+    let ep0 = eng.layout_geometry_epoch(0);
+    let t_plan = Instant::now();
+    let plan_json = eng.compute_print_plan_json(0, "");
+    let dt_plan = t_plan.elapsed().as_secs_f64() * 1000.0;
+    assert!(!plan_json.is_empty());
+
+    // Move 12 cells (`B3:D6` -> `F3:H6` on visible rows; when AutoFilter hides rows inside `2..=5`,
+    // `ub0[2]` is `bottom_row`, so measure pure 12-cell move right below the AutoFilter range)
+    let src_rect = if (2..=5).any(|r| eng.is_row_hidden(0, r)) {
+        let bottom_r = ub0.get(2).copied().unwrap_or(200_005);
+        let base_r = bottom_r.saturating_add(2);
+        [base_r, 1, base_r + 3, 3]
+    } else {
+        [2, 1, 5, 3]
+    };
+    let dst_rect = [src_rect[0], 5, src_rect[0], 5];
+
+    let t_copy = Instant::now();
+    eng.copy_range(0, &src_rect, true);
+    let dt_copy = t_copy.elapsed().as_secs_f64() * 1000.0;
+
+    let t_paste = Instant::now();
+    eng.paste_native(0, &dst_rect, "all", "none", false, false, 1_700_000_010_000.0)
+        .unwrap();
+    let dt_paste = t_paste.elapsed().as_secs_f64() * 1000.0;
+    let ep_after_inner_edit = if src_rect[0] == 2 {
+        eng.layout_geometry_epoch(0)
+    } else {
+        ep0
+    };
+
+    let t_undo = Instant::now();
+    assert!(eng.undo(1_700_000_010_001.0));
+    let dt_undo = t_undo.elapsed().as_secs_f64() * 1000.0;
+
+    let t_redo = Instant::now();
+    assert!(eng.redo(1_700_000_010_002.0));
+    let dt_redo = t_redo.elapsed().as_secs_f64() * 1000.0;
+    let _ = eng.undo(1_700_000_010_003.0);
+
+    let t_agg_12 = Instant::now();
+    let a12 = eng.aggregates(0, &[2, 1, 5, 3]);
+    let dt_agg_12 = t_agg_12.elapsed().as_secs_f64() * 1000.0;
+
+    let t_agg_1c = Instant::now();
+    let a1c = eng.aggregates(0, &[0, 2, 1_048_575, 2]);
+    let dt_agg_1c = t_agg_1c.elapsed().as_secs_f64() * 1000.0;
+
+    let t_agg_5c = Instant::now();
+    let a5c = eng.aggregates(0, &[0, 2, 1_048_575, 6]);
+    let dt_agg_5c = t_agg_5c.elapsed().as_secs_f64() * 1000.0;
+
+    let t_agg_all = Instant::now();
+    let aall = eng.aggregates(0, &[0, 0, 1_048_575, 16_383]);
+    let dt_agg_all = t_agg_all.elapsed().as_secs_f64() * 1000.0;
+    black_box((&a12, &a1c, &a5c, &aall));
+
+    println!(
+        "[{label}] bounds={ub0:?} | used_bounds cold={dt_ub_cold:.3}ms hot={dt_ub_hot:.4}ms | print_plan={dt_plan:.2}ms (ep {ep0}->{ep_after_inner_edit})"
+    );
+    println!(
+        "[{label}] move_12_cells={:.3}ms (copy={dt_copy:.3}ms + paste={dt_paste:.3}ms) | undo={dt_undo:.3}ms | redo={dt_redo:.3}ms",
+        dt_copy + dt_paste
+    );
+    println!(
+        "[{label}] aggregates: 12_cells={dt_agg_12:.3}ms | 1_col={dt_agg_1c:.2}ms | 5_cols={dt_agg_5c:.2}ms | ctrl_a={dt_agg_all:.2}ms"
+    );
+}
+
+fn bench_dataset_b_autofilter_200k() {
+    const ROWS: u32 = 200_001;
+    const COLS: u32 = 20;
+    let mut wb = Workbook::new();
+    wb.sheets[0].ensure_grid_size(ROWS, COLS).unwrap();
+
+    for c in 0..COLS {
+        let hid = wb.strings.intern(&format!("Col_{c}"));
+        wb.sheets[0].set_value_at(0, c, CellValue::Text(hid)).unwrap();
+    }
+    let st_a = wb.strings.intern("ACTIVE");
+    let st_b = wb.strings.intern("CLOSED");
+    let codes: Vec<_> = (0..50_000u32)
+        .map(|i| wb.strings.intern(&format!("ORD-{i:06}")))
+        .collect();
+
+    {
+        let sh = &mut wb.sheets[0];
+        for r in 1..ROWS {
+            let rid = sh.rows.id_at(r).unwrap();
+            let c0 = sh.cols.id_at(0).unwrap();
+            let c1 = sh.cols.id_at(1).unwrap();
+            sh.set_value(rid, c0, CellValue::Text(if r % 2 == 0 { st_a } else { st_b }));
+            sh.set_value(rid, c1, CellValue::Text(codes[((r - 1) % 50_000) as usize]));
+            for c in 2..COLS {
+                let cid = sh.cols.id_at(c).unwrap();
+                sh.set_value(rid, cid, CellValue::Number((r as f64) + (c as f64) * 0.25));
+            }
+        }
+    }
+
+    let t_write_b = Instant::now();
+    let xlsx_b = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let dt_write_b = t_write_b.elapsed().as_secs_f64() * 1000.0;
+    drop(wb);
+
+    let t_read_b = Instant::now();
+    let mut eng = WorkbookEngine::load_bytes_native(&xlsx_b, false).unwrap();
+    let dt_read_b = t_read_b.elapsed().as_secs_f64() * 1000.0;
+
+    eng.set_auto_filter_native(0, &[0, 0, ROWS - 1, COLS - 1], 1_700_000_000_000.0)
+        .unwrap();
+
+    let t_cv_2 = Instant::now();
+    let cv2 = eng.column_values(0, 0);
+    let dt_cv_2 = t_cv_2.elapsed().as_secs_f64() * 1000.0;
+
+    let t_cv_50k = Instant::now();
+    let cv50k = eng.column_values(0, 1);
+    let dt_cv_50k = t_cv_50k.elapsed().as_secs_f64() * 1000.0;
+    assert!(!cv2.is_empty() && !cv50k.is_empty());
+
+    let t_filt = Instant::now();
+    eng.filter_column_native(0, 0, Some(vec!["ACTIVE".to_string()]), 1_700_000_000_100.0)
+        .unwrap();
+    let dt_filt = t_filt.elapsed().as_secs_f64() * 1000.0;
+
+    let t_filt_undo = Instant::now();
+    assert!(eng.undo(1_700_000_000_101.0));
+    let dt_filt_undo = t_filt_undo.elapsed().as_secs_f64() * 1000.0;
+
+    let t_filt_redo = Instant::now();
+    assert!(eng.redo(1_700_000_000_102.0));
+    let dt_filt_redo = t_filt_redo.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[dataset-B 200k x 20] read_xlsx={dt_read_b:.2}ms | write_xlsx={dt_write_b:.2}ms ({:.2} MiB) | column_values(2)={dt_cv_2:.2}ms | column_values(50k)={dt_cv_50k:.2}ms | filter_column={dt_filt:.2}ms (undo={dt_filt_undo:.2}ms, redo={dt_filt_redo:.2}ms) | bootstrapped={}",
+        xlsx_b.len() as f64 / (1024.0 * 1024.0),
+        eng.is_collab_bootstrapped()
+    );
+    measure_engine_hotpaths("dataset-B 200k x 20 (100k hidden)", &mut eng);
+}
+
+fn bench_external_xlsx_readonly(path: &str) {
+    let raw_bytes = std::fs::read(path).expect("failed to read RS_BENCH_XLSX_PATH into RAM");
+    let t_read = Instant::now();
+    let mut eng = WorkbookEngine::load_bytes_native(&raw_bytes, false)
+        .expect("failed to load RS_BENCH_XLSX_PATH");
+    let dt_read = t_read.elapsed().as_secs_f64() * 1000.0;
+
+    let t_rswb = Instant::now();
+    let rswb = eng.export_rswb_native();
+    let dt_rswb = t_rswb.elapsed().as_secs_f64() * 1000.0;
+
+    let t_write = Instant::now();
+    let saved_xlsx = eng.save_xlsx_native().expect("failed to encode .xlsx in RAM");
+    let dt_write = t_write.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[dataset-A 25M cells] in_zip={:.2} MiB | read_xlsx={dt_read:.2}ms | export_rswb={dt_rswb:.2}ms ({:.2} MiB) | write_xlsx={dt_write:.2}ms ({:.2} MiB) | bootstrapped={}",
+        raw_bytes.len() as f64 / (1024.0 * 1024.0),
+        rswb.len() as f64 / (1024.0 * 1024.0),
+        saved_xlsx.len() as f64 / (1024.0 * 1024.0),
+        eng.is_collab_bootstrapped()
+    );
+    drop(saved_xlsx);
+    drop(rswb);
+    measure_engine_hotpaths("dataset-A 25M cells", &mut eng);
+}

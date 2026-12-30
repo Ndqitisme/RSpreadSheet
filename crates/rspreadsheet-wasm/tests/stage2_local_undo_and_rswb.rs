@@ -1400,3 +1400,81 @@ fn regression_c3_style_reset_clears_font_family_and_font_size_to_workbook_defaul
     );
     assert_eq!(loaded.get_cell_display(0, 1, 1), "Báo cáo");
 }
+
+#[test]
+fn vi_vn_unambiguous_comma_separator_decimal_guard_and_wrap_grow_only_row_height() {
+    let mut eng = WorkbookEngine::new("vi-VN");
+    eng.set_cell_input_native(0, 0, 0, "10", 1.0).unwrap();
+    eng.set_cell_input_native(0, 0, 1, "20", 2.0).unwrap();
+
+    // 1. Unambiguous comma argument separator in vi-VN without breaking Vietnamese decimal comma:
+    eng.set_cell_input_native(0, 0, 2, "=SUM(A1, B1)", 3.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 0, 2), "30");
+
+    // `=SUM(10,5, 2)` must parse `10,5` as 10.5 and `, ` as ArgSep -> 12,5 (never 10 + 5 + 2 = 17!)
+    eng.set_cell_input_native(0, 0, 3, "=SUM(10,5, 2)", 4.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 0, 3), "12,5");
+
+    // `=SUM(A1,5)` must parse `,` after cell ref `A1` as ArgSep -> 10 + 5 = 15
+    eng.set_cell_input_native(0, 0, 4, "=SUM(A1,5)", 5.0)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 0, 4), "15");
+
+    // Omitted arguments before digits in vi-VN (`,,2`, `, ,1`, `,,5`) must parse as empty ArgSep + integer,
+    // while leading-comma decimals (`=,5`, `=IF(A1>0; ,5; 1)`) stay decimal `0,5`:
+    eng.set_cell_input_native(0, 1, 0, "-5", 5.1).unwrap(); // A2 = -5
+    eng.set_cell_input_native(0, 0, 1, "99", 5.2).unwrap(); // B1 = 99
+    eng.set_cell_input_native(0, 1, 1, "=INDEX(A1:B1,,2)", 5.3)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 1, 1), "99");
+    eng.set_cell_input_native(0, 1, 2, "=OFFSET(A1,,1)", 5.4)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 1, 2), "99");
+    eng.set_cell_input_native(0, 1, 3, "=IF(A2>0,,5)", 5.5)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 1, 3), "5");
+    eng.set_cell_input_native(0, 1, 4, "=,5", 5.6).unwrap();
+    assert_eq!(eng.get_cell_display(0, 1, 4), "0,5");
+    eng.set_cell_input_native(0, 1, 5, "=IF(A1>0; ,5; 1)", 5.7)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 1, 5), "0,5");
+
+    // Broken syntax containing unquoted `[0-9],[0-9]` must NOT fall back blindly to EN_US:
+    assert!(
+        eng.set_cell_input_native(0, 0, 5, "=SUM(10,5+)", 6.0)
+            .is_err(),
+        "invalid vi-VN formula with decimal comma must fail cleanly"
+    );
+    assert!(
+        eng.set_cell_input_native(0, 0, 5, "=SUM(1,5, 2+)", 7.0)
+            .is_err(),
+        "dangling operator with vi-VN decimal comma must fail cleanly"
+    );
+
+    // 2. Grow-only row auto-height when applying `wrap=1` (1 Undo step, never shrinks taller user row):
+    let default_h = eng.row_height_px(0, 2);
+    eng.set_cell_input_native(0, 2, 0, "Dòng 1\nDòng 2\nDòng 3", 10.0)
+        .unwrap();
+    eng.apply_styles_native(0, "2 0 2 0\twrap=1", 11.0).unwrap();
+    let grown_h = eng.row_height_px(0, 2);
+    assert!(
+        grown_h > default_h + 15.0,
+        "wrap=1 on 3-line cell must grow row height ({default_h} -> {grown_h})"
+    );
+    assert!(eng.undo(12.0));
+    assert!(
+        (eng.row_height_px(0, 2) - default_h).abs() < 0.5,
+        "single Undo must restore original row height"
+    );
+
+    // Pre-sized tall user row (96px) must never shrink when enabling wrap=1 on short text:
+    eng.set_cell_input_native(0, 3, 0, "Ngắn", 13.0).unwrap();
+    eng.set_row_height(0, 3, 96.0, 14.0).unwrap();
+    eng.apply_styles_native(0, "3 0 3 0\twrap=1", 15.0).unwrap();
+    assert!(
+        (eng.row_height_px(0, 3) - 96.0).abs() < 0.5,
+        "wrap=1 must be grow-only and preserve taller user row height 96px"
+    );
+}

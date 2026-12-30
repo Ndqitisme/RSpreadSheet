@@ -212,3 +212,80 @@ test('D3 & D6b: createIsolatedWasmModule isolates per-tab WebAssembly.Memory & r
   tab2.dispose();
   tab3.dispose();
 });
+
+const PASTE_ALL = { what: 'all', operation: 'none', skipBlanks: false, transpose: false };
+const area = (startRow, startCol, endRow, endCol) => ({ startRow, startCol, endRow, endCol });
+
+/** Saves `book`, as Ctrl+S does, and gives back what a crash after `edit` would be recovered to. */
+async function recoverAfterSave(book, edit) {
+  let base = await book.saveXlsx();
+  book.resetRecoveryJournal('file');
+  edit(book);
+  let { complete, ops } = book.drainRecoveryJournal();
+  if (!complete) {
+    base = await book.exportRswb();
+    ops = [];
+  }
+  const recovered = await open({ localeId: 'vi-VN' });
+  await recovered.loadBytes(base);
+  recovered.replayRecoveryJournal(JSON.parse(JSON.stringify(ops)));
+  return recovered;
+}
+const column = (book, col, rows, sheet = 0) =>
+  Array.from({ length: rows }, (_, row) => book.getCellSnapshot(sheet, row, col).rawValue);
+
+test('a block copied before saving is still there when it was pasted after', async () => {
+  const book = await open({ localeId: 'vi-VN' });
+  book.setCellInput(0, 0, 0, '7');
+  book.copyRange(0, area(0, 0, 0, 0), false);
+  const recovered = await recoverAfterSave(book, (b) => b.paste(0, area(3, 0, 3, 0), null, PASTE_ALL));
+  assert.deepEqual(column(recovered, 0, 4), [7, null, null, 7]);
+});
+
+test('sorting is recovered in the same order when texts were typed in another order', async () => {
+  const book = await open({ localeId: 'vi-VN' });
+  ['Zung', 'An', 'Dung', 'Hoa'].forEach((text, row) => book.setCellInput(0, row, 0, text));
+  book.setCellInput(0, 0, 0, 'Zoe');
+  book.setCellInput(0, 1, 0, 'Bình');
+  const recovered = await recoverAfterSave(book, (b) =>
+    b.sortRange(0, area(0, 0, 3, 0), [{ col: 0, by: 'value', descending: false }]),
+  );
+  assert.deepEqual(column(recovered, 0, 4), ['Bình', 'Dung', 'Hoa', 'Zoe']);
+});
+
+test('typed numbers are recovered in the language they were typed in', async () => {
+  const book = await open({ localeId: 'vi-VN' });
+  const recovered = await recoverAfterSave(book, (b) => {
+    b.setCellInput(0, 0, 0, '1.500');
+    b.setLocale('en-US');
+    b.setCellInput(0, 1, 0, '1.500');
+  });
+  assert.deepEqual(column(recovered, 0, 2), [1500, 1.5]);
+  assert.equal(recovered.getLocale(), 'vi-VN');
+  recovered.setCellInput(0, 2, 0, '1,5');
+  assert.equal(recovered.getCellSnapshot(0, 2, 0).rawValue, 1.5);
+});
+
+test('a conditional format removed after saving is the one missing after recovery', async () => {
+  const book = await open({ localeId: 'vi-VN' });
+  const at = { row: 0, col: 0 };
+  const formulas = (b) => b.listConditionalFormats(0, at).map((rule) => rule.formula1);
+  for (const n of [1, 2, 3]) {
+    const rule = { kind: 'formula', formula1: `=$A1>${n}`, stopIfTrue: false, style: { bold: true } };
+    book.setConditionalFormat(0, null, [area(0, 0, 5, 0)], rule, at);
+  }
+  book.removeConditionalFormat(0, book.listConditionalFormats(0, at)[1].id);
+  const recovered = await recoverAfterSave(book, (b) =>
+    b.removeConditionalFormat(0, b.listConditionalFormats(0, at).at(-1).id),
+  );
+  assert.deepEqual(formulas(recovered), formulas(book));
+  assert.equal(formulas(recovered).length, 1);
+});
+
+test('recovery opens the sheet that was shown after copying one', async () => {
+  const book = await open({ localeId: 'vi-VN' });
+  book.addSheet('Hai');
+  book.setActiveSheetIndex(0);
+  const recovered = await recoverAfterSave(book, (b) => b.duplicateSheet(0));
+  assert.equal(recovered.getActiveSheetIndex(), book.getActiveSheetIndex());
+});
