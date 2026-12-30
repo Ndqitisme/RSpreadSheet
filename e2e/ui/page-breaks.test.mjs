@@ -59,6 +59,35 @@ test('dragging a break down past what the page holds prints the sheet smaller, n
   assert.match(await s.host.locator('.rs-notice').textContent(), new RegExp(`${scalePercent}%`));
 });
 
+test('a break moves both ways across the merged title of a table', async (t) => {
+  const s = await preview(t);
+  await s.host.evaluate((el) => {
+    el.backend.batch(() => {
+      for (let c = 0; c < 9; c++) {
+        el.backend.setCellInput(0, 1, c, `${c}`);
+        el.backend.setColWidth(0, c, 130);
+      }
+    });
+    el.backend.mergeRange(0, { startRow: 0, startCol: 0, endRow: 0, endCol: 8 });
+    el.backend.mergeRange(0, { startRow: 5, startCol: 0, endRow: 24, endCol: 0 });
+  });
+  await s.settle();
+  const [first] = (await plan(s)).colBreaks;
+  const dragCol = async (from, to) => {
+    const [a, b] = [await s.box(4, from), await s.box(4, to)];
+    await s.drag({ x: a.x, y: a.y + 5 }, { x: b.x, y: b.y + 5 });
+    const { colBreaks, manualColBreaks } = await plan(s);
+    assert.deepEqual([colBreaks[0], manualColBreaks], [to, [to]]);
+  };
+  await dragCol(first, first + 1);
+  await dragCol(first + 1, first);
+  await dragCol(first, first - 2);
+
+  await dragRowLine(s, (await plan(s)).rowBreaks[0], 10);
+  assert.deepEqual((await plan(s)).manualRowBreaks, [10]);
+  assert.equal((await plan(s)).rowBreaks[0], 10);
+});
+
 test('a break dropped off the printed area, or dragged and cancelled, leaves what was there', async (t) => {
   const s = await preview(t, { manualRowBreaks: [20, 40] });
   const a = await s.box(20, 1);

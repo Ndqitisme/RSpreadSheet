@@ -2,7 +2,7 @@
  * Manual page breaks: what moving, adding or removing one changes in the page setup of a sheet.
  *
  * A break is the 0-based index of the first row (or column) of the page after it. Breaks come from
- * the print plan of the engine, which already moved them off merged cells and hidden rows.
+ * the print plan of the engine, which already moved them off hidden rows.
  */
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import type { PrintPageSetup, PrintPlanSummary, PrintRenderOverride } from './print.js';

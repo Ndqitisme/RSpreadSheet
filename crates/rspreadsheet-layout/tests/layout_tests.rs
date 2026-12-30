@@ -1179,7 +1179,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
 }
 
 #[test]
-fn paginate_fit_sheet_on_one_page_manual_breaks_inside_merge_and_oversized_single_cell() {
+fn paginate_fit_sheet_on_one_page_manual_break_cutting_a_merge_and_oversized_single_cell() {
     let mut wb = Workbook::new();
     let sid = wb.active_sheet;
     {
@@ -1202,7 +1202,7 @@ fn paginate_fit_sheet_on_one_page_manual_breaks_inside_merge_and_oversized_singl
         );
         sheet.add_merge(m).unwrap();
 
-        // Place a manual row break right INSIDE the merge at row 12 -> must snap safely to row 10!
+        // A manual break inside the merge stays where the user put it, as in Excel.
         sheet
             .page_setup
             .manual_row_breaks
@@ -1217,8 +1217,8 @@ fn paginate_fit_sheet_on_one_page_manual_breaks_inside_merge_and_oversized_singl
     assert_eq!(manual_pages.len(), 2);
     assert_eq!(manual_pages[0].paper_width_mm, 279.4);
     assert_eq!(manual_pages[0].paper_height_mm, 215.9);
-    assert_eq!(manual_pages[0].body_rows, (0..10).collect::<Vec<u32>>());
-    assert_eq!(manual_pages[1].body_rows, (10..22).collect::<Vec<u32>>()); // Merge 10..=13 kept whole at top of page 2!
+    assert_eq!(manual_pages[0].body_rows, (0..12).collect::<Vec<u32>>());
+    assert_eq!(manual_pages[1].body_rows, (12..22).collect::<Vec<u32>>());
 
     // Fit Sheet on One Page (`fit_to_width = 1, fit_to_height = 1`) on larger 60x12 table -> exactly 1 page!
     {

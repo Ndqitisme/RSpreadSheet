@@ -5,7 +5,8 @@
 //! `fit_to_width`/`fit_to_height`, `print_area`, repeating `print_title_rows`/`print_title_cols`,
 //! `manual_row_breaks`/`manual_col_breaks`, `DownThenOver`/`OverThenDown`) while guaranteeing:
 //! 1. **Never cuts a cell or merged region (including staggered chains of merges) across page boundaries**
-//!    unless a single cell/merge cluster by itself exceeds an entire blank page's printable dimension.
+//!    unless a single cell/merge cluster by itself exceeds an entire blank page's printable dimension,
+//!    or a manual page break cuts it.
 //! 2. **Always produces Light-Mode paper output** (`#FFFFFF` paper, `#22252A` default ink), strictly
 //!    bypassing Dark Mode [`crate::ink_map::CellInkMap`].
 
@@ -166,9 +167,9 @@ pub struct PrintPlan {
     pub row_breaks: Vec<u32>,
     /// Visual column indices inside `print_area` before which a vertical page break occurs.
     pub col_breaks: Vec<u32>,
-    /// Rows a manual break stands before, sorted, moved off merged cells and hidden rows.
+    /// Rows a manual break stands before, sorted, moved off hidden rows.
     pub manual_row_breaks: Vec<u32>,
-    /// Columns a manual break stands before, sorted, moved off merged cells and hidden columns.
+    /// Columns a manual break stands before, sorted, moved off hidden columns.
     pub manual_col_breaks: Vec<u32>,
     pub active_merges: Vec<VisualRect>,
     pub setup: PageSetup,
@@ -403,22 +404,20 @@ pub fn compute_print_plan(
             .collect(),
     );
 
-    let manual_row_breaks = resolve_safe_manual_breaks(
-        setup
-            .manual_row_breaks
-            .iter()
-            .filter_map(|&rid| sheet.rows.index_of(rid))
-            .map(|r| row_plan.shown_from(r)),
-        &row_merge_clusters,
-    );
-    let manual_col_breaks = resolve_safe_manual_breaks(
-        setup
-            .manual_col_breaks
-            .iter()
-            .filter_map(|&cid| sheet.cols.index_of(cid))
-            .map(|c| col_plan.shown_from(c)),
-        &col_merge_clusters,
-    );
+    let manual_row_breaks: HashSet<u32> = setup
+        .manual_row_breaks
+        .iter()
+        .filter_map(|&rid| sheet.rows.index_of(rid))
+        .map(|r| row_plan.shown_from(r))
+        .filter(|&r| r > 0)
+        .collect();
+    let manual_col_breaks: HashSet<u32> = setup
+        .manual_col_breaks
+        .iter()
+        .filter_map(|&cid| sheet.cols.index_of(cid))
+        .map(|c| col_plan.shown_from(c))
+        .filter(|&c| c > 0)
+        .collect();
 
     let (scale, col_bands, row_bands) = compute_scale_and_axis_slices(
         sheet,
@@ -878,31 +877,9 @@ fn sorted_breaks(breaks: &HashSet<u32>) -> Vec<u32> {
     out
 }
 
-fn resolve_safe_manual_breaks<I: Iterator<Item = u32>>(
-    raw_breaks: I,
-    merge_clusters: &[(u32, u32)],
-) -> HashSet<u32> {
-    let mut set = HashSet::new();
-    for brk in raw_breaks {
-        if brk == 0 {
-            continue;
-        }
-        // If a manual break lands strictly inside a merge cluster `(s < brk <= e)`, snap it to `s`
-        // (start of the merge) so manual breaks never tear a merged region!
-        if let Some(&(s, _)) = merge_clusters.iter().find(|&&(s, e)| brk > s && brk <= e) {
-            if s > 0 {
-                set.insert(s);
-            }
-        } else {
-            set.insert(brk);
-        }
-    }
-    set
-}
-
 /// Packs a single page slice starting at `indices[0]` up to `max_budget_px` without tearing any
-/// merge cluster (unless a single cell or single merge cluster exceeds an entire blank page),
-/// returning `(packed_indices, consumed_count)`.
+/// merge cluster (unless a single cell or single merge cluster exceeds an entire blank page, or a
+/// manual break cuts it: the user put that one there), returning `(packed_indices, consumed_count)`.
 fn slice_one_axis_page(
     indices: &[u32],
     size_of: &dyn Fn(u32) -> f32,
@@ -933,6 +910,11 @@ fn slice_one_axis_page(
         // Check if `idx` belongs to a transitive merge cluster `(s..=e)`.
         if let Some(&(_, cluster_end)) = merge_clusters.iter().find(|&&(s, e)| idx >= s && idx <= e)
         {
+            let cluster_end = manual_breaks
+                .iter()
+                .filter(|&&b| !ignore_manual_breaks && b > idx && b <= cluster_end)
+                .min()
+                .map_or(cluster_end, |&b| b - 1);
             let mut group_end = i;
             let mut group_px = 0.0_f32;
             while group_end < indices.len() && indices[group_end] <= cluster_end {

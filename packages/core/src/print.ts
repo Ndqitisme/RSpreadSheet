@@ -117,7 +117,7 @@ export interface PrintPlanSummary {
   readonly explicitPrintArea: CellRange | null;
   readonly rowBreaks: readonly number[];
   readonly colBreaks: readonly number[];
-  /** Manual breaks as they fall on the sheet, off merged cells and hidden rows, inside the area or not. */
+  /** Manual breaks as they fall on the sheet, off hidden rows, inside the area or not. */
   readonly manualRowBreaks: readonly number[];
   readonly manualColBreaks: readonly number[];
 }
@@ -394,6 +394,10 @@ function sliceAxisWholeCells(
         if (span.start <= idx && span.end > mergeEnd) {
           mergeEnd = span.end;
         }
+      }
+      // A manual break cuts through merged cells: the user put it there.
+      for (const b of manualBreaks) {
+        if (b > idx && b <= mergeEnd) mergeEnd = b - 1;
       }
 
       if (mergeEnd > idx) {
