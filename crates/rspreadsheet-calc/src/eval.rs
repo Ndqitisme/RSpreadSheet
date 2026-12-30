@@ -5168,6 +5168,13 @@ fn default_platform_unix_ms() -> f64 {
     1_798_156_800_000.0
 }
 
+/// Year on the user's wall clock, for dates written without one.
+pub(crate) fn local_calendar_year(now_unix_ms: Option<f64>, tz_offset_minutes: i32) -> i32 {
+    let unix_ms = now_unix_ms.unwrap_or_else(default_platform_unix_ms);
+    let local_ms = unix_ms + f64::from(tz_offset_minutes) * 60_000.0;
+    civil_from_unix_days((local_ms / 86_400_000.0).floor() as i64).0
+}
+
 const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
     let z = days_since_unix + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
