@@ -288,6 +288,13 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
     if x < 0.5 {
         return ln_gamma(x + 1.0) - x.ln();
     }
+    // The logarithm vanishes at 1 and 2, where a sum of larger terms would lose digits.
+    if (x - 2.0).abs() < 0.25 {
+        return ln_gamma_2p(x - 2.0);
+    }
+    if (x - 1.0).abs() < 0.25 {
+        return ln_gamma_2p(x - 1.0) - (x - 1.0).ln_1p();
+    }
     if x >= 10.0 {
         // Stirling asymptotic series for large x: avoids Lanczos cancellation.
         let inv = 1.0 / x;
@@ -339,15 +346,10 @@ pub(crate) fn tgamma(x: f64) -> f64 {
     }
     if x < 0.5 {
         // Euler reflection formula: Gamma(x) = pi / (sin(pi * x) * Gamma(1 - x)).
-        // Reduce x mod 2 to keep sin(pi * x) accurate for large negative x.
-        let r = x - (x * 0.5).floor() * 2.0;
-        let sin_pi_x = if r <= 0.5 {
-            (PI * r).sin()
-        } else if r <= 1.5 {
-            (PI * (1.0 - r)).sin()
-        } else {
-            -(PI * (2.0 - r)).sin()
-        };
+        // Measuring x from the nearest integer keeps sin(pi * x) accurate next to a pole.
+        let nearest = x.round();
+        let sign = if nearest % 2.0 == 0.0 { 1.0 } else { -1.0 };
+        let sin_pi_x = sign * (PI * (x - nearest)).sin();
         if sin_pi_x == 0.0 {
             return f64::NAN;
         }
@@ -432,16 +434,21 @@ const LN_GAMMA_1P_COEFFS: [f64; 21] = [
     1.083_865_921_489_695_5e-8,
 ];
 
+/// Computes $\ln \Gamma(2 + a)$ for $|a| \le 0.25$ without cancellation near $a = 0$.
+fn ln_gamma_2p(a: f64) -> f64 {
+    let series = LN_GAMMA_1P_COEFFS
+        .iter()
+        .rev()
+        .fold(0.0, |sum, &c| c - a * sum);
+    a * (ONE_MINUS_EULER + a * series)
+}
+
 /// Computes $\ln \Gamma(1 + a)$ for $0 < a < 1$ without cancellation near $a = 0$.
 pub(crate) fn ln_gamma_1p(a: f64) -> f64 {
     if a >= 0.25 {
         return ln_gamma(1.0 + a);
     }
-    let series = LN_GAMMA_1P_COEFFS
-        .iter()
-        .rev()
-        .fold(0.0, |sum, &c| c - a * sum);
-    a * (ONE_MINUS_EULER + a * series) - a.ln_1p()
+    ln_gamma_2p(a) - a.ln_1p()
 }
 
 // Regularized Incomplete Gamma P(a, x), Q(a, x) and Inverse
