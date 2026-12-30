@@ -441,8 +441,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     Ok(Token {
                         kind: TokenKind::TrimColon {
-                            trim_lead: true,
-                            trim_trail: false,
+                            trim_lead: false,
+                            trim_trail: true,
                         },
                         offset: start,
                         had_leading_space,
@@ -471,8 +471,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     Ok(Token {
                         kind: TokenKind::TrimColon {
-                            trim_lead: false,
-                            trim_trail: true,
+                            trim_lead: true,
+                            trim_trail: false,
                         },
                         offset: start,
                         had_leading_space,
