@@ -1201,7 +1201,7 @@ impl WorkbookEngine {
                 true
             }
             Some(Content::Formula(text, _, None) | Content::Input(text)) => {
-                self.apply_single_cell_edit(coord.sheet, at.0, at.1, &text, now, true)?;
+                self.apply_single_cell_edit_inner(coord.sheet, at.0, at.1, &text, now, true, false, false)?;
                 true
             }
             Some(Content::VerbatimFormula(text, shown, (is_da, is_cse, array_ref), moved)) => {

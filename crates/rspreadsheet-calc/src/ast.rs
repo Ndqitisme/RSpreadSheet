@@ -2056,6 +2056,7 @@ impl ExprAst {
                                     | "AGGREGATE"
                                     | "ADDRESS"
                                     | "FORMULATEXT"
+                                    | "CELL"
                             ) =>
                         {
                             return true;

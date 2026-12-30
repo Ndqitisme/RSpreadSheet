@@ -43,6 +43,7 @@ use rspreadsheet_calc::{BoundAxis, BoundSheet, BuiltinOrLambda};
 use rspreadsheet_calc::{
     CalcGraph, ExprAst, FormulaDialect, SheetReferenceResolver, builtin_function_count,
     format_expr_ast, parse_formula, parse_formula_with_culture, scan_raw_external_workbook_indices,
+    typed_date_format, typed_formula_format,
 };
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::{
@@ -603,15 +604,7 @@ fn try_parse_date(
     if serial < 0.0 {
         return None;
     }
-    let format = match (day_first, serial.fract() != 0.0) {
-        // Built-in formats 14 and 22 follow the language: `yyyy/m/d` in Chinese.
-        (false, false) if culture.locale == LocaleId::ZhCn => (14, None),
-        (false, true) if culture.locale == LocaleId::ZhCn => (22, None),
-        (true, false) => (14, None),
-        (true, true) => (164, Some("dd/mm/yyyy hh:mm")),
-        (false, false) => (164, Some("mm/dd/yyyy")),
-        (false, true) => (164, Some("mm/dd/yyyy hh:mm")),
-    };
+    let format = typed_date_format(culture, serial.fract() != 0.0);
     Some((serial, Some(format)))
 }
 
@@ -1277,7 +1270,7 @@ impl WorkbookEngine {
             self.shift_rule_formulas(sheet_id, true, &bases, &place);
             self.local_undo.end_group();
             self.flush_pending_loaded_spill_ghosts(None);
-            let _ = self.calc.recalculate_all(&mut self.wb);
+            let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet_id);
             self.rule_cache.clear();
             self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
         }
@@ -1545,7 +1538,7 @@ impl WorkbookEngine {
             self.shift_rule_formulas(sheet_id, false, &bases, &place);
             self.local_undo.end_group();
             self.flush_pending_loaded_spill_ghosts(None);
-            let _ = self.calc.recalculate_all(&mut self.wb);
+            let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet_id);
             self.rule_cache.clear();
             self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
         }
@@ -2392,6 +2385,9 @@ impl WorkbookEngine {
                     }
                 }
                 calc.set_legacy_implicit_intersection(fid, is_legacy_implicit);
+                if let (false, Some(rect)) = (df.is_dynamic_array, df.array_ref) {
+                    calc.set_array_area(df.coord, rect.row_span(), rect.col_span());
+                }
                 if let Some(rect) = df.array_ref.filter(|rect| !rect.is_single_cell()) {
                     let can_recompute_spill = calc.ast_of(fid).is_some_and(|ast| {
                         !calc.ast_has_uncached_or_unparseable_dep(&wb, df.coord.sheet, ast)
@@ -5131,11 +5127,12 @@ impl WorkbookEngine {
             now_u64,
             fallback_bad_formula_to_text,
             false,
+            true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_single_cell_edit_inner(
+    pub(crate) fn apply_single_cell_edit_inner(
         &mut self,
         sheet_id: SheetId,
         row: u32,
@@ -5144,6 +5141,7 @@ impl WorkbookEngine {
         now_u64: u64,
         fallback_bad_formula_to_text: bool,
         is_cse_array: bool,
+        brings_format: bool,
     ) -> Result<CellCoord, WasmEngineError> {
         let sheet_count = self.wb.sheets.len();
         let (rid, cid, cur_style_id) = {
@@ -5197,12 +5195,29 @@ impl WorkbookEngine {
 
                 match self.bind_formula_with_locale_fallback(coord, &raw_formula, true) {
                     Ok(mut rec) => {
+                        let format = (is_general && brings_format)
+                            .then(|| self.calc.ast_of(rec.fid))
+                            .flatten()
+                            .and_then(|ast| {
+                                typed_formula_format(&self.wb, &self.culture, sheet_id, ast)
+                            });
                         #[cfg(feature = "collab")]
                         if !self.collab_bootstrapped {
+                            self.local_undo.begin_group();
                             if let Some(prev) = pending_prev {
                                 self.local_undo
                                     .record_entry(LocalUndoEntry::CellContent { coord, prev });
                             }
+                            if format.is_some() {
+                                self.record_local_undo_cell_style_if_unbootstrapped(coord);
+                            }
+                            self.local_undo.end_group();
+                        }
+                        if let Some((id, code)) = format {
+                            let mut style = self.effective_cell_style(cur_style_id).clone();
+                            style.num_fmt_id = id;
+                            style.num_fmt_code = code;
+                            self.write_cell_style(coord, style, now_u64)?;
                         }
                         self.remove_verbatim_formula_entry(coord);
                         rec.is_cse_array = is_cse_array;
@@ -5386,16 +5401,7 @@ impl WorkbookEngine {
                     now_u64,
                 )?;
                 if let Some(style) = style_override {
-                    self.collab.try_apply_local_mutation(
-                        &mut self.wb,
-                        LocalMutation::SetStyle {
-                            sheet: coord.sheet,
-                            row: coord.row,
-                            col: coord.col,
-                            style,
-                        },
-                        now_u64,
-                    )?;
+                    self.write_cell_style(coord, style, now_u64)?;
                 }
             } else {
                 if style_override.is_some() {
@@ -5427,6 +5433,35 @@ impl WorkbookEngine {
             }
         }
 
+        Ok(())
+    }
+
+    /// Gives a cell a style, as a shared edit when the workbook is shared.
+    fn write_cell_style(
+        &mut self,
+        coord: CellCoord,
+        style: CellStyle,
+        now_u64: u64,
+    ) -> Result<(), WasmEngineError> {
+        #[cfg(feature = "collab")]
+        if self.collab_bootstrapped {
+            self.collab.try_apply_local_mutation(
+                &mut self.wb,
+                LocalMutation::SetStyle {
+                    sheet: coord.sheet,
+                    row: coord.row,
+                    col: coord.col,
+                    style,
+                },
+                now_u64,
+            )?;
+            return Ok(());
+        }
+        let _ = now_u64;
+        let id = self.wb.styles.intern(style);
+        if let Some(store) = self.wb.sheet_mut(coord.sheet) {
+            store.set_style(coord.row, coord.col, id);
+        }
         Ok(())
     }
 
@@ -7912,7 +7947,7 @@ impl WorkbookEngine {
                 rspreadsheet_model::index_without_runs(&runs, i)
             });
         }
-        let _ = self.calc.recalculate_all(&mut self.wb);
+        let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet_id);
         self.rule_cache.clear();
         self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
 
@@ -8083,7 +8118,7 @@ impl WorkbookEngine {
                 rspreadsheet_model::index_without_runs(&runs, i)
             });
         }
-        let _ = self.calc.recalculate_all(&mut self.wb);
+        let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet_id);
         self.rule_cache.clear();
         self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
 
@@ -8323,7 +8358,7 @@ impl WorkbookEngine {
                 if let Some(store) = self.wb.sheet_mut(sheet) {
                     store.remove_rows(&rows);
                 }
-                let _ = self.calc.recalculate_all(&mut self.wb);
+                let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
                 self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
                 self.rebuild_all_spatials();
                 Some(LocalUndoEntry::ReinsertRows {
@@ -8342,7 +8377,7 @@ impl WorkbookEngine {
                 if let Some(store) = self.wb.sheet_mut(sheet) {
                     store.rows.insert_raw_ids(at_row, &rows);
                 }
-                let _ = self.calc.recalculate_all(&mut self.wb);
+                let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
                 self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
                 self.rebuild_all_spatials();
                 Some(LocalUndoEntry::RemoveInsertedRows {
@@ -8443,7 +8478,7 @@ impl WorkbookEngine {
                 if let Some(store) = self.wb.sheet_mut(sheet) {
                     store.remove_cols(&cols);
                 }
-                let _ = self.calc.recalculate_all(&mut self.wb);
+                let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
                 self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
                 self.rebuild_all_spatials();
                 Some(LocalUndoEntry::ReinsertCols {
@@ -8462,7 +8497,7 @@ impl WorkbookEngine {
                 if let Some(store) = self.wb.sheet_mut(sheet) {
                     store.cols.insert_raw_ids(at_col, &cols);
                 }
-                let _ = self.calc.recalculate_all(&mut self.wb);
+                let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
                 self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
                 self.rebuild_all_spatials();
                 Some(LocalUndoEntry::RemoveInsertedCols {
