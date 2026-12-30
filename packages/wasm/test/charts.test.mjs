@@ -191,6 +191,7 @@ test('a pie drops the axes and offers percentages, a combo asks for lines and th
 
   openChart(host, charts()[0].id);
   dialog().kind('combo');
+  assert.deepEqual([dialog().field('Doanh thu').value, dialog().field('Chi phí').value], ['column', 'line']);
   dialog().set('Secondary axis', true);
   dialog().set('Doanh thu', 'line');
   dialog().set('Chi phí', 'column');

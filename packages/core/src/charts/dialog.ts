@@ -340,6 +340,10 @@ function show(host: FeatureHost, { sheet, id, source, was, block: firstBlock, sp
 
       tiles.onPick((family) => {
         kind = VARIANTS[family]?.[0]![0] ?? (family as ChartKind);
+        // A chart that was all columns or all lines would look the same as a combo.
+        if (kind === 'combo' && looks.size === 0 && series.every((one) => one.line === series[0]!.line)) {
+          series.forEach((one, i) => looks.set(i, { line: i >= Math.ceil(series.length / 2), second: one.second }));
+        }
         sync();
       });
       variant.addEventListener('change', () => {
