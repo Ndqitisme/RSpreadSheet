@@ -2396,6 +2396,90 @@ impl<'a> CollabProjectionCtx<'a> {
     }
 }
 
+/// Whether `bound`, an AST already bound on `wb`, is what projecting `anchored` and parsing the
+/// result would give again: both have the same shape and every reference points at the same rows and
+/// columns, all still there. Anything that has to be looked up by name or resolved in another way
+/// answers `false`. The witnesses of ranges are not compared; `ranges` says whether a formula with
+/// ranges may be kept at all.
+#[must_use]
+pub fn is_bound_as_anchored(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    bound: &ExprAst,
+    anchored: &ExprAst,
+    ranges: bool,
+) -> bool {
+    fn at<Id: StableAxisId>(axis: &rspreadsheet_model::AxisIndex<Id>, a: &BoundAxis<Id>) -> Option<u32> {
+        match a {
+            BoundAxis::Live { id, .. } => axis.index_of(*id),
+            _ => None,
+        }
+    }
+    fn in_order<Id: StableAxisId>(
+        axis: &rspreadsheet_model::AxisIndex<Id>,
+        first: &BoundAxis<Id>,
+        last: &BoundAxis<Id>,
+    ) -> bool {
+        match (at(axis, first), at(axis, last)) {
+            (Some(first), Some(last)) => first <= last,
+            _ => first.is_whole_axis() && last.is_whole_axis(),
+        }
+    }
+    let store = |sheet: &BoundSheet| match sheet {
+        BoundSheet::Current => wb.sheet(owner_sheet),
+        BoundSheet::Local(sid) => wb.sheet(*sid),
+        BoundSheet::Named(_) | BoundSheet::External(_) => None,
+    };
+    let mut stack = vec![(bound, anchored)];
+    while let Some(pair) = stack.pop() {
+        let same = match pair {
+            (ExprAst::Literal(CellValue::Text(_)), _) | (_, ExprAst::Literal(CellValue::Text(_))) => {
+                false
+            }
+            (ExprAst::Literal(a), ExprAst::Literal(b)) => a == b,
+            (ExprAst::TextLiteral(a), ExprAst::TextLiteral(b)) => a == b,
+            (ExprAst::OmittedArg, ExprAst::OmittedArg) => true,
+            (ExprAst::CellRef(a), ExprAst::CellRef(b)) => {
+                a == b
+                    && store(&a.sheet).is_some_and(|st| {
+                        at(&st.rows, &a.row).is_some() && at(&st.cols, &a.col).is_some()
+                    })
+            }
+            (ExprAst::RangeRef(a), ExprAst::RangeRef(b)) => {
+                ranges
+                    && a == b
+                    && store(&a.sheet).is_some_and(|st| {
+                        in_order(&st.rows, &a.r1, &a.r2) && in_order(&st.cols, &a.c1, &a.c2)
+                    })
+            }
+            (ExprAst::UnaryOp { op: a, expr: x }, ExprAst::UnaryOp { op: b, expr: y }) => {
+                stack.push((x, y));
+                a == b
+            }
+            (
+                ExprAst::BinaryOp { op: a, lhs: l1, rhs: r1 },
+                ExprAst::BinaryOp { op: b, lhs: l2, rhs: r2 },
+            ) => {
+                stack.push((l1, l2));
+                stack.push((r1, r2));
+                a == b
+            }
+            (
+                ExprAst::FuncCall { func: BuiltinOrLambda::Named(a), args: xs },
+                ExprAst::FuncCall { func: BuiltinOrLambda::Named(b), args: ys },
+            ) => {
+                stack.extend(xs.iter().zip(ys));
+                a == b && xs.len() == ys.len()
+            }
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
 /// Projects a `StableId`-anchored [`ExprAst`] onto `wb` (deterministically resolving `PendingTail`
 /// and tombstoned endpoints purely from converged `collab` CRDT state when `collab` is enabled)
 /// into an invariant `en-US` A1 formula string ready for `CalcGraph::parse_and_bind`.

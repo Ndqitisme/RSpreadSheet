@@ -5,11 +5,9 @@
 //! or re-apply registers that still carry `applied_hlc` emitted by this exact peer's transaction.
 //! Any cell or axis modified more recently by a collaborator is preserved 100% untouched.
 
-use std::collections::{HashMap, HashSet};
-
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColId, MergedRegion, RowId,
-    SheetId, SheetVisibility,
+    AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColId, CoordHashMap,
+    CoordHashSet, MergedRegion, RowId, SheetId, SheetVisibility,
 };
 
 use crate::frackey::FracKey;
@@ -368,7 +366,7 @@ pub struct PeerUndoManager {
     tx_depth: u32,
     active_tx: PeerUndoTransaction,
     /// Registers touched by `active_tx`, so a bulk edit does not rescan its records for each cell.
-    active_targets: HashSet<UndoTarget>,
+    active_targets: CoordHashSet<UndoTarget>,
     undo_stack: Vec<PeerUndoTransaction>,
     redo_stack: Vec<PeerUndoTransaction>,
 }
@@ -380,7 +378,7 @@ impl PeerUndoManager {
             max_history: DEFAULT_MAX_UNDO_HISTORY,
             tx_depth: 0,
             active_tx: PeerUndoTransaction::default(),
-            active_targets: HashSet::new(),
+            active_targets: CoordHashSet::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -466,7 +464,7 @@ impl PeerUndoManager {
             self.active_tx
                 .push_or_coalesce(prev_reg_hlc, applied_hlc, transition)
         {
-            self.relink_undo_targets(Relinks::from([(target, (orig_prev_hlc, new_hlc))]));
+            self.relink_undo_targets(vec![(target, (orig_prev_hlc, new_hlc))]);
         }
         if self.tx_depth == 0 {
             self.flush_active_tx();
@@ -565,7 +563,12 @@ impl PeerUndoManager {
     }
 
     fn flush_active_tx(&mut self) {
-        self.active_targets.clear();
+        // Clearing costs as much as the set once held, which after a bulk edit every later one would pay.
+        if self.active_targets.capacity() > 1024 {
+            self.active_targets = CoordHashSet::default();
+        } else {
+            self.active_targets.clear();
+        }
         if !self.active_tx.is_empty() {
             let tx = std::mem::take(&mut self.active_tx);
             self.push_undo_bounded(tx);
@@ -583,10 +586,14 @@ impl PeerUndoManager {
 
 /// The timestamp each register had before a transaction and the one it has now, both restoring the
 /// same value.
-pub(crate) type Relinks = HashMap<UndoTarget, (Hlc, Hlc)>;
+pub(crate) type Relinks = Vec<(UndoTarget, (Hlc, Hlc))>;
 
 /// Updates the latest record of every target. One pass, as transactions hold up to 100 000 cells.
-fn relink(stack: &mut [PeerUndoTransaction], mut relinks: Relinks) {
+fn relink(stack: &mut [PeerUndoTransaction], relinks: Relinks) {
+    if stack.is_empty() {
+        return;
+    }
+    let mut relinks: CoordHashMap<_, _> = relinks.into_iter().collect();
     for rec in stack.iter_mut().rev().flat_map(|tx| &mut tx.records) {
         if relinks.is_empty() {
             return;

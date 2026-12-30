@@ -54,7 +54,7 @@ use rspreadsheet_locale::{
     parse_date_input, round_15_significant, try_read_strict,
 };
 use rspreadsheet_model::{
-    CellCoord, CellError, CellStyle, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
+    CellCoord, CellError, CellStyle, CellValue, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 #[cfg(feature = "collab")]
@@ -80,6 +80,7 @@ use formula_codec::detach_ast_strings;
 #[cfg(feature = "collab")]
 use formula_codec::{
     CollabProjectionCtx, decode_anchored_formula, detach_ast_for_collab, encode_anchored_formula,
+    is_bound_as_anchored,
     find_unregistered_live_axes, sync_wb_axis_watermarks_with_collab,
 };
 #[cfg(feature = "collab")]
@@ -296,7 +297,7 @@ pub(crate) struct VerbatimFormulaRecord {
 struct CalcFormulaExportAdapter<'a> {
     wb: &'a Workbook,
     calc: &'a CalcGraph,
-    bound_formulas: &'a HashMap<CellCoord, BoundFormulaRecord>,
+    bound_formulas: &'a CoordHashMap<CellCoord, BoundFormulaRecord>,
     verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
     pending_loaded_spill_owners: &'a HashMap<CellCoord, CellCoord>,
 }
@@ -847,7 +848,7 @@ pub struct WorkbookEngine {
     js_callbacks: custom_functions::CallbackHandles,
     /// Tracks active `StableId`-anchored formula bindings per live formula cell so
     /// ASTs survive row/column insertions & deletions across CRDT peers and `undo`/`redo`.
-    bound_formulas: HashMap<CellCoord, BoundFormulaRecord>,
+    bound_formulas: CoordHashMap<CellCoord, BoundFormulaRecord>,
     /// Unparseable formulas preserved verbatim outside `CalcGraph` under high-bit `FormulaId`s.
     verbatim_formulas: HashMap<CellCoord, VerbatimFormulaRecord>,
     /// Reverse map from high-bit verbatim `FormulaId` -> `CellCoord` (for `showFormulas` display).
@@ -961,7 +962,7 @@ impl WorkbookEngine {
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
-            bound_formulas: HashMap::new(),
+            bound_formulas: CoordHashMap::default(),
             verbatim_formulas: HashMap::new(),
             verbatim_fid_to_coord: HashMap::new(),
             next_verbatim_fid: VERBATIM_FORMULA_ID_BASE,
@@ -2319,7 +2320,8 @@ impl WorkbookEngine {
         let mut calc = CalcGraph::with_culture(culture);
         calc.set_sheet_resolver(external_link_resolver.clone());
         calc.reserve_formulas(deferred_formulas.len());
-        let mut bound_formulas = HashMap::with_capacity(deferred_formulas.len());
+        let mut bound_formulas: CoordHashMap<CellCoord, BoundFormulaRecord> =
+            CoordHashMap::with_capacity_and_hasher(deferred_formulas.len(), Default::default());
         let mut verbatim_formulas: HashMap<CellCoord, VerbatimFormulaRecord> = HashMap::new();
         let mut verbatim_fid_to_coord: HashMap<FormulaId, CellCoord> = HashMap::new();
         let mut next_verbatim_fid: u32 = VERBATIM_FORMULA_ID_BASE;
@@ -2715,7 +2717,7 @@ impl WorkbookEngine {
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
-            bound_formulas: HashMap::new(),
+            bound_formulas: CoordHashMap::default(),
             verbatim_formulas: HashMap::new(),
             verbatim_fid_to_coord: HashMap::new(),
             next_verbatim_fid: VERBATIM_FORMULA_ID_BASE,
@@ -2752,7 +2754,7 @@ impl WorkbookEngine {
         calc: &CalcGraph,
         peer_id: u32,
         formula_coords: &[CellCoord],
-        bound_formulas: &HashMap<CellCoord, BoundFormulaRecord>,
+        bound_formulas: &CoordHashMap<CellCoord, BoundFormulaRecord>,
         verbatim_formulas: &HashMap<CellCoord, VerbatimFormulaRecord>,
         xf0_style: Option<&CellStyle>,
     ) -> Result<CollabReplica, WasmEngineError> {
@@ -2918,7 +2920,7 @@ impl WorkbookEngine {
         &self,
         entry: &LocalUndoEntry,
         wb_cursor: &Workbook,
-        cur_bound: &HashMap<CellCoord, BoundFormulaRecord>,
+        cur_bound: &CoordHashMap<CellCoord, BoundFormulaRecord>,
         cur_verbatim: &HashMap<CellCoord, VerbatimFormulaRecord>,
     ) -> LocalUndoEntry {
         match entry {
@@ -3177,7 +3179,7 @@ impl WorkbookEngine {
         &self,
         entry: &LocalUndoEntry,
         wb_cursor: &mut Workbook,
-        cur_bound: &mut HashMap<CellCoord, BoundFormulaRecord>,
+        cur_bound: &mut CoordHashMap<CellCoord, BoundFormulaRecord>,
         cur_verbatim: &mut HashMap<CellCoord, VerbatimFormulaRecord>,
         next_vfid: &mut u32,
     ) {
@@ -4215,7 +4217,7 @@ impl WorkbookEngine {
                     sheet.set_value(g.row, g.col, CellValue::Empty);
                 }
             }
-            let mut base_bound: HashMap<CellCoord, BoundFormulaRecord> = self
+            let mut base_bound: CoordHashMap<CellCoord, BoundFormulaRecord> = self
                 .bound_formulas
                 .iter()
                 .map(|(&c, r)| {
@@ -4781,6 +4783,9 @@ impl WorkbookEngine {
                 if target_col >= EXCEL_MAX_COLS {
                     break;
                 }
+                if !(cell_str.starts_with('=') && cell_str.contains('[')) {
+                    continue;
+                }
                 let is_text_cell = self
                     .wb
                     .sheet(sheet_id)
@@ -5141,8 +5146,9 @@ impl WorkbookEngine {
             (rid, cid, style_id)
         };
         let coord = CellCoord::new(sheet_id, rid, cid);
-        let cur_style = self.effective_cell_style(cur_style_id).clone();
-        let is_text_cell = is_explicit_text_style(&cur_style);
+        let cur_style = self.effective_cell_style(cur_style_id);
+        let is_text_cell = is_explicit_text_style(cur_style);
+        let is_general = cur_style.num_fmt_id == 0 && cur_style.num_fmt_code.is_none();
 
         let classified = classify_user_input(
             input,
@@ -5299,8 +5305,8 @@ impl WorkbookEngine {
                 auto_format,
             } => {
                 let style_override = if let Some((fmt_id, code)) = auto_format {
-                    if cur_style.num_fmt_id == 0 && cur_style.num_fmt_code.is_none() {
-                        let mut next = cur_style;
+                    if is_general {
+                        let mut next = self.effective_cell_style(cur_style_id).clone();
                         next.num_fmt_id = fmt_id;
                         next.num_fmt_code = code.map(str::to_string);
                         Some(next)
@@ -5328,7 +5334,7 @@ impl WorkbookEngine {
                 force_text_format,
             } => {
                 let style_override = if force_text_format && !is_text_cell {
-                    let mut next = cur_style;
+                    let mut next = self.effective_cell_style(cur_style_id).clone();
                     next.num_fmt_id = 49;
                     next.num_fmt_code = Some("@".to_string());
                     Some(next)
@@ -5472,13 +5478,20 @@ impl WorkbookEngine {
             .unwrap_or(ExprAst::OmittedArg);
         #[cfg(not(feature = "collab"))]
         let _ = upgrade_anchored_ast_pending_tails(&self.wb, coord.sheet, &mut anchored_ast);
-        let installed_a1 = Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, fid)
-            .unwrap_or_else(|| formula_src.to_string());
+        // Only the undo of a workbook without a replica reads this text again.
+        #[cfg(feature = "collab")]
+        let keeps_text = !self.collab_bootstrapped;
+        #[cfg(not(feature = "collab"))]
+        let keeps_text = true;
+        let installed_a1 = keeps_text.then(|| {
+            Self::canonical_formula_from_calc(&self.calc, &self.wb, coord.sheet, fid)
+                .unwrap_or_else(|| formula_src.to_string())
+        });
         Ok(BoundFormulaRecord {
             fid,
             collab_src: None,
             anchored_ast: Some(anchored_ast),
-            installed_a1: Some(installed_a1),
+            installed_a1,
             is_cse_array: false,
             is_legacy_implicit: false,
             loaded_is_dynamic_array: false,
@@ -5635,6 +5648,10 @@ impl WorkbookEngine {
         sheet_id: SheetId,
         formula_src: &str,
     ) -> Result<(), WasmEngineError> {
+        // Every way to name another workbook has its index or file name in brackets.
+        if !formula_src.contains('[') {
+            return Ok(());
+        }
         let max_links = self.external_link_count;
         if let Ok(ast) = parse_formula_with_culture(&self.wb, sheet_id, formula_src, &self.culture)
             .or_else(|_| parse_formula(&self.wb, sheet_id, formula_src))
@@ -6106,35 +6123,42 @@ impl WorkbookEngine {
         if !self.collab_bootstrapped {
             self.flush_pending_loaded_spill_ghosts(None);
         }
-        for rec in self.bound_formulas.values_mut() {
-            let _ = rec.ensure_anchored_ast(&self.wb, &self.calc);
-        }
-        let coords: Vec<CellCoord> = self.bound_formulas.keys().copied().collect();
+        // A workbook built anew has other axes than the ones ranges remember their rows from.
+        #[cfg(feature = "collab")]
+        let same_axes = self.attached_epoch == self.collab.projection_epoch();
         #[cfg(feature = "collab")]
         let mut proj_ctx = CollabProjectionCtx::new(
             &self.wb,
             self.collab_bootstrapped.then_some(&self.collab),
         );
-        for coord in coords {
-            let Some((anchored_ast, is_legacy_implicit)) = self
-                .bound_formulas
-                .get(&coord)
-                .and_then(|r| r.anchored_ast.clone().map(|a| (a, r.is_legacy_implicit)))
-            else {
+        for (&coord, rec) in &mut self.bound_formulas {
+            let _ = rec.ensure_anchored_ast(&self.wb, &self.calc);
+            let Some(anchored_ast) = &rec.anchored_ast else {
                 continue;
             };
+            // Most formulas of a sheet still point at the same rows and columns after an edit.
             #[cfg(feature = "collab")]
-            let projected_a1 = proj_ctx.project(coord.sheet, &anchored_ast);
+            if self.collab_bootstrapped
+                && self.calc.is_settled_binding(coord, rec.fid)
+                && self.calc.ast_of(rec.fid).is_some_and(|bound| {
+                    is_bound_as_anchored(&self.wb, coord.sheet, bound, anchored_ast, same_axes)
+                })
+            {
+                self.calc
+                    .set_legacy_implicit_intersection(rec.fid, rec.is_legacy_implicit);
+                rec.installed_a1 = None;
+                continue;
+            }
+            #[cfg(feature = "collab")]
+            let projected_a1 = proj_ctx.project(coord.sheet, anchored_ast);
             #[cfg(not(feature = "collab"))]
-            let projected_a1 = project_anchored_ast(&self.wb, coord.sheet, &anchored_ast);
+            let projected_a1 = project_anchored_ast(&self.wb, coord.sheet, anchored_ast);
             let tuple = (coord.sheet, coord.row, coord.col);
             if let Ok(new_fid) = self.calc.parse_and_bind(&self.wb, tuple, &projected_a1) {
                 self.calc
-                    .set_legacy_implicit_intersection(new_fid, is_legacy_implicit);
-                if let Some(rec) = self.bound_formulas.get_mut(&coord) {
-                    rec.fid = new_fid;
-                    rec.installed_a1 = Some(projected_a1);
-                }
+                    .set_legacy_implicit_intersection(new_fid, rec.is_legacy_implicit);
+                rec.fid = new_fid;
+                rec.installed_a1 = Some(projected_a1);
             }
         }
     }
@@ -6145,10 +6169,10 @@ impl WorkbookEngine {
     fn resync_formulas_and_recalc(&mut self, dirty_seeds: &[(SheetId, RowId, ColId)]) {
         self.preserved_cached_volatiles.clear();
         // Clear any un-evaluated cached `.xlsx` spill ghosts except cells explicitly edited just now.
-        let edited: HashSet<CellCoord> = if self.pending_loaded_spill_ghosts.is_empty()
+        let edited: CoordHashSet<CellCoord> = if self.pending_loaded_spill_ghosts.is_empty()
             && self.bound_formulas.is_empty()
         {
-            HashSet::new()
+            CoordHashSet::default()
         } else {
             dirty_seeds
                 .iter()
@@ -6370,7 +6394,7 @@ impl WorkbookEngine {
             // - Reconciles ONLY touched `dirty` formula bindings, re-attaches their `FormulaId`s,
             //   runs incremental `calc.recalculate_dirty()`, and syncs touched spatials.
             if !self.pending_loaded_spill_ghosts.is_empty() {
-                let preserve: HashSet<CellCoord> = self
+                let preserve: CoordHashSet<CellCoord> = self
                     .pending_loaded_spill_ghosts
                     .iter()
                     .copied()
@@ -6603,7 +6627,7 @@ impl WorkbookEngine {
         }
     }
 
-    fn flush_pending_loaded_spill_ghosts(&mut self, preserve_edited: Option<&HashSet<CellCoord>>) {
+    fn flush_pending_loaded_spill_ghosts(&mut self, preserve_edited: Option<&CoordHashSet<CellCoord>>) {
         if self.pending_loaded_spill_ghosts.is_empty() {
             self.pending_loaded_spill_owners.clear();
             return;

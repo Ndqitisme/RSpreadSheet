@@ -4674,7 +4674,7 @@ impl CollabReplica {
             let payload = Self::build_transition_payload(&rec.transition, true);
             match self.emit_local_op(now_ms, payload, &mut dirty) {
                 Ok(new_hlc) => {
-                    relinks.insert(target, (old_prev_hlc, new_hlc));
+                    relinks.push((target, (old_prev_hlc, new_hlc)));
                     rec.prev_hlc = expected_hlc;
                     rec.applied_hlc = Some(new_hlc);
                     any_emitted = true;
@@ -4777,7 +4777,7 @@ impl CollabReplica {
             let payload = Self::build_transition_payload(&rec.transition, false);
             match self.emit_local_op(now_ms, payload, &mut dirty) {
                 Ok(new_hlc) => {
-                    relinks.insert(target, (old_prev_hlc, new_hlc));
+                    relinks.push((target, (old_prev_hlc, new_hlc)));
                     rec.prev_hlc = expected_hlc;
                     rec.applied_hlc = Some(new_hlc);
                     any_emitted = true;
