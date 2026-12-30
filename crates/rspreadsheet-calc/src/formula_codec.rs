@@ -24,6 +24,7 @@ use rspreadsheet_collab::{
 };
 use rspreadsheet_locale::NumberCulture;
 #[cfg(feature = "collab")]
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::SheetStore;
 use rspreadsheet_model::{
     CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, StableAxisId,
@@ -1537,7 +1538,7 @@ fn extract_all_named_sheet_initial_axes_from_snap(
                 (owner == creator_peer32).then_some((seq32, cid))
             })
             .collect();
-        creator_cols.sort_unstable_by_key(|&(seq32, _)| seq32);
+        creator_cols.compact_sort_by_key(|&(seq32, _)| seq32);
         let first_col_seq32 = creator_cols.first().map(|&(seq32, _)| seq32);
 
         let mut creator_rows: Vec<(u64, RowId)> = sc
@@ -1548,7 +1549,7 @@ fn extract_all_named_sheet_initial_axes_from_snap(
                 (owner == creator_peer32).then_some((seq32, rid))
             })
             .collect();
-        creator_rows.sort_unstable_by_key(|&(seq32, _)| seq32);
+        creator_rows.compact_sort_by_key(|&(seq32, _)| seq32);
         let first_row_seq32 = creator_rows.first().map(|&(seq32, _)| seq32);
 
         let rows_minted_before_cols = match (first_row_seq32, first_col_seq32) {

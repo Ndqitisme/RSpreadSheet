@@ -5,6 +5,7 @@
 use std::fmt;
 
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::{
     CellError, CellValue, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, SheetStore, Workbook,
@@ -983,7 +984,7 @@ fn precompute_vi_comma_arg_parens(src: &str, start_pos: usize) -> Vec<(usize, bo
             (f.open_offset, treat_as_arg_sep)
         })
         .collect();
-    out.sort_unstable_by_key(|&(off, _)| off);
+    out.compact_sort_by_key(|&(off, _)| off);
     out
 }
 

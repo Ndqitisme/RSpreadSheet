@@ -2,6 +2,7 @@
 
 use std::ops::Deref;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::hash::CoordHashMap;
 use rspreadsheet_model::CellCoord;
 
@@ -49,7 +50,7 @@ impl<T> WatcherList<T> {
             Some(Places::One(at)) => self.take(at),
             Some(Places::Many(mut all)) => {
                 // From the end, so that a pair moved into a gap is never one still to be taken.
-                all.sort_unstable();
+                all.compact_sort();
                 for at in all.into_iter().rev() {
                     self.take(at);
                 }
@@ -117,9 +118,9 @@ mod tests {
                 expected.push((owner, step));
             }
             let mut got = list.to_vec();
-            got.sort_unstable();
+            got.compact_sort();
             let mut want = expected.clone();
-            want.sort_unstable();
+            want.compact_sort();
             assert_eq!(got, want, "after step {step}");
         }
     }

@@ -21,6 +21,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_locale::round_15_significant;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
     ComparisonOperator, ConditionalFormatKind, CoordHashMap, DataValidationKind, Hyperlink, IconSetKind,
@@ -2347,7 +2348,7 @@ fn write_worksheet_xml_to<W: Write>(
     let lowest = sh.conditional_formats.iter().map(|r| r.priority).min();
     let raise = lowest.map_or(0, |p| 1i32.saturating_sub(p).max(0));
     let mut order: Vec<usize> = (0..sh.conditional_formats.len()).collect();
-    order.sort_by_key(|&i| (sh.conditional_formats[i].priority, sh.conditional_formats[i].id, i));
+    order.compact_sort_by_key(|&i| (sh.conditional_formats[i].priority, sh.conditional_formats[i].id, i));
     let mut unique_priorities = vec![0i32; sh.conditional_formats.len()];
     let mut next_prio = 1i32;
     for idx in order {
@@ -2597,7 +2598,7 @@ fn write_worksheet_xml_to<W: Write>(
         .iter()
         .filter_map(|&rid| sh.rows.index_of(rid))
         .collect();
-    r_breaks.sort_unstable();
+    r_breaks.compact_sort();
     r_breaks.dedup();
     if !r_breaks.is_empty() {
         write_breaks_section(&mut writer, "rowBreaks", &r_breaks, 16_383)?;
@@ -2608,7 +2609,7 @@ fn write_worksheet_xml_to<W: Write>(
         .iter()
         .filter_map(|&cid| sh.cols.index_of(cid))
         .collect();
-    c_breaks.sort_unstable();
+    c_breaks.compact_sort();
     c_breaks.dedup();
     if !c_breaks.is_empty() {
         write_breaks_section(&mut writer, "colBreaks", &c_breaks, 1_048_575)?;
@@ -2893,7 +2894,7 @@ fn write_sheet_data_section<W: Write>(
             }
         }
         if added {
-            rows_to_visit.sort_unstable_by_key(|&(vr, _)| vr);
+            rows_to_visit.compact_sort_by_key(|&(vr, _)| vr);
         }
     }
 
@@ -2951,7 +2952,7 @@ fn write_sheet_data_section<W: Write>(
         }
 
         if row_cells.len() > 1 && row_cells.windows(2).any(|w| w[0].0 > w[1].0) {
-            row_cells.sort_unstable_by_key(|&(vc, _, _)| vc);
+            row_cells.compact_sort_by_key(|&(vc, _, _)| vc);
         }
 
         row_number.clear();
@@ -3263,7 +3264,7 @@ fn write_column_filter<W: Write>(
                 list.push_attribute(("blank", "1"));
             }
             let mut sorted_vals: Vec<&str> = allowed.iter().map(String::as_str).collect();
-            sorted_vals.sort_unstable();
+            sorted_vals.compact_sort();
             let mut items = Vec::new();
             for val in sorted_vals {
                 let mut item = BytesStart::new("filter");

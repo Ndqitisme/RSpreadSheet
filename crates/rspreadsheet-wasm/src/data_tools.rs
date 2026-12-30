@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{SortOrder, SortSpec};
 
 use super::filter::ColumnKind;
@@ -98,7 +99,7 @@ impl SplitRule {
                 let chars: Vec<char> = line.chars().collect();
                 let mut starts: Vec<usize> = breaks.iter().copied().filter(|b| *b < chars.len()).collect();
                 starts.extend([0, chars.len()]);
-                starts.sort_unstable();
+                starts.compact_sort();
                 starts.dedup();
                 starts
                     .windows(2)
@@ -287,7 +288,7 @@ impl WorkbookEngine {
             ] {
                 let mut colors: Vec<u32> =
                     styles.iter().filter_map(|id| color(self.wb.styles.get(*id))).collect();
-                colors.sort_unstable();
+                colors.compact_sort();
                 colors.dedup();
                 let list = fields.key(name);
                 list.push('[');
@@ -501,7 +502,7 @@ impl WorkbookEngine {
             .keys()
             .map(|&id| self.wb.strings.get(id).to_string())
             .collect();
-        texts.sort_unstable();
+        texts.compact_sort();
         for (&id, position) in &mut ids {
             *position = texts.partition_point(|text| text.as_str() < self.wb.strings.get(id));
         }

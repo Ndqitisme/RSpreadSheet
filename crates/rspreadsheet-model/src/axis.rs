@@ -4,6 +4,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::compact_sort::CompactSort;
 use crate::hash::CoordHashMap;
 use crate::ids::{MAX_PEER_ID, MAX_SEQ, StableAxisId};
 
@@ -346,7 +347,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     /// The runs the rows or columns `ids` lie in; ids not on this axis are left out.
     pub fn runs_of(&self, ids: &[Id]) -> Vec<IndexRun> {
         let mut at: Vec<u32> = ids.iter().filter_map(|&id| self.index_of(id)).collect();
-        at.sort_unstable();
+        at.compact_sort();
         at.dedup();
         let mut runs: Vec<IndexRun> = Vec::new();
         for i in at {

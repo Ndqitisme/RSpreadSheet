@@ -22,6 +22,7 @@ use rspreadsheet_layout::{
     default_row_header_width_px,
 };
 use rspreadsheet_locale::{LocaleId, is_date_num_fmt, serial_to_ymdhms};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra,
     CellView, ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
@@ -1397,7 +1398,7 @@ impl WorkbookEngine {
         };
 
         let mut indices: Vec<usize> = (0..store.drawings.len()).collect();
-        indices.sort_by_key(|&i| (store.drawings[i].z_order, i));
+        indices.compact_sort_by_key(|&i| (store.drawings[i].z_order, i));
 
         let mut out = String::with_capacity(store.drawings.len() * 192 + 2);
         out.push('[');
@@ -2662,7 +2663,7 @@ impl WorkbookEngine {
             })
             .map(|(r, c, ..)| (r, c))
             .collect();
-        hits.sort_unstable();
+        hits.compact_sort();
         hits.into_iter().flat_map(|(r, c)| [r, c]).collect()
     }
 
@@ -3490,7 +3491,7 @@ impl WorkbookEngine {
             }
             edits.push(SheetEdit::Style(coord, style));
         }
-        wrapped_rows.sort_unstable();
+        wrapped_rows.compact_sort();
         wrapped_rows.dedup();
         let mut wrapped_spans = Vec::with_capacity(wrapped_rows.len() * 2);
         for &r in &wrapped_rows {
@@ -3613,7 +3614,7 @@ impl WorkbookEngine {
             return Ok(true);
         }
 
-        non_empty_subordinates.sort_unstable();
+        non_empty_subordinates.compact_sort();
         let promoted = top_is_empty
             .then(|| non_empty_subordinates.first().copied())
             .flatten()

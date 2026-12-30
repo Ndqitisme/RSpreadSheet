@@ -525,7 +525,7 @@ async function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyO
   fs.renameSync(tmpRaw, rawDest);
   // Plain gzip to the browser, about 5% smaller than level 9.
   const { gzipAsync } = createRequire(path.join(EMBED_PKG_DIR, 'package.json'))('@gfx/zopfli');
-  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 1 }));
+  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 5 }));
   fs.writeFileSync(gzDest, gzBuf);
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }

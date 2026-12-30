@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
     CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
@@ -1556,7 +1557,7 @@ impl CrdtCoreState {
                 .push((coord.col, compact));
         }
         for row_vec in core.cells.values_mut() {
-            row_vec.sort_unstable_by_key(|&(c, _)| c);
+            row_vec.compact_sort_by_key(|&(c, _)| c);
             row_vec.shrink_to_fit();
         }
         core
@@ -2395,7 +2396,7 @@ impl CrdtCoreState {
                 }
             }
         }
-        live.sort_by(|a, b| {
+        live.compact_sort_by(|a, b| {
             a.pos
                 .value
                 .cmp(&b.pos.value)
@@ -2527,7 +2528,7 @@ impl CrdtCoreState {
                         row_cells.push((v_col, cid, reg));
                     }
                 }
-                row_cells.sort_unstable_by_key(|&(vc, _, _)| vc);
+                row_cells.compact_sort_by_key(|&(vc, _, _)| vc);
                 for (_, cid, reg) in row_cells {
                     let val = self.pools.value_to_model(reg.content_value(), &mut wb);
                     let sid_idx = reg.style_id() as usize;
@@ -2589,7 +2590,7 @@ impl CrdtCoreState {
                 }
             }
             // Highest HLC first; tie-break deterministically by visual coordinates.
-            candidate_merges.sort_by(|a, b| {
+            candidate_merges.compact_sort_by(|a, b| {
                 b.0.cmp(&a.0).then_with(|| {
                     (
                         a.2.top_row,
@@ -2611,7 +2612,7 @@ impl CrdtCoreState {
                     accepted.push((region, rect));
                 }
             }
-            accepted.sort_by_key(|&(_, rect)| {
+            accepted.compact_sort_by_key(|&(_, rect)| {
                 (rect.top_row, rect.left_col, rect.bottom_row, rect.right_col)
             });
             store.merges = accepted.into_iter().map(|(m, _)| m).collect();
@@ -3150,7 +3151,7 @@ impl CollabReplica {
                 if let Some(prev_rid) = rid_opt.take() {
                     if !vec.is_empty() {
                         let mut taken = std::mem::take(vec);
-                        taken.sort_unstable_by_key(|&(c, _)| c);
+                        taken.compact_sort_by_key(|&(c, _)| c);
                         match cells.entry((sid, prev_rid)) {
                             std::collections::btree_map::Entry::Vacant(e) => {
                                 taken.shrink_to_fit();
@@ -3159,7 +3160,7 @@ impl CollabReplica {
                             std::collections::btree_map::Entry::Occupied(mut e) => {
                                 let dst = e.get_mut();
                                 dst.extend(taken);
-                                dst.sort_unstable_by_key(|&(c, _)| c);
+                                dst.compact_sort_by_key(|&(c, _)| c);
                             }
                         }
                     }
@@ -5002,7 +5003,7 @@ impl CollabReplica {
             by_id.entry(op.id).or_insert(op);
         }
         let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
-        ops.sort_by_key(|op| (op.hlc, op.id));
+        ops.compact_sort_by_key(|op| (op.hlc, op.id));
         ops
     }
 
@@ -8362,14 +8363,14 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
     }
 
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
-    ops.sort_by_key(|op| (op.hlc, op.id));
+    ops.compact_sort_by_key(|op| (op.hlc, op.id));
     ops
 }
 
 /// Rows or columns that are not deleted, in the order they are shown.
 fn live_in_order<Id: StableAxisId>(entries: &BTreeMap<Id, AxisEntry<Id>>) -> Vec<&AxisEntry<Id>> {
     let mut live: Vec<_> = entries.values().filter(|e| e.alive.value).collect();
-    live.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+    live.compact_sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
     live
 }
 

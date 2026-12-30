@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use rspreadsheet_locale::{
     excel_float_cmp, excel_float_eq, excel_snap_add, round_15_significant,
 };
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{CellError, FormulaId};
 
 use crate::ast::{BuiltinOrLambda, ExprAst};
@@ -864,7 +865,7 @@ fn visit_area_numbers_row_major(
         });
     }
 
-    items.sort_unstable_by_key(|&(vr, vc, _)| (vr, vc));
+    items.compact_sort_by_key(|&(vr, vc, _)| (vr, vc));
     for (_, _, item) in items {
         visit(item?);
     }
@@ -1750,7 +1751,7 @@ fn collect_indexed_candidates(
     if indexed.is_empty() {
         return None;
     }
-    indexed.sort_by_key(MatchedRows::len);
+    indexed.compact_sort_by_key(MatchedRows::len);
     let mut cur: Vec<u32> = indexed[0].offsets().collect();
     for next in &indexed[1..] {
         if cur.is_empty() {
@@ -3266,7 +3267,7 @@ fn compute_mode_mult(nums: &[f64]) -> EvalValue {
     if winners.len() > MAX_ARRAY_CELLS {
         return EvalValue::error(CellError::Num);
     }
-    winners.sort_unstable_by_key(|&(first_idx, _)| first_idx);
+    winners.compact_sort_by_key(|&(first_idx, _)| first_idx);
     let out: Vec<EvalScalar> = winners
         .into_iter()
         .map(|(_, v)| EvalScalar::from_f64(v))
@@ -3492,7 +3493,7 @@ fn fn_frequency(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         .enumerate()
         .map(|(idx, &val)| (val, idx))
         .collect();
-    sorted_bins.sort_by(|a, b| excel_float_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+    sorted_bins.compact_sort_by(|a, b| excel_float_cmp(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut counts = vec![0u64; out_len];
     let overflow_slot = bins.len();

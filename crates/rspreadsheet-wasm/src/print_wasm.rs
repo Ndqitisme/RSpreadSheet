@@ -12,6 +12,7 @@ use rspreadsheet_layout::{
     PrintPlanOptions, RuleContext,
 };
 use rspreadsheet_locale::LocaleId;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     excel_names_eq_ignore_case, resolve_stable_range, PageMargins, PageOrder, PageOrientation,
     PageSetup, PaperSize, SheetStore, SheetVisibility, VisualRect, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
@@ -1020,8 +1021,8 @@ fn serialize_page_setup_json(store: Option<&SheetStore>, ps: &PageSetup) -> Stri
             cols.filter_map(|&id| st.cols.index_of(id)).collect::<Vec<u32>>(),
         )
     });
-    row_breaks.sort_unstable();
-    col_breaks.sort_unstable();
+    row_breaks.compact_sort();
+    col_breaks.compact_sort();
     push_u32_array(json.key("manualRowBreaks"), &row_breaks);
     push_u32_array(json.key("manualColBreaks"), &col_breaks);
 

@@ -12,6 +12,7 @@ use rspreadsheet_locale::{
     NumberCulture, excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub,
     round_15_significant, ymdhms_to_serial,
 };
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, CellView, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetStore, StringInterner, StyleId, VisualRect,
@@ -909,7 +910,7 @@ impl<'a> EvalSession<'a> {
                     visited.push((idx, ov));
                 }
             }
-            visited.sort_unstable_by_key(|&(i, _)| i);
+            visited.compact_sort_by_key(|&(i, _)| i);
             for (idx, sc) in visited {
                 if idx > expected_next {
                     if first_empty.is_none() {
@@ -1199,7 +1200,7 @@ impl<'a> EvalSession<'a> {
                     items.push((off, ov));
                 }
             }
-            items.sort_unstable_by_key(|&(o, _)| o);
+            items.compact_sort_by_key(|&(o, _)| o);
             for (off, sc) in items {
                 push_cell(off, sc);
             }

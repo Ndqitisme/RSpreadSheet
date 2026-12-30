@@ -54,6 +54,7 @@ use rspreadsheet_locale::{
     LocaleId, NumberCulture, builtin_num_fmt_code, format_excel_text, format_excel_value,
     parse_date_input, round_15_significant, try_read_strict,
 };
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
@@ -2845,7 +2846,7 @@ impl WorkbookEngine {
                 coords.push(c);
             }
         }
-        coords.sort_unstable_by_key(|c| {
+        coords.compact_sort_by_key(|c| {
             let s_pos = sheet_order.get(&c.sheet).copied().unwrap_or(usize::MAX);
             let (r_pos, c_pos) = self
                 .wb
@@ -4379,7 +4380,7 @@ impl WorkbookEngine {
                     base_formula_coords.push(c);
                 }
             }
-            base_formula_coords.sort_unstable_by_key(|c| {
+            base_formula_coords.compact_sort_by_key(|c| {
                 let s_pos = sheet_order.get(&c.sheet).copied().unwrap_or(usize::MAX);
                 let (r_pos, c_pos) = wb_base
                     .sheet(c.sheet)
@@ -4637,7 +4638,7 @@ impl WorkbookEngine {
                 coords.push((coord, vrec.fid));
             }
         }
-        coords.sort_unstable_by_key(|&(c, _)| (c.sheet.0, c.row.0, c.col.0));
+        coords.compact_sort_by_key(|&(c, _)| (c.sheet.0, c.row.0, c.col.0));
 
         let mut deferred = Vec::with_capacity(coords.len());
         for (coord, fid) in coords {

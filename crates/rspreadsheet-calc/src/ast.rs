@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, round_15_significant};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AxisIndex, CellCoord, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId,
     SheetId, SheetStore, StableAxisId, TableDef, VisualRect, Workbook, col_index_to_letters,
@@ -672,7 +673,7 @@ fn adjust_pending_tail_over_slice<Id: StableAxisId>(
             }
         }
 
-        live_mid_seqs.sort_unstable();
+        live_mid_seqs.compact_sort();
 
         // Step A: Any dead run adjacent in sequence space to a surviving `LiveMid` ID belongs to
         // that surviving `insert_at(..., count >= 2, 0)` batch (unless it borders a surviving

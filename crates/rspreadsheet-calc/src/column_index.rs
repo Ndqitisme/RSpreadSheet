@@ -15,6 +15,7 @@ use std::cell::RefMut;
 use std::sync::Arc;
 
 use rspreadsheet_locale::excel_snap_add;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, CoordHashMap, SheetId, SheetStore, VisualRect,
 };
@@ -214,7 +215,7 @@ impl ColumnIndex {
             for &id in texts {
                 all.extend_from_slice(&self.rows[id as usize]);
             }
-            all.sort_unstable();
+            all.compact_sort();
             Arc::new(all)
         };
         let lo = rows.partition_point(|&r| r < rect.top_row);

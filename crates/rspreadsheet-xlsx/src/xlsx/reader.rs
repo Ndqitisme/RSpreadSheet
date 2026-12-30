@@ -155,6 +155,7 @@ where
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rspreadsheet_locale::parse_date_input;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellCoord, CellError, CellValue, CfValueObject, ColId,
     ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
@@ -4902,7 +4903,7 @@ fn commit_worksheet_row(
     }
 
     if !row_cells.windows(2).all(|w| w[0].v_col <= w[1].v_col) {
-        row_cells.sort_by_key(|c| c.v_col);
+        row_cells.compact_sort_by_key(|c| c.v_col);
     }
     let min_col = row_cells.first().map_or(0, |c| c.v_col);
     let max_col = row_cells.last().map_or(0, |c| c.v_col);

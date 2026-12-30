@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     format_a1, surviving_span, CellCoord, CellError, CellValue, ColId, CoordHashMap, CoordHashSet,
     FormulaId, IndexRun, RowId, SheetId, VisualRect, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
@@ -676,7 +677,7 @@ impl QueuedSpatialIndex {
                         continue;
                     }
                     if !sh.col_sorted.get(&vc).copied().unwrap_or(true) {
-                        vec.sort_unstable_by_key(|&(vr, _)| vr);
+                        vec.compact_sort_by_key(|&(vr, _)| vr);
                         sh.col_sorted.insert(vc, true);
                     }
                     let lo = vec.partition_point(|&(vr, _)| vr < rect.top_row);
@@ -705,7 +706,7 @@ impl QueuedSpatialIndex {
             for vc in matching_cols {
                 if let Some((_, vec)) = sh.by_col.get_mut(&vc) {
                     if !sh.col_sorted.get(&vc).copied().unwrap_or(true) {
-                        vec.sort_unstable_by_key(|&(vr, _)| vr);
+                        vec.compact_sort_by_key(|&(vr, _)| vr);
                         sh.col_sorted.insert(vc, true);
                     }
                     let lo = vec.partition_point(|&(vr, _)| vr < rect.top_row);
@@ -1544,7 +1545,7 @@ impl CalcGraph {
             .filter(|&&c| self.formula_can_depend_on_other_formula(c))
             .filter_map(|&c| Some((sheet.rows.index_of(c.row)?, c)))
             .collect();
-        out.sort_unstable_by_key(|&(row, _)| row);
+        out.compact_sort_by_key(|&(row, _)| row);
         out
     }
 
@@ -2799,7 +2800,7 @@ impl CalcGraph {
         }
 
         let mut changed_vec: Vec<CellCoord> = changed_set.into_iter().collect();
-        changed_vec.sort_unstable();
+        changed_vec.compact_sort();
         report.changed_cells = changed_vec;
 
         self.populate_report_active_states(&circular_set, &mut report);
@@ -2895,7 +2896,7 @@ impl CalcGraph {
                             }
                         }
                         if all_resolved {
-                            entry.rows.sort_unstable_by_key(|&(vr, _)| vr);
+                            entry.rows.compact_sort_by_key(|&(vr, _)| vr);
                             entry.rows_epoch = cur_epoch;
                             hit = true;
                         }
@@ -2976,7 +2977,7 @@ impl CalcGraph {
             }
         }
         let mut circ_vec: Vec<CellCoord> = circ_union.into_iter().collect();
-        circ_vec.sort_unstable();
+        circ_vec.compact_sort();
         report.circular_cells = circ_vec;
 
         let mut conflicts: Vec<(CellCoord, Vec<CellCoord>)> = self
@@ -2985,7 +2986,7 @@ impl CalcGraph {
             .filter(|(_, sp)| !sp.blocked_cells.is_empty())
             .map(|(&anchor, sp)| (anchor, sp.blocked_cells.clone()))
             .collect();
-        conflicts.sort_unstable_by_key(|(a, _)| *a);
+        conflicts.compact_sort_by_key(|(a, _)| *a);
         report.spill_conflicts = conflicts;
     }
 
@@ -4633,7 +4634,7 @@ impl CalcGraph {
         }
 
         if woken_batch.len() > 1 {
-            woken_batch.sort_unstable_by_key(|&(dep, _)| coord_sort_key(wb, dep));
+            woken_batch.compact_sort_by_key(|&(dep, _)| coord_sort_key(wb, dep));
         }
         for (dep, from_coord) in woken_batch {
             try_wake_or_requeue(dep, from_coord, wb);

@@ -14,6 +14,7 @@ use rspreadsheet_calc::{
     parse_formula, parse_formula_with_culture,
 };
 use rspreadsheet_layout::{RuleFormulas, RuleValue};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CfValueObject, ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule,
     DataValidationKind, DataValidationRule, DefinedName, DxfStyle, Hyperlink, IconSetKind, RuleId,
@@ -361,7 +362,7 @@ impl WorkbookEngine {
             return "[]".to_string();
         };
         let mut rules: Vec<_> = store.conditional_formats.iter().collect();
-        rules.sort_by_key(|rule| (rule.priority, rule.id.0));
+        rules.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
         let mut out = String::from("[");
         for rule in rules {
             self.push_format_json(&mut out, store, rule, (row, col));
@@ -474,7 +475,7 @@ impl WorkbookEngine {
     #[must_use]
     pub fn defined_names(&self) -> String {
         let mut names: Vec<_> = self.wb.defined_names.iter().collect();
-        names.sort_by_key(|name| name.name.to_lowercase());
+        names.compact_sort_by_key(|name| name.name.to_lowercase());
         let mut out = String::from("[");
         for name in names {
             let scope = name
@@ -1640,7 +1641,7 @@ impl WorkbookEngine {
             existing.priority
         } else {
             let mut existing_rules: Vec<_> = store.conditional_formats.iter().collect();
-            existing_rules.sort_by_key(|rule| (rule.priority, rule.id.0));
+            existing_rules.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
             for (idx, existing) in existing_rules.into_iter().enumerate() {
                 let target_priority = (idx as i32).saturating_add(2);
                 if existing.priority != target_priority {
@@ -1706,7 +1707,7 @@ impl WorkbookEngine {
             .iter()
             .filter(|rule| !seen.contains(&rule.id))
             .collect();
-        rest.sort_by_key(|rule| (rule.priority, rule.id.0));
+        rest.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
         ordered.extend(rest);
         let edits = ordered
             .into_iter()
