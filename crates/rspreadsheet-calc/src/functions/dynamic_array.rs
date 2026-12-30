@@ -3,7 +3,7 @@
 //! `DROP`, `CHOOSEROWS`, `CHOOSECOLS`, `EXPAND`, `TRIMRANGE`, `ARRAYFORMULA`).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rspreadsheet_model::{CellError, VisualRect};
 
@@ -735,10 +735,7 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         return EvalValue::error(CellError::Value);
     }
     let wrap_count = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(w) if w >= 1 => match usize::try_from(w) {
-            Ok(u) => u,
-            Err(_) => return EvalValue::error(CellError::Num),
-        },
+        Ok(w) if w >= 1 => usize::try_from(w).unwrap_or(usize::MAX),
         Ok(_) => return EvalValue::error(CellError::Num),
         Err(e) => return EvalValue::error(e),
     };
@@ -747,37 +744,20 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         Some(v) => session.to_scalar(v),
     };
 
-    let n = arr.values.len();
-    let chunks = n.div_ceil(wrap_count).max(1);
-    let Some(total) = chunks.checked_mul(wrap_count).filter(|&t| t <= 4_194_304) else {
-        return EvalValue::error(CellError::Num);
-    };
-    let _ = total;
-
+    // A vector that fits one line is returned as that line, without padding.
+    let count = arr.values.len();
+    let line_len = wrap_count.min(count);
+    let lines = count.div_ceil(line_len);
     if wrap_rows {
-        // Each row has `wrap_count` items, `chunks` rows
-        let rows = chunks;
-        let cols = wrap_count;
-        let mut out = Vec::with_capacity(rows * cols);
-        for i in 0..(rows * cols) {
-            if let Some(item) = arr.values.get(i) {
-                out.push(item.clone());
-            } else {
-                out.push(pad.clone());
-            }
-        }
-        EvalValue::Array(Array2D::new(rows, cols, out))
+        let mut out = arr.values;
+        out.resize(lines * line_len, pad);
+        EvalValue::Array(Array2D::new(lines, line_len, out))
     } else {
-        // Each column has `wrap_count` items (`rows = wrap_count`, `cols = chunks`), filled column-by-column
-        let rows = wrap_count;
-        let cols = chunks;
-        let mut out = vec![pad.clone(); rows * cols];
-        for (i, item) in arr.values.iter().enumerate() {
-            let c = i / wrap_count;
-            let r = i % wrap_count;
-            out[r * cols + c] = item.clone();
+        let mut out = vec![pad; line_len * lines];
+        for (i, item) in arr.values.into_iter().enumerate() {
+            out[(i % line_len) * lines + i / line_len] = item;
         }
-        EvalValue::Array(Array2D::new(rows, cols, out))
+        EvalValue::Array(Array2D::new(line_len, lines, out))
     }
 }
 
@@ -1294,7 +1274,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     let mut specs: Vec<(SortNKey, bool)> = Vec::new();
     if args.len() <= 3 {
-        specs.push((SortNKey::Column(0), true));
+        specs.extend((0..arr.cols).map(|c| (SortNKey::Column(c), true)));
     } else {
         let mut i = 3usize;
         while i < args.len() {
@@ -1374,46 +1354,25 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 out_rows
             }
         }
-        2 => {
-            let mut seen: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
-            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
-            let mut key_buf = Vec::with_capacity(arr.cols);
+        2 | 3 => {
+            // Rows with equal sort keys are duplicates and stand next to each other. Without sort columns
+            // the whole row is the key.
+            let mut out_rows: Vec<usize> = Vec::with_capacity(n.min(perm.len()));
+            let mut groups = 0usize;
+            let mut last: Option<usize> = None;
             for r in perm {
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                if seen.insert(key_buf.clone()) {
-                    out_rows.push(r);
-                    if out_rows.len() == n {
-                        break;
+                if last.is_some_and(|prev| sortn_keys_equal(&arr, &specs, prev, r)) {
+                    if display_ties_mode == 3 {
+                        out_rows.push(r);
                     }
+                    continue;
                 }
-            }
-            out_rows
-        }
-        3 => {
-            let mut allowed: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
-            let mut key_buf = Vec::with_capacity(arr.cols);
-            for &r in &perm {
-                if allowed.len() >= n {
+                if groups == n {
                     break;
                 }
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                allowed.insert(key_buf.clone());
-            }
-            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
-            for r in perm {
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                if allowed.contains(&key_buf) {
-                    out_rows.push(r);
-                }
+                groups += 1;
+                last = Some(r);
+                out_rows.push(r);
             }
             out_rows
         }
