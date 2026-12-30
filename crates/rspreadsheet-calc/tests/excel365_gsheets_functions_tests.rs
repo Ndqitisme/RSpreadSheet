@@ -546,9 +546,11 @@ fn sortn_all_four_ties_modes_multi_col_external_keys_unicode_and_errors() {
     set_formula(&mut wb, &mut calc, s0, 0, 4, "=SORTN(A1:C6, 2, 0, 3, FALSE)");
     // Mode 1: first n=2 rows + all ties with 2nd row (sales=90) -> 4 rows -> I1:K4
     set_formula(&mut wb, &mut calc, s0, 0, 8, "=SORTN(A1:C6, 2, 1, 3, FALSE)");
-    // Mode 2: first n=3 unique rows -> (Alice, 100), (Bob, 90), (Châu, 90) (duplicate Bob dropped!) -> M1:O3
+    // Rows with the same sort keys are duplicates, whatever is in their other columns: with scores
+    // 100, 75, 80, 100, 80 the example at support.google.com/docs/answer/7354624 returns one row a score.
+    // Mode 2: first n=3 unique rows -> (Alice, 100), (Bob, 90), (Dũng, 80) -> M1:O3
     set_formula(&mut wb, &mut calc, s0, 0, 12, "=SORTN(A1:C6, 3, 2, 3, FALSE)");
-    // Mode 3: first n=2 unique rows + ALL duplicates of those rows -> (Alice, 100), (Bob, 90), (Bob, 90) -> Q1:S3
+    // Mode 3: first n=2 unique rows + ALL duplicates of those rows -> (Alice, 100), (Bob, 90), (Châu, 90), (Bob, 90) -> Q1:S4
     set_formula(&mut wb, &mut calc, s0, 0, 16, "=SORTN(A1:C6, 2, 3, 3, FALSE)");
 
     // Multi-column sort: col 3 desc, then col 1 asc -> (Alice, 100), (Bob, 90), (Bob, 90), (Châu, 90) -> E6:G9
@@ -600,17 +602,18 @@ fn sortn_all_four_ties_modes_multi_col_external_keys_unicode_and_errors() {
     assert_eq!(str_at(&wb, s0, 3, 8), "Bob");
     assert_eq!(val_at(&wb, s0, 4, 8), CellValue::Empty);
 
-    // Mode 2 (3 unique rows: Alice, Bob, Châu)
+    // Mode 2 (3 unique sales figures: Alice, Bob, Dũng)
     assert_eq!(str_at(&wb, s0, 0, 12), "Alice");
     assert_eq!(str_at(&wb, s0, 1, 12), "Bob");
-    assert_eq!(str_at(&wb, s0, 2, 12), "Châu");
+    assert_eq!(str_at(&wb, s0, 2, 12), "Dũng");
     assert_eq!(val_at(&wb, s0, 3, 12), CellValue::Empty);
 
-    // Mode 3 (top 2 unique rows + all duplicates: Alice, Bob, Bob — catches Bob after Châu!)
+    // Mode 3 (top 2 unique sales figures + all their duplicates: Alice, Bob, Châu, Bob)
     assert_eq!(str_at(&wb, s0, 0, 16), "Alice");
     assert_eq!(str_at(&wb, s0, 1, 16), "Bob");
-    assert_eq!(str_at(&wb, s0, 2, 16), "Bob");
-    assert_eq!(val_at(&wb, s0, 3, 16), CellValue::Empty);
+    assert_eq!(str_at(&wb, s0, 2, 16), "Châu");
+    assert_eq!(str_at(&wb, s0, 3, 16), "Bob");
+    assert_eq!(val_at(&wb, s0, 4, 16), CellValue::Empty);
 
     // Multi-col tie-break (3 desc, 1 asc)
     assert_eq!(str_at(&wb, s0, 5, 4), "Alice");

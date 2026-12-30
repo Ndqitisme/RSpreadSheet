@@ -3,11 +3,13 @@
 //! `DROP`, `CHOOSEROWS`, `CHOOSECOLS`, `EXPAND`, `TRIMRANGE`, `ARRAYFORMULA`).
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{CellError, VisualRect};
 
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
+use crate::functions::lambda_agg::{label_functions, stack_functions};
 use crate::value::{
     Array2D, EvalScalar, EvalValue, ResolvedRef, ScalarKey, excel_sort_cmp,
 };
@@ -43,15 +45,6 @@ pub fn try_eval_eager(
     }
 }
 
-#[inline]
-fn empty_to_zero(sc: EvalScalar) -> EvalScalar {
-    if sc.is_empty() {
-        EvalScalar::Number(0.0)
-    } else {
-        sc
-    }
-}
-
 fn fn_filter(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 3 {
         return EvalValue::error(CellError::Value);
@@ -83,15 +76,12 @@ fn fn_filter(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
         if kept_rows.is_empty() {
-            return match args.get(2) {
-                None | Some(EvalValue::Omitted) => EvalValue::error(CellError::Calc),
-                Some(fallback) => fallback.clone(),
-            };
+            return nothing_left(session, args.get(2));
         }
         let mut out = Vec::with_capacity(kept_rows.len() * arr.cols);
         for &r in &kept_rows {
             for c in 0..arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(kept_rows.len(), arr.cols, out))
@@ -106,20 +96,29 @@ fn fn_filter(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
         if kept_cols.is_empty() {
-            return match args.get(2) {
-                None | Some(EvalValue::Omitted) => EvalValue::error(CellError::Calc),
-                Some(fallback) => fallback.clone(),
-            };
+            return nothing_left(session, args.get(2));
         }
         let mut out = Vec::with_capacity(arr.rows * kept_cols.len());
         for r in 0..arr.rows {
             for &c in &kept_cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, kept_cols.len(), out))
     } else {
         EvalValue::error(CellError::Value)
+    }
+}
+
+/// Result of a `FILTER` that keeps nothing: the values of `if_empty`, never a reference to them.
+fn nothing_left(session: &mut EvalSession<'_>, if_empty: Option<&EvalValue>) -> EvalValue {
+    match if_empty {
+        None | Some(EvalValue::Omitted) => EvalValue::error(CellError::Calc),
+        Some(reference @ EvalValue::Reference(_)) => match session.to_array(reference) {
+            Ok(values) => EvalValue::Array(values),
+            Err(e) => EvalValue::error(e),
+        },
+        Some(value) => value.clone(),
     }
 }
 
@@ -191,15 +190,19 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     Err(e) => return EvalValue::error(e),
                 }
             }
-            out
+            // One order for all keys, or one per key.
+            match out.as_slice() {
+                &[one] => vec![one; sort_indices.len()],
+                _ if out.len() == sort_indices.len() => out,
+                _ => return EvalValue::error(CellError::Value),
+            }
         }
     };
 
     if !by_col {
         let mut perm: Vec<usize> = (0..arr.rows).collect();
-        perm.sort_by(|&ra, &rb| {
-            for (i, &col_idx) in sort_indices.iter().enumerate() {
-                let asc = sort_orders.get(i).copied().unwrap_or_else(|| *sort_orders.last().unwrap_or(&true));
+        perm.compact_sort_by(|&ra, &rb| {
+            for (&col_idx, &asc) in sort_indices.iter().zip(&sort_orders) {
                 let ord = excel_sort_cmp(arr.get(ra, col_idx), arr.get(rb, col_idx), asc);
                 if ord != Ordering::Equal {
                     return ord;
@@ -210,15 +213,14 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(arr.rows * arr.cols);
         for r in perm {
             for c in 0..arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
     } else {
         let mut perm: Vec<usize> = (0..arr.cols).collect();
-        perm.sort_by(|&ca, &cb| {
-            for (i, &row_idx) in sort_indices.iter().enumerate() {
-                let asc = sort_orders.get(i).copied().unwrap_or_else(|| *sort_orders.last().unwrap_or(&true));
+        perm.compact_sort_by(|&ca, &cb| {
+            for (&row_idx, &asc) in sort_indices.iter().zip(&sort_orders) {
                 let ord = excel_sort_cmp(arr.get(row_idx, ca), arr.get(row_idx, cb), asc);
                 if ord != Ordering::Equal {
                     return ord;
@@ -229,7 +231,7 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(arr.rows * arr.cols);
         for r in 0..arr.rows {
             for &c in &perm {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
@@ -302,7 +304,7 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let mut perm: Vec<usize> = (0..target_len).collect();
-    perm.sort_by(|&a, &b| {
+    perm.compact_sort_by(|&a, &b| {
         for (kvec, asc) in &keys {
             let ord = excel_sort_cmp(&kvec[a], &kvec[b], *asc);
             if ord != Ordering::Equal {
@@ -316,7 +318,7 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(arr.rows * arr.cols);
         for r in perm {
             for c in 0..arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
@@ -324,7 +326,7 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(arr.rows * arr.cols);
         for r in 0..arr.rows {
             for &c in &perm {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
@@ -389,7 +391,7 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(chosen.len() * arr.cols);
         for r in chosen.iter().copied() {
             for c in 0..arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(chosen.len(), arr.cols, out))
@@ -428,7 +430,7 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut out = Vec::with_capacity(arr.rows * chosen.len());
         for r in 0..arr.rows {
             for &c in &chosen {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, chosen.len(), out))
@@ -570,6 +572,12 @@ fn fn_vstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
+    if let [functions @ EvalValue::Callable(_), labels] = args {
+        return match label_functions(session, functions, labels) {
+            Ok(row) => EvalValue::Callable(row),
+            Err(e) => EvalValue::error(e),
+        };
+    }
     let mut blocks = Vec::with_capacity(args.len());
     let mut total_rows = 0usize;
     let mut max_cols = 1usize;
@@ -595,7 +603,7 @@ fn fn_vstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         for r in 0..b.rows {
             for c in 0..max_cols {
                 if c < b.cols {
-                    out.push(empty_to_zero(b.get(r, c).clone()));
+                    out.push(b.get(r, c).clone());
                 } else {
                     out.push(EvalScalar::Error(CellError::NA));
                 }
@@ -608,6 +616,9 @@ fn fn_vstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 fn fn_hstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
+    }
+    if let Some(row) = stack_functions(args) {
+        return EvalValue::Callable(row);
     }
     let mut blocks = Vec::with_capacity(args.len());
     let mut max_rows = 1usize;
@@ -634,7 +645,7 @@ fn fn_hstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         for b in &blocks {
             for c in 0..b.cols {
                 if r < b.rows {
-                    out.push(empty_to_zero(b.get(r, c).clone()));
+                    out.push(b.get(r, c).clone());
                 } else {
                     out.push(EvalScalar::Error(CellError::NA));
                 }
@@ -684,7 +695,7 @@ fn fn_tocol_or_torow(
         if ignore_errors && sc.as_error().is_some() {
             return;
         }
-        out.push(empty_to_zero(sc.clone()));
+        out.push(sc.clone());
     };
 
     if !scan_by_col {
@@ -725,10 +736,7 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         return EvalValue::error(CellError::Value);
     }
     let wrap_count = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(w) if w >= 1 => match usize::try_from(w) {
-            Ok(u) => u,
-            Err(_) => return EvalValue::error(CellError::Num),
-        },
+        Ok(w) if w >= 1 => usize::try_from(w).unwrap_or(usize::MAX),
         Ok(_) => return EvalValue::error(CellError::Num),
         Err(e) => return EvalValue::error(e),
     };
@@ -737,37 +745,20 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         Some(v) => session.to_scalar(v),
     };
 
-    let n = arr.values.len();
-    let chunks = n.div_ceil(wrap_count).max(1);
-    let Some(total) = chunks.checked_mul(wrap_count).filter(|&t| t <= 4_194_304) else {
-        return EvalValue::error(CellError::Num);
-    };
-    let _ = total;
-
+    // A vector that fits one line is returned as that line, without padding.
+    let count = arr.values.len();
+    let line_len = wrap_count.min(count);
+    let lines = count.div_ceil(line_len);
     if wrap_rows {
-        // Each row has `wrap_count` items, `chunks` rows
-        let rows = chunks;
-        let cols = wrap_count;
-        let mut out = Vec::with_capacity(rows * cols);
-        for i in 0..(rows * cols) {
-            if let Some(item) = arr.values.get(i) {
-                out.push(empty_to_zero(item.clone()));
-            } else {
-                out.push(pad.clone());
-            }
-        }
-        EvalValue::Array(Array2D::new(rows, cols, out))
+        let mut out = arr.values;
+        out.resize(lines * line_len, pad);
+        EvalValue::Array(Array2D::new(lines, line_len, out))
     } else {
-        // Each column has `wrap_count` items (`rows = wrap_count`, `cols = chunks`), filled column-by-column
-        let rows = wrap_count;
-        let cols = chunks;
-        let mut out = vec![pad.clone(); rows * cols];
-        for (i, item) in arr.values.iter().enumerate() {
-            let c = i / wrap_count;
-            let r = i % wrap_count;
-            out[r * cols + c] = empty_to_zero(item.clone());
+        let mut out = vec![pad; line_len * lines];
+        for (i, item) in arr.values.into_iter().enumerate() {
+            out[(i % line_len) * lines + i / line_len] = item;
         }
-        EvalValue::Array(Array2D::new(rows, cols, out))
+        EvalValue::Array(Array2D::new(line_len, lines, out))
     }
 }
 
@@ -794,10 +785,6 @@ fn fn_take_or_drop(session: &mut EvalSession<'_>, args: &[EvalValue], is_take: b
             Err(e) => return EvalValue::error(e),
         },
     };
-    if r_arg.is_none() && c_arg.is_none() {
-        return EvalValue::error(CellError::Value);
-    }
-
     let (r_start, r_end) = match slice_axis_bounds(arr.rows, r_arg, is_take) {
         Some(pair) => pair,
         None => return EvalValue::error(CellError::Calc),
@@ -812,7 +799,7 @@ fn fn_take_or_drop(session: &mut EvalSession<'_>, args: &[EvalValue], is_take: b
     let mut out = Vec::with_capacity(out_rows * out_cols);
     for r in r_start..r_end {
         for c in c_start..c_end {
-            out.push(empty_to_zero(arr.get(r, c).clone()));
+            out.push(arr.get(r, c).clone());
         }
     }
     EvalValue::Array(Array2D::new(out_rows, out_cols, out))
@@ -895,7 +882,7 @@ fn fn_choose_rows_or_cols(
         let mut out = Vec::with_capacity(picked.len() * arr.cols);
         for &r in &picked {
             for c in 0..arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(picked.len(), arr.cols, out))
@@ -903,7 +890,7 @@ fn fn_choose_rows_or_cols(
         let mut out = Vec::with_capacity(arr.rows * picked.len());
         for r in 0..arr.rows {
             for &c in &picked {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             }
         }
         EvalValue::Array(Array2D::new(arr.rows, picked.len(), out))
@@ -956,7 +943,7 @@ fn fn_expand(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     for r in 0..target_rows {
         for c in 0..target_cols {
             if r < arr.rows && c < arr.cols {
-                out.push(empty_to_zero(arr.get(r, c).clone()));
+                out.push(arr.get(r, c).clone());
             } else {
                 out.push(pad.clone());
             }
@@ -1148,7 +1135,7 @@ fn fn_trimrange(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     let mut out = Vec::with_capacity(out_rows * out_cols);
     for r in r_start..r_end {
         for c in c_start..c_end {
-            out.push(empty_to_zero(arr.get(r, c).clone()));
+            out.push(arr.get(r, c).clone());
         }
     }
     EvalValue::Array(Array2D::new(out_rows, out_cols, out))
@@ -1288,7 +1275,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     let mut specs: Vec<(SortNKey, bool)> = Vec::new();
     if args.len() <= 3 {
-        specs.push((SortNKey::Column(0), true));
+        specs.extend((0..arr.cols).map(|c| (SortNKey::Column(c), true)));
     } else {
         let mut i = 3usize;
         while i < args.len() {
@@ -1336,7 +1323,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let mut perm: Vec<usize> = (0..arr.rows).collect();
-    perm.sort_by(|&ra, &rb| {
+    perm.compact_sort_by(|&ra, &rb| {
         for (key, asc) in &specs {
             let ord = excel_sort_cmp(
                 sortn_key_at(&arr, key, ra),
@@ -1368,46 +1355,25 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 out_rows
             }
         }
-        2 => {
-            let mut seen: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
-            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
-            let mut key_buf = Vec::with_capacity(arr.cols);
+        2 | 3 => {
+            // Rows with equal sort keys are duplicates and stand next to each other. Without sort columns
+            // the whole row is the key.
+            let mut out_rows: Vec<usize> = Vec::with_capacity(n.min(perm.len()));
+            let mut groups = 0usize;
+            let mut last: Option<usize> = None;
             for r in perm {
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                if seen.insert(key_buf.clone()) {
-                    out_rows.push(r);
-                    if out_rows.len() == n {
-                        break;
+                if last.is_some_and(|prev| sortn_keys_equal(&arr, &specs, prev, r)) {
+                    if display_ties_mode == 3 {
+                        out_rows.push(r);
                     }
+                    continue;
                 }
-            }
-            out_rows
-        }
-        3 => {
-            let mut allowed: HashSet<Vec<ScalarKey>> = HashSet::with_capacity(n.min(perm.len()));
-            let mut key_buf = Vec::with_capacity(arr.cols);
-            for &r in &perm {
-                if allowed.len() >= n {
+                if groups == n {
                     break;
                 }
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                allowed.insert(key_buf.clone());
-            }
-            let mut out_rows = Vec::with_capacity(n.min(perm.len()));
-            for r in perm {
-                key_buf.clear();
-                for c in 0..arr.cols {
-                    key_buf.push(ScalarKey::from_scalar(arr.get(r, c)));
-                }
-                if allowed.contains(&key_buf) {
-                    out_rows.push(r);
-                }
+                groups += 1;
+                last = Some(r);
+                out_rows.push(r);
             }
             out_rows
         }
@@ -1424,7 +1390,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let mut out = Vec::with_capacity(total);
     for r in &chosen {
         for c in 0..arr.cols {
-            out.push(empty_to_zero(arr.get(*r, c).clone()));
+            out.push(arr.get(*r, c).clone());
         }
     }
     EvalValue::Array(Array2D::new(chosen.len(), arr.cols, out))

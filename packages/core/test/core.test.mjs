@@ -6836,6 +6836,16 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
     assert.equal(notice.includes('token('), false, `Flash Fill toast must never leak raw DSL: ${notice}`);
     assert.ok(notice.includes('tách từ'), `Flash Fill toast should localize pattern cleanly: ${notice}`);
 
+    // It says which filled cells to check and how many rows were left.
+    const applied = { startRow: 1, startCol: 1, endRow: 8, endCol: 1 };
+    el.backend.flashFill = () => ({ filled: 7, pattern: 'conditional', appliedRange: applied, skipped: 1, uncertain: 2, checkRow: 4 });
+    el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
+    const doubts = el.shadowRoot.querySelector('.rs-notice').textContent;
+    assert.match(doubts, /7 ô \(theo điều kiện\)\. 2 ô chưa chắc, bắt đầu từ B5: .* Bỏ qua 1 dòng/);
+    el.backend.flashFill = () => ({ filled: 7, pattern: 'split', appliedRange: applied, skipped: 0, uncertain: 0, checkRow: null });
+    el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
+    assert.equal(el.shadowRoot.querySelector('.rs-notice').textContent, 'Đã điền tự động 7 ô (tách từ).');
+
     el.disconnectedCallback();
   } finally {
     dom.restore();
@@ -8443,9 +8453,10 @@ test('L3-1a/1b/5/6/7/9 (Core): disposed reject, save-warning modal cancel, stale
 test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM_*] zh-CN errors + vi-VN dòng + locale print footer, and dark-theme CSS tokens', async () => {
   // 1. L4-10: Dark-theme selector on .rs-formula-status-badge and defined loading-overlay backdrop token
   const css = buildSpreadsheetShadowCss();
-  assert.ok(
-    css.includes('.rs-root[data-rs-theme="dark"] .rs-formula-status-badge'),
-    'Dark-theme formula badge must target [data-rs-theme="dark"]',
+  assert.match(
+    css,
+    /\.rs-stale-chip \{[^}]*background: var\(--rs-warning-soft\);[^}]*color: var\(--rs-warning\);/,
+    'Formula badge must take both themes from the warning tokens',
   );
   assert.equal(
     css.includes('.rs-root[data-theme="dark"] .rs-formula-status-badge'),

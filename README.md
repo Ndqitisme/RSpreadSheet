@@ -41,7 +41,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Data tools**
 
-- **Flash Fill (`Ctrl+E`)**: pure-Rust multi-tier pattern synthesis from user examples.
+- **Flash Fill (`Ctrl+E`)**: learns from one or more examples how to split, join and reorder columns, change case, drop Vietnamese accents, and rewrite dates, numbers and phone numbers, with conditions where needed. It skips rows that do not fit and tells which filled cells to check.
 - **Smart Data Cleanup**: Trim Whitespace, Cleanup Suggestions, Convert Text to Numbers, Change Case (Unicode and Vietnamese-aware), and Remove Blank Rows.
 - **Column Stats and Randomize Range**: summary metrics and top values per column, plus Fisher-Yates range shuffling.
 - **Local Filter Views**: per-viewer local filtering applied directly to the viewport spatial index without mutating shared sheet filters or emitting collaboration operations.
@@ -67,6 +67,10 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 - **Unsupported `.xlsx` features on save (with overwrite warning)**: saving `.xlsx` drops form/ActiveX `<controls>` and embedded `<oleObjects>`, and warns if any unparseable verbatim formulas could not be shifted after row/column/sheet edits. When saving over an opened `.xlsx` that contains any of these items, RSpreadsheet warns specifically what will be lost or needs review and offers **Save As** (to keep the original file intact) or **Continue** (to overwrite). Embedded hosts can inspect or intercept this via `<r-spreadsheet>`'s cancelable `rs-save-warning` event (and `getUnsupportedContent()`), `RSpreadsheetEditor`'s `onSaveWarning` / `SaveCancelledError` (`isSaveCancelled`), React's `onSaveWarning` prop (`handle.getUnsupportedContent()`), and WinForms' `SaveWarning` event (`GetUnsupportedContentAsync()`).
 - **Timezone for `NOW()` / `TODAY()`**: standalone workbooks (Web, Desktop, WinForms, Viewer) evaluate `NOW()`, `TODAY()`, and `TimePeriod` conditional formatting in the host's local timezone (updating dynamically across DST changes). Active collaboration rooms default to canonical **UTC (`+00:00`)** and can be configured to a shared room timezone via `--timezone` (e.g. `--timezone +07:00`) or `RSPREADSHEET_TIMEZONE=+07:00`. The room timezone is synced to every client in `SERVER_WELCOME` so all participants and server-exported `.xlsx` files compute identical `TODAY()`/`NOW()` values, restoring local timezone upon disconnect.
 - **Overwriting referenced cells**: pasting over cells that another formula refers to keeps the reference instead of turning it into `#REF!`.
+- **Function accuracy**: [`docs/FUNCTION_ACCURACY.md`](docs/FUNCTION_ACCURACY.md) lists for each function whether its results match Excel (or Google Sheets for its own functions) and which source they were checked against.
+- **Known function gaps**: regular expressions have no lookaround, backreferences or `\p{…}`; `GROUPBY` and `PIVOTBY` take a horizontal but not a vertical vector of functions; a whole column inside an array calculation ends at its last used row.
+- **Circular references** return `#CALC!` instead of a warning and `0`.
+- **Redundant parentheses and spaces** typed in a formula are not kept.
 - **Conflict resolution**: conflicting edits of the same cell by two collaborators are resolved deterministically by Hybrid Logical Clock (later edit wins).
 - **WebAssembly & CSP**: browser hosts require WebAssembly support. If the host page sets a Content Security Policy, include `'wasm-unsafe-eval'` in `script-src`.
 

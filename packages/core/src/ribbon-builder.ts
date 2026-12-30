@@ -25,6 +25,7 @@ import {
   type ScrollableStripBinding,
 } from './ribbon-overflow.js';
 import { buildActiveRibbonTabGroups } from './ribbon-tabs.js';
+import { glideIndicator, indicatorBox, slideInFrom } from './motion.js';
 
 export type {
   HostActionId,
@@ -400,6 +401,10 @@ function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelp
 
 export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStripBinding {
   const tb = ctx.toolbarEl;
+  const lastTab = tb.querySelector?.<HTMLElement>('.rs-ribbon-tab[aria-checked="true"]') ?? null;
+  const lastTabBox = indicatorBox(lastTab, '::after');
+  const lastTabIdx = RIBBON_TAB_ORDER.indexOf(lastTab?.dataset['ribbonTab'] as RibbonTabId);
+  const hadCard = !!tb.querySelector?.('.rs-ribbon-card');
   tb.innerHTML = '';
   ctx.editControls.length = 0;
   ctx.toolbarCmdButtons.clear();
@@ -480,6 +485,12 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStr
   tb.append(bar, card);
 
   const cardBinding = bindRibbonScrollableStrip(track, prevCardBtn, nextCardBtn, card);
+  // The ribbon is also rebuilt when the language or a permission changes; only another tab moves.
+  const steps = RIBBON_TAB_ORDER.indexOf(ctx.activeTab) - lastTabIdx;
+  if (hadCard && lastTabIdx >= 0 && steps !== 0) {
+    glideIndicator(lastTabBox, tabsBundle.viewport.querySelector<HTMLElement>('[aria-checked="true"]'), '::after');
+    slideInFrom(track, steps > 0 ? 1 : -1);
+  }
   return {
     sync() {
       syncTabsWithActiveReveal();

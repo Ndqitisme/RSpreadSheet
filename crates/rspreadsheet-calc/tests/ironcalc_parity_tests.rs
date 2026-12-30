@@ -220,7 +220,9 @@ fn t3_06_pow_odd_roots_zero_and_negative_exponent_overflow() {
 
     g.recalculate_all(&mut wb);
     assert!((num_at(&wb, s, 0, 0) - (-2.0)).abs() < 1e-12);
-    assert!((num_at(&wb, s, 1, 0) - 4.0).abs() < 1e-12);
+    // Excel only takes the real root of a negative number for the exponents 1/3, 1/5, ...:
+    // `POWER(-2, 0.8)` is `#NUM!` in IronCalc's ATAN2_POWER.xlsx (Sheet1!C9).
+    assert_eq!(val_at(&wb, s, 1, 0), CellValue::Error(CellError::Num));
     assert_eq!(val_at(&wb, s, 2, 0), CellValue::Error(CellError::Num));
     assert_eq!(val_at(&wb, s, 3, 0), CellValue::Error(CellError::Num));
     assert_eq!(val_at(&wb, s, 4, 0), CellValue::Error(CellError::Div0));

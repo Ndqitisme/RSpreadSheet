@@ -15,8 +15,10 @@ use rspreadsheet_model::{
 pub use rspreadsheet_model::SheetReferenceResolver;
 
 use crate::functions::is_known_builtin;
+use crate::value::split_lambda_param;
 use crate::xlfn::{
-    is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
+    is_classic_array_function_name, is_dynamic_array_function_name, is_volatile_function_name,
+    openxml_function_prefix,
 };
 
 /// Parses a leading `[n]` numeric external workbook index from an unquoted `BoundSheet::External`
@@ -2070,6 +2072,43 @@ impl ExprAst {
         false
     }
 
+    /// Returns `true` if this AST calls a function that arrived together with dynamic arrays (`FILTER`,
+    /// `UNIQUE`, `XLOOKUP`, ...), and not merely one that has always returned arrays (`TRANSPOSE`, `LINEST`).
+    pub fn calls_dynamic_array_era_function(&self) -> bool {
+        if matches!(self, Self::UnaryOp { op: UnaryOp::ImplicitIntersection, .. }) {
+            return false;
+        }
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::UnaryOp { op, expr } => {
+                    if *op != UnaryOp::ImplicitIntersection {
+                        stack.push(expr);
+                    }
+                }
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(name) => {
+                            if is_dynamic_array_function_name(name)
+                                && !is_classic_array_function_name(name)
+                            {
+                                return true;
+                            }
+                        }
+                        BuiltinOrLambda::Callee(c) => stack.push(c),
+                    }
+                    stack.extend(args.iter());
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Static heuristic indicating whether this AST uses Excel 365 dynamic-array constructs
     /// (unless wrapped at top-level in `@` implicit intersection).
     pub fn is_static_dynamic_array(&self) -> bool {
@@ -2481,12 +2520,13 @@ fn fmt_step<'a>(
                             seq.push(FmtTask::PushChar(sep));
                         }
                         if idx < param_count {
-                            if let Some(param_name) = extract_ident_name(arg) {
-                                let mut decl = String::new();
-                                if openxml {
-                                    decl.push_str("_xlpm.");
-                                }
-                                decl.push_str(param_name);
+                            if let Some(declared) = extract_ident_name(arg) {
+                                let (param_name, optional) = split_lambda_param(declared);
+                                let decl = match (openxml, optional) {
+                                    (true, true) => format!("_xlop.{param_name}"),
+                                    (true, false) => format!("_xlpm.{param_name}"),
+                                    (false, _) => declared.to_string(),
+                                };
                                 seq.push(FmtTask::PushOwned(decl));
                                 seq.push(FmtTask::PushLexicalParam(param_name));
                                 continue;
@@ -3089,9 +3129,7 @@ pub fn resolve_structured_ref_rect(
         }
         (table_rect.top_row, data_bottom_excl - 1)
     } else if sem == (StructuredItemSpec::DATA.0 | StructuredItemSpec::TOTALS.0) {
-        if tot_rows == 0 {
-            return Err(CellError::Ref);
-        }
+        // Without a totals row this is the data alone.
         (data_top.min(table_rect.bottom_row), table_rect.bottom_row)
     } else if sem == StructuredItemSpec::THIS_ROW.0 {
         if owner_coord.sheet != sheet.id {

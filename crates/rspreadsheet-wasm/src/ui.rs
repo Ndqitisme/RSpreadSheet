@@ -391,7 +391,7 @@ pub(crate) fn push_css_color(out: &mut String, argb: u32) {
     let _ = write!(out, "\"#{:06X}\"", argb & 0x00FF_FFFF);
 }
 
-fn effective_num_fmt_code(style: &CellStyle) -> Option<&str> {
+pub(crate) fn effective_num_fmt_code(style: &CellStyle) -> Option<&str> {
     style
         .num_fmt_code
         .as_deref()
@@ -952,6 +952,8 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
                         by_filter.push((i, rid));
                     }
                 }
+                // The reader marks the rows that the filter of a table hides.
+                _ if store.rows.metric_of(rid).hidden_by_filter => {}
                 _ => {
                     by_hand.push((i, rid));
                 }

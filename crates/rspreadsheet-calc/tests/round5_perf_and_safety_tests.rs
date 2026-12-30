@@ -72,10 +72,15 @@ fn wasm32_large_i64_arguments_never_wrap_around() {
         eval_single("=SUM(TAKE({1;2;3}, 4294967297))"),
         CellValue::Number(6.0)
     );
-    // `WRAPROWS` pads each row to `wrap_count` columns -> `4294967297` must return `#NUM!`, never wrap to `1`!
+    // A `wrap_count` past the number of values returns the vector as one row (support.microsoft.com,
+    // WRAPROWS, Remarks), so `4294967297` must not wrap to `1` either.
     assert_eq!(
         eval_single("=SUM(WRAPROWS({1,2,3}, 4294967297))"),
-        CellValue::Error(CellError::Num)
+        CellValue::Number(6.0)
+    );
+    assert_eq!(
+        eval_single("=COLUMNS(WRAPROWS({1,2,3}, 4294967297))"),
+        CellValue::Number(3.0)
     );
 
     // Text functions with > u32::MAX indices/counts must not wrap to 1!
@@ -171,7 +176,9 @@ fn financial_functions_closed_form_avoid_dos_and_match_iterative_reference() {
 
 #[test]
 fn large_small_fractional_k_mode_and_mmult_regressions() {
-    assert_eq!(eval_single("=LARGE({10,20}, 1.5)"), CellValue::Number(20.0));
+    // Excel rounds a fractional k up for LARGE and down for SMALL (IronCalc's
+    // SMALL_LARGE_issue_1815.xlsx, computed by Excel: LARGE({8,1,5,3},1.5) is 5).
+    assert_eq!(eval_single("=LARGE({10,20}, 1.5)"), CellValue::Number(10.0));
     assert_eq!(eval_single("=SMALL({10,20}, 1.5)"), CellValue::Number(10.0));
     assert_eq!(
         eval_single("=LARGE({10,20}, 2.5)"),
@@ -611,7 +618,7 @@ fn round2_defined_name_persistent_ast_cache_invalidation() {
 }
 
 #[test]
-fn round3_cumipmt_cumprinc_start_period_truncation() {
+fn round3_cumipmt_cumprinc_fractional_periods() {
     let check_close = |formula: &str, expected: f64, tol: f64| match eval_single(formula) {
         CellValue::Number(got) => assert!(
             (got - expected).abs() <= tol,
@@ -621,26 +628,30 @@ fn round3_cumipmt_cumprinc_start_period_truncation() {
         other => panic!("{formula}: expected number {expected}, got {other:?}"),
     };
 
-    // Excel truncates both `start_period` and `end_period`:
-    // 1.5 -> 1, 1.9 -> 1 => period 1 interest = -125000 * (0.09 / 12) = -937.50.
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 0)", -937.50, 1e-9);
-
-    let ppmt1 = match eval_single("=PPMT(0.09/12, 1, 360, 125000, 0, 0)") {
+    // Excel counts only the whole periods between a fractional start and end: 1.9..2.9 is period 2
+    // and 1.5..1.9 is none (IronCalc's Excel workbook CUMPRINC_CUMIPMT.xlsx, rows 6, 7, 10, 12, 18).
+    let second_period = |name: &str| match eval_single(&format!("={name}(0.09/12, 2, 360, 125000)")) {
         CellValue::Number(v) => v,
-        other => panic!("expected number for PPMT, got {other:?}"),
+        other => panic!("expected number for {name}, got {other:?}"),
     };
-    check_close("=CUMPRINC(0.09/12, 360, 125000, 1.5, 1.9, 0)", ppmt1, 1e-9);
+    check_close(
+        "=CUMIPMT(0.09/12, 360, 125000, 1.9, 2.9, 0)",
+        second_period("IPMT"),
+        1e-9,
+    );
+    check_close(
+        "=CUMPRINC(0.09/12, 360, 125000, 1.9, 2.9, 0)",
+        second_period("PPMT"),
+        1e-9,
+    );
+    for formula in [
+        "=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 0)",
+        "=CUMPRINC(0.09/12, 360, 125000, 1.5, 1.9, 1)",
+    ] {
+        assert_eq!(eval_single(formula), CellValue::Error(CellError::Num));
+    }
 
-    let cum_1_2 = match eval_single("=CUMIPMT(0.09/12, 360, 125000, 1, 2, 0)") {
-        CellValue::Number(v) => v,
-        other => panic!("expected number for CUMIPMT(1,2), got {other:?}"),
-    };
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.9, 2.9, 0)", cum_1_2, 1e-9);
-
-    // Payment at beginning of period (`type = 1`): period 1 interest is 0.
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 1)", 0.0, 1e-12);
-
-    // `start_period = 0.9` truncates to `0 < 1` -> `#NUM!` (matches Excel, not `.ceil()`!).
+    // A start below 1 is out of range, not rounded up to 1.
     assert_eq!(
         eval_single("=CUMIPMT(0.09/12, 360, 125000, 0.9, 1.9, 0)"),
         CellValue::Error(CellError::Num)

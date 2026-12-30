@@ -1,0 +1,741 @@
+# Flash Fill cases, read by `flash_fill_tests.rs`.
+#
+#   ## group
+#   # case name
+#   source 1 | source 2 => result      an example, already typed in the target column
+#   source 1 | source 2 -> result      a row to fill; an empty result means the cell must stay blank
+#
+# The cases under "not yet" are known to fail: the test asks to move one up when it starts to work.
+#
+# Every value is typed into the cell as written, so `5/1/2026` becomes a date and `'5` stays text.
+# `·` stands for a space at the start or the end of a value.
+
+## name
+# last word
+Nguyễn Văn An => An
+Trần Thị Bình -> Bình
+Lê Hoàng Minh Cường -> Cường
+Lê Huy -> Huy
+# family name
+Nguyễn Văn An => Nguyễn
+Trần Thị Bình -> Trần
+Đặng Đức Huy -> Đặng
+# middle name, none for a two-word name
+Nguyễn Văn An => Văn
+Trần Thị Minh Bình -> Thị Minh
+Đặng Đức Huy -> Đức
+Lê Huy ->
+# given name first
+Nguyễn Văn An => An Nguyễn Văn
+Trần Thị Minh Bình -> Bình Trần Thị Minh
+Lê Huy -> Huy Lê
+# given name first, comma
+Nguyễn Văn An => An, Nguyễn Văn
+Trần Thị Minh Bình -> Bình, Trần Thị Minh
+Đỗ Quyên -> Quyên, Đỗ
+# family and given name only
+Nguyễn Văn An => Nguyễn An
+Trần Thị Minh Bình -> Trần Bình
+Đỗ Quyên -> Đỗ Quyên
+# initials
+Nguyễn Văn An => NVA
+Trần Thị Minh Bình -> TTMB
+Đặng Huy -> ĐH
+# dotted initials
+Nguyễn Văn An => N.V.A
+Trần Thị Minh Bình -> T.T.M.B
+Đặng Huy -> Đ.H
+# initials then given name
+Nguyễn Văn An => N.V. An
+Trần Thị Minh Bình -> T.T.M. Bình
+Lê Huy -> L. Huy
+# without accents
+Nguyễn Văn An => Nguyen Van An
+Trần Thị Bình -> Tran Thi Binh
+Đặng Đức Huy -> Dang Duc Huy
+# bank transfer name
+Nguyễn Văn An => NGUYEN VAN AN
+Trần Thị Bình -> TRAN THI BINH
+Đặng Đức Huy -> DANG DUC HUY
+# user name: given name and initials
+Nguyễn Văn An => annv
+Trần Thị Minh Bình -> binhttm
+Đặng Huy -> huyd
+# user name with a dot
+Nguyễn Văn An => an.nv
+Trần Thị Minh Bình -> binh.ttm
+Đặng Đức Huy -> huy.dd
+# user name without spaces
+Nguyễn Văn An => nguyenvanan
+Trần Thị Bình -> tranthibinh
+Đặng Đức Huy -> dangduchuy
+# proper case from capitals
+NGUYỄN VĂN AN => Nguyễn Văn An
+TRẦN THỊ BÌNH -> Trần Thị Bình
+ĐẶNG ĐỨC HUY -> Đặng Đức Huy
+# clean spaces and case
+·nguyễn   văn an· => Nguyễn Văn An
+trần  thị bình· -> Trần Thị Bình
+·đặng đức   huy -> Đặng Đức Huy
+# honorific
+Nguyễn Văn An => Ông An
+Trần Minh Bình -> Ông Bình
+Đặng Đức Huy -> Ông Huy
+# separate family, middle and given name columns
+Nguyễn | Văn | An => Nguyễn Văn An
+Trần | Thị Minh | Bình -> Trần Thị Minh Bình
+Đặng | Đức | Huy -> Đặng Đức Huy
+# decomposed accents in the source
+Nguyễn Văn Dũng => Dũng
+Trần Thị Bình -> Bình
+Lê Đức Hiếu -> Hiếu
+# foreign name, family name first
+John Smith => Smith, John
+Mary Jones -> Jones, Mary
+Peter Parker -> Parker, Peter
+# foreign name, initial and family name
+John Smith => J. Smith
+Mary Jones -> M. Jones
+Peter Parker -> P. Parker
+# family name in capitals
+Nguyễn Văn An => NGUYỄN Văn An
+Trần Thị Bình -> TRẦN Thị Bình
+Đỗ Minh Quyên -> ĐỖ Minh Quyên
+# file name of a contract
+Nguyễn Văn An | HD012 => HD012_NguyenVanAn.pdf
+Trần Thị Bình | HD013 -> HD013_TranThiBinh.pdf
+Đặng Đức Huy | HD101 -> HD101_DangDucHuy.pdf
+# initials before the given name, user name
+Nguyễn Văn An => nvan
+Trần Thị Bình -> ttbinh
+Đặng Đức Huy -> ddhuy
+# given name in capitals with family initial
+Nguyễn Văn An => AN N.
+Trần Thị Bình -> BÌNH T.
+Lê Huy -> HUY L.
+# remove the title
+Ông Nguyễn Văn An => Nguyễn Văn An
+Bà Trần Thị Bình -> Trần Thị Bình
+Anh Lê Huy -> Lê Huy
+# name and class
+Nguyễn Văn An - 12A1 => 12A1: Nguyễn Văn An
+Trần Thị Bình - 10C3 -> 10C3: Trần Thị Bình
+Lê Huy - 11B -> 11B: Lê Huy
+# title by middle name, two examples each
+Nguyễn Văn An => Anh An
+Trần Thị Bình => Chị Bình
+Lê Văn Cường => Anh Cường
+Phạm Thị Dung => Chị Dung
+Hoàng Văn Em -> Anh Em
+Đỗ Thị Giang -> Chị Giang
+
+## split
+# product code from a description
+SP001 - Cà phê sữa => SP001
+SP002 - Trà xanh -> SP002
+SP013 - Nước ép cam -> SP013
+# product name after the dash
+SP001 - Cà phê sữa => Cà phê sữa
+SP002 - Trà xanh -> Trà xanh
+SP013 - Nước ép - cam -> Nước ép - cam
+SP014 - Bánh mì -> Bánh mì
+# street
+12 Lê Lợi, Bến Nghé, Quận 1, TP.HCM => 12 Lê Lợi
+45/7 Nguyễn Huệ, Phường 5, Quận 3, TP.HCM -> 45/7 Nguyễn Huệ
+8 Trần Phú, Hải Châu, Đà Nẵng -> 8 Trần Phú
+# city, the last part
+12 Lê Lợi, Bến Nghé, Quận 1, TP.HCM => TP.HCM
+8 Trần Phú, Hải Châu, Đà Nẵng -> Đà Nẵng
+Số 5, Hà Nội -> Hà Nội
+# second part of three
+Áo thun/Nam/XL => Nam
+Quần jean/Nữ/M -> Nữ
+Giày/Trẻ em/32 -> Trẻ em
+# text in brackets
+Áo thun (SKU-101) => SKU-101
+Quần jean (SKU-205) -> SKU-205
+Giày thể thao (SKU-309) -> SKU-309
+# text before the bracket
+Áo thun (SKU-101) => Áo thun
+Quần jean (SKU-205) -> Quần jean
+Giày thể thao (SKU-309) -> Giày thể thao
+# file name from a path
+C:\Data\2026\bao cao.xlsx => bao cao.xlsx
+C:\Data\luong.xlsx -> luong.xlsx
+D:\Ke toan\Thang 12\cong no.docx -> cong no.docx
+# file extension
+bao cao.xlsx => xlsx
+luong.v2.docx -> docx
+anh.png -> png
+# file name without the extension
+bao cao.xlsx => bao cao
+cong no.docx -> cong no
+anh.png -> anh
+# host of a web address
+https://example.com/a/b => example.com
+https://shop.vn/sp/12 -> shop.vn
+http://docs.rs/regex -> docs.rs
+# letters of a code
+SP001 => SP
+KHO23 -> KHO
+A7 -> A
+# number of a code
+SP001 => '001
+KHO23 -> '23
+A7 -> '7
+
+## combine
+# two columns with a space
+Nguyễn | An => Nguyễn An
+Trần | Bình -> Trần Bình
+Đặng | Huy -> Đặng Huy
+# code in brackets
+SP001 | Cà phê => [SP001] Cà phê
+SP002 | Trà xanh -> [SP002] Trà xanh
+SP003 | Đường -> [SP003] Đường
+# last column first
+Hà Nội | Ba Đình | 12 Kim Mã => 12 Kim Mã, Ba Đình, Hà Nội
+Đà Nẵng | Hải Châu | 8 Trần Phú -> 8 Trần Phú, Hải Châu, Đà Nẵng
+Huế | Phú Hội | 3 Lê Lợi -> 3 Lê Lợi, Phú Hội, Huế
+# part of one column with another
+Nguyễn Văn An | Kế toán => An (Kế toán)
+Trần Thị Bình | Nhân sự -> Bình (Nhân sự)
+Đặng Đức Huy | Kho -> Huy (Kho)
+# unit after a number
+12 | cái => 12 cái
+7 | hộp -> 7 hộp
+150 | kg -> 150 kg
+# fixed words around the value
+SP001 => Mã hàng: SP001 (kho A)
+SP002 -> Mã hàng: SP002 (kho A)
+KH77 -> Mã hàng: KH77 (kho A)
+# code from department and number
+Kế toán | 7 => KT-007
+Nhân sự | 12 -> NS-012
+Kinh doanh | 105 -> KD-105
+# a word before a single digit
+7 => Bàn 7
+2 -> Bàn 2
+15 -> Bàn 15
+# same word in two columns
+An | An => An - An
+An | Bình -> An - Bình
+Cúc | Dũng -> Cúc - Dũng
+
+## case
+# upper
+cà phê sữa => CÀ PHÊ SỮA
+trà xanh -> TRÀ XANH
+đường đen -> ĐƯỜNG ĐEN
+# lower
+CÀ PHÊ => cà phê
+TRÀ XANH -> trà xanh
+ĐƯỜNG -> đường
+# only the first letter
+CÀ PHÊ SỮA => Cà phê sữa
+TRÀ XANH -> Trà xanh
+ĐƯỜNG ĐEN -> Đường đen
+# web slug
+Áo thun nam => ao-thun-nam
+Quần jean -> quan-jean
+Giày thể thao trẻ em -> giay-the-thao-tre-em
+# underscores
+Bao cao thang => Bao_cao_thang
+Cong no -> Cong_no
+Ke hoach quy 4 -> Ke_hoach_quy_4
+# first letters of each word of a department
+Phòng Kế Toán => PKT
+Phòng Nhân Sự -> PNS
+Ban Giám Đốc Điều Hành -> BGĐĐH
+
+## email
+# user
+an.nguyen@company.vn => an.nguyen
+binh@example.com -> binh
+cuong_le@gmail.com -> cuong_le
+# domain
+an.nguyen@company.vn => company.vn
+binh@example.com -> example.com
+cuong_le@mail.gov.vn -> mail.gov.vn
+# company name in capitals
+an.nguyen@company.vn => COMPANY
+binh@example.com -> EXAMPLE
+cuong@fpt.com.vn -> FPT
+# build an address from a name
+Nguyễn Văn An => an.nguyen@company.vn
+Trần Thị Bình -> binh.tran@company.vn
+Đặng Đức Huy -> huy.dang@company.vn
+# build an address with initials
+Nguyễn Văn An => annv@fpt.com
+Trần Thị Minh Bình -> binhttm@fpt.com
+Đỗ Quyên -> quyend@fpt.com
+# name from an address
+nguyen.an@company.vn => Nguyen An
+tran.binh@company.vn -> Tran Binh
+le.huy@company.vn -> Le Huy
+# address from name and domain columns
+Nguyễn Văn An | fpt.com => an@fpt.com
+Trần Thị Bình | vnpt.vn -> binh@vnpt.vn
+Đặng Đức Huy | viettel.com.vn -> huy@viettel.com.vn
+# address inside a sentence
+Liên hệ an@fpt.com để biết thêm => an@fpt.com
+Gửi về binh.tran@vnpt.vn trước 5 giờ -> binh.tran@vnpt.vn
+Hỏi huy@viettel.com.vn nhé -> huy@viettel.com.vn
+
+## phone
+# digits only
+(090) 123-4567 => '0901234567
+(091) 888-9999 -> '0918889999
+098.765.4321 -> '0987654321
+# groups 3-3-4
+'0901234567 => 090 123 4567
+'0918889999 -> 091 888 9999
+'0987654321 -> 098 765 4321
+# groups 4-3-3 with dots
+'0901234567 => 0901.234.567
+'0918889999 -> 0918.889.999
+'0987654321 -> 0987.654.321
+# country code added
+'0901234567 => '+84901234567
+'0918889999 -> '+84918889999
+'0987654321 -> '+84987654321
+# country code removed
++84 901 234 567 => '0901234567
++84 918 889 999 -> '0918889999
++84 987 654 321 -> '0987654321
+# mixed ways of writing
++84 901 234 567 => 0901 234 567
+0918.889.999 -> 0918 889 999
+(098) 765 4321 -> 0987 654 321
+84 912 345 678 -> 0912 345 678
+# hidden middle
+'0901234567 => 090****567
+'0918889999 -> 091****999
+'0987654321 -> 098****321
+# last three digits
+'0901234567 => '567
+'0918889999 -> '999
+'0987654301 -> '301
+
+## code
+# date part of an order number
+SO26113000375 => '261130
+SO26112500489 -> '261125
+SO26111600183 -> '261116
+# longer prefixes
+SO26113000375 => '261130
+ORD26112500489 -> '261125
+X26111600183 -> '261116
+# groups of an ID
+'001203004567 => 001 203 004 567
+'079301012345 -> 079 301 012 345
+'048095000123 -> 048 095 000 123
+# year of an invoice
+HD-2026-0012 => 2026
+HD-2025-0913 -> 2025
+PX-2024-7 -> 2024
+# number without zeros
+HD-2026-0012 => 12
+HD-2025-0913 -> 913
+PX-2024-0007 -> 7
+# pad with zeros
+1 => '0001
+12 -> '0012
+345 -> '0345
+# pad after a prefix
+KH7 => KH007
+KH12 -> KH012
+KH345 -> KH345
+# prefix for a padded number
+7 => KH0007
+12 -> KH0012
+345 -> KH0345
+# dashes removed
+AB-12-XY => AB12XY
+CD-7-ZT -> CD7ZT
+EF-345-K -> EF345K
+# prefix changed
+HD-0012 => PX-0012
+HD-0913 -> PX-0913
+HD-0045 -> PX-0045
+# container size from a code
+CONT40HC-TCLU1234567 => TCLU1234567
+CONT20DC-MSKU7654321 -> MSKU7654321
+CONT45HC-OOLU0000123 -> OOLU0000123
+# plate number
+51F-123.45 => 51F
+30A-678.90 -> 30A
+29C1-456.78 -> 29C1
+# batch from a barcode text
+LOT:A123;EXP:2027-05-01 => A123
+LOT:B77;EXP:2026-12-31 -> B77
+LOT:C1009;EXP:2028-01-15 -> C1009
+# expiry from a barcode text
+LOT:A123;EXP:2027-05-01 => '01/05/2027
+LOT:B77;EXP:2026-12-31 -> '31/12/2026
+LOT:C1009;EXP:2028-01-15 -> '15/01/2028
+# tax code with branch
+'0312345678-001 => '0312345678
+'0101234567-012 -> '0101234567
+'0309876543 -> '0309876543
+# width and height
+200x300x15mm => 200 x 300
+120x80x5mm -> 120 x 80
+60x1200x9mm -> 60 x 1200
+# order code from three columns
+HCM | 2026 | 15 => HCM-2026-0015
+HN | 2026 | 7 -> HN-2026-0007
+DN | 2025 | 123 -> DN-2025-0123
+# machine and shift
+May 05 - Ca 2 => M05C2
+May 12 - Ca 1 -> M12C1
+May 07 - Ca 3 -> M07C3
+# last part after several dashes
+VN-HCM-Q1-0005 => '0005
+VN-HN-0012 -> '0012
+VN-DN-HC-A-0100 -> '0100
+# IP address, last number
+192.168.1.25 => 25
+192.168.1.7 -> 7
+10.0.0.254 -> 254
+# network of an IP address
+192.168.1.25 => 192.168.1.0/24
+192.168.7.7 -> 192.168.7.0/24
+10.0.20.254 -> 10.0.20.0/24
+# share path from server and folder
+NAS01 | Ke toan => \\NAS01\Ke toan
+NAS02 | Nhan su -> \\NAS02\Nhan su
+FS03 | Kho -> \\FS03\Kho
+
+## date
+# ISO to day first
+'2026-11-30 => 30/11/2026
+'2026-11-05 -> 05/11/2026
+'2026-01-25 -> 25/01/2026
+# day first to ISO
+30/11/2026 => '2026-11-30
+05/11/2026 -> '2026-11-05
+25/01/2026 -> '2026-01-25
+# day first to ISO, a day that could be a month
+05/03/2026 => '2026-03-05
+30/11/2026 -> '2026-11-30
+12/01/2026 -> '2026-01-12
+# compact
+30/11/2026 => '20261130
+05/11/2026 -> '20261105
+25/01/2026 -> '20260125
+# compact to day first
+'20261130 => 30/11/2026
+'20261105 -> 05/11/2026
+'20260125 -> 25/01/2026
+# short year
+30/11/2026 => '30.11.26
+05/11/2026 -> '05.11.26
+25/01/2025 -> '25.01.25
+# month and year
+30/11/2026 => '11/2026
+05/01/2026 -> '01/2026
+25/12/2025 -> '12/2025
+# year
+30/11/2026 => 2026
+05/01/2025 -> 2025
+25/12/2024 -> 2024
+# in words, Vietnamese
+30/11/2026 => ngày 30 tháng 11 năm 2026
+05/12/2026 -> ngày 05 tháng 12 năm 2026
+25/10/2025 -> ngày 25 tháng 10 năm 2025
+# in words, English
+'2026-11-30 => 30 Nov 2026
+'2026-01-05 -> 05 Jan 2026
+'2025-12-25 -> 25 Dec 2025
+# from words, English
+November 30, 2026 => '2026-11-30
+January 5, 2026 -> '2026-01-05
+May 25, 2025 -> '2025-05-25
+# quarter
+30/11/2026 => Q4/2026
+05/01/2026 -> Q1/2026
+25/08/2025 -> Q3/2025
+# date inside a sentence
+Giao ngày 30/11/2026 tại kho => 30/11/2026
+Giao ngày 05/01/2026 cho khách -> 05/01/2026
+Hẹn 25/08/2025 -> 25/08/2025
+# date without the time
+'2026-11-30 14:30 => '2026-11-30
+'2026-01-05 08:15 -> '2026-01-05
+'2025-08-25 23:59 -> '2025-08-25
+# Chinese date
+'2026-11-30 => 2026年11月30日
+'2026-10-15 -> 2026年10月15日
+'2025-12-25 -> 2025年12月25日
+# day and month
+30/11/2026 => '30/11
+05/01/2026 -> '05/01
+25/12/2025 -> '25/12
+# English month and year
+30/11/2026 => Nov-26
+05/01/2027 -> Jan-27
+25/12/2025 -> Dec-25
+# weekday
+30/11/2026 => Thứ Hai
+01/12/2026 -> Thứ Ba
+06/12/2026 -> Chủ Nhật
+# folder by date
+30/11/2026 => 2026\11\30
+05/01/2026 -> 2026\01\05
+25/12/2025 -> 2025\12\25
+# month in words
+30/11/2026 => Tháng 11 năm 2026
+05/12/2026 -> Tháng 12 năm 2026
+25/10/2025 -> Tháng 10 năm 2025
+# start date of a range
+01/11/2026 - 30/11/2026 => 01/11/2026
+05/12/2026 - 31/12/2026 -> 05/12/2026
+15/10/2025 - 20/10/2025 -> 15/10/2025
+# end date of a range
+01/11/2026 - 30/11/2026 => 30/11/2026
+05/12/2026 - 31/12/2026 -> 31/12/2026
+15/10/2025 - 20/10/2025 -> 20/10/2025
+# time in a 12 hour clock
+'14:30 => '2:30 PM
+'08:05 -> '8:05 AM
+'21:45 -> '9:45 PM
+
+## number
+# money as text to a plain number
+'1.500.000 đ => 1500000
+'250.000 đ -> 250000
+'12.750.000 đ -> 12750000
+# plain number to grouped money
+'1500000 => '1.500.000 đ
+'250000 -> '250.000 đ
+'12750000 -> '12.750.000 đ
+'900 -> '900 đ
+# decimal comma to decimal point
+'1.234,56 => '1234.56
+'27,5 -> '27.5
+'1.000.000,25 -> '1000000.25
+# quantity from text
+25 cái => 25
+7 hộp -> 7
+150 kg -> 150
+# unit from text
+25 cái => cái
+7 hộp -> hộp
+150 kg -> kg
+# rounded to one decimal
+'12.345 => '12.3
+'7.891 -> '7.9
+'100.05 -> '100.1
+# size
+200x300x15mm => 300
+120x80x5mm -> 80
+60x1200x9mm -> 1200
+# dollar text
+$1,234.50 => 1234.50
+$99.90 -> 99.90
+$12,000.00 -> 12000.00
+# percent text without the sign
+'15% => 15
+'7% -> 7
+'120% -> 120
+# price range, upper bound
+100.000 - 250.000 đ => '250.000
+50.000 - 90.000 đ -> '90.000
+1.200.000 - 1.500.000 đ -> '1.500.000
+# amount inside a sentence
+Chuyển khoản 1.500.000 đ ngày 5 => '1.500.000
+Chuyển khoản 250.000 đ ngày 12 -> '250.000
+Chuyển khoản 12.000.000 đ ngày 1 -> '12.000.000
+# thousands shortened
+'1500000 => 1500k
+'250000 -> 250k
+'99000 -> 99k
+
+## text
+# district from an address
+12 Lê Lợi, Phường Bến Nghé, Quận 1, TP.HCM => Quận 1
+45/7 Nguyễn Huệ, Phường 5, Quận 3, TP.HCM -> Quận 3
+8 Trần Phú, Phường Hải Châu 1, Quận Hải Châu, Đà Nẵng -> Quận Hải Châu
+# sentence into a hash tag
+Khuyến mãi tháng 12 => #KhuyenMaiThang12
+Hàng mới về -> #HangMoiVe
+Giảm giá sốc -> #GiamGiaSoc
+# query value from an address
+https://shop.vn/sp?id=123&ref=fb => 123
+https://shop.vn/sp?id=77&ref=zalo -> 77
+https://shop.vn/sp?id=9051&ref=gg -> 9051
+# text between quotes
+Lỗi "E05" ở máy 3 => E05
+Lỗi "W120" ở máy 12 -> W120
+Lỗi "A1" ở máy 7 -> A1
+# company without its legal form
+CÔNG TY TNHH MINH PHÁT => Minh Phát
+CÔNG TY TNHH AN KHANG PHÚ -> An Khang Phú
+CÔNG TY TNHH TÂN TIẾN -> Tân Tiến
+# status from an empty cell
+A01 | 15/11/2026 => Đã giao
+A02 |  => Chưa giao
+A03 | 16/11/2026 => Đã giao
+A04 |  -> Chưa giao
+A05 | 20/11/2026 -> Đã giao
+
+## conditional
+# take what is there
+an@fpt.com |  => an@fpt.com
+ | '0901234567 => '0901234567
+binh@fpt.com |  -> binh@fpt.com
+ | '0918889999 -> '0918889999
+# company or person
+Công ty TNHH An Phát => An Phát
+Nguyễn Văn Bình => Bình
+Công ty TNHH Hòa Bình -> Hòa Bình
+Trần Thị Cúc -> Cúc
+# two code styles
+HD-2026-001 => '001
+PX/2026/077 => '077
+HD-2025-045 -> '045
+PX/2024/123 -> '123
+# title by gender
+Nguyễn Văn An | Nam => Anh An
+Trần Thị Bình | Nữ => Chị Bình
+Đặng Đức Huy | Nam -> Anh Huy
+Lê Thu Cúc | Nữ -> Chị Cúc
+# words for a value
+Nam => Anh
+Nữ => Chị
+Nam -> Anh
+Nữ -> Chị
+Khác ->
+# words for a value among many rows
+Hà Nội => Miền Bắc
+Huế => Miền Trung
+Cần Thơ => Miền Nam
+Huế -> Miền Trung
+Hà Nội -> Miền Bắc
+Đà Lạt ->
+# two or three words
+Nguyễn Văn An => Nguyễn V. An
+Lê Huy => Lê Huy
+Trần Minh Bình -> Trần M. Bình
+Đỗ Quyên -> Đỗ Quyên
+
+## examples
+# last, not third
+A-B-C => C
+X-Y => Y
+P-Q-R-S -> S
+M-N -> N
+# second, not last
+A-B => B
+X-Y-Z => Y
+P-Q-R-S -> Q
+M-N -> N
+# first four or first group
+2026ABC => 2026
+12XY => 12
+345678K -> 345678
+# header above the examples
+Họ và tên => Mã
+Nguyễn Văn An => NVA
+Trần Thị Bình -> TTB
+Đặng Đức Huy -> ĐĐH
+# month by the second example
+05/05/2026 => '05-05
+07/12/2026 => '12-07
+25/01/2026 -> '01-25
+30/11/2026 -> '11-30
+# three examples
+Hoá đơn 12 ngày 5 => 12
+Hoá đơn 7 ngày 15 => 7
+Hoá đơn 128 ngày 30 => 128
+Hoá đơn 9 ngày 1 -> 9
+
+## refuse
+# nothing in common
+Nguyễn Văn An => Hà Nội
+Trần Thị Bình ->
+Đặng Đức Huy ->
+# nothing in common, two examples
+Nguyễn Văn An => Hà Nội
+Trần Thị Bình => Đà Nẵng
+Đặng Đức Huy ->
+Lê Huy ->
+# hand-made scores
+Nguyễn Văn An => 8,5
+Trần Thị Bình => 7
+Đặng Đức Huy ->
+Lê Huy ->
+# examples that contradict each other
+SP001 => SP
+SP001 => 001
+SP002 ->
+SP003 ->
+# a threshold the examples do not fix
+9 => Giỏi
+4 => Yếu
+6 ->
+7 ->
+# translations
+Red => Đỏ
+Blue => Xanh
+Black ->
+White ->
+# one part is missing in a row
+Nguyễn Văn An, Kế toán => Kế toán
+Trần Thị Bình ->
+Đặng Đức Huy, Kho -> Kho
+# a row that is not a date
+30/11/2026 => '2026-11-30
+chưa rõ ->
+25/01/2026 -> '2026-01-25
+# a row that is not an address
+an@fpt.com => fpt.com
+không có ->
+binh@vnpt.vn -> vnpt.vn
+# prices typed by hand
+Bút bi => 5.000
+Vở => 12.000
+Thước ->
+Tẩy ->
+# numbering
+Nguyễn Văn An => NV001
+Trần Thị Bình => NV002
+Lê Huy ->
+# ages
+12/03/1990 => 36
+25/07/2001 => 25
+01/01/1985 ->
+# row without brackets
+Áo (SKU-1) => SKU-1
+Quần ->
+Giày (SKU-3) -> SKU-3
+# product of two columns
+5 | 20 => 100
+3 | 15 => 45
+4 | 25 ->
+
+## not yet
+# house number
+12 Lê Lợi, Quận 1 => 12
+45/7 Nguyễn Huệ, Quận 3 -> 45/7
+8B Trần Phú, Đà Nẵng -> 8B
+# start of the quarter hour
+'08:22 => '08:15
+'14:47 => '14:45
+'09:05 -> '09:00
+# week of the month
+02/11/2026 => Tuần 1
+16/11/2026 => Tuần 3
+25/11/2026 -> Tuần 4
+# amount in millions
+'1500000 => 1,5 triệu
+'2000000 => 2 triệu
+'750000 -> 0,75 triệu
+# range of ten
+23 => '20-29
+47 => '40-49
+61 -> '60-69
+# short form that skips the legal words
+Công ty Cổ phần Sữa Việt Nam => SVN
+Công ty TNHH Thép Miền Nam -> TMN

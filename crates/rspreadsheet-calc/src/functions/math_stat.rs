@@ -81,6 +81,7 @@ pub fn try_eval_eager(
 
         // Linear Regression & Correlation
         "CORREL" => Some(fn_xy_stat(session, args, XyStat::Correl)),
+        "PEARSON" => Some(fn_xy_stat(session, args, XyStat::Pearson)),
         "COVARIANCE.P" => Some(fn_xy_stat(session, args, XyStat::CovP)),
         "COVARIANCE.S" => Some(fn_xy_stat(session, args, XyStat::CovS)),
         "SLOPE" => Some(fn_xy_stat(session, args, XyStat::Slope)),
@@ -90,10 +91,10 @@ pub fn try_eval_eager(
         "FORECAST" | "FORECAST.LINEAR" => Some(fn_forecast_linear(session, args)),
 
         // Normal Distribution (Pure-Rust Rational Approximation, 0 `statrs` bloat)
-        "NORM.S.DIST" => Some(fn_norm_s_dist(session, args)),
+        "NORM.S.DIST" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_s_dist)),
         "NORM.S.INV" => Some(fn_norm_s_inv(session, args)),
-        "NORM.DIST" => Some(fn_norm_dist(session, args)),
-        "NORM.INV" => Some(fn_norm_inv(session, args)),
+        "NORM.DIST" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_dist)),
+        "NORM.INV" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_inv)),
 
         // Rounding, Modulo & Sign
         "ABS" => Some(lift_num_1(session, args, |x| Ok(x.abs()))),
@@ -134,7 +135,7 @@ pub fn try_eval_eager(
             let adj = if (c % 2.0) == 0.0 { c + 1.0 } else { c };
             Ok(adj.copysign(x))
         })),
-        "QUOTIENT" => Some(lift_num_2(session, args, |num, den| {
+        "QUOTIENT" => Some(lift_toolpak_2(session, args, |num, den| {
             if excel_float_eq(den, 0.0) {
                 Err(CellError::Div0)
             } else {
@@ -145,24 +146,19 @@ pub fn try_eval_eager(
             if excel_float_eq(d, 0.0) {
                 Err(CellError::Div0)
             } else {
-                // Excel `MOD(n, d) = n - d * INT(n / d)` (carries the sign of `d`!)
-                Ok(n - d * (n / d).floor())
+                // The exact remainder, as Excel computes it: `n - d * INT(n / d)` loses it once
+                // `n / d` is rounded.
+                let r = n % d;
+                Ok(if r != 0.0 && (r < 0.0) != (d < 0.0) { r + d } else { r })
             }
         })),
 
         // Exponents, Logarithms & Roots
         "POWER" => Some(lift_num_2(session, args, |x, y| {
-            if excel_float_eq(x, 0.0) && excel_float_eq(y, 0.0) {
-                Err(CellError::Num)
-            } else if excel_float_eq(x, 0.0) && y < 0.0 {
-                Err(CellError::Div0)
-            } else {
-                let r = x.powf(y);
-                if r.is_finite() {
-                    Ok(r)
-                } else {
-                    Err(CellError::Num)
-                }
+            match crate::eval::eval_excel_pow(x, y) {
+                EvalScalar::Number(r) => Ok(r),
+                EvalScalar::Error(e) => Err(e),
+                _ => Err(CellError::Num),
             }
         })),
         "SQRT" => Some(lift_num_1(session, args, |x| {
@@ -172,7 +168,7 @@ pub fn try_eval_eager(
                 Ok(x.sqrt())
             }
         })),
-        "SQRTPI" => Some(lift_num_1(session, args, |x| {
+        "SQRTPI" => Some(lift_toolpak_1(session, args, |x| {
             if x < 0.0 {
                 Err(CellError::Num)
             } else {
@@ -258,12 +254,9 @@ pub fn try_eval_eager(
             }
         })),
         "COT" => Some(lift_num_1(session, args, |x| {
-            if excel_float_eq(x, 0.0) {
-                Err(CellError::Div0)
-            } else {
-                let t = x.tan();
-                if excel_float_eq(t, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / t) }
-            }
+            check_angle(x)?;
+            let t = x.tan();
+            if t == 0.0 { Err(CellError::Div0) } else { Ok(1.0 / t) }
         })),
         "COTH" => Some(lift_num_1(session, args, |x| {
             if excel_float_eq(x, 0.0) {
@@ -273,6 +266,7 @@ pub fn try_eval_eager(
             }
         })),
         "CSC" => Some(lift_num_1(session, args, |x| {
+            check_angle(x)?;
             let s = x.sin();
             if excel_float_eq(s, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / s) }
         })),
@@ -280,6 +274,7 @@ pub fn try_eval_eager(
             if excel_float_eq(x, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / x.sinh()) }
         })),
         "SEC" => Some(lift_num_1(session, args, |x| {
+            check_angle(x)?;
             let c = x.cos();
             if excel_float_eq(c, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / c) }
         })),
@@ -313,11 +308,12 @@ pub fn try_eval_eager(
             }
             Ok(acc)
         })),
-        "FACTDOUBLE" => Some(lift_num_1(session, args, |x| {
-            if x < -1.0 || x > 300.0 {
+        "FACTDOUBLE" => Some(lift_toolpak_1(session, args, |x| {
+            let n = x.trunc();
+            if !(0.0..=300.0).contains(&n) {
                 return Err(CellError::Num);
             }
-            let n = x.trunc() as i64;
+            let n = n as i64;
             if n <= 0 {
                 return Ok(1.0);
             }
@@ -398,6 +394,15 @@ pub fn try_eval_eager(
     }
 }
 
+/// `COT`, `CSC` and `SEC` take angles below 2^27 only.
+fn check_angle(x: f64) -> Result<(), CellError> {
+    if x.abs() < 134_217_728.0 {
+        Ok(())
+    } else {
+        Err(CellError::Num)
+    }
+}
+
 fn binom_coeff(n: u64, k: u64) -> Result<f64, CellError> {
     let k = k.min(n - k);
     let mut res = 1.0f64;
@@ -427,6 +432,94 @@ where
     })
 }
 
+/// Lifts a scalar function over up to three broadcast arguments.
+fn lift_args(
+    session: &mut EvalSession<'_>,
+    args: &[&EvalValue],
+    f: &mut dyn FnMut(&[EvalScalar]) -> EvalScalar,
+) -> EvalValue {
+    let mut scalars = Vec::with_capacity(args.len());
+    for arg in args {
+        match session.try_as_legacy_or_fast_scalar(arg) {
+            Some(sc) => scalars.push(sc),
+            None => break,
+        }
+    }
+    if scalars.len() == args.len() {
+        return EvalValue::Scalar(f(&scalars));
+    }
+    let mut arrays = Vec::with_capacity(args.len());
+    let (mut rows, mut cols) = (1usize, 1usize);
+    for arg in args {
+        match session.to_array(arg) {
+            Ok(arr) => {
+                rows = rows.max(arr.rows);
+                cols = cols.max(arr.cols);
+                arrays.push(arr);
+            }
+            Err(e) => return EvalValue::error(e),
+        }
+    }
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            scalars.clear();
+            scalars.extend(arrays.iter().map(|arr| arr.get_broadcast(r, c)));
+            values.push(f(&scalars));
+        }
+    }
+    EvalValue::Array(Array2D::new(rows, cols, values))
+}
+
+/// Coerces an argument of a function that came from the Analysis ToolPak: unlike the other math
+/// functions they refuse booleans.
+fn toolpak_number(sc: &EvalScalar, date1904: bool) -> Result<f64, CellError> {
+    match sc {
+        EvalScalar::Bool(_) => Err(CellError::Value),
+        other => other.to_number(date1904),
+    }
+}
+
+/// `lift_num_1` for the Analysis ToolPak functions.
+fn lift_toolpak_1<F>(session: &mut EvalSession<'_>, args: &[EvalValue], mut f: F) -> EvalValue
+where
+    F: FnMut(f64) -> Result<f64, CellError>,
+{
+    if args.len() != 1 {
+        return EvalValue::error(CellError::Value);
+    }
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |sc| match toolpak_number(sc, date1904).and_then(&mut f) {
+        Ok(y) => EvalScalar::from_f64(y),
+        Err(e) => EvalScalar::Error(e),
+    })
+}
+
+/// `lift_num_2` for the Analysis ToolPak functions, which answer `#N/A` to an omitted argument.
+fn lift_toolpak_2<F>(session: &mut EvalSession<'_>, args: &[EvalValue], mut f: F) -> EvalValue
+where
+    F: FnMut(f64, f64) -> Result<f64, CellError>,
+{
+    if args.len() != 2 {
+        return EvalValue::error(CellError::Value);
+    }
+    if args.iter().any(|a| matches!(a, EvalValue::Omitted)) {
+        return EvalValue::error(CellError::NA);
+    }
+    let date1904 = session.date1904();
+    session.lift_binary(&args[0], &args[1], |sa, sb| {
+        let result = toolpak_number(sa, date1904)
+            .and_then(|a| toolpak_number(sb, date1904).and_then(|b| f(a, b)));
+        match result {
+            Ok(v) => EvalScalar::from_f64(v),
+            Err(e) => EvalScalar::Error(e),
+        }
+    })
+}
+
 fn lift_num_2<F>(session: &mut EvalSession<'_>, args: &[EvalValue], mut f: F) -> EvalValue
 where
     F: FnMut(f64, f64) -> Result<f64, CellError>,
@@ -447,6 +540,7 @@ where
 }
 
 /// Visits numeric values across arbitrary Excel function arguments:
+/// - An omitted argument (`AVERAGE(4,)`) counts as zero.
 /// - Direct `Scalar` arguments coerce booleans (`TRUE=1`) and numeric strings (`"5"=5`).
 /// - `Array` and `Reference` elements ONLY include `Number` (unless `include_a_types == true` for `AVERAGEA`/`MINA`/`MAXA`,
 ///   in which case `Bool(true)=1`, `Bool(false)=0`, `Text=0`, while `Empty` is always skipped!).
@@ -462,7 +556,7 @@ fn for_each_numeric_arg(
     let date1904 = session.date1904();
     for arg in args {
         match arg {
-            EvalValue::Omitted => {}
+            EvalValue::Omitted => visit(0.0),
             EvalValue::Callable(_) => return Err(CellError::Calc),
             EvalValue::Scalar(sc) => {
                 if !sc.is_empty() {
@@ -519,7 +613,7 @@ fn shared_fold(session: &EvalSession<'_>, args: &[EvalValue]) -> Option<Result<F
 #[derive(Clone, Copy)]
 enum SkippedRows {
     None,
-    /// Those the filter of the sheet hides.
+    /// Those a filter of the sheet or of a table hides.
     Filtered,
     Hidden,
 }
@@ -530,10 +624,9 @@ impl SkippedRows {
             Self::None => false,
             Self::Hidden => sheet.rows.metric_of(row).hidden,
             Self::Filtered => {
-                sheet.is_filtering() && {
-                    let metric = sheet.rows.metric_of(row);
-                    metric.hidden && (metric.hidden_by_filter || !metric.hidden_by_hand)
-                }
+                let metric = sheet.rows.metric_of(row);
+                metric.hidden
+                    && (metric.hidden_by_filter || !metric.hidden_by_hand && sheet.is_filtering())
             }
         }
     }
@@ -965,7 +1058,8 @@ fn fn_count(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let mut cnt = 0u64;
     for arg in args {
         match arg {
-            EvalValue::Omitted | EvalValue::Callable(_) => {}
+            EvalValue::Omitted => cnt += 1,
+            EvalValue::Callable(_) => {}
             EvalValue::Scalar(sc) => {
                 // `COUNT` counts numbers and direct numeric-parseable scalars, NEVER errors!
                 if !sc.is_empty() && sc.as_error().is_none() && sc.to_number(date1904).is_ok() {
@@ -1655,8 +1749,7 @@ impl CriteriaGrid {
             if session.record_active_cycles_in_area(&area.target, area.rect) {
                 return Err(CellError::Calc);
             }
-            if area.rect.is_single_cell() {
-                let sc = session.read_cell_at(&area.target, area.rect.top_row, area.rect.left_col);
+            if let Some(sc) = session.try_as_legacy_or_fast_scalar(val) {
                 return Ok(Self::Scalar(sc));
             }
             let arr = session.materialize_area(area)?;
@@ -2756,6 +2849,14 @@ fn fn_subtotal(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     eval_subtotal_core(session, base_fn, skipped_rows, true, false, &args[1..], None)
 }
 
+/// The reference form of `AGGREGATE` and `SUBTOTAL` take cells, never computed values.
+fn is_reference_or_error(arg: &EvalValue) -> bool {
+    matches!(
+        arg,
+        EvalValue::Reference(_) | EvalValue::Scalar(EvalScalar::Error(_))
+    )
+}
+
 fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 3 {
         return EvalValue::error(CellError::Value);
@@ -2780,14 +2881,20 @@ fn fn_aggregate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     };
     let ignore_errors = matches!(options, 2 | 3 | 6 | 7);
 
+    if fn_num < 14 && args[2..].iter().any(|a| !is_reference_or_error(a)) {
+        return EvalValue::error(CellError::Value);
+    }
+
     if fn_num >= 14 {
         // Array form with required `k` parameter: `AGGREGATE(14..19, options, array, k)`
         if args.len() != 4 {
             return EvalValue::error(CellError::Value);
         }
+        // An error in `k` is not passed on, and `LARGE` takes a fraction as the next whole number.
         let k_val = match session.to_scalar(&args[3]).to_number(date1904) {
+            Ok(k) if fn_num == 14 => k.ceil(),
             Ok(k) => k,
-            Err(e) => return EvalValue::error(e),
+            Err(_) => return EvalValue::error(CellError::Value),
         };
         eval_subtotal_core(
             session,
@@ -2836,14 +2943,10 @@ fn eval_subtotal_core(
                         };
                         let flags = session.area_scan_flags(&area.target, sheet, area.rect);
                         let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
-                        let mut err_hit: Option<CellError> = None;
                         session.for_each_sheet_cell_in_rect(
                             sheet,
                             area.rect,
                             |_, _, rid, cid, view| {
-                                if err_hit.is_some() {
-                                    return;
-                                }
                                 if skipped_rows.skips(sheet, rid) {
                                     return;
                                 }
@@ -2867,13 +2970,7 @@ fn eval_subtotal_core(
                                     strings,
                                     &mut cycle_hit,
                                 );
-                                if let Some(e) = sc.as_error() {
-                                    if !ignore_errors {
-                                        err_hit = Some(e);
-                                    }
-                                    return;
-                                }
-                                if !sc.is_empty() {
+                                if !sc.is_empty() && !(ignore_errors && sc.as_error().is_some()) {
                                     count += 1;
                                 }
                             },
@@ -2881,20 +2978,13 @@ fn eval_subtotal_core(
                         if let Some(ch) = cycle_hit {
                             session.record_cycle_hit(ch);
                         }
-                        if let Some(e) = err_hit {
-                            return EvalValue::error(e);
-                        }
                         if flags.check_overlay {
                             if let Some(sid) = flags.local_sheet {
-                                let mut ov_err: Option<CellError> = None;
                                 session.for_each_overlay_in_rect(
                                     sid,
                                     sheet,
                                     area.rect,
                                     |coord, vr, vc, ov| {
-                                        if ov_err.is_some() {
-                                            return;
-                                        }
                                         let underlying = sheet.get_cell(coord.row, coord.col);
                                         if underlying.value.is_empty()
                                             && underlying.formula.is_none()
@@ -2914,21 +3004,14 @@ fn eval_subtotal_core(
                                                     }
                                                 }
                                             }
-                                            if let Some(e) = ov.as_error() {
-                                                if !ignore_errors {
-                                                    ov_err = Some(e);
-                                                }
-                                                return;
-                                            }
-                                            if !ov.is_empty() {
+                                            if !ov.is_empty()
+                                                && !(ignore_errors && ov.as_error().is_some())
+                                            {
                                                 count += 1;
                                             }
                                         }
                                     },
                                 );
-                                if let Some(e) = ov_err {
-                                    return EvalValue::error(e);
-                                }
                             }
                         }
                     }
@@ -2936,13 +3019,7 @@ fn eval_subtotal_core(
                 other => match session.to_array(other) {
                     Ok(arr) => {
                         for sc in &arr.values {
-                            if let Some(e) = sc.as_error() {
-                                if !ignore_errors {
-                                    return EvalValue::error(e);
-                                }
-                                continue;
-                            }
-                            if !sc.is_empty() {
+                            if !sc.is_empty() && !(ignore_errors && sc.as_error().is_some()) {
                                 count += 1;
                             }
                         }
@@ -3277,10 +3354,9 @@ fn compute_mode_mult(nums: &[f64]) -> EvalValue {
 }
 
 fn compute_kth(nums: &mut [f64], k_f: f64, largest: bool) -> EvalValue {
-    if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > (nums.len() as f64) {
+    let Some(k) = kth_offset(k_f, nums.len(), largest) else {
         return EvalValue::error(CellError::Num);
-    }
-    let k = (k_f.trunc() as usize) - 1;
+    };
     let (_, nth, _) = nums.select_nth_unstable_by(k, |a, b| {
         if largest {
             excel_float_cmp(*b, *a)
@@ -3385,11 +3461,30 @@ fn fn_median(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 }
 
+/// Collects the arguments of the `MODE` functions. Unlike `AVERAGE` or `MEDIAN`, they do not convert
+/// text, and a lone value that is not a number (typed in or in a single cell) is a `#VALUE!` error;
+/// inside a range or an array it is skipped.
+fn collect_mode_numbers(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<Vec<f64>, CellError> {
+    let mut nums = Vec::new();
+    for arg in args {
+        match session.try_as_fast_scalar(arg) {
+            Some(EvalScalar::Number(n)) => nums.push(n),
+            Some(EvalScalar::Error(e)) => return Err(e),
+            Some(_) => return Err(CellError::Value),
+            None => nums.extend(collect_numbers_row_major_vec(session, std::slice::from_ref(arg))?),
+        }
+    }
+    Ok(nums)
+}
+
 fn fn_mode_sngl(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    match collect_numbers_row_major_vec(session, args) {
+    match collect_mode_numbers(session, args) {
         Ok(nums) => compute_mode_sngl(&nums),
         Err(e) => EvalValue::error(e),
     }
@@ -3399,7 +3494,7 @@ fn fn_mode_mult(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    match collect_numbers_row_major_vec(session, args) {
+    match collect_mode_numbers(session, args) {
         Ok(nums) => compute_mode_mult(&nums),
         Err(e) => EvalValue::error(e),
     }
@@ -3512,6 +3607,15 @@ fn fn_frequency(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     EvalValue::Array(Array2D::new(out_len, 1, out))
 }
 
+/// Zero-based offset of the `k`-th largest or smallest of `n` numbers. Excel rounds a fractional `k`
+/// up for `LARGE` and down for `SMALL`.
+fn kth_offset(k: f64, n: usize, largest: bool) -> Option<usize> {
+    if !(1.0..=n as f64).contains(&k) {
+        return None;
+    }
+    Some(if largest { k.ceil() } else { k.floor() } as usize - 1)
+}
+
 /// Attempts to fetch a per-pass cached sorted ascending `Arc<Vec<f64>>` for a single local
 /// reference area, returning `None` for non-local/multi-area/uncached arguments.
 fn try_cached_sorted_numbers_for_arg(
@@ -3556,17 +3660,11 @@ fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest:
             Err(e) => return EvalValue::error(e),
         };
         let n = sorted.len();
-        let n_f64 = n as f64;
         return session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
-            Ok(k_f) => {
-                if n == 0 || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
-                    EvalScalar::Error(CellError::Num)
-                } else {
-                    let k = (k_f.trunc() as usize) - 1;
-                    let idx = if largest { n - 1 - k } else { k };
-                    EvalScalar::from_f64(sorted[idx])
-                }
-            }
+            Ok(k_f) => match kth_offset(k_f, n, largest) {
+                Some(k) => EvalScalar::from_f64(sorted[if largest { n - 1 - k } else { k }]),
+                None => EvalScalar::Error(CellError::Num),
+            },
             Err(e) => EvalScalar::Error(e),
         });
     }
@@ -3588,16 +3686,11 @@ fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest:
             excel_float_cmp(*a, *b)
         }
     });
-    let n_f64 = nums.len() as f64;
     session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
-        Ok(k_f) => {
-            if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
-                EvalScalar::Error(CellError::Num)
-            } else {
-                let idx = (k_f.trunc() as usize) - 1;
-                EvalScalar::from_f64(nums[idx])
-            }
-        }
+        Ok(k_f) => match kth_offset(k_f, nums.len(), largest) {
+            Some(k) => EvalScalar::from_f64(nums[k]),
+            None => EvalScalar::Error(CellError::Num),
+        },
         Err(e) => EvalScalar::Error(e),
     })
 }
@@ -3654,21 +3747,15 @@ fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) ->
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let sorted = match get_sorted_numbers_for_arg(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let order = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(o) => o,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let ascending = order != 0;
-    session.lift_unary(&args[0], |num_sc| match num_sc.to_number(date1904) {
-        Ok(target) => rank_in_sorted(&sorted, target, ascending, avg_ties),
-        Err(e) => EvalScalar::Error(e),
+    let sorted = get_sorted_numbers_for_arg(session, &args[1]);
+    let sorted = sorted.as_ref().map_err(|e| *e);
+    let descending = EvalValue::number(0.0);
+    let order = args.get(2).filter(|v| !v.is_omitted()).unwrap_or(&descending);
+    session.lift_binary(&args[0], order, |number, order| {
+        match (number.to_number(date1904), sorted, order.to_i64_trunc(date1904)) {
+            (Ok(target), Ok(sorted), Ok(order)) => rank_in_sorted(sorted, target, order != 0, avg_ties),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => EvalScalar::Error(e),
+        }
     })
 }
 
@@ -3712,7 +3799,7 @@ fn fn_devsq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Err(e) => return EvalValue::error(e),
     };
     if nums.is_empty() {
-        return EvalValue::number(0.0);
+        return EvalValue::error(CellError::Num);
     }
     let mean: f64 = nums.iter().sum::<f64>() / (nums.len() as f64);
     let dsq: f64 = nums.iter().map(|&x| (x - mean).powi(2)).sum();
@@ -3757,26 +3844,28 @@ fn fn_trimmean(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    let pct = match session.to_scalar(&args[1]).to_number(session.date1904()) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    if nums.is_empty() || !(0.0..1.0).contains(&pct) {
-        return EvalValue::error(CellError::Num);
-    }
     crate::eval::sort_numbers(&mut nums);
-    let k_each = (((nums.len() as f64) * pct) / 2.0).floor() as usize;
-    let slice = &nums[k_each..(nums.len() - k_each)];
-    if slice.is_empty() {
-        return EvalValue::error(CellError::Num);
-    }
-    let sum: f64 = slice.iter().sum();
-    EvalValue::Scalar(EvalScalar::from_f64(sum / (slice.len() as f64)))
+    let n = nums.len();
+    let date1904 = session.date1904();
+    session.lift_unary(&args[1], |percent| {
+        let pct = match percent.to_number(date1904) {
+            Ok(p) => p,
+            Err(e) => return EvalScalar::Error(e),
+        };
+        if n == 0 || !(0.0..1.0).contains(&pct) {
+            return EvalScalar::Error(CellError::Num);
+        }
+        let per_end = round_15_significant((n as f64) * pct / 2.0).floor() as usize;
+        let per_end = per_end.min((n - 1) / 2);
+        let kept = &nums[per_end..n - per_end];
+        EvalScalar::from_f64(kept.iter().sum::<f64>() / (kept.len() as f64))
+    })
 }
 
 #[derive(Clone, Copy)]
 enum XyStat {
     Correl,
+    Pearson,
     CovP,
     CovS,
     Slope,
@@ -3820,7 +3909,14 @@ fn fn_xy_stat(session: &mut EvalSession<'_>, args: &[EvalValue], kind: XyStat) -
         Err(e) => return EvalValue::error(e),
     };
     let n = pairs.len();
-    if n == 0 || (matches!(kind, XyStat::CovS) && n < 2) || (matches!(kind, XyStat::Steyx) && n < 3) {
+    if n == 0 {
+        // As documented for each function; they do not agree with each other.
+        return EvalValue::error(match kind {
+            XyStat::Pearson | XyStat::Slope | XyStat::Intercept | XyStat::Rsq => CellError::NA,
+            XyStat::Correl | XyStat::CovP | XyStat::CovS | XyStat::Steyx => CellError::Div0,
+        });
+    }
+    if (matches!(kind, XyStat::CovS) && n < 2) || (matches!(kind, XyStat::Steyx) && n < 3) {
         return EvalValue::error(CellError::Div0);
     }
     let nf = n as f64;
@@ -3841,7 +3937,7 @@ fn fn_xy_stat(session: &mut EvalSession<'_>, args: &[EvalValue], kind: XyStat) -
     match kind {
         XyStat::CovP => EvalValue::Scalar(EvalScalar::from_f64(sxy / nf)),
         XyStat::CovS => EvalValue::Scalar(EvalScalar::from_f64(sxy / ((n - 1) as f64))),
-        XyStat::Correl => {
+        XyStat::Correl | XyStat::Pearson => {
             let denom = (sxx * syy).sqrt();
             if excel_float_eq(denom, 0.0) {
                 EvalValue::error(CellError::Div0)
@@ -3887,35 +3983,34 @@ fn fn_forecast_linear(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eval
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x_target = match session.to_scalar(&args[0]).to_number(session.date1904()) {
-        Ok(x) => x,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pairs = match collect_paired_yx(session, &args[1], &args[2]) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    if pairs.is_empty() {
-        return EvalValue::error(CellError::NA);
-    }
-    let nf = pairs.len() as f64;
-    let mean_y = pairs.iter().map(|&(y, _)| y).sum::<f64>() / nf;
-    let mean_x = pairs.iter().map(|&(_, x)| x).sum::<f64>() / nf;
-    let mut sxx = 0.0f64;
-    let mut sxy = 0.0f64;
-    for &(y, x) in &pairs {
-        sxx += (x - mean_x).powi(2);
-        sxy += (x - mean_x) * (y - mean_y);
-    }
-    if excel_float_eq(sxx, 0.0) {
-        return EvalValue::error(CellError::Div0);
-    }
-    let slope = sxy / sxx;
-    let intercept = mean_y - slope * mean_x;
-    EvalValue::Scalar(EvalScalar::from_f64(intercept + slope * x_target))
+    let line = collect_paired_yx(session, &args[1], &args[2]).and_then(|pairs| {
+        if pairs.is_empty() {
+            return Err(CellError::NA);
+        }
+        let nf = pairs.len() as f64;
+        let mean_y = pairs.iter().map(|&(y, _)| y).sum::<f64>() / nf;
+        let mean_x = pairs.iter().map(|&(_, x)| x).sum::<f64>() / nf;
+        let mut sxx = 0.0f64;
+        let mut sxy = 0.0f64;
+        for &(y, x) in &pairs {
+            sxx += (x - mean_x).powi(2);
+            sxy += (x - mean_x) * (y - mean_y);
+        }
+        if excel_float_eq(sxx, 0.0) {
+            return Err(CellError::Div0);
+        }
+        let slope = sxy / sxx;
+        Ok((slope, mean_y - slope * mean_x))
+    });
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |x| match (x.to_number(date1904), line) {
+        (Ok(x), Ok((slope, intercept))) => EvalScalar::from_f64(intercept + slope * x),
+        (Err(e), _) | (_, Err(e)) => EvalScalar::Error(e),
+    })
 }
 
 use super::special_math::{std_norm_cdf, std_norm_inv, std_norm_pdf};
+use super::stat_dist::lift_single_value_args;
 
 fn fn_norm_s_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {
@@ -4023,29 +4118,44 @@ fn fn_round_family(
             Ok(x) => x,
             Err(e) => return EvalScalar::Error(e),
         };
-        let d = match sc_d.to_i64_trunc(date1904) {
-            Ok(i) => i.clamp(-308, 308) as i32,
+        let d = match sc_d.to_number(date1904) {
+            Ok(n) => n.trunc().clamp(-400.0, 400.0) as i32,
             Err(e) => return EvalScalar::Error(e),
         };
         if v == 0.0 {
             return EvalScalar::Number(0.0);
         }
-        let factor = 10f64.powi(d);
-        if !factor.is_finite() || factor == 0.0 {
-            return EvalScalar::from_f64(v);
+        // Dividing by a whole power of ten instead of multiplying by its inexact inverse.
+        let power = 10f64.powi(d.abs());
+        // `ROUNDDOWN(8.94-8, 2)` is 0.94 although the difference is a little less.
+        let v = match mode {
+            RoundMode::HalfAway => v,
+            RoundMode::Up | RoundMode::Down => round_15_significant(v),
+        };
+        let scaled = if d >= 0 { v.abs() * power } else { v.abs() / power };
+        if !scaled.is_finite() {
+            return EvalScalar::from_f64(round_15_significant(v));
         }
-        let scaled = round_15_significant(v.abs() * factor);
+        let scaled = round_15_significant(scaled);
         let mag = match mode {
             RoundMode::HalfAway => (scaled + 0.5).floor(),
+            RoundMode::Up if scaled == 0.0 => 1.0,
             RoundMode::Up => scaled.ceil(),
             RoundMode::Down => scaled.floor(),
         };
-        EvalScalar::from_f64((mag / factor).copysign(v))
+        let rounded = if d >= 0 {
+            mag / power
+        } else if mag == 0.0 {
+            0.0
+        } else {
+            mag * power
+        };
+        EvalScalar::from_f64(rounded.copysign(v))
     })
 }
 
 fn fn_mround(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    lift_num_2(session, args, |num, mult| {
+    lift_toolpak_2(session, args, |num, mult| {
         if excel_float_eq(mult, 0.0) || excel_float_eq(num, 0.0) {
             return Ok(0.0);
         }
@@ -4090,46 +4200,32 @@ fn fn_ceiling_or_floor_math(
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let num = match session.to_scalar(&args[0]).to_number(date1904) {
-        Ok(n) => n,
-        Err(e) => return EvalValue::error(e),
+    let one = EvalValue::number(1.0);
+    let zero = EvalValue::number(0.0);
+    let significance = match args.get(1) {
+        None | Some(EvalValue::Omitted) => &one,
+        Some(v) => v,
     };
-    if excel_float_eq(num, 0.0) {
-        return EvalValue::number(0.0);
-    }
-    let sig_abs = match args.get(1) {
-        None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match session.to_scalar(v).to_number(date1904) {
-            Ok(s) => s.abs(),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    if excel_float_eq(sig_abs, 0.0) {
-        return EvalValue::number(0.0);
-    }
-    let mode_away_neg = if precise {
-        false
-    } else {
-        match args.get(2) {
-            None | Some(EvalValue::Omitted) => false,
-            Some(v) => match session.to_scalar(v).to_number(date1904) {
-                Ok(m) => !excel_float_eq(m, 0.0),
-                Err(e) => return EvalValue::error(e),
-            },
-        }
-    };
+    let mode = args.get(2).unwrap_or(&zero);
 
-    let q = round_15_significant(num / sig_abs);
-    let steps = if num >= 0.0 || !mode_away_neg {
-        if is_ceil { q.ceil() } else { q.floor() }
-    } else if is_ceil {
-        // Negative with `mode != 0` in `CEILING.MATH` rounds away from 0 (`floor`)
-        q.floor()
-    } else {
-        // Negative with `mode != 0` in `FLOOR.MATH` rounds toward 0 (`ceil`)
-        q.ceil()
-    };
-    EvalValue::Scalar(EvalScalar::from_f64(steps * sig_abs))
+    lift_args(session, &[&args[0], significance, mode], &mut |scalars| {
+        let mut nums = [0.0f64; 3];
+        for (slot, sc) in nums.iter_mut().zip(scalars) {
+            match sc.to_number(date1904) {
+                Ok(n) => *slot = n,
+                Err(e) => return EvalScalar::Error(e),
+            }
+        }
+        let [num, sig, mode] = nums;
+        let sig = sig.abs();
+        if num == 0.0 || sig == 0.0 {
+            return EvalScalar::Number(0.0);
+        }
+        // A negative number rounds towards the other side when `mode` is not zero.
+        let up = is_ceil != (num < 0.0 && mode != 0.0);
+        let q = round_15_significant(num / sig);
+        EvalScalar::from_f64(if up { q.ceil() } else { q.floor() } * sig)
+    })
 }
 
 fn fn_log(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -4137,7 +4233,7 @@ fn fn_log(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let base_arg = match args.get(1) {
-        None | Some(EvalValue::Omitted) => EvalValue::number(10.0),
+        None => EvalValue::number(10.0),
         Some(v) => v.clone(),
     };
     lift_num_2(session, &[args[0].clone(), base_arg], |x, base| {
@@ -4151,11 +4247,65 @@ fn fn_log(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     })
 }
 
+/// Reads the arguments of `GCD`, `LCM` and `MULTINOMIAL`. Unlike `SUM`, these read numeric text and
+/// refuse booleans and other text wherever they stand. A blank cell counts as zero inside a range but
+/// not as an argument of its own.
+fn collect_toolpak_numbers(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<Vec<f64>, CellError> {
+    let date1904 = session.date1904();
+    let mut nums = Vec::new();
+    for arg in args {
+        match arg {
+            EvalValue::Omitted => return Err(CellError::NA),
+            EvalValue::Callable(_) => return Err(CellError::Calc),
+            EvalValue::Scalar(sc) => nums.push(toolpak_number(sc, date1904)?),
+            EvalValue::Array(arr) => {
+                for sc in &arr.values {
+                    nums.push(toolpak_number(sc, date1904)?);
+                }
+            }
+            EvalValue::Reference(rref) => {
+                for area in &rref.areas {
+                    let roa = RangeOrArray::Ref(area.clone());
+                    let (rows, cols) = roa.dims();
+                    let mut filled = 0u64;
+                    let mut failure: Option<CellError> = None;
+                    let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
+                    roa.for_each_populated(session, &mut cycle_hit, |_, _, sc, _| {
+                        filled += 1;
+                        if failure.is_none() {
+                            match toolpak_number(&sc, date1904) {
+                                Ok(n) => nums.push(n),
+                                Err(e) => failure = Some(e),
+                            }
+                        }
+                    })?;
+                    if let Some(ch) = cycle_hit {
+                        session.record_cycle_hit(ch);
+                    }
+                    if let Some(e) = failure {
+                        return Err(e);
+                    }
+                    if !area.rect.is_single_cell() && filled < u64::from(rows) * u64::from(cols) {
+                        nums.push(0.0);
+                    }
+                }
+            }
+        }
+    }
+    if nums.is_empty() {
+        return Err(CellError::Value);
+    }
+    Ok(nums)
+}
+
 fn fn_multinomial(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let nums = match collect_numbers_vec(session, args) {
+    let nums = match collect_toolpak_numbers(session, args) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
@@ -4191,17 +4341,14 @@ fn fn_gcd_or_lcm(session: &mut EvalSession<'_>, args: &[EvalValue], is_gcd: bool
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let nums = match collect_numbers_vec(session, args) {
+    let nums = match collect_toolpak_numbers(session, args) {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    if nums.is_empty() {
-        return EvalValue::number(0.0);
-    }
     const MAX_INT: f64 = 9_007_199_254_740_992.0; // 2^53
     let mut acc: Option<u64> = None;
     for x in nums {
-        if x < 0.0 || x > MAX_INT {
+        if x < 0.0 || x >= MAX_INT {
             return EvalValue::error(CellError::Num);
         }
         let u = x.trunc() as u64;
@@ -4215,7 +4362,7 @@ fn fn_gcd_or_lcm(session: &mut EvalSession<'_>, args: &[EvalValue], is_gcd: bool
                 } else {
                     let g = gcd_u64(cur, u);
                     match (cur / g).checked_mul(u) {
-                        Some(v) if (v as f64) <= MAX_INT => v,
+                        Some(v) if (v as f64) < MAX_INT => v,
                         _ => return EvalValue::error(CellError::Num),
                     }
                 }
@@ -4230,11 +4377,11 @@ fn fn_randbetween(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let bot = match session.to_scalar(&args[0]).to_number(date1904) {
+    let bot = match toolpak_number(&session.to_scalar(&args[0]), date1904) {
         Ok(b) => b.ceil(),
         Err(e) => return EvalValue::error(e),
     };
-    let top = match session.to_scalar(&args[1]).to_number(date1904) {
+    let top = match toolpak_number(&session.to_scalar(&args[1]), date1904) {
         Ok(t) => t.floor(),
         Err(e) => return EvalValue::error(e),
     };
@@ -4252,73 +4399,71 @@ fn fn_base(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let num_f = match session.to_scalar(&args[0]).to_number(date1904) {
-        Ok(n) => n.trunc(),
-        Err(e) => return EvalValue::error(e),
+    let unpadded = EvalValue::number(1.0);
+    let min_length = match args.get(2) {
+        None | Some(EvalValue::Omitted) => &unpadded,
+        Some(v) => v,
     };
-    let radix = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(r) if (2..=36).contains(&r) => r as u64,
-        Ok(_) => return EvalValue::error(CellError::Num),
-        Err(e) => return EvalValue::error(e),
-    };
-    let min_len = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 0usize,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(l) if (0..=255).contains(&l) => l as usize,
-            Ok(_) => return EvalValue::error(CellError::Num),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    if !(0.0..9_007_199_254_740_992.0).contains(&num_f) {
-        return EvalValue::error(CellError::Num);
-    }
-    let mut n = num_f as u64;
-    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let mut buf = Vec::new();
-    if n == 0 {
-        buf.push(b'0');
-    } else {
+    lift_args(session, &[&args[0], &args[1], min_length], &mut |scalars| {
+        let mut nums = [0.0f64; 3];
+        for (slot, sc) in nums.iter_mut().zip(scalars) {
+            match sc.to_number(date1904) {
+                Ok(n) => *slot = n,
+                Err(e) => return EvalScalar::Error(e),
+            }
+        }
+        let [number, radix, min_len] = nums;
+        if !(0.0..9_007_199_254_740_992.0).contains(&number)
+            || !(2.0..37.0).contains(&radix)
+            || !(0.0..256.0).contains(&min_len)
+        {
+            return EvalScalar::Error(CellError::Num);
+        }
+        let mut n = number.trunc() as u64;
+        let radix = radix.trunc() as u64;
+        let min_len = min_len.trunc() as usize;
+        // Zero has no digits of its own: `BASE(0, 2, 0)` is an empty text.
+        let mut digits: Vec<char> = Vec::new();
         while n > 0 {
-            buf.push(DIGITS[(n % radix) as usize]);
+            let digit = char::from_digit((n % radix) as u32, radix as u32).unwrap_or('0');
+            digits.push(digit.to_ascii_uppercase());
             n /= radix;
         }
-        buf.reverse();
-    }
-    let mut s = String::from_utf8(buf).unwrap();
-    if s.len() < min_len {
-        s = format!("{}{s}", "0".repeat(min_len - s.len()));
-    }
-    EvalValue::text(s)
+        while digits.len() < min_len {
+            digits.push('0');
+        }
+        EvalScalar::text(digits.into_iter().rev().collect::<String>())
+    })
 }
 
 fn fn_decimal(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let radix = match session.to_scalar(&args[1]).to_i64_trunc(session.date1904()) {
-        Ok(r) if (2..=36).contains(&r) => r as f64,
-        Ok(_) => return EvalValue::error(CellError::Num),
-        Err(e) => return EvalValue::error(e),
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 255 {
-        return EvalValue::error(CellError::Num);
-    }
-    let mut acc = 0.0f64;
-    for ch in trimmed.chars() {
-        let Some(d) = ch.to_digit(radix as u32) else {
-            return EvalValue::error(CellError::Num);
+    let culture = *session.culture;
+    let date1904 = session.date1904();
+    session.lift_binary(&args[0], &args[1], |sc_text, sc_radix| {
+        let text = match sc_text.to_text(&culture) {
+            Ok(s) => s,
+            Err(e) => return EvalScalar::Error(e),
         };
-        acc = acc * radix + (d as f64);
-        if !acc.is_finite() {
-            return EvalValue::error(CellError::Num);
+        let radix = match sc_radix.to_number(date1904) {
+            Ok(r) if (2.0..37.0).contains(&r) => r.trunc() as u32,
+            Ok(_) => return EvalScalar::Error(CellError::Num),
+            Err(e) => return EvalScalar::Error(e),
+        };
+        if text.chars().count() > 255 {
+            return EvalScalar::Error(CellError::Value);
         }
-    }
-    EvalValue::Scalar(EvalScalar::from_f64(acc))
+        let mut acc = 0.0f64;
+        for ch in text.trim_start_matches(' ').chars() {
+            let Some(d) = ch.to_digit(radix) else {
+                return EvalScalar::Error(CellError::Num);
+            };
+            acc = acc * f64::from(radix) + f64::from(d);
+        }
+        EvalScalar::from_f64(acc)
+    })
 }
 
 fn fn_arabic(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -4331,12 +4476,12 @@ fn fn_arabic(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Ok(t) => t,
             Err(e) => return EvalScalar::Error(e),
         };
-        let t = s.trim();
+        let t = s.trim_matches(' ');
         if t.is_empty() {
             return EvalScalar::Number(0.0);
         }
         let (neg, body) = match t.strip_prefix('-') {
-            Some(r) if !r.trim().is_empty() => (true, r.trim()),
+            Some(r) if !r.is_empty() => (true, r),
             Some(_) => return EvalScalar::Error(CellError::Value),
             None => (false, t),
         };

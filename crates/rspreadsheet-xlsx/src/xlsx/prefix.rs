@@ -238,6 +238,21 @@ fn rewrite_eta_callable_arg(raw_arg: &str, scope_params: &HashSet<String>) -> St
             return format!("{leading}_xleta.{bare}{trailing}");
         }
     }
+    // Several functions side by side: `HSTACK(SUM,AVERAGE)`.
+    if let Some((name, rest)) = bare.split_once('(') {
+        let upper = name.trim_end().to_ascii_uppercase();
+        if let Some(inner) = rest.strip_suffix(')') {
+            let closes_at_end = find_matching_call_parens(bare, name.len())
+                .is_some_and(|(_, close_idx)| close_idx + 1 == bare.len());
+            if matches!(upper.as_str(), "HSTACK" | "VSTACK") && closes_at_end {
+                let functions: Vec<String> = split_top_level_args(inner)
+                    .iter()
+                    .map(|arg| rewrite_eta_callable_arg(arg, scope_params))
+                    .collect();
+                return format!("_xlfn.{upper}({})", functions.join(","));
+            }
+        }
+    }
     rewrite_expr_with_scope(raw_arg, scope_params)
 }
 
@@ -708,7 +723,16 @@ fn rewrite_let_or_lambda(
 
     if func_upper == "LAMBDA" && !args.is_empty() {
         for &param_arg in &args[..args.len() - 1] {
-            if let Some((bare, upper)) = extract_clean_param_name(param_arg) {
+            // An optional parameter is `[name]` on screen and `_xlop.name` in the file.
+            let trimmed = param_arg.trim();
+            let optional = trimmed
+                .strip_prefix('[')
+                .and_then(|p| p.strip_suffix(']'))
+                .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "_xlop."));
+            if let Some((bare, upper)) = optional.and_then(extract_clean_param_name) {
+                rewritten_args.push(format!("_xlop.{bare}"));
+                local_scope.insert(upper);
+            } else if let Some((bare, upper)) = extract_clean_param_name(param_arg) {
                 rewritten_args.push(format_param_decl(param_arg, bare));
                 local_scope.insert(upper);
             } else {

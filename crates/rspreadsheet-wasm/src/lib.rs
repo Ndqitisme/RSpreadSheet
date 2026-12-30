@@ -18,6 +18,7 @@ mod custom_functions;
 mod data_tools;
 pub mod error;
 mod filter;
+mod flash_fill;
 pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
 mod heap;

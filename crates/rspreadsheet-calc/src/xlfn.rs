@@ -62,6 +62,25 @@ pub fn is_dynamic_array_function_name(upper_name: &str) -> bool {
     )
 }
 
+/// Returns `true` for the functions of [`is_dynamic_array_function_name`] that Excel had before dynamic
+/// arrays. Without Ctrl+Shift+Enter they showed only the first value of their array.
+#[inline]
+pub(crate) fn is_classic_array_function_name(upper_name: &str) -> bool {
+    matches!(
+        upper_name,
+        "FREQUENCY"
+            | "GROWTH"
+            | "LINEST"
+            | "LOGEST"
+            | "MINVERSE"
+            | "MMULT"
+            | "MODE.MULT"
+            | "MUNIT"
+            | "TRANSPOSE"
+            | "TREND"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, excel_float_eq};
-use rspreadsheet_model::{CellError, SheetId};
+use rspreadsheet_model::CompactSort;
+use rspreadsheet_model::{CellError, SheetId, VisualRect};
 
 use crate::ast::ExprAst;
-use crate::eval::EvalSession;
+use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::value::{
-    Array2D, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ScalarKey, excel_sort_cmp,
+    Array2D, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedRef, ScalarKey, SheetTarget,
+    excel_sort_cmp,
 };
 
 #[inline(never)]
@@ -75,49 +77,129 @@ pub(crate) fn extract_callable(val: &EvalValue) -> Result<&LambdaCallable, CellE
     }
 }
 
-fn fn_map(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 {
-        return EvalValue::error(CellError::Value);
+/// The function argument of `MAP`, `REDUCE`, … that is about to be called with `count` arguments.
+pub(crate) fn callable_for(val: &EvalValue, count: usize) -> Result<LambdaCallable, CellError> {
+    extract_callable(val)
+        .and_then(|c| if c.accepts(count) { Ok(c.clone()) } else { Err(CellError::Value) })
+}
+
+/// What `MAP`, `BYROW`, … walk over. Cells of the sheet reach the function as references, so that
+/// `SUBTOTAL`, `AGGREGATE` or `ROW` work on them.
+pub(crate) enum LambdaSource {
+    Cells { target: SheetTarget, rect: VisualRect },
+    Values(Array2D),
+}
+
+impl LambdaSource {
+    pub(crate) fn from_arg(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<Self, CellError> {
+        if let EvalValue::Reference(rref) = arg {
+            if let [area] = rref.areas.as_slice() {
+                let rect = session.effective_materialized_rect(area).ok_or(CellError::Ref)?;
+                let cells = (rect.row_span() as usize).saturating_mul(rect.col_span() as usize);
+                if cells <= MAX_ARRAY_CELLS {
+                    return Ok(Self::Cells { target: area.target.clone(), rect });
+                }
+            }
+        }
+        session.to_array(arg).map(Self::Values)
     }
-    let callable = match extract_callable(&args[args.len() - 1]) {
-        Ok(c) => c.clone(),
+
+    pub(crate) fn rows(&self) -> usize {
+        match self {
+            Self::Cells { rect, .. } => rect.row_span() as usize,
+            Self::Values(arr) => arr.rows,
+        }
+    }
+
+    pub(crate) fn cols(&self) -> usize {
+        match self {
+            Self::Cells { rect, .. } => rect.col_span() as usize,
+            Self::Values(arr) => arr.cols,
+        }
+    }
+
+    pub(crate) fn cell(&self, r: usize, c: usize) -> EvalValue {
+        self.block(r, c, 1, 1)
+    }
+
+    pub(crate) fn block(&self, top: usize, left: usize, rows: usize, cols: usize) -> EvalValue {
+        match self {
+            Self::Cells { target, rect } => {
+                let top_row = rect.top_row + top as u32;
+                let left_col = rect.left_col + left as u32;
+                let block = VisualRect {
+                    top_row,
+                    left_col,
+                    bottom_row: top_row + rows as u32 - 1,
+                    right_col: left_col + cols as u32 - 1,
+                };
+                EvalValue::Reference(ResolvedRef::single(target.clone(), block, false, false))
+            }
+            Self::Values(arr) if rows == 1 && cols == 1 => {
+                EvalValue::Scalar(arr.get(top, left).clone())
+            }
+            Self::Values(arr) => {
+                let values = (top..top + rows)
+                    .flat_map(|r| (left..left + cols).map(move |c| arr.get(r, c).clone()))
+                    .collect();
+                EvalValue::Array(Array2D::new(rows, cols, values))
+            }
+        }
+    }
+}
+
+/// Whether a function that should give one cell gave a whole array instead.
+pub(crate) fn is_nested_array(res: &EvalValue) -> bool {
+    match res {
+        EvalValue::Array(arr) => !arr.is_single(),
+        EvalValue::Reference(rref) => {
+            rref.first_area().is_some_and(|a| a.rect.row_span() > 1 || a.rect.col_span() > 1)
+        }
+        _ => false,
+    }
+}
+
+/// One cell of the result: `#CALC!` when the function returned a whole array.
+pub(crate) fn single_result(session: &mut EvalSession<'_>, res: &EvalValue) -> EvalScalar {
+    if is_nested_array(res) {
+        EvalScalar::Error(CellError::Calc)
+    } else {
+        session.to_scalar(res)
+    }
+}
+
+fn fn_map(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+    let Some((function, arrays)) = args.split_last().filter(|(_, arrays)| !arrays.is_empty()) else {
+        return EvalValue::error(CellError::Value);
+    };
+    let callable = match callable_for(function, arrays.len()) {
+        Ok(c) => c,
         Err(e) => return EvalValue::error(e),
     };
-    let mut input_arrays = Vec::with_capacity(args.len() - 1);
-    let mut rows = 1usize;
-    let mut cols = 1usize;
-    for (idx, arg) in args[..args.len() - 1].iter().enumerate() {
-        let arr = match session.to_array(arg) {
-            Ok(a) => a,
+    let mut sources = Vec::with_capacity(arrays.len());
+    for arg in arrays {
+        match LambdaSource::from_arg(session, arg) {
+            Ok(source) => sources.push(source),
             Err(e) => return EvalValue::error(e),
-        };
-        if idx == 0 {
-            rows = arr.rows;
-            cols = arr.cols;
-        } else if arr.rows != rows || arr.cols != cols {
-            return EvalValue::error(CellError::Value);
         }
-        input_arrays.push(arr);
+    }
+    let (rows, cols) = (sources[0].rows(), sources[0].cols());
+    if sources.iter().any(|s| s.rows() != rows || s.cols() != cols) {
+        return EvalValue::error(CellError::Value);
     }
 
     let mut out = Vec::with_capacity(rows * cols);
-    let mut call_args = vec![EvalValue::Omitted; input_arrays.len()];
+    let mut call_args = Vec::with_capacity(sources.len());
     for r in 0..rows {
         for c in 0..cols {
-            for (k, arr) in input_arrays.iter().enumerate() {
-                call_args[k] = EvalValue::Scalar(arr.get(r, c).clone());
-            }
+            call_args.clear();
+            call_args.extend(sources.iter().map(|s| s.cell(r, c)));
             let res = session.invoke_callable(&callable, &call_args);
-            // Nested multi-cell array inside MAP returns `#CALC!` in Excel 365!
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                out.push(session.to_scalar(&res));
-            }
+            out.push(single_result(session, &res));
         }
     }
     if rows == 1 && cols == 1 {
-        EvalValue::Scalar(out.pop().unwrap())
+        EvalValue::Scalar(out.pop().unwrap_or(EvalScalar::Empty))
     } else {
         EvalValue::Array(Array2D::new(rows, cols, out))
     }
@@ -131,43 +213,37 @@ fn fn_reduce_or_scan(
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let arr = match session.to_array(&args[1]) {
-        Ok(a) => a,
+    let source = match LambdaSource::from_arg(session, &args[1]) {
+        Ok(s) => s,
         Err(e) => return EvalValue::error(e),
     };
-    let callable = match extract_callable(&args[2]) {
-        Ok(c) => c.clone(),
+    let callable = match callable_for(&args[2], 2) {
+        Ok(c) => c,
         Err(e) => return EvalValue::error(e),
     };
 
+    let (rows, cols) = (source.rows(), source.cols());
+    // Without an initial value the first item is the start and is not passed to the function.
     let has_init = !args[0].is_omitted();
-    let mut acc: EvalValue = if has_init {
-        args[0].clone()
-    } else {
-        EvalValue::Scalar(arr.values[0].clone())
-    };
-
-    if !is_scan {
-        let start_idx = if has_init { 0 } else { 1 };
-        for item in &arr.values[start_idx..] {
-            acc = session.invoke_callable(&callable, &[acc, EvalValue::Scalar(item.clone())]);
+    let mut acc = args[0].clone();
+    let mut out = Vec::with_capacity(if is_scan { rows * cols } else { 0 });
+    for r in 0..rows {
+        for c in 0..cols {
+            let item = source.cell(r, c);
+            acc = if r == 0 && c == 0 && !has_init {
+                item
+            } else {
+                session.invoke_callable(&callable, &[acc, item])
+            };
+            if is_scan {
+                out.push(single_result(session, &acc));
+            }
         }
+    }
+    if is_scan {
+        EvalValue::Array(Array2D::new(rows, cols, out))
+    } else {
         acc
-    } else {
-        let mut out = Vec::with_capacity(arr.values.len());
-        for (idx, item) in arr.values.iter().enumerate() {
-            if idx == 0 && !has_init {
-                acc = EvalValue::Scalar(item.clone());
-            } else {
-                acc = session.invoke_callable(&callable, &[acc, EvalValue::Scalar(item.clone())]);
-            }
-            if matches!(&acc, EvalValue::Array(a) if !a.is_single()) {
-                out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                out.push(session.to_scalar(&acc));
-            }
-        }
-        EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
     }
 }
 
@@ -195,8 +271,8 @@ fn fn_makearray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     let Some(total) = rows.checked_mul(cols).filter(|&t| t <= 4_194_304) else {
         return EvalValue::error(CellError::Num);
     };
-    let callable = match extract_callable(&args[2]) {
-        Ok(c) => c.clone(),
+    let callable = match callable_for(&args[2], 2) {
+        Ok(c) => c,
         Err(e) => return EvalValue::error(e),
     };
 
@@ -207,11 +283,7 @@ fn fn_makearray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
                 &callable,
                 &[EvalValue::number(r as f64), EvalValue::number(c as f64)],
             );
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                out.push(EvalScalar::Error(CellError::Calc));
-            } else {
-                out.push(session.to_scalar(&res));
-            }
+            out.push(single_result(session, &res));
         }
     }
     EvalValue::Array(Array2D::new(rows, cols, out))
@@ -225,42 +297,36 @@ fn fn_byrow_or_bycol(
     if args.is_empty() || args.len() > 2 {
         return EvalValue::error(CellError::Value);
     }
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
+    if args.len() == 1 || args[1].is_omitted() {
+        return match session.to_array(&args[0]) {
+            Ok(arr) => EvalValue::Array(arr),
+            Err(e) => EvalValue::error(e),
+        };
+    }
+    let source = match LambdaSource::from_arg(session, &args[0]) {
+        Ok(s) => s,
         Err(e) => return EvalValue::error(e),
     };
-    if args.len() == 1 || args[1].is_omitted() {
-        return EvalValue::Array(arr);
-    }
-    let callable = match extract_callable(&args[1]) {
-        Ok(c) => c.clone(),
+    let callable = match callable_for(&args[1], 1) {
+        Ok(c) => c,
         Err(e) => return EvalValue::error(e),
     };
 
+    let (rows, cols) = (source.rows(), source.cols());
+    let count = if by_row { rows } else { cols };
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let line = if by_row { source.block(i, 0, 1, cols) } else { source.block(0, i, rows, 1) };
+        let res = session.invoke_callable(&callable, &[line]);
+        if is_nested_array(&res) {
+            return EvalValue::error(CellError::Calc);
+        }
+        out.push(session.to_scalar(&res));
+    }
     if by_row {
-        let mut out = Vec::with_capacity(arr.rows);
-        for r in 0..arr.rows {
-            let slice: Vec<EvalScalar> = (0..arr.cols).map(|c| arr.get(r, c).clone()).collect();
-            let row_arr = EvalValue::Array(Array2D::new(1, arr.cols, slice));
-            let res = session.invoke_callable(&callable, &[row_arr]);
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                return EvalValue::error(CellError::Calc);
-            }
-            out.push(session.to_scalar(&res));
-        }
-        EvalValue::Array(Array2D::new(arr.rows, 1, out))
+        EvalValue::Array(Array2D::new(rows, 1, out))
     } else {
-        let mut out = Vec::with_capacity(arr.cols);
-        for c in 0..arr.cols {
-            let slice: Vec<EvalScalar> = (0..arr.rows).map(|r| arr.get(r, c).clone()).collect();
-            let col_arr = EvalValue::Array(Array2D::new(arr.rows, 1, slice));
-            let res = session.invoke_callable(&callable, &[col_arr]);
-            if matches!(&res, EvalValue::Array(a) if !a.is_single()) {
-                return EvalValue::error(CellError::Calc);
-            }
-            out.push(session.to_scalar(&res));
-        }
-        EvalValue::Array(Array2D::new(1, arr.cols, out))
+        EvalValue::Array(Array2D::new(1, cols, out))
     }
 }
 
@@ -312,6 +378,7 @@ fn aggregate_values(
     let needs_two_args = match callable {
         LambdaCallable::EtaBuiltin(name) => name == "PERCENTOF",
         LambdaCallable::Closure { params, .. } => params.len() >= 2,
+        LambdaCallable::Row(_) => false,
     };
     let res = if needs_two_args {
         let total_arr = EvalValue::Array(Array2D::new(
@@ -332,6 +399,97 @@ fn aggregate_values(
         EvalScalar::Number(0.0)
     } else {
         sc
+    }
+}
+
+/// The value columns of `GROUPBY` / `PIVOTBY`, one per value column and function applied to it.
+struct ValueColumns {
+    values: Array2D,
+    functions: Vec<LambdaCallable>,
+    /// Names of the functions, shown above the results when the caller passed several of them.
+    labels: Option<Vec<EvalScalar>>,
+}
+
+/// Spreads a row of functions (`HSTACK(SUM, AVERAGE)`) over the value columns: one function to each when
+/// there are as many of both, otherwise every function on every column.
+fn value_columns(values: Array2D, function: &EvalValue) -> Result<ValueColumns, CellError> {
+    let functions = match extract_callable(function)? {
+        LambdaCallable::Row(functions) => functions,
+        single => {
+            return Ok(ValueColumns {
+                functions: vec![single.clone(); values.cols],
+                values,
+                labels: None,
+            });
+        }
+    };
+    let picks: Vec<(usize, usize)> = if functions.len() == values.cols {
+        (0..values.cols).map(|i| (i, i)).collect()
+    } else {
+        (0..values.cols)
+            .flat_map(|col| (0..functions.len()).map(move |f| (col, f)))
+            .collect()
+    };
+    let spread = (0..values.rows)
+        .flat_map(|r| picks.iter().map(move |&(col, _)| (r, col)))
+        .map(|(r, col)| values.get(r, col).clone())
+        .collect();
+    Ok(ValueColumns {
+        values: Array2D::new(values.rows, picks.len(), spread),
+        functions: picks.iter().map(|&(_, f)| functions[f].1.clone()).collect(),
+        labels: Some(
+            picks
+                .iter()
+                .map(|&(_, f)| EvalScalar::text(functions[f].0.as_ref()))
+                .collect(),
+        ),
+    })
+}
+
+/// `HSTACK(SUM, AVERAGE, …)`: a row of functions, or `None` when an argument is not a function.
+pub(crate) fn stack_functions(args: &[EvalValue]) -> Option<LambdaCallable> {
+    let mut row = Vec::with_capacity(args.len());
+    for arg in args {
+        let EvalValue::Callable(callable) = arg else {
+            return None;
+        };
+        match callable {
+            LambdaCallable::Row(functions) => row.extend(functions.iter().cloned()),
+            LambdaCallable::EtaBuiltin(name) => {
+                row.push((Arc::from(name.as_str()), callable.clone()));
+            }
+            LambdaCallable::Closure { .. } => row.push((Arc::from("CUSTOM"), callable.clone())),
+        }
+    }
+    (!row.is_empty()).then_some(LambdaCallable::Row(row))
+}
+
+/// `VSTACK(HSTACK(COUNT, SUM), {"Orders", "Sales"})`: the same functions under labels of the caller's own.
+pub(crate) fn label_functions(
+    session: &mut EvalSession<'_>,
+    functions: &EvalValue,
+    labels: &EvalValue,
+) -> Result<LambdaCallable, CellError> {
+    let Some(LambdaCallable::Row(mut row)) = stack_functions(std::slice::from_ref(functions)) else {
+        return Err(CellError::Value);
+    };
+    let labels = session.to_array(labels)?;
+    if labels.rows != 1 || labels.cols != row.len() {
+        return Err(CellError::Value);
+    }
+    let culture = session.culture;
+    for ((label, _), text) in row.iter_mut().zip(&labels.values) {
+        *label = Arc::from(text.to_text(culture)?.as_ref());
+    }
+    Ok(LambdaCallable::Row(row))
+}
+
+/// Header cell taken from the source; a blank one stays blank instead of turning into `0`.
+fn header_cell(source: &EvalScalar) -> EvalScalar {
+    if source.is_empty() {
+        EvalScalar::text("")
+    } else {
+        source.clone()
     }
 }
 
@@ -367,14 +525,16 @@ fn parse_field_headers_mode(
     session: &mut EvalSession<'_>,
     arg: Option<&EvalValue>,
     values: &Array2D,
+    several_levels: bool,
 ) -> Result<(bool /* input_has_headers */, bool /* show_headers */), CellError> {
     let date1904 = session.date1904();
     let mode = match arg {
         None | Some(EvalValue::Omitted) => {
-            if auto_detect_has_header(values) {
-                1
-            } else {
-                0
+            // Detected headers only show when there is more than one level to tell apart.
+            match (auto_detect_has_header(values), several_levels) {
+                (true, true) => 3,
+                (true, false) => 1,
+                (false, _) => 0,
             }
         }
         Some(v) => session.to_scalar(v).to_i64_trunc(date1904)?,
@@ -482,7 +642,7 @@ fn collect_col_values(
 #[allow(clippy::too_many_arguments)]
 fn build_axis_tree(
     session: &mut EvalSession<'_>,
-    callable: &LambdaCallable,
+    functions: &[LambdaCallable],
     keys: &[Vec<EvalScalar>],
     records: &[Vec<EvalScalar>],
     grand_vals: &[Vec<EvalScalar>],
@@ -511,12 +671,12 @@ fn build_axis_tree(
         let mut agg_vals = Vec::with_capacity(value_cols);
         for (vc, gcol) in grand_vals.iter().enumerate().take(value_cols) {
             let subset = collect_col_values(records, &rec_idxs, vc);
-            agg_vals.push(aggregate_values(session, callable, &subset, gcol));
+            agg_vals.push(aggregate_values(session, &functions[vc], &subset, gcol));
         }
         let children = if level + 1 < key_cols {
             build_axis_tree(
                 session,
-                callable,
+                functions,
                 keys,
                 records,
                 grand_vals,
@@ -537,7 +697,7 @@ fn build_axis_tree(
         });
     }
 
-    nodes.sort_by(|a, b| {
+    nodes.compact_sort_by(|a, b| {
         for &(col_idx, asc) in sort_specs {
             let ord = if col_idx == level {
                 excel_sort_cmp(&a.key, &b.key, asc)
@@ -565,7 +725,6 @@ fn emit_groupby_tree_rows(
     out_cols: usize,
     want_subtotals: bool,
     totals_on_top: bool,
-    total_lbl: &str,
     rendered_rows: &mut Vec<Vec<EvalScalar>>,
 ) {
     let level = prefix.len();
@@ -584,7 +743,6 @@ fn emit_groupby_tree_rows(
                 for (i, k) in pref.iter().enumerate() {
                     sub[i] = render_group_key_scalar(k);
                 }
-                sub[level + 1] = EvalScalar::text(total_lbl);
                 for (vc, val) in node.agg_vals.iter().enumerate() {
                     sub[key_cols + vc] = val.clone();
                 }
@@ -600,7 +758,6 @@ fn emit_groupby_tree_rows(
                 out_cols,
                 want_subtotals,
                 totals_on_top,
-                total_lbl,
                 rendered_rows,
             );
             if want_subtotals && !totals_on_top {
@@ -615,7 +772,6 @@ enum PivotAxisSlot {
     GrandTotal,
     Subtotal {
         prefix: Vec<EvalScalar>,
-        depth: usize,
         records: Vec<usize>,
         parent_records: Option<Vec<usize>>,
     },
@@ -665,7 +821,6 @@ fn flatten_pivot_axis(
         } else {
             let make_sub = |pref: &[EvalScalar]| PivotAxisSlot::Subtotal {
                 prefix: pref.to_vec(),
-                depth: level,
                 records: node.record_indices.clone(),
                 parent_records: parent_records.map(ToOwned::to_owned),
             };
@@ -706,13 +861,13 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if row_fields.rows != values.rows {
         return EvalValue::error(CellError::Value);
     }
-    let callable = match extract_callable(&args[2]) {
-        Ok(c) => c.clone(),
+    let ValueColumns { values, functions, labels } = match value_columns(values, &args[2]) {
+        Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
 
     let (input_has_headers, show_headers) =
-        match parse_field_headers_mode(session, args.get(3), &values) {
+        match parse_field_headers_mode(session, args.get(3), &values, row_fields.cols > 1) {
             Ok(p) => p,
             Err(e) => return EvalValue::error(e),
         };
@@ -803,31 +958,26 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     let want_subtotals = total_depth.abs() == 2 && row_fields.cols >= 2;
     let totals_on_top = total_depth < 0;
-    let total_lbl = total_label(session);
+    let total_lbl = total_label(session, want_subtotals);
 
     let mut rendered_rows: Vec<Vec<EvalScalar>> = Vec::new();
+    if let Some(labels) = labels {
+        let mut row = vec![EvalScalar::text(""); row_fields.cols];
+        row.extend(labels);
+        rendered_rows.push(row);
+    }
     if show_headers {
         let mut hdr = Vec::with_capacity(out_cols);
         for c in 0..row_fields.cols {
             if input_has_headers {
-                let h = row_fields.get(0, c);
-                hdr.push(if h.is_empty() {
-                    EvalScalar::text("")
-                } else {
-                    h.clone()
-                });
+                hdr.push(header_cell(row_fields.get(0, c)));
             } else {
                 hdr.push(EvalScalar::text(format!("Row Field {}", c + 1)));
             }
         }
         for c in 0..values.cols {
             if input_has_headers {
-                let h = values.get(0, c);
-                hdr.push(if h.is_empty() {
-                    EvalScalar::text("")
-                } else {
-                    h.clone()
-                });
+                hdr.push(header_cell(values.get(0, c)));
             } else {
                 hdr.push(EvalScalar::text(format!("Value {}", c + 1)));
             }
@@ -840,7 +990,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         gr[0] = EvalScalar::text(total_lbl);
         for vc in 0..values.cols {
             gr[row_fields.cols + vc] =
-                aggregate_values(session, &callable, &grand_val_cols[vc], &grand_val_cols[vc]);
+                aggregate_values(session, &functions[vc], &grand_val_cols[vc], &grand_val_cols[vc]);
         }
         Some(gr)
     } else {
@@ -890,7 +1040,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             for vc in 0..values.cols {
                 row.push(aggregate_values(
                     session,
-                    &callable,
+                    &functions[vc],
                     &g.val_cols[vc],
                     &grand_val_cols[vc],
                 ));
@@ -902,7 +1052,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         } else {
             sort_specs
         };
-        body_rows.sort_by(|ra, rb| {
+        body_rows.compact_sort_by(|ra, rb| {
             for &(col_idx, asc) in &effective_sorts {
                 let ord = excel_sort_cmp(&ra[col_idx], &rb[col_idx], asc);
                 if ord != Ordering::Equal {
@@ -918,7 +1068,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let all_indices: Vec<usize> = (0..row_key_records.len()).collect();
         let tree = build_axis_tree(
             session,
-            &callable,
+            &functions,
             &row_key_records,
             &val_records,
             &grand_val_cols,
@@ -936,7 +1086,6 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             out_cols,
             want_subtotals,
             totals_on_top,
-            total_lbl,
             &mut rendered_rows,
         );
     }
@@ -957,12 +1106,15 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     EvalValue::Array(Array2D::new(final_r, out_cols, flat))
 }
 
-/// Excel labels the totals in the language it runs in.
-fn total_label(session: &EvalSession<'_>) -> &'static str {
-    if *session.culture == NumberCulture::VI_VN_PINNED {
-        "Tổng"
-    } else {
-        "Total"
+/// Label of the row or column over everything, in the language Excel runs in. With subtotals on the same
+/// axis it becomes the grand total; the subtotals themselves only repeat the key they belong to.
+fn total_label(session: &EvalSession<'_>, has_subtotals: bool) -> &'static str {
+    let vietnamese = *session.culture == NumberCulture::VI_VN_PINNED;
+    match (vietnamese, has_subtotals) {
+        (true, true) => "Tổng Cuối",
+        (true, false) => "Tổng",
+        (false, true) => "Grand Total",
+        (false, false) => "Total",
     }
 }
 
@@ -970,6 +1122,14 @@ fn total_label(session: &EvalSession<'_>) -> &'static str {
 fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 4 || args.len() > 11 {
         return EvalValue::error(CellError::Value);
+    }
+    if args[1].is_omitted() {
+        // Without column fields only the row side of the table is left.
+        let mut row_side = vec![args[0].clone(), args[2].clone(), args[3].clone()];
+        for idx in [4, 5, 6, 9] {
+            row_side.push(args.get(idx).cloned().unwrap_or(EvalValue::Omitted));
+        }
+        return fn_groupby(session, &row_side);
     }
     let date1904 = session.date1904();
     let row_fields = match session.to_array(&args[0]) {
@@ -987,13 +1147,14 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if row_fields.rows != values.rows || col_fields.rows != values.rows {
         return EvalValue::error(CellError::Value);
     }
-    let callable = match extract_callable(&args[3]) {
-        Ok(c) => c.clone(),
+    let ValueColumns { values, functions, labels } = match value_columns(values, &args[3]) {
+        Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
 
+    let several_levels = row_fields.cols > 1 || col_fields.cols > 1;
     let (input_has_headers, show_headers) =
-        match parse_field_headers_mode(session, args.get(4), &values) {
+        match parse_field_headers_mode(session, args.get(4), &values, several_levels) {
             Ok(p) => p,
             Err(e) => return EvalValue::error(e),
         };
@@ -1101,7 +1262,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let all_indices: Vec<usize> = (0..val_records.len()).collect();
     let row_tree = build_axis_tree(
         session,
-        &callable,
+        &functions,
         &row_key_records,
         &val_records,
         &grand_vals,
@@ -1113,7 +1274,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     );
     let col_tree = build_axis_tree(
         session,
-        &callable,
+        &functions,
         &col_key_records,
         &val_records,
         &grand_vals,
@@ -1168,7 +1329,8 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         col_slots.push(PivotAxisSlot::GrandTotal);
     }
 
-    let total_lbl = total_label(session);
+    let row_total_lbl = total_label(session, want_row_subtotals);
+    let col_total_lbl = total_label(session, want_col_subtotals);
     let data_col_groups = col_slots.len();
     let total_out_cols = row_fields.cols + data_col_groups * values.cols;
     let mut out_matrix: Vec<Vec<EvalScalar>> = Vec::new();
@@ -1179,12 +1341,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         if lvl == col_fields.cols - 1 && show_headers {
             for (rc, slot) in hrow.iter_mut().enumerate().take(row_fields.cols) {
                 *slot = if input_has_headers {
-                    let h = row_fields.get(0, rc);
-                    if h.is_empty() {
-                        EvalScalar::text("")
-                    } else {
-                        h.clone()
-                    }
+                    header_cell(row_fields.get(0, rc))
                 } else {
                     EvalScalar::text(format!("Row Field {}", rc + 1))
                 };
@@ -1196,17 +1353,10 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             match cslot {
                 PivotAxisSlot::GrandTotal => {
                     if lvl == 0 {
-                        hrow[write_col_slot] = EvalScalar::text(total_lbl);
+                        hrow[write_col_slot] = EvalScalar::text(col_total_lbl);
                     }
                 }
-                PivotAxisSlot::Subtotal { prefix, depth, .. } => {
-                    if lvl <= *depth {
-                        hrow[write_col_slot] = render_group_key_scalar(&prefix[lvl]);
-                    } else if lvl == *depth + 1 {
-                        hrow[write_col_slot] = EvalScalar::text(total_lbl);
-                    }
-                }
-                PivotAxisSlot::Leaf { prefix, .. } => {
+                PivotAxisSlot::Subtotal { prefix, .. } | PivotAxisSlot::Leaf { prefix, .. } => {
                     if let Some(val) = prefix.get(lvl) {
                         hrow[write_col_slot] = render_group_key_scalar(val);
                     }
@@ -1217,17 +1367,20 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         out_matrix.push(hrow);
     }
 
+    if let Some(labels) = labels {
+        let mut row = vec![EvalScalar::text(""); row_fields.cols];
+        for _ in 0..data_col_groups {
+            row.extend(labels.iter().cloned());
+        }
+        out_matrix.push(row);
+    }
+
     if values.cols > 1 && show_headers {
         let mut vhdr = vec![EvalScalar::text(""); total_out_cols];
         for dg in 0..data_col_groups {
             for vc in 0..values.cols {
                 vhdr[row_fields.cols + dg * values.cols + vc] = if input_has_headers {
-                    let h = values.get(0, vc);
-                    if h.is_empty() {
-                        EvalScalar::text("")
-                    } else {
-                        h.clone()
-                    }
+                    header_cell(values.get(0, vc))
                 } else {
                     EvalScalar::text(format!("Value {}", vc + 1))
                 };
@@ -1262,15 +1415,9 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut prow = vec![EvalScalar::text(""); total_out_cols];
         match rslot {
             PivotAxisSlot::GrandTotal => {
-                prow[0] = EvalScalar::text(total_lbl);
+                prow[0] = EvalScalar::text(row_total_lbl);
             }
-            PivotAxisSlot::Subtotal { prefix, depth, .. } => {
-                for (c, k) in prefix.iter().enumerate() {
-                    prow[c] = render_group_key_scalar(k);
-                }
-                prow[*depth + 1] = EvalScalar::text(total_lbl);
-            }
-            PivotAxisSlot::Leaf { prefix, .. } => {
+            PivotAxisSlot::Subtotal { prefix, .. } | PivotAxisSlot::Leaf { prefix, .. } => {
                 for (c, k) in prefix.iter().enumerate() {
                     prow[c] = render_group_key_scalar(k);
                 }
@@ -1283,7 +1430,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let mut write_slot = row_fields.cols;
         for (c_idx, cslot) in col_slots.iter().enumerate() {
             let c_recs = cslot.records(&all_indices);
-            let cell_idxs_owned: Option<Vec<usize>>;
+            let cell_idxs_owned: Vec<usize>;
             let cell_idxs: &[usize] = match (rslot, cslot) {
                 (PivotAxisSlot::GrandTotal, PivotAxisSlot::GrandTotal) => &all_indices,
                 (PivotAxisSlot::GrandTotal, _) => c_recs,
@@ -1292,8 +1439,8 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     .get(&(r_idx, c_idx))
                     .map_or(&[], Vec::as_slice),
                 _ => {
-                    cell_idxs_owned = Some(intersect_sorted_indices(r_recs, c_recs));
-                    cell_idxs_owned.as_deref().unwrap()
+                    cell_idxs_owned = intersect_sorted_indices(r_recs, c_recs);
+                    &cell_idxs_owned
                 }
             };
             if !cell_idxs.is_empty() {
@@ -1330,7 +1477,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                         denom_owned = collect_col_values(&val_records, denom_slice, vc);
                         &denom_owned
                     };
-                    prow[write_slot + vc] = aggregate_values(session, &callable, &subset, denom);
+                    prow[write_slot + vc] = aggregate_values(session, &functions[vc], &subset, denom);
                 }
             }
             write_slot += values.cols;

@@ -406,6 +406,12 @@ impl Spreadsheet {
                 if let Some(sheet) = wb.sheet_mut(df.coord.sheet) {
                     sheet.set_formula(df.coord.row, df.coord.col, Some(fid));
                 }
+                // A plain `<f>` without `t="array"` or `XLDAPR` metadata was written by a pre-dynamic-array
+                // formula: Excel evaluates it with implicit intersection and never spills it.
+                calc.set_legacy_implicit_intersection(
+                    fid,
+                    !df.is_dynamic_array && df.array_ref.is_none(),
+                );
                 if df.is_dynamic_array {
                     if let Some(rect) = df.array_ref {
                         if !rect.is_single_cell() {

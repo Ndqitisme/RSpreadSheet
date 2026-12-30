@@ -1,14 +1,19 @@
 //! Database functions (`DAVERAGE`, `DCOUNT`, `DCOUNTA`, `DGET`, `DMAX`, `DMIN`,
 //! `DPRODUCT`, `DSTDEV`, `DSTDEVP`, `DSUM`, `DVAR`, `DVARP`).
 
-use rspreadsheet_locale::{excel_float_eq, excel_snap_add};
-use rspreadsheet_model::CellError;
+use std::sync::Arc;
 
+use rspreadsheet_locale::{excel_float_eq, excel_snap_add};
+use rspreadsheet_model::{
+    CellError, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, SheetId, VisualRect, Workbook,
+};
+
+use crate::ast::{BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst};
 use crate::criteria::{CompiledCriteria, WildcardMatcher};
-use crate::eval::EvalSession;
+use crate::eval::{DynamicDep, EvalSession};
 use crate::value::{
-    Array2D, EvalScalar, EvalValue, fold_unicode_lowercase, parse_scalar_text_to_number,
-    unicode_eq_ignore_case,
+    Array2D, EvalScalar, EvalValue, SheetTarget, fold_unicode_lowercase,
+    parse_scalar_text_to_number, unicode_eq_ignore_case,
 };
 
 #[inline(never)]
@@ -58,7 +63,8 @@ impl DbOp {
     }
 }
 
-/// Compiled predicate for a single non-empty cell in a Database criteria table.
+/// Compiled predicate for a single non-empty cell in a Database criteria table. An empty string
+/// (`=""`) is not a blank cell: as a text prefix it matches every text and nothing else.
 enum DbCellPredicate {
     /// Standard Excel criteria (`>`, `<`, `>=`, `<=`, `<>`, `=`, number, bool, error, or exact `=text`).
     Standard(CompiledCriteria),
@@ -68,15 +74,17 @@ enum DbCellPredicate {
         folded_prefix: String,
         prefix_matcher: Option<WildcardMatcher>,
     },
-    /// Computed criteria column (header does not match any database column): passes iff `bool_val` is `true`.
-    Computed(bool),
+    /// Condition without a database column that is a constant.
+    Constant(bool),
+    /// Formula condition (`=C7>AVERAGE($C$7:$C$10)` under a label that is no field name), worked out
+    /// for each record in turn; holds one result per record.
+    PerRecord(Vec<bool>),
 }
 
 impl DbCellPredicate {
     fn compile_for_column(crit: &EvalScalar, date1904: bool) -> Option<Self> {
         match crit {
             EvalScalar::Empty => None,
-            EvalScalar::Text(s) if s.is_empty() => None,
             EvalScalar::Number(_) | EvalScalar::Bool(_) | EvalScalar::Error(_) => {
                 Some(Self::Standard(CompiledCriteria::compile(crit, date1904)))
             }
@@ -135,7 +143,8 @@ impl DbCellPredicate {
                 },
                 _ => false,
             },
-            Self::Computed(ok) => *ok,
+            Self::Constant(ok) => *ok,
+            Self::PerRecord(_) => false,
         }
     }
 }
@@ -237,7 +246,13 @@ impl CriteriaRow {
                     }
                 }
                 None => {
-                    if !pred.matches(&EvalScalar::Empty, date1904) {
+                    let ok = match pred {
+                        DbCellPredicate::PerRecord(by_record) => {
+                            by_record.get(row - 1).copied().unwrap_or(false)
+                        }
+                        _ => pred.matches(&EvalScalar::Empty, date1904),
+                    };
+                    if !ok {
                         return false;
                     }
                 }
@@ -248,9 +263,10 @@ impl CriteriaRow {
 }
 
 fn compile_criteria_rows(
-    session: &EvalSession<'_>,
+    session: &mut EvalSession<'_>,
     db: &Array2D,
     crit: &Array2D,
+    crit_arg: &EvalValue,
 ) -> Vec<CriteriaRow> {
     let culture = *session.culture;
     let date1904 = session.date1904();
@@ -280,7 +296,7 @@ fn compile_criteria_rows(
         let mut terms = Vec::new();
         for (cc, &db_col_opt) in col_map.iter().enumerate() {
             let cell = &crit.values[cr * crit.cols + cc];
-            if cell.is_empty() || matches!(cell, EvalScalar::Text(s) if s.is_empty()) {
+            if cell.is_empty() {
                 continue;
             }
             match db_col_opt {
@@ -290,16 +306,129 @@ fn compile_criteria_rows(
                     }
                 }
                 None => {
-                    // Header does not match any database column: accept boolean computed criteria,
-                    // otherwise this criteria row cannot match.
-                    let ok = matches!(cell, EvalScalar::Bool(true));
-                    terms.push((None, DbCellPredicate::Computed(ok)));
+                    let pred = match formula_condition(session, crit_arg, cr, cc, db.rows - 1) {
+                        Some(by_record) => DbCellPredicate::PerRecord(by_record),
+                        None => DbCellPredicate::Constant(matches!(cell, EvalScalar::Bool(true))),
+                    };
+                    terms.push((None, pred));
                 }
             }
         }
         rows.push(CriteriaRow { terms });
     }
     rows
+}
+
+/// Evaluates the formula in criteria cell (`row`, `col`) once per record, moving its relative rows down
+/// with the records as if it had been filled down. `None` if the cell holds no formula.
+fn formula_condition(
+    session: &mut EvalSession<'_>,
+    crit_arg: &EvalValue,
+    row: usize,
+    col: usize,
+    records: usize,
+) -> Option<Vec<bool>> {
+    let EvalValue::Reference(rref) = crit_arg else {
+        return None;
+    };
+    let area = rref.first_area()?;
+    let SheetTarget::Local(owner) = area.target else {
+        return None;
+    };
+    let (r, c) = (area.rect.top_row + row as u32, area.rect.left_col + col as u32);
+    let fid = session.formula_id_at_visual(&area.target, r, c)?;
+    let ast = session.graph.ast_of(fid)?.clone();
+    let env = Arc::clone(&session.empty_env);
+
+    let mut read = Vec::new();
+    let mut by_record = Vec::with_capacity(records);
+    for down in 0..records {
+        let mut moved = ast.clone();
+        move_relative_rows(session.wb, owner, &mut moved, down as u32, &mut read);
+        let val = session.eval_expr(owner, &moved, &env);
+        by_record.push(session.to_scalar(&val).to_bool() == Ok(true));
+    }
+    // The criteria cell itself shows the result for the first record only, so a change that affects
+    // another one has to reach this function directly.
+    session.dynamic_deps.extend(read);
+    Some(by_record)
+}
+
+/// Moves the relative row references of `ast` down by `down` rows and widens `read` (one entry per
+/// reference, in visiting order) to the cells they cover.
+fn move_relative_rows(
+    wb: &Workbook,
+    owner: SheetId,
+    ast: &mut ExprAst,
+    down: u32,
+    read: &mut Vec<DynamicDep>,
+) {
+    let mut nth = 0usize;
+    let mut stack = vec![ast];
+    while let Some(node) = stack.pop() {
+        let (sheet, r1, c1, r2, c2) = match node {
+            ExprAst::CellRef(cell) => (&cell.sheet, &mut cell.row, &cell.col, None, None),
+            ExprAst::RangeRef(range) => (
+                &range.sheet,
+                &mut range.r1,
+                &range.c1,
+                Some(&mut range.r2),
+                Some(&range.c2),
+            ),
+            ExprAst::UnaryOp { expr, .. } => {
+                stack.push(expr);
+                continue;
+            }
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+                continue;
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(callee) = func {
+                    stack.push(callee);
+                }
+                stack.extend(args.iter_mut());
+                continue;
+            }
+            _ => continue,
+        };
+        let sheet = match sheet {
+            BoundSheet::Current => owner,
+            BoundSheet::Local(sid) => *sid,
+            _ => continue,
+        };
+        let Some(store) = wb.sheet(sheet) else {
+            continue;
+        };
+        let move_row = |row: &mut BoundAxis<RowId>| -> Option<u32> {
+            let (at, absolute) = row.resolve_index(Some(&store.rows), EXCEL_MAX_ROWS)?;
+            if absolute || down == 0 {
+                return Some(at);
+            }
+            *row = match store.rows.id_at(at + down) {
+                Some(id) => BoundAxis::Live { id, absolute },
+                None => BoundAxis::Deleted,
+            };
+            Some(at + down)
+        };
+        let top = move_row(r1);
+        let bottom = r2.map_or(top, move_row);
+        let col_at = |c: &BoundAxis<ColId>| Some(c.resolve_index(Some(&store.cols), EXCEL_MAX_COLS)?.0);
+        let left = col_at(c1);
+        let right = c2.map_or(left, col_at);
+        if let (Some(top), Some(left), Some(bottom), Some(right)) = (top, left, bottom, right) {
+            let rect = VisualRect::normalized(top, left, bottom, right);
+            match read.get_mut(nth) {
+                Some(dep) => {
+                    dep.rect.top_row = dep.rect.top_row.min(rect.top_row);
+                    dep.rect.bottom_row = dep.rect.bottom_row.max(rect.bottom_row);
+                }
+                None => read.push(DynamicDep { sheet, rect }),
+            }
+            nth += 1;
+        }
+    }
 }
 
 fn eval_database_fn(session: &mut EvalSession<'_>, args: &[EvalValue], op: DbOp) -> EvalValue {
@@ -334,7 +463,7 @@ fn eval_database_fn(session: &mut EvalSession<'_>, args: &[EvalValue], op: DbOp)
         return EvalValue::error(CellError::Value);
     }
 
-    let criteria_rows = compile_criteria_rows(session, &db, &crit);
+    let criteria_rows = compile_criteria_rows(session, &db, &crit, &args[2]);
     let date1904 = session.date1904();
 
     // Fast path for DGET (needs exact match count across rows, returns raw scalar).

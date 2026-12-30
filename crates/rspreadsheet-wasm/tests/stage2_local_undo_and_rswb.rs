@@ -948,7 +948,7 @@ fn regression_a2_all_14_array_formulas_survive_xlsx_and_rswb_save_reopen_and_edi
         (6, 6, "=SUM(A1:A5*B1:B5)", "700", "710"),
         (7, 6, "=SUM((C1:C5=\"Táo\")*A1:A5)", "90", "95"),
         (8, 6, "=SUMPRODUCT((C1:C5=\"Táo\")*(B1:B5>=4)*A1:A5)", "80", "80"),
-        (9, 6, "=AVERAGE(IF(C1:C5=\"Táo\",A1:A5))", "30", "31.6666666666667"),
+        (9, 6, "=AVERAGE(IF(C1:C5=\"Táo\",A1:A5))", "30", "31.66666667"),
         (10, 6, "=MIN(IF(C1:C5=\"Táo\",A1:A5))", "10", "15"),
         (11, 6, "=MAX(IF(C1:C5=\"Táo\",A1:A5))", "50", "50"),
         (12, 6, "=MEDIAN(IF(C1:C5=\"Táo\",A1:A5))", "30", "30"),
