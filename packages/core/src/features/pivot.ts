@@ -241,11 +241,14 @@ function create(host: FeatureHost, formula: string, data: PivotData, spec: Pivot
 }
 
 /** Changes the formula where it stands. Returns what is in its way, if anything. */
-function replace(host: FeatureHost, formula: string, data: PivotData, spec: PivotSpec, { area }: Existing): string | void {
+function replace(host: FeatureHost, formula: string, data: PivotData, spec: PivotSpec, existing: Existing): string | void {
   const { backend, sheet } = host;
+  const { area } = existing;
   const { startRow, startCol } = area;
+  const filled = (range: CellRange): number => backend.countNonEmptyInRange!(sheet, range).nonEmptyCount;
   const last = backend.getLastUsedCell(sheet);
-  if (last.row > area.endRow || last.col > area.endCol) {
+  const alone = filled({ startRow: 0, startCol: 0, endRow: last.row, endCol: last.col }) === filled(area);
+  if (!alone) {
     const result = backend.evaluate!(sheet, formula, LAST_ROW);
     const next = {
       startRow,
@@ -254,7 +257,6 @@ function replace(host: FeatureHost, formula: string, data: PivotData, spec: Pivo
       endCol: startCol + Math.max(result[0]?.length ?? 1, 1) - 1,
     };
     const common = { startRow, startCol, endRow: Math.min(next.endRow, area.endRow), endCol: Math.min(next.endCol, area.endCol) };
-    const filled = (range: CellRange): number => backend.countNonEmptyInRange!(sheet, range).nonEmptyCount;
     if (filled(next) > filled(common)) {
       const place = formatRangeAddress(next);
       return host.say({
@@ -265,7 +267,10 @@ function replace(host: FeatureHost, formula: string, data: PivotData, spec: Pivo
     }
   }
   editOrThrow(host, (b) => {
-    b.setRangeStyle(sheet, area, { numberFormatCode: 'General', bold: false, hAlign: 'general' });
+    const styled = alone
+      ? { ...area, endRow: area.endRow + SPARE_ROWS, endCol: area.endCol + SPARE_COLS * existing.spec.values.length }
+      : area;
+    b.setRangeStyle(sheet, styled, { numberFormatCode: 'General', bold: false, hAlign: 'general' });
     b.setCellInput(sheet, startRow, startCol, `=${formula}`);
     formatResult(b, sheet, b.getFormulaArea!(sheet, startRow, startCol)!, data, spec, host.locale);
   });
@@ -678,9 +683,9 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
         const { name } = source.table;
         form.note(
           t(
-            `Dữ liệu: bảng ${name} (${address}). Bảng tổng hợp luôn tính mọi dòng thuộc bảng này.`,
-            `Data: table ${name} (${address}). The pivot table always covers all rows of this table.`,
-            `数据：表 ${name}（${address}）。透视表始终包含该表的所有行。`,
+            `Dữ liệu: bảng ${name} (${address}). Chỉ tính các dòng thuộc bảng này; dòng nhập bên dưới cần được đưa vào bảng trước.`,
+            `Data: table ${name} (${address}). Only rows of this table count; rows typed below it must join the table first.`,
+            `数据：表 ${name}（${address}）。仅计入该表中的行；在下方输入的行须先加入该表。`,
           ),
         );
       } else {

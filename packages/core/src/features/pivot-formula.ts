@@ -198,7 +198,8 @@ function references({ sheet: name, range, grows, table }: PivotSource): Referenc
   return {
     title,
     data: (col) => `DROP(TAKE(${sheet}!${letters(col)}:${letters(col)},n),t)`,
-    names: ['n', `ROWS(TRIMRANGE(${all},2,0))`, 't', `ROW(${title(0)})`],
+    // `ROW` alone gives an array, which `DROP` in Excel would apply item by item.
+    names: ['n', `ROWS(TRIMRANGE(${all},2,0))`, 't', `MIN(ROW(${title(0)}))`],
   };
 }
 
@@ -549,7 +550,7 @@ function locate(
   const all = CELLS.exec(argumentsOf(argumentsOf(named.get('n'), 'ROWS')?.[0], 'TRIMRANGE')?.[0] ?? '');
   const columns = used.map((r) => Number(r.column));
   const titles = all
-    ? Number(CELLS.exec(argumentsOf(named.get('t'), 'ROW')?.[0] ?? '')?.[3] ?? 0) - 1
+    ? Number(CELLS.exec(argumentsOf(argumentsOf(named.get('t'), 'MIN')?.[0], 'ROW')?.[0] ?? '')?.[3] ?? 0) - 1
     : first.startRow - Number(!withTitles);
   if (titles < 0) return null;
   const found = dataAt(sheet, titles, Math.min(...columns), Math.max(...columns));
