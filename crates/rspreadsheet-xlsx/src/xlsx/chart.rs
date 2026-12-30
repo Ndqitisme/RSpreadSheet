@@ -20,7 +20,9 @@ fn formula_spans(xml: &str) -> Vec<Range<usize>> {
         let local = name.rsplit(':').next().unwrap_or_default();
         if matches!(local, "f" | "sqref") && !name.starts_with('/') && !xml[tag..end].ends_with('/') {
             let close = xml[at..].find('<').map_or(xml.len(), |i| at + i);
-            spans.push(at..close);
+            if close > at {
+                spans.push(at..close);
+            }
             at = close;
         }
     }
