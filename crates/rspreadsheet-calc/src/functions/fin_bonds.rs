@@ -12,7 +12,7 @@ use rspreadsheet_model::CellError;
 use crate::eval::EvalSession;
 use crate::functions::date_fin::yearfrac_fraction;
 use crate::functions::{arg_num, arg_num_no_bool, finite_or_num};
-use crate::value::EvalValue;
+use crate::value::{Array2D, EvalValue};
 
 /// Proleptic Gregorian days between `1899-12-30` and `1970-01-01`.
 const EXCEL_1900_UNIX_OFFSET: i64 = 25_569;
@@ -27,47 +27,53 @@ pub fn try_eval_eager(
     upper_name: &str,
     args: &[EvalValue],
 ) -> Option<EvalValue> {
-    match upper_name {
+    let eval: fn(&mut EvalSession<'_>, &[EvalValue]) -> Result<f64, CellError> = match upper_name {
         // Coupon Schedule (6)
-        "COUPDAYBS" => Some(fn_coupdaybs(session, args)),
-        "COUPDAYS" => Some(fn_coupdays(session, args)),
-        "COUPDAYSNC" => Some(fn_coupdaysnc(session, args)),
-        "COUPNCD" => Some(fn_coupncd(session, args)),
-        "COUPNUM" => Some(fn_coupnum(session, args)),
-        "COUPPCD" => Some(fn_couppcd(session, args)),
+        "COUPDAYBS" => fn_coupdaybs,
+        "COUPDAYS" => fn_coupdays,
+        "COUPDAYSNC" => fn_coupdaysnc,
+        "COUPNCD" => fn_coupncd,
+        "COUPNUM" => fn_coupnum,
+        "COUPPCD" => fn_couppcd,
 
         // Coupon Bonds & Accrued Interest (10)
-        "ACCRINT" => Some(fn_accrint(session, args)),
-        "ACCRINTM" => Some(fn_accrintm(session, args)),
-        "PRICE" => Some(fn_price(session, args)),
-        "YIELD" => Some(fn_yield(session, args)),
-        "DURATION" => Some(fn_duration(session, args)),
-        "MDURATION" => Some(fn_mduration(session, args)),
-        "ODDFPRICE" => Some(fn_oddfprice(session, args)),
-        "ODDFYIELD" => Some(fn_oddfyield(session, args)),
-        "ODDLPRICE" => Some(fn_oddlprice(session, args)),
-        "ODDLYIELD" => Some(fn_oddlyield(session, args)),
+        "ACCRINT" => fn_accrint,
+        "ACCRINTM" => fn_accrintm,
+        "PRICE" => fn_price,
+        "YIELD" => fn_yield,
+        "DURATION" => fn_duration,
+        "MDURATION" => fn_mduration,
+        "ODDFPRICE" => fn_oddfprice,
+        "ODDFYIELD" => fn_oddfyield,
+        "ODDLPRICE" => fn_oddlprice,
+        "ODDLYIELD" => fn_oddlyield,
 
         // Discount / Maturity Securities & Treasury Bills (10)
-        "DISC" => Some(fn_disc(session, args)),
-        "INTRATE" => Some(fn_intrate(session, args)),
-        "PRICEDISC" => Some(fn_pricedisc(session, args)),
-        "PRICEMAT" => Some(fn_pricemat(session, args)),
-        "RECEIVED" => Some(fn_received(session, args)),
-        "YIELDDISC" => Some(fn_yielddisc(session, args)),
-        "YIELDMAT" => Some(fn_yieldmat(session, args)),
-        "TBILLEQ" => Some(fn_tbilleq(session, args)),
-        "TBILLPRICE" => Some(fn_tbillprice(session, args)),
-        "TBILLYIELD" => Some(fn_tbillyield(session, args)),
+        "DISC" => fn_disc,
+        "INTRATE" => fn_intrate,
+        "PRICEDISC" => fn_pricedisc,
+        "PRICEMAT" => fn_pricemat,
+        "RECEIVED" => fn_received,
+        "YIELDDISC" => fn_intrate,
+        "YIELDMAT" => fn_yieldmat,
+        "TBILLEQ" => fn_tbilleq,
+        "TBILLPRICE" => fn_tbillprice,
+        "TBILLYIELD" => fn_tbillyield,
 
         // Depreciation & Straight-Principal Interest (4)
-        "AMORDEGRC" => Some(fn_amordegrc(session, args)),
-        "AMORLINC" => Some(fn_amorlinc(session, args)),
-        "ISPMT" => Some(fn_ispmt(session, args)),
-        "VDB" => Some(fn_vdb(session, args)),
+        "AMORDEGRC" => fn_amordegrc,
+        "AMORLINC" => fn_amorlinc,
+        "ISPMT" => fn_ispmt,
+        "VDB" => fn_vdb,
 
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(lift_scalar_params(
+        session,
+        args,
+        |_| false,
+        &|session, args| number_or_error(eval(session, args)),
+    ))
 }
 
 // Pure-Rust Financial Calendar Arithmetic (1900 & 1904 Date Systems)
@@ -181,7 +187,11 @@ fn unchecked_day_from_ymd(
     let unix_days = days_from_civil(year, month, 1) + (day as i64) - 1;
     let serial = if !date1904 {
         let pg = unix_days + EXCEL_1900_UNIX_OFFSET;
-        if pg >= 61 { pg } else { pg - 1 }
+        if pg >= 61 {
+            pg
+        } else {
+            pg - 1
+        }
     } else {
         unix_days + EXCEL_1904_UNIX_OFFSET
     };
@@ -324,46 +334,130 @@ fn days_between_acc(
 
 // Argument Coercion & Validation Helpers
 
-#[inline]
-fn arg_date_no_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<i64, CellError> {
-    let v = arg_num_no_bool(session, arg)?;
-    if v < 0.0 || v > (max_serial(session.date1904()) as f64) {
-        return Err(CellError::Num);
-    }
-    Ok(v.floor() as i64)
-}
+/// Arguments of one call as numbers; `None` stands for an optional argument that was left out.
+pub(super) struct NumArgs([Option<f64>; 9]);
 
-#[inline]
-fn arg_date_allow_bool(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<i64, CellError> {
-    let v = arg_num(session, arg)?;
-    if v < 0.0 || v > (max_serial(session.date1904()) as f64) {
-        return Err(CellError::Num);
+impl NumArgs {
+    fn get(&self, idx: usize) -> Option<f64> {
+        self.0.get(idx).copied().flatten()
     }
-    Ok(v.floor() as i64)
-}
 
-fn parse_freq(session: &mut EvalSession<'_>, arg: &EvalValue) -> Result<u32, CellError> {
-    let v = arg_num_no_bool(session, arg)?.floor() as i64;
-    match v {
-        1 | 2 | 4 => Ok(v as u32),
-        _ => Err(CellError::Num),
+    pub(super) fn num(&self, idx: usize) -> f64 {
+        self.get(idx).unwrap_or(0.0)
     }
-}
 
-fn parse_basis_opt(
-    session: &mut EvalSession<'_>,
-    arg: Option<&EvalValue>,
-) -> Result<u32, CellError> {
-    match arg {
-        None | Some(EvalValue::Omitted) => Ok(0),
-        Some(v) => {
-            let b = arg_num_no_bool(session, v)?.floor() as i64;
-            if (0..=4).contains(&b) {
-                Ok(b as u32)
-            } else {
-                Err(CellError::Num)
-            }
+    pub(super) fn num_or(&self, idx: usize, default: f64) -> f64 {
+        self.get(idx).unwrap_or(default)
+    }
+
+    fn date(&self, idx: usize, date1904: bool) -> Result<i64, CellError> {
+        let v = self.num(idx);
+        if v < 0.0 || v > max_serial(date1904) as f64 {
+            return Err(CellError::Num);
         }
+        Ok(v.floor() as i64)
+    }
+
+    fn frequency(&self, idx: usize) -> Result<u32, CellError> {
+        match self.num(idx).floor() as i64 {
+            v @ (1 | 2 | 4) => Ok(v as u32),
+            _ => Err(CellError::Num),
+        }
+    }
+
+    fn basis(&self, idx: usize) -> Result<u32, CellError> {
+        match self.num(idx).floor() as i64 {
+            v @ 0..=4 => Ok(v as u32),
+            _ => Err(CellError::Num),
+        }
+    }
+}
+
+/// Reads the arguments of a function that Excel took over from the Analysis ToolPak. These reject
+/// booleans with `#VALUE!` and an empty required argument (`F(, x)`) with `#N/A`. Every argument is
+/// converted before any is range-checked, so an error value wins over `#NUM!`.
+pub(super) fn toolpak_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    required: usize,
+    max: usize,
+) -> Result<NumArgs, CellError> {
+    if !(required..=max).contains(&args.len()) {
+        return Err(CellError::Value);
+    }
+    let mut out = NumArgs([None; 9]);
+    for (idx, (slot, arg)) in out.0.iter_mut().zip(args).enumerate() {
+        *slot = match arg {
+            EvalValue::Omitted if idx < required => return Err(CellError::NA),
+            EvalValue::Omitted => None,
+            arg => Some(arg_num_no_bool(session, arg)?),
+        };
+    }
+    Ok(out)
+}
+
+/// Evaluates `f` once per element when an array or a multi-cell range is passed for a scalar
+/// parameter, so that the result spills. `takes_array` names the parameters that consume a whole
+/// array themselves.
+pub(super) fn lift_scalar_params(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    takes_array: fn(usize) -> bool,
+    f: &dyn Fn(&mut EvalSession<'_>, &[EvalValue]) -> EvalValue,
+) -> EvalValue {
+    let is_multi = |arg: &EvalValue| match arg {
+        EvalValue::Array(arr) => !arr.is_single(),
+        EvalValue::Reference(r) => {
+            !session.legacy_implicit_intersection
+                && !(r.areas.len() == 1 && r.areas[0].rect.is_single_cell())
+        }
+        _ => false,
+    };
+    let lifted: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter(|(idx, arg)| !takes_array(*idx) && is_multi(arg))
+        .map(|(idx, _)| idx)
+        .collect();
+    if lifted.is_empty() {
+        return f(session, args);
+    }
+    let mut arrays = Vec::with_capacity(lifted.len());
+    let (mut rows, mut cols) = (1, 1);
+    for &idx in &lifted {
+        match session.to_array(&args[idx]) {
+            Ok(arr) => {
+                rows = rows.max(arr.rows);
+                cols = cols.max(arr.cols);
+                arrays.push(arr);
+            }
+            Err(e) => return EvalValue::error(e),
+        }
+    }
+    let Some(total) = rows
+        .checked_mul(cols)
+        .filter(|&t| t <= crate::MAX_ARRAY_CELLS)
+    else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut call = args.to_vec();
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            for (&idx, arr) in lifted.iter().zip(&arrays) {
+                call[idx] = EvalValue::Scalar(arr.get_broadcast(r, c));
+            }
+            let value = f(session, &call);
+            values.push(session.to_scalar(&value));
+        }
+    }
+    EvalValue::Array(Array2D::new(rows, cols, values))
+}
+
+pub(super) fn number_or_error(res: Result<f64, CellError>) -> EvalValue {
+    match res {
+        Ok(v) => finite_or_num(v),
+        Err(e) => EvalValue::error(e),
     }
 }
 
@@ -470,112 +564,81 @@ fn coupon_days_a(
     Ok(basis_days(prev, set, basis))
 }
 
+struct CouponArgs {
+    settlement: i64,
+    maturity: i64,
+    frequency: u32,
+    basis: u32,
+}
+
 fn parse_coupon_args(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
-) -> Result<(i64, i64, u32, u32), CellError> {
-    if !(3..=4).contains(&args.len()) {
-        return Err(CellError::Value);
-    }
-    let settlement = arg_date_no_bool(session, &args[0])?;
-    let maturity = arg_date_no_bool(session, &args[1])?;
-    let frequency = parse_freq(session, &args[2])?;
-    let basis = parse_basis_opt(session, args.get(3))?;
-    if settlement >= maturity {
+) -> Result<CouponArgs, CellError> {
+    let a = toolpak_args(session, args, 3, 4)?;
+    let date1904 = session.date1904();
+    let out = CouponArgs {
+        settlement: a.date(0, date1904)?,
+        maturity: a.date(1, date1904)?,
+        frequency: a.frequency(2)?,
+        basis: a.basis(3)?,
+    };
+    if out.settlement >= out.maturity {
         return Err(CellError::Num);
     }
-    Ok((settlement, maturity, frequency, basis))
+    Ok(out)
 }
 
-fn fn_coupdaybs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, basis) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    match coupon_days_a(set, mat, freq, basis, session.date1904()) {
-        Ok(v) => finite_or_num(v),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_coupdaybs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
+    coupon_days_a(
+        t.settlement,
+        t.maturity,
+        t.frequency,
+        t.basis,
+        session.date1904(),
+    )
 }
 
-fn fn_coupdays(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, basis) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_coupdays(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
     let d1904 = session.date1904();
-    let res = if basis == 1 {
-        coupdays_actual(set, mat, freq, d1904)
+    if t.basis == 1 {
+        coupdays_actual(t.settlement, t.maturity, t.frequency, d1904)
     } else {
-        coupon_days_e(set, mat, freq, basis, d1904)
-    };
-    match res {
-        Ok(v) => finite_or_num(v),
-        Err(e) => EvalValue::error(e),
+        coupon_days_e(t.settlement, t.maturity, t.frequency, t.basis, d1904)
     }
 }
 
-fn fn_coupdaysnc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, basis) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_coupdaysnc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
     let d1904 = session.date1904();
-    let (pcd, ncd) = match find_pcd_ncd(set, mat, freq, d1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let set_d = match day_of(set, d1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
-    let next_d = match day_of(ncd, d1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
-    if basis == 0 {
-        let prev_d = match day_of(pcd.max(0), d1904) {
-            Ok(d) => d,
-            Err(e) => return EvalValue::error(e),
-        };
+    let (pcd, ncd) = find_pcd_ncd(t.settlement, t.maturity, t.frequency, d1904)?;
+    let set_d = day_of(t.settlement, d1904)?;
+    let next_d = day_of(ncd, d1904)?;
+    if t.basis == 0 {
+        let prev_d = day_of(pcd.max(0), d1904)?;
         let total = days_30_360_us(prev_d, next_d, true);
-        let to_set = days_30_360_us(prev_d, set_d, false);
-        return finite_or_num(total - to_set);
+        return Ok(total - days_30_360_us(prev_d, set_d, false));
     }
-    finite_or_num(basis_days(set_d, next_d, basis))
+    Ok(basis_days(set_d, next_d, t.basis))
 }
 
-fn fn_coupncd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, _) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    match find_pcd_ncd(set, mat, freq, session.date1904()) {
-        Ok((_, ncd)) => EvalValue::number(ncd as f64),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_coupncd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
+    let (_, ncd) = find_pcd_ncd(t.settlement, t.maturity, t.frequency, session.date1904())?;
+    Ok(ncd as f64)
 }
 
-fn fn_coupnum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, _) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    match coupon_count(set, mat, freq, session.date1904()) {
-        Ok(n) => EvalValue::number(n as f64),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_coupnum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
+    coupon_count(t.settlement, t.maturity, t.frequency, session.date1904()).map(f64::from)
 }
 
-fn fn_couppcd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (set, mat, freq, _) = match parse_coupon_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    match find_pcd_ncd(set, mat, freq, session.date1904()) {
-        Ok((pcd, _)) => EvalValue::number(pcd.max(0) as f64),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_couppcd(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_coupon_args(session, args)?;
+    let (pcd, _) = find_pcd_ncd(t.settlement, t.maturity, t.frequency, session.date1904())?;
+    Ok(pcd.max(0) as f64)
 }
 
 // Standard Bond Pricing, Yield, Duration & Accrued Interest
@@ -591,7 +654,12 @@ struct BondTerms {
 }
 
 fn compute_bond_price(terms: &BondTerms, yld: f64) -> Result<f64, CellError> {
-    let n = coupon_count(terms.settlement, terms.maturity, terms.frequency, terms.date1904)? as f64;
+    let n = coupon_count(
+        terms.settlement,
+        terms.maturity,
+        terms.frequency,
+        terms.date1904,
+    )? as f64;
     let e = coupon_days_e(
         terms.settlement,
         terms.maturity,
@@ -689,123 +757,58 @@ where
     Err(CellError::Num)
 }
 
-fn fn_price(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(6..=7).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let settlement = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let maturity = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let yld = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let redemption = match arg_num_no_bool(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let frequency = match parse_freq(session, &args[5]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(6)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if rate < 0.0 || yld < 0.0 || redemption <= 0.0 || settlement >= maturity {
-        return EvalValue::error(CellError::Num);
-    }
+/// Arguments of `PRICE` and `YIELD`: the bond and the given yield or price.
+fn parse_bond_terms(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<(BondTerms, f64), CellError> {
+    let a = toolpak_args(session, args, 6, 7)?;
+    let date1904 = session.date1904();
     let terms = BondTerms {
-        settlement,
-        maturity,
-        rate,
-        redemption,
-        frequency,
-        basis,
-        date1904: session.date1904(),
+        settlement: a.date(0, date1904)?,
+        maturity: a.date(1, date1904)?,
+        rate: a.num(2),
+        redemption: a.num(4),
+        frequency: a.frequency(5)?,
+        basis: a.basis(6)?,
+        date1904,
     };
-    match compute_bond_price(&terms, yld) {
-        Ok(p) => finite_or_num(p),
-        Err(e) => EvalValue::error(e),
+    if terms.rate < 0.0 || terms.redemption <= 0.0 || terms.settlement >= terms.maturity {
+        return Err(CellError::Num);
     }
+    Ok((terms, a.num(3)))
 }
 
-fn fn_yield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(6..=7).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+fn fn_price(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, yld) = parse_bond_terms(session, args)?;
+    if yld < 0.0 {
+        return Err(CellError::Num);
     }
-    let settlement = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let maturity = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pr = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let redemption = match arg_num_no_bool(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let frequency = match parse_freq(session, &args[5]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(6)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if rate < 0.0 || pr <= 0.0 || redemption <= 0.0 || settlement >= maturity {
-        return EvalValue::error(CellError::Num);
+    compute_bond_price(&terms, yld)
+}
+
+fn fn_yield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, pr) = parse_bond_terms(session, args)?;
+    if pr <= 0.0 {
+        return Err(CellError::Num);
     }
-    let terms = BondTerms {
-        settlement,
-        maturity,
-        rate,
-        redemption,
-        frequency,
-        basis,
-        date1904: session.date1904(),
-    };
-    match solve_yield(pr, rate, |y| compute_bond_price(&terms, y).ok()) {
-        Ok(y) => finite_or_num(y),
-        Err(e) => EvalValue::error(e),
-    }
+    solve_yield(pr, terms.rate, |y| compute_bond_price(&terms, y).ok())
 }
 
 fn compute_macaulay_duration(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
 ) -> Result<(f64, f64, u32), CellError> {
-    if !(5..=6).contains(&args.len()) {
-        return Err(CellError::Value);
-    }
-    let settlement = arg_date_no_bool(session, &args[0])?;
-    let maturity = arg_date_no_bool(session, &args[1])?;
-    let rate = arg_num_no_bool(session, &args[2])?;
-    let yld = arg_num_no_bool(session, &args[3])?;
-    let frequency = parse_freq(session, &args[4])?;
-    let basis = parse_basis_opt(session, args.get(5))?;
+    let args = toolpak_args(session, args, 5, 6)?;
+    let d1904 = session.date1904();
+    let settlement = args.date(0, d1904)?;
+    let maturity = args.date(1, d1904)?;
+    let (rate, yld) = (args.num(2), args.num(3));
+    let frequency = args.frequency(4)?;
+    let basis = args.basis(5)?;
     if rate < 0.0 || yld < 0.0 || settlement >= maturity {
         return Err(CellError::Num);
     }
-    let d1904 = session.date1904();
     let n = coupon_count(settlement, maturity, frequency, d1904)? as f64;
     let e = coupon_days_e(settlement, maturity, frequency, basis, d1904)?;
     let a = coupon_days_a(settlement, maturity, frequency, basis, d1904)?;
@@ -834,18 +837,13 @@ fn compute_macaulay_duration(
     Ok((num / den / freq, yld, frequency))
 }
 
-fn fn_duration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    match compute_macaulay_duration(session, args) {
-        Ok((dur, _, _)) => finite_or_num(dur),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_duration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    compute_macaulay_duration(session, args).map(|(dur, _, _)| dur)
 }
 
-fn fn_mduration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    match compute_macaulay_duration(session, args) {
-        Ok((dur, yld, freq)) => finite_or_num(dur / (1.0 + yld / (freq as f64))),
-        Err(e) => EvalValue::error(e),
-    }
+fn fn_mduration(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (dur, yld, freq) = compute_macaulay_duration(session, args)?;
+    Ok(dur / (1.0 + yld / (freq as f64)))
 }
 
 // Odd-First & Odd-Last Coupon Bonds (`ODDF*`, `ODDL*`)
@@ -1007,21 +1005,19 @@ fn parse_oddf_terms(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
 ) -> Result<(OddFirstTerms, f64), CellError> {
-    if !(8..=9).contains(&args.len()) {
-        return Err(CellError::Value);
-    }
-    let settlement = arg_date_no_bool(session, &args[0])?;
-    let maturity = arg_date_no_bool(session, &args[1])?;
-    let issue = arg_date_no_bool(session, &args[2])?;
-    let first_coupon = arg_date_no_bool(session, &args[3])?;
-    let rate = arg_num_no_bool(session, &args[4])?;
-    let yld_or_pr = arg_num_no_bool(session, &args[5])?;
-    let redemption = arg_num_no_bool(session, &args[6])?;
-    let frequency = parse_freq(session, &args[7])?;
-    let basis = parse_basis_opt(session, args.get(8))?;
+    let args = toolpak_args(session, args, 8, 9)?;
     let date1904 = session.date1904();
+    let settlement = args.date(0, date1904)?;
+    let maturity = args.date(1, date1904)?;
+    let issue = args.date(2, date1904)?;
+    let first_coupon = args.date(3, date1904)?;
+    let rate = args.num(4);
+    let yld_or_pr = args.num(5);
+    let redemption = args.num(6);
+    let frequency = args.frequency(7)?;
+    let basis = args.basis(8)?;
 
-    if issue >= first_coupon || first_coupon > maturity || settlement >= maturity {
+    if issue >= settlement || settlement >= first_coupon || first_coupon >= maturity {
         return Err(CellError::Num);
     }
     validate_first_coupon(first_coupon, maturity, frequency, date1904)?;
@@ -1044,32 +1040,20 @@ fn parse_oddf_terms(
     ))
 }
 
-fn fn_oddfprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (terms, yld) = match parse_oddf_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_oddfprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, yld) = parse_oddf_terms(session, args)?;
     if yld < 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    match compute_oddfprice(&terms, yld) {
-        Ok(p) => finite_or_num(p),
-        Err(e) => EvalValue::error(e),
-    }
+    compute_oddfprice(&terms, yld)
 }
 
-fn fn_oddfyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (terms, pr) = match parse_oddf_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_oddfyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, pr) = parse_oddf_terms(session, args)?;
     if pr <= 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    match solve_yield(pr, terms.rate, |y| compute_oddfprice(&terms, y).ok()) {
-        Ok(y) => finite_or_num(y),
-        Err(e) => EvalValue::error(e),
-    }
+    solve_yield(pr, terms.rate, |y| compute_oddfprice(&terms, y).ok())
 }
 
 fn odd_last_eval(t: &OddLastTerms, pr_or_yld: f64, is_price: bool) -> Result<f64, CellError> {
@@ -1137,19 +1121,18 @@ fn parse_oddl_terms(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
 ) -> Result<(OddLastTerms, f64), CellError> {
-    if !(7..=8).contains(&args.len()) {
-        return Err(CellError::Value);
-    }
-    let settlement = arg_date_no_bool(session, &args[0])?;
-    let maturity = arg_date_no_bool(session, &args[1])?;
-    let last_interest = arg_date_no_bool(session, &args[2])?;
-    let rate = arg_num_no_bool(session, &args[3])?;
-    let yld_or_pr = arg_num_no_bool(session, &args[4])?;
-    let redemption = arg_num_no_bool(session, &args[5])?;
-    let frequency = parse_freq(session, &args[6])?;
-    let basis = parse_basis_opt(session, args.get(7))?;
+    let args = toolpak_args(session, args, 7, 8)?;
+    let date1904 = session.date1904();
+    let settlement = args.date(0, date1904)?;
+    let maturity = args.date(1, date1904)?;
+    let last_interest = args.date(2, date1904)?;
+    let rate = args.num(3);
+    let yld_or_pr = args.num(4);
+    let redemption = args.num(5);
+    let frequency = args.frequency(6)?;
+    let basis = args.basis(7)?;
 
-    if last_interest >= maturity || settlement >= maturity || rate < 0.0 || redemption <= 0.0 {
+    if last_interest >= settlement || settlement >= maturity || rate < 0.0 || redemption <= 0.0 {
         return Err(CellError::Num);
     }
     Ok((
@@ -1161,41 +1144,49 @@ fn parse_oddl_terms(
             redemption,
             frequency,
             basis,
-            date1904: session.date1904(),
+            date1904,
         },
         yld_or_pr,
     ))
 }
 
-fn fn_oddlprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (terms, yld) = match parse_oddl_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_oddlprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, yld) = parse_oddl_terms(session, args)?;
     if yld < 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    match odd_last_eval(&terms, yld, true) {
-        Ok(p) => finite_or_num(p),
-        Err(e) => EvalValue::error(e),
-    }
+    odd_last_eval(&terms, yld, true)
 }
 
-fn fn_oddlyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (terms, pr) = match parse_oddl_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_oddlyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (terms, pr) = parse_oddl_terms(session, args)?;
     if pr <= 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    match odd_last_eval(&terms, pr, false) {
-        Ok(y) => finite_or_num(y),
-        Err(e) => EvalValue::error(e),
-    }
+    odd_last_eval(&terms, pr, false)
 }
 
 // Accrued Interest (`ACCRINT`, `ACCRINTM`)
+
+/// Par value that `ACCRINT` and `ACCRINTM` use when it is left out.
+const DEFAULT_PAR: f64 = 1000.0;
+
+/// [`toolpak_args`] for the two functions whose `par`, at `par_idx`, may be left out before later
+/// arguments.
+fn accrued_interest_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    par_idx: usize,
+    required: usize,
+    max: usize,
+) -> Result<NumArgs, CellError> {
+    if !matches!(args.get(par_idx), Some(EvalValue::Omitted)) {
+        return toolpak_args(session, args, required, max);
+    }
+    let mut args = args.to_vec();
+    args[par_idx] = EvalValue::number(DEFAULT_PAR);
+    toolpak_args(session, &args, required, max)
+}
 
 fn acc_find_pcd_ncd(
     start: FinDay,
@@ -1244,170 +1235,75 @@ fn acc_coup_days(
     }
 }
 
-fn fn_accrint(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+fn fn_accrint(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
     if !(6..=8).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+        return Err(CellError::Value);
     }
-    let d1904 = session.date1904();
-    let issue_s = match arg_date_allow_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let first_s = match arg_date_allow_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let settl_s = match arg_date_allow_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let par = match arg_num(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let freq_i = match arg_num(session, &args[5]) {
-        Ok(v) => v.floor() as i64,
-        Err(e) => return EvalValue::error(e),
-    };
-    let freq = match freq_i {
-        1 | 2 | 4 => freq_i as u32,
-        _ => return EvalValue::error(CellError::Num),
-    };
-    let basis = match args.get(6) {
-        None | Some(EvalValue::Omitted) => 0u32,
-        Some(v) => match arg_num(session, v) {
-            Ok(f) if (0..=4).contains(&(f.floor() as i64)) => f.floor() as u32,
-            Ok(_) => return EvalValue::error(CellError::Num),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
+    let a = accrued_interest_args(session, &args[..args.len().min(7)], 4, 6, 7)?;
     let calc_method = match args.get(7) {
         None | Some(EvalValue::Omitted) => true,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => session.to_scalar(v).to_bool()?,
     };
-
-    if rate <= 0.0 || par <= 0.0 || issue_s >= settl_s {
-        return EvalValue::error(CellError::Num);
+    let d1904 = session.date1904();
+    let issue = day_of(a.date(0, d1904)?, d1904)?;
+    let first_int = day_of(a.date(1, d1904)?, d1904)?;
+    let settlement = day_of(a.date(2, d1904)?, d1904)?;
+    let (rate, par) = (a.num(3), a.num_or(4, DEFAULT_PAR));
+    let freq = a.frequency(5)?;
+    let basis = a.basis(6)?;
+    if rate <= 0.0 || par <= 0.0 || issue >= settlement {
+        return Err(CellError::Num);
     }
-    let (issue, first_int, settlement) = match (
-        day_of(issue_s, d1904),
-        day_of(first_s, d1904),
-        day_of(settl_s, d1904),
-    ) {
-        (Ok(i), Ok(f), Ok(s)) => (i, f, s),
-        _ => return EvalValue::error(CellError::Num),
-    };
 
     let num_months = (12 / freq) as i32;
     let freq_f = freq as f64;
     let eom = is_last_day_of_month(first_int, d1904);
     let calc = if calc_method { 1.0 } else { 0.0 };
 
-    let reg_pcd = match add_months(first_int, -num_months, eom, d1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let reg_pcd = add_months(first_int, -num_months, eom, d1904)?;
     let pcd = if settlement > first_int && calc_method {
-        match acc_find_pcd_ncd(first_int, settlement, num_months, eom, d1904) {
-            Ok((_, trailing)) => trailing,
-            Err(e) => return EvalValue::error(e),
-        }
+        acc_find_pcd_ncd(first_int, settlement, num_months, eom, d1904)?.1
     } else {
         reg_pcd
     };
 
     let first_date = if issue > pcd { issue } else { pcd };
-    let days0 = match days_between_acc(first_date, settlement, true, basis, d1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
-    let coup_days0 = match acc_coup_days(reg_pcd, first_int, freq, basis, d1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let days0 = days_between_acc(first_date, settlement, true, basis, d1904)?;
+    let coup_days0 = acc_coup_days(reg_pcd, first_int, freq, basis, d1904)?;
     let mut acc = days0 / coup_days0;
 
     let mut front = pcd;
     while front > issue {
         let period_end = front;
-        front = match add_months(front, -num_months, eom, d1904) {
-            Ok(d) => d,
-            Err(e) => return EvalValue::error(e),
-        };
+        front = add_months(front, -num_months, eom, d1904)?;
         let period_start = front;
         if issue <= period_start {
             acc += calc;
         } else {
-            let num = if basis == 0 {
-                days_30_360_us(issue, period_end, false)
-            } else {
-                match days_between_acc(issue, period_end, true, basis, d1904) {
-                    Ok(d) => d,
-                    Err(e) => return EvalValue::error(e),
-                }
-            };
-            let den = if basis == 0 {
-                days_30_360_us(period_start, period_end, true)
-            } else if basis == 2 {
-                360.0 / freq_f
-            } else if basis == 3 {
-                365.0 / freq_f
-            } else {
-                match days_between_acc(period_start, period_end, false, basis, d1904) {
-                    Ok(d) => d,
-                    Err(e) => return EvalValue::error(e),
-                }
+            let num = days_between_acc(issue, period_end, true, basis, d1904)?;
+            let den = match basis {
+                0 => days_30_360_us(period_start, period_end, true),
+                2 => 360.0 / freq_f,
+                3 => 365.0 / freq_f,
+                _ => days_between_acc(period_start, period_end, false, basis, d1904)?,
             };
             acc += num / den;
         }
     }
-    finite_or_num(par * rate / freq_f * acc)
+    Ok(par * rate / freq_f * acc)
 }
 
-fn fn_accrintm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(3..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let issue = match arg_date_allow_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let settlement = match arg_date_allow_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let par = match args.get(3) {
-        None | Some(EvalValue::Omitted) => 1000.0,
-        Some(v) => match arg_num(session, v) {
-            Ok(p) => p,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let basis = match args.get(4) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match arg_num(session, v) {
-            Ok(b) => b.trunc() as i64,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
+fn fn_accrintm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let a = accrued_interest_args(session, args, 3, 3, 5)?;
+    let d1904 = session.date1904();
+    let (issue, settlement) = (a.date(0, d1904)?, a.date(1, d1904)?);
+    let (rate, par) = (a.num(2), a.num_or(3, DEFAULT_PAR));
+    let basis = a.basis(4)?;
     if rate <= 0.0 || par <= 0.0 || issue >= settlement {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    match yearfrac_fraction(issue as f64, settlement as f64, basis, session.date1904()) {
-        Ok(yf) => finite_or_num(par * rate * yf),
-        Err(e) => EvalValue::error(e),
-    }
+    let years = yearfrac_fraction(issue as f64, settlement as f64, basis as i64, d1904)?;
+    Ok(par * rate * years)
 }
 
 // Discount / Maturity Securities & Treasury Bills (10 functions)
@@ -1432,265 +1328,113 @@ fn mat_factors(
     Ok((a, dim, dim - a))
 }
 
-fn fn_disc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(4..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pr = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let red = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(4)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if pr <= 0.0 || red <= 0.0 || set >= mat {
-        return EvalValue::error(CellError::Num);
-    }
-    let yf = match yearfrac_fraction(set as f64, mat as f64, basis as i64, session.date1904()) {
-        Ok(f) if f != 0.0 => f,
-        Ok(_) => return EvalValue::error(CellError::Div0),
-        Err(e) => return EvalValue::error(e),
-    };
-    finite_or_num((1.0 - pr / red) / yf)
+/// Two dates, two amounts and an optional basis: the shape of the discount-security functions.
+struct DiscountArgs {
+    years: f64,
+    first: f64,
+    second: f64,
 }
 
-fn fn_intrate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(4..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+fn parse_discount_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<DiscountArgs, CellError> {
+    let a = toolpak_args(session, args, 4, 5)?;
+    let d1904 = session.date1904();
+    let (settlement, maturity) = (a.date(0, d1904)?, a.date(1, d1904)?);
+    let (first, second) = (a.num(2), a.num(3));
+    let basis = a.basis(4)?;
+    if first <= 0.0 || second <= 0.0 || settlement >= maturity {
+        return Err(CellError::Num);
     }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let inv = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let red = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(4)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if inv <= 0.0 || red <= 0.0 || set >= mat {
-        return EvalValue::error(CellError::Num);
-    }
-    let yf = match yearfrac_fraction(set as f64, mat as f64, basis as i64, session.date1904()) {
-        Ok(f) if f != 0.0 => f,
-        Ok(_) => return EvalValue::error(CellError::Div0),
-        Err(e) => return EvalValue::error(e),
-    };
-    finite_or_num((red / inv - 1.0) / yf)
+    let years = yearfrac_fraction(settlement as f64, maturity as f64, basis as i64, d1904)?;
+    Ok(DiscountArgs {
+        years,
+        first,
+        second,
+    })
 }
 
-fn fn_pricedisc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(4..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+fn per_year(gain: f64, years: f64) -> Result<f64, CellError> {
+    if years == 0.0 {
+        return Err(CellError::Div0);
     }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let disc = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let red = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(4)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if disc <= 0.0 || red <= 0.0 || set >= mat {
-        return EvalValue::error(CellError::Num);
-    }
-    let yf = match yearfrac_fraction(set as f64, mat as f64, basis as i64, session.date1904()) {
-        Ok(f) => f,
-        Err(e) => return EvalValue::error(e),
-    };
-    finite_or_num(red * (1.0 - disc * yf))
+    Ok(gain / years)
 }
 
-fn fn_pricemat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(5..=6).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let issue = match arg_date_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let yld = match arg_num_no_bool(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(5)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if rate < 0.0 || yld < 0.0 || set >= mat || issue >= set {
-        return EvalValue::error(CellError::Num);
-    }
-    let (a, dim, dsm) = match mat_factors(issue, set, mat, basis, session.date1904()) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let denom = 1.0 + yld * dsm;
-    if denom == 0.0 {
-        return EvalValue::error(CellError::Div0);
-    }
-    finite_or_num(100.0 * ((1.0 + rate * dim) / denom - rate * a))
+fn fn_disc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_discount_args(session, args)?;
+    per_year(1.0 - t.first / t.second, t.years)
 }
 
-fn fn_received(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(4..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let inv = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let disc = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(4)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if inv <= 0.0 || disc <= 0.0 || set >= mat {
-        return EvalValue::error(CellError::Num);
-    }
-    let yf = match yearfrac_fraction(set as f64, mat as f64, basis as i64, session.date1904()) {
-        Ok(f) => f,
-        Err(e) => return EvalValue::error(e),
-    };
-    let denom = 1.0 - disc * yf;
+/// `INTRATE` and `YIELDDISC`: the return on the first amount as a yearly rate.
+fn fn_intrate(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_discount_args(session, args)?;
+    per_year(t.second / t.first - 1.0, t.years)
+}
+
+fn fn_pricedisc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_discount_args(session, args)?;
+    Ok(t.second * (1.0 - t.first * t.years))
+}
+
+fn fn_received(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_discount_args(session, args)?;
+    let denom = 1.0 - t.second * t.years;
     if denom <= 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    finite_or_num(inv / denom)
+    Ok(t.first / denom)
 }
 
-fn fn_yielddisc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(4..=5).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pr = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let red = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(4)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if pr <= 0.0 || red <= 0.0 || set >= mat {
-        return EvalValue::error(CellError::Num);
-    }
-    let yf = match yearfrac_fraction(set as f64, mat as f64, basis as i64, session.date1904()) {
-        Ok(f) if f != 0.0 => f,
-        Ok(_) => return EvalValue::error(CellError::Div0),
-        Err(e) => return EvalValue::error(e),
-    };
-    finite_or_num((red / pr - 1.0) / yf)
+/// Arguments of `PRICEMAT` and `YIELDMAT`, with the year fractions from [`mat_factors`].
+struct MatArgs {
+    rate: f64,
+    yld_or_pr: f64,
+    issue_to_settlement: f64,
+    issue_to_maturity: f64,
+    settlement_to_maturity: f64,
 }
 
-fn fn_yieldmat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if !(5..=6).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+fn parse_mat_args(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<MatArgs, CellError> {
+    let a = toolpak_args(session, args, 5, 6)?;
+    let d1904 = session.date1904();
+    let settlement = a.date(0, d1904)?;
+    let maturity = a.date(1, d1904)?;
+    let issue = a.date(2, d1904)?;
+    let (rate, yld_or_pr) = (a.num(3), a.num(4));
+    let basis = a.basis(5)?;
+    if rate < 0.0 || settlement >= maturity || issue >= settlement {
+        return Err(CellError::Num);
     }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let issue = match arg_date_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let rate = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pr = match arg_num_no_bool(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let basis = match parse_basis_opt(session, args.get(5)) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if pr <= 0.0 || rate < 0.0 || set >= mat || issue >= set {
-        return EvalValue::error(CellError::Num);
+    let (a, dim, dsm) = mat_factors(issue, settlement, maturity, basis, d1904)?;
+    Ok(MatArgs {
+        rate,
+        yld_or_pr,
+        issue_to_settlement: a,
+        issue_to_maturity: dim,
+        settlement_to_maturity: dsm,
+    })
+}
+
+fn fn_pricemat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_mat_args(session, args)?;
+    if t.yld_or_pr < 0.0 {
+        return Err(CellError::Num);
     }
-    let (a, dim, dsm) = match mat_factors(issue, set, mat, basis, session.date1904()) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let denom = pr / 100.0 + rate * a;
-    if denom == 0.0 || dsm == 0.0 {
-        return EvalValue::error(CellError::Div0);
+    let at_maturity = 1.0 + t.rate * t.issue_to_maturity;
+    let discount = 1.0 + t.yld_or_pr * t.settlement_to_maturity;
+    Ok(100.0 * (at_maturity / discount - t.rate * t.issue_to_settlement))
+}
+
+fn fn_yieldmat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_mat_args(session, args)?;
+    if t.yld_or_pr <= 0.0 {
+        return Err(CellError::Num);
     }
-    finite_or_num(((1.0 + rate * dim) / denom - 1.0) / dsm)
+    let at_maturity = 1.0 + t.rate * t.issue_to_maturity;
+    let paid = t.yld_or_pr / 100.0 + t.rate * t.issue_to_settlement;
+    per_year(at_maturity / paid - 1.0, t.settlement_to_maturity)
 }
 
 fn is_within_one_year(start: i64, end: i64, date1904: bool) -> Result<bool, CellError> {
@@ -1708,135 +1452,75 @@ fn is_within_one_year(start: i64, end: i64, date1904: bool) -> Result<bool, Cell
     Ok((e.month, e.day) <= (s.month, s.day))
 }
 
-fn fn_tbilleq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() != 3 {
-        return EvalValue::error(CellError::Value);
+/// Arguments of the `TBILL*` functions: the days from settlement to maturity and the last argument.
+fn parse_tbill_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<(f64, f64), CellError> {
+    let a = toolpak_args(session, args, 3, 3)?;
+    let d1904 = session.date1904();
+    let (settlement, maturity) = (a.date(0, d1904)?, a.date(1, d1904)?);
+    let discount_or_price = a.num(2);
+    if settlement >= maturity
+        || discount_or_price <= 0.0
+        || !is_within_one_year(settlement, maturity, d1904)?
+    {
+        return Err(CellError::Num);
     }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let disc = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if set >= mat || disc <= 0.0 {
-        return EvalValue::error(CellError::Num);
-    }
-    match is_within_one_year(set, mat, session.date1904()) {
-        Ok(true) => {}
-        _ => return EvalValue::error(CellError::Num),
-    }
-    let dm = (mat - set) as f64;
-    let res = if dm < 183.0 {
+    Ok(((maturity - settlement) as f64, discount_or_price))
+}
+
+fn fn_tbilleq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (dm, disc) = parse_tbill_args(session, args)?;
+    if dm < 183.0 {
         let den = 360.0 - disc * dm;
         if den == 0.0 {
-            return EvalValue::error(CellError::Div0);
+            return Err(CellError::Div0);
         }
-        365.0 * disc / den
-    } else {
-        let year = if dm == 366.0 { 366.0 } else { 365.0 };
-        let d_extra = dm - 0.5 * year;
-        let alpha = 1.0 - dm * disc / 360.0;
-        let beta = 0.5 + d_extra / year;
-        let a = d_extra * alpha / (2.0 * year);
-        let b = alpha * beta;
-        let c = alpha - 1.0;
-        let discr = b * b - 4.0 * a * c;
-        if discr < 0.0 || a == 0.0 {
-            return EvalValue::error(CellError::Num);
-        }
-        (-b + discr.sqrt()) / (2.0 * a)
-    };
-    finite_or_num(res)
+        return Ok(365.0 * disc / den);
+    }
+    let year = if dm == 366.0 { 366.0 } else { 365.0 };
+    let d_extra = dm - 0.5 * year;
+    let alpha = 1.0 - dm * disc / 360.0;
+    let beta = 0.5 + d_extra / year;
+    let a = d_extra * alpha / (2.0 * year);
+    let b = alpha * beta;
+    let c = alpha - 1.0;
+    let discr = b * b - 4.0 * a * c;
+    if discr < 0.0 || a == 0.0 {
+        return Err(CellError::Num);
+    }
+    Ok((-b + discr.sqrt()) / (2.0 * a))
 }
 
-fn fn_tbillprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() != 3 {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let disc = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if set >= mat || disc <= 0.0 {
-        return EvalValue::error(CellError::Num);
-    }
-    match is_within_one_year(set, mat, session.date1904()) {
-        Ok(true) => {}
-        _ => return EvalValue::error(CellError::Num),
-    }
-    let price = 100.0 * (1.0 - disc * ((mat - set) as f64) / 360.0);
+fn fn_tbillprice(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (dm, disc) = parse_tbill_args(session, args)?;
+    let price = 100.0 * (1.0 - disc * dm / 360.0);
     if price < 0.0 {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
-    finite_or_num(price)
+    Ok(price)
 }
 
-fn fn_tbillyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    if args.len() != 3 {
-        return EvalValue::error(CellError::Value);
-    }
-    let set = match arg_date_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mat = match arg_date_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pr = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    if set >= mat || pr <= 0.0 {
-        return EvalValue::error(CellError::Num);
-    }
-    match is_within_one_year(set, mat, session.date1904()) {
-        Ok(true) => {}
-        _ => return EvalValue::error(CellError::Num),
-    }
-    finite_or_num((100.0 - pr) * 360.0 / (pr * ((mat - set) as f64)))
+fn fn_tbillyield(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let (dm, pr) = parse_tbill_args(session, args)?;
+    Ok((100.0 - pr) * 360.0 / (pr * dm))
 }
 
 // Depreciation & Interest (`ISPMT`, `VDB`, `AMORLINC`, `AMORDEGRC`)
 
-fn fn_ispmt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+fn fn_ispmt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
     if args.len() != 4 {
-        return EvalValue::error(CellError::Value);
+        return Err(CellError::Value);
     }
-    let rate = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let per = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let nper = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pv = match arg_num(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let rate = arg_num(session, &args[0])?;
+    let per = arg_num(session, &args[1])?;
+    let nper = arg_num(session, &args[2])?;
+    let pv = arg_num(session, &args[3])?;
     if nper == 0.0 {
-        return EvalValue::error(CellError::Div0);
+        return Err(CellError::Div0);
     }
-    finite_or_num(pv * rate * (per / nper - 1.0))
+    Ok(pv * rate * (per / nper - 1.0))
 }
 
 fn vdb_total_depr(
@@ -1885,43 +1569,22 @@ fn vdb_total_depr(
     tot
 }
 
-fn fn_vdb(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+fn fn_vdb(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
     if !(5..=7).contains(&args.len()) {
-        return EvalValue::error(CellError::Value);
+        return Err(CellError::Value);
     }
-    let cost = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let salvage = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let life = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let start_p = match arg_num(session, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let end_p = match arg_num(session, &args[4]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let cost = arg_num(session, &args[0])?;
+    let salvage = arg_num(session, &args[1])?;
+    let life = arg_num(session, &args[2])?;
+    let start_p = arg_num(session, &args[3])?;
+    let end_p = arg_num(session, &args[4])?;
     let factor = match args.get(5) {
-        None | Some(EvalValue::Omitted) => 2.0,
-        Some(v) => match arg_num(session, v) {
-            Ok(f) => f,
-            Err(e) => return EvalValue::error(e),
-        },
+        None => 2.0,
+        Some(v) => arg_num(session, v)?,
     };
     let no_switch = match args.get(6) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => session.to_scalar(v).to_bool()?,
     };
     if cost < 0.0
         || salvage < 0.0
@@ -1934,15 +1597,14 @@ fn fn_vdb(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         || start_p > end_p
         || end_p <= 0.0
     {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
     if !no_switch && life == start_p && start_p == end_p {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
     let sl = !no_switch;
-    let res = vdb_total_depr(cost, salvage, life, end_p, factor, sl)
-        - vdb_total_depr(cost, salvage, life, start_p, factor, sl);
-    finite_or_num(res)
+    Ok(vdb_total_depr(cost, salvage, life, end_p, factor, sl)
+        - vdb_total_depr(cost, salvage, life, start_p, factor, sl))
 }
 
 struct AmorTerms {
@@ -1960,17 +1622,15 @@ fn parse_amor_terms(
     session: &mut EvalSession<'_>,
     args: &[EvalValue],
 ) -> Result<AmorTerms, CellError> {
-    if !(6..=7).contains(&args.len()) {
-        return Err(CellError::Value);
-    }
+    let args = toolpak_args(session, args, 6, 7)?;
     let d1904 = session.date1904();
-    let cost = arg_num(session, &args[0])?;
-    let purch_s = arg_date_allow_bool(session, &args[1])?;
-    let first_s = arg_date_allow_bool(session, &args[2])?;
-    let salvage = arg_num(session, &args[3])?;
-    let period = arg_num(session, &args[4])?;
-    let rate = arg_num(session, &args[5])?;
-    let basis = parse_basis_opt(session, args.get(6))?;
+    let cost = args.num(0);
+    let purch_s = args.date(1, d1904)?;
+    let first_s = args.date(2, d1904)?;
+    let salvage = args.num(3);
+    let period = args.num(4);
+    let rate = args.num(5);
+    let basis = args.basis(6)?;
 
     if cost < 0.0
         || salvage < 0.0
@@ -2009,11 +1669,7 @@ fn amor_days_in_year(d: FinDay, basis: u32) -> f64 {
 }
 
 fn amor_fix_feb29(d: FinDay, basis: u32, date1904: bool) -> Result<FinDay, CellError> {
-    if (basis == 1 || basis == 3)
-        && is_gregorian_leap_year(d.year)
-        && d.month == 2
-        && d.day >= 28
-    {
+    if (basis == 1 || basis == 3) && is_gregorian_leap_year(d.year) && d.month == 2 && d.day >= 28 {
         day_from_ymd(d.year, 2, 28, date1904)
     } else {
         Ok(d)
@@ -2032,49 +1688,40 @@ fn amor_first_depr(t: &AmorTerms, eff_rate: f64, ass_life: f64) -> Result<(f64, 
     Ok((first.min(avail), life))
 }
 
-fn fn_amorlinc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let t = match parse_amor_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+fn fn_amorlinc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
+    let t = parse_amor_terms(session, args)?;
     let ass_life = (1.0 / t.rate).ceil();
     let period_int = t.period.floor();
     if t.cost == t.salvage || period_int > ass_life {
-        return EvalValue::number(0.0);
+        return Ok(0.0);
     }
-    let (first_depr, _) = match amor_first_depr(&t, t.rate, ass_life) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (first_depr, _) = amor_first_depr(&t, t.rate, ass_life)?;
     if period_int == 0.0 {
-        return finite_or_num(first_depr);
+        return Ok(first_depr);
     }
     // Closed-form O(1) linear depreciation after period 0 (truncates fractional period like Excel).
     let step = t.rate * t.cost;
     let avail = (t.cost - t.salvage - first_depr).max(0.0);
     let prior_used = (period_int - 1.0).max(0.0) * step;
     let remaining = (avail - prior_used).max(0.0);
-    finite_or_num(step.min(remaining))
+    Ok(step.min(remaining))
 }
 
 fn amor_round(x: f64) -> f64 {
     ((x * 1e13).round() / 1e13).round()
 }
 
-fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
+fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64, CellError> {
     const MAX_AMORDEGRC_STEPS: u64 = 100_000;
-    let t = match parse_amor_terms(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let t = parse_amor_terms(session, args)?;
     let exact_life = 1.0 / t.rate;
     if (0.0..=3.0).contains(&exact_life) || (4.0..5.0).contains(&exact_life) {
-        return EvalValue::error(CellError::Num);
+        return Err(CellError::Num);
     }
     let ass_life = exact_life.ceil();
     let period_int = t.period.floor();
     if t.cost == t.salvage || period_int > ass_life {
-        return EvalValue::number(0.0);
+        return Ok(0.0);
     }
     let coeff = if (3.0..=4.0).contains(&ass_life) {
         1.5
@@ -2086,13 +1733,10 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         1.0
     };
     let depr_r = t.rate * coeff;
-    let (first_raw, asset_life) = match amor_first_depr(&t, depr_r, ass_life) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (first_raw, asset_life) = amor_first_depr(&t, depr_r, ass_life)?;
     let first_depr = amor_round(first_raw);
     if period_int == 0.0 {
-        return finite_or_num(first_depr);
+        return Ok(first_depr);
     }
 
     // For extreme period counts (e.g. period > 100_000), jump directly past the strictly regular
@@ -2104,7 +1748,7 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         let fast_steps = (period_int - 1.0).min(regular_limit);
         let decay = 1.0 - depr_r;
         if decay <= 0.0 {
-            return EvalValue::number(0.0);
+            return Ok(0.0);
         }
         remain *= decay.powf(fast_steps);
         let mut counted = fast_steps + 1.0;
@@ -2128,7 +1772,7 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
             };
             remain -= depr;
         }
-        return finite_or_num(amor_round(depr));
+        return Ok(amor_round(depr));
     }
 
     let steps = period_int as u64;
@@ -2153,5 +1797,5 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         };
         remain -= depr;
     }
-    finite_or_num(amor_round(depr))
+    Ok(amor_round(depr))
 }
