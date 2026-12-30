@@ -7,12 +7,14 @@
  */
 
 import * as wasmPkg from '../../wasm/dist/pkg/rspreadsheet_wasm.js';
-import { captureCurrentScriptBaseUrl } from '@rspreadsheet/viewer/wasm-utils';
+import { setExtrasLoader, type Extras } from '@rspreadsheet/core';
+import { captureCurrentScriptBaseUrl, dynamicImportRuntime } from '@rspreadsheet/viewer/wasm-utils';
 import {
   initEditorWasm,
   isWasmTrapError,
   registerEditorPkgLoader,
   resetEditorWasmRuntime,
+  resolveEditorAssetBaseUrl,
   setDefaultEditorAssetBaseUrl,
 } from './editor-wasm-loader.js';
 import { SaveCancelledError, init, isSaveCancelled } from './editor.js';
@@ -21,6 +23,9 @@ import { SaveCancelledError, init, isSaveCancelled } from './editor.js';
 setDefaultEditorAssetBaseUrl(captureCurrentScriptBaseUrl(/rspreadsheet[-_]?editor/i));
 
 registerEditorPkgLoader(() => Promise.resolve(wasmPkg));
+
+declare const __RS_EXTRAS_JS__: string;
+setExtrasLoader(() => dynamicImportRuntime([resolveEditorAssetBaseUrl(), __RS_EXTRAS_JS__]) as Promise<Extras>);
 
 const api = {
   init,

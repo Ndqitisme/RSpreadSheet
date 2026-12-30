@@ -1,0 +1,152 @@
+/**
+ * Commands whose dialogs load the first time they are used, so that a page opens without them.
+ * What the menus show stays here; the work is in `extras.ts`. Licensed under MIT OR Apache-2.0.
+ */
+
+import type { SheetBackend } from '../backend.js';
+import { withExtras, type Extras } from '../lazy-extras.js';
+import type { Feature } from './feature.js';
+
+/** Names of the exports of `extras.ts` that run a command. */
+type Command = {
+  [K in keyof Extras]: Extras[K] extends (host: Parameters<Feature['run']>[0]) => void ? K : never;
+}[keyof Extras];
+
+const onDemand =
+  (command: Command): Feature['run'] =>
+  (host) =>
+    withExtras(host, (extras) => extras[command](host));
+
+export const columnStatsFeature: Feature = {
+  id: 'column-stats',
+  label: { vi: 'Thống kê cột…', en: 'Column stats…', zh: '列统计信息…' },
+  icon: 'chart',
+  menu: 'data',
+  edits: false,
+  isSupported: (backend) => typeof backend.columnStats === 'function',
+  run: onDemand('openColumnStatsDialog'),
+};
+
+export const textToColumns: Feature = {
+  id: 'text-to-columns',
+  label: { vi: 'Tách văn bản thành cột…', en: 'Text to Columns…', zh: '分列…' },
+  icon: 'table',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.splitText && backend.previewTextSplit),
+  run: onDemand('openTextToColumns'),
+};
+
+export const filterViewsFeature: Feature = {
+  id: 'filter-views',
+  label: { vi: 'Chế độ xem bộ lọc…', en: 'Filter views…', zh: '筛选视图…' },
+  icon: 'filter',
+  menu: 'data',
+  edits: false,
+  isSupported: (backend) =>
+    typeof backend.listFilterViews === 'function' &&
+    typeof backend.saveLocalFilterView === 'function' &&
+    typeof backend.applyLocalFilterView === 'function' &&
+    typeof backend.exitLocalFilterView === 'function' &&
+    typeof backend.deleteLocalFilterView === 'function',
+  run: onDemand('openFilterViewsDialog'),
+};
+
+export const goalSeek: Feature = {
+  id: 'goal-seek',
+  label: { vi: 'Tìm mục tiêu…', en: 'Goal Seek…', zh: '单变量求解…' },
+  icon: 'search',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.goalSeek),
+  run: onDemand('openGoalSeek'),
+};
+
+export const subtotal: Feature = {
+  id: 'subtotal',
+  label: { vi: 'Tổng phụ…', en: 'Subtotal…', zh: '分类汇总…' },
+  icon: 'sum',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.addSubtotals && backend.describeData),
+  run: onDemand('openSubtotal'),
+};
+
+export const pivot: Feature = {
+  id: 'pivot',
+  label: { vi: 'Bảng tổng hợp…', en: 'Pivot Table…', zh: '数据透视表…' },
+  icon: 'table',
+  menu: 'insert',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.describeData),
+  run: onDemand('openPivot'),
+};
+
+export const cleanupSuggestions: Feature = {
+  id: 'cleanup-suggestions',
+  label: { vi: 'Làm sạch dữ liệu…', en: 'Data Cleanup…', zh: '数据清理…' },
+  icon: 'rule-format',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.inspectCleanupSuggestions === 'function',
+  run: onDemand('openCleanupSuggestionsDialog'),
+};
+
+export const trimWhitespace: Feature = {
+  id: 'trim-whitespace',
+  label: { vi: 'Cắt khoảng trắng', en: 'Trim whitespace', zh: '清除空格' },
+  icon: 'align-left',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.trimWhitespace === 'function',
+  run: onDemand('runTrimWhitespace'),
+};
+
+export const convertTextToNumbers: Feature = {
+  id: 'convert-text-to-numbers',
+  label: { vi: 'Chuyển văn bản thành số', en: 'Convert text to numbers', zh: '文本转数值' },
+  icon: 'sum',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.convertTextToNumbers === 'function',
+  run: onDemand('runConvertTextToNumbers'),
+};
+
+export const changeCase: Feature = {
+  id: 'change-case',
+  label: { vi: 'Đổi kiểu chữ…', en: 'Change case…', zh: '更改大小写…' },
+  icon: 'text-color',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.changeCase === 'function',
+  run: onDemand('openChangeCaseDialog'),
+};
+
+export const removeBlankRows: Feature = {
+  id: 'remove-blank-rows',
+  label: { vi: 'Xóa dòng trống', en: 'Remove blank rows', zh: '删除空行' },
+  icon: 'delete',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.removeBlankRows === 'function',
+  run: onDemand('runRemoveBlankRows'),
+};
+
+export const randomizeRange: Feature = {
+  id: 'randomize-range',
+  label: { vi: 'Đặt ngẫu nhiên phạm vi', en: 'Randomize range', zh: '随机排列范围' },
+  icon: 'sort-desc',
+  menu: 'data',
+  edits: true,
+  isSupported: (backend: SheetBackend) => typeof backend.randomizeRange === 'function',
+  run: onDemand('runRandomizeRange'),
+};
+
+export const dataCleanupFeatures: readonly Feature[] = [
+  cleanupSuggestions,
+  trimWhitespace,
+  convertTextToNumbers,
+  changeCase,
+  removeBlankRows,
+  randomizeRange,
+];

@@ -111,7 +111,11 @@ import {
   tryParseLocaleNumber,
 } from '../dist/index.js';
 import { CellPrompt } from '../dist/cell-prompt.js';
+import { loadExtras } from '../dist/lazy-extras.js';
 import { EngineStub } from './engine-stub.mjs';
+
+// The commands that load on demand are here from the start, so that they open at once.
+await loadExtras();
 
 /* ============================================================================
  * Mock Helpers (2D Canvas Recorder, Textarea Mirror, RSWS WebSocket Pair)

@@ -10,7 +10,7 @@ import {
   normalizeRange,
   tryParseLocaleNumber,
 } from '../clipboard.js';
-import type { Feature, FeatureHost } from './feature.js';
+import type { FeatureHost } from './feature.js';
 
 export function openColumnStatsDialog(host: FeatureHost): void {
   const { backend, locale } = host;
@@ -254,13 +254,3 @@ export function openColumnStatsDialog(host: FeatureHost): void {
     },
   });
 }
-
-export const columnStatsFeature: Feature = {
-  id: 'column-stats',
-  label: { vi: 'Thống kê cột…', en: 'Column stats…', zh: '列统计信息…' },
-  icon: 'chart',
-  menu: 'data',
-  edits: false,
-  isSupported: (backend) => typeof backend.columnStats === 'function',
-  run: openColumnStatsDialog,
-};

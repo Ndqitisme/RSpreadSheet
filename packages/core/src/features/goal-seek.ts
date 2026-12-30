@@ -2,9 +2,9 @@
 
 import type { CellCoord } from '@rspreadsheet/plugin-sdk';
 import { formatCellAddress, parseCellAddress } from '../clipboard.js';
-import type { Feature, FeatureHost } from './feature.js';
+import type { FeatureHost } from './feature.js';
 
-function openGoalSeek(host: FeatureHost): void {
+export function openGoalSeek(host: FeatureHost): void {
   const { backend, sheet, activeCell } = host;
   const isFormula = ({ row, col }: CellCoord): boolean => backend.getCellSnapshot(sheet, row, col).formula !== undefined;
   let formula!: HTMLInputElement;
@@ -75,13 +75,3 @@ function openGoalSeek(host: FeatureHost): void {
     },
   });
 }
-
-export const goalSeek: Feature = {
-  id: 'goal-seek',
-  label: { vi: 'Tìm mục tiêu…', en: 'Goal Seek…', zh: '单变量求解…' },
-  icon: 'search',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend) => Boolean(backend.goalSeek),
-  run: openGoalSeek,
-};

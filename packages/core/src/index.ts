@@ -380,3 +380,4 @@ export {
   type WorkbookTemplateId,
   type WorkbookTemplateSpec,
 } from './templates.js';
+export { setExtrasLoader, type Extras } from './lazy-extras.js';

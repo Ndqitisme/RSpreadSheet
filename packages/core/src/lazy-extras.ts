@@ -1,0 +1,36 @@
+/** Loads `extras.ts` the first time something in it is needed. Licensed under MIT OR Apache-2.0. */
+
+import type { FeatureHost } from './features/feature.js';
+
+export type Extras = typeof import('./extras.js');
+
+let load: () => Promise<Extras> = () => import('./extras.js');
+let loaded: Extras | undefined;
+
+/** For a page without a bundler: says where the file with the extras is. */
+export function setExtrasLoader(loader: () => Promise<Extras>): void {
+  load = loader;
+  loaded = undefined;
+}
+
+/** A failed load is tried again the next time. */
+export async function loadExtras(): Promise<Extras> {
+  return (loaded ??= await load());
+}
+
+/** Runs `use` with the extras, at once when they are here; tells the user when they cannot be loaded. */
+export function withExtras(host: Pick<FeatureHost, 'say' | 'notify'>, use: (extras: Extras) => void): void {
+  if (loaded) {
+    use(loaded);
+    return;
+  }
+  const failed = (): void =>
+    host.notify(
+      host.say({
+        vi: 'Không tải được lệnh này. Kiểm tra kết nối mạng, sau đó chạy lại lệnh.',
+        en: 'This command could not be loaded. Check the network connection, then run it again.',
+        zh: '无法加载此命令。请检查网络连接，然后重新执行该命令。',
+      }),
+    );
+  void loadExtras().then(use, failed);
+}

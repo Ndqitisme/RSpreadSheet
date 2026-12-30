@@ -6,7 +6,7 @@
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import { formatRangeAddress } from '../clipboard.js';
 import { requireTable } from './data-range.js';
-import type { Feature, FeatureHost, Localized } from './feature.js';
+import type { FeatureHost, Localized } from './feature.js';
 import { quoteSheet } from './links.js';
 
 const FUNCTIONS: readonly (readonly [fn: string, name: Localized])[] = [
@@ -18,7 +18,7 @@ const FUNCTIONS: readonly (readonly [fn: string, name: Localized])[] = [
 ];
 const NONE = '';
 
-function openPivot(host: FeatureHost): void {
+export function openPivot(host: FeatureHost): void {
   const table = requireTable(host);
   if (!table) return;
   const { backend, sheet } = host;
@@ -136,13 +136,3 @@ function nextName(host: FeatureHost): string {
     if (!taken.has(name.toLowerCase())) return name;
   }
 }
-
-export const pivot: Feature = {
-  id: 'pivot',
-  label: { vi: 'Bảng tổng hợp…', en: 'Pivot Table…', zh: '数据透视表…' },
-  icon: 'table',
-  menu: 'insert',
-  edits: true,
-  isSupported: (backend) => Boolean(backend.describeData),
-  run: openPivot,
-};

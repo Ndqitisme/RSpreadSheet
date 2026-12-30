@@ -6,7 +6,7 @@
 
 import { colIndexToLetters, formatRangeAddress } from '../clipboard.js';
 import { resolveDataTargetRange } from './data-cleanup.js';
-import type { Feature, FeatureHost } from './feature.js';
+import type { FeatureHost } from './feature.js';
 
 export function openFilterViewsDialog(host: FeatureHost): void {
   const { backend, sheet, locale } = host;
@@ -212,18 +212,3 @@ export function openFilterViewsDialog(host: FeatureHost): void {
     },
   });
 }
-
-export const filterViewsFeature: Feature = {
-  id: 'filter-views',
-  label: { vi: 'Chế độ xem bộ lọc…', en: 'Filter views…', zh: '筛选视图…' },
-  icon: 'filter',
-  menu: 'data',
-  edits: false,
-  isSupported: (backend) =>
-    typeof backend.listFilterViews === 'function' &&
-    typeof backend.saveLocalFilterView === 'function' &&
-    typeof backend.applyLocalFilterView === 'function' &&
-    typeof backend.exitLocalFilterView === 'function' &&
-    typeof backend.deleteLocalFilterView === 'function',
-  run: openFilterViewsDialog,
-};

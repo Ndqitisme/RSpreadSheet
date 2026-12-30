@@ -1,0 +1,9 @@
+/** Everything that loads on demand, in one file. Reached only through `lazy-extras.ts`. Licensed under MIT OR Apache-2.0. */
+
+export { openColumnStatsDialog } from './features/column-stats.js';
+export { openTextToColumns } from './features/text-to-columns.js';
+export { openFilterViewsDialog } from './features/filter-views.js';
+export { openGoalSeek } from './features/goal-seek.js';
+export { openSubtotal } from './features/subtotal.js';
+export { openPivot } from './features/pivot.js';
+export { openCleanupSuggestionsDialog, runTrimWhitespace, runConvertTextToNumbers, openChangeCaseDialog, runRemoveBlankRows, runRandomizeRange } from './features/data-cleanup.js';
