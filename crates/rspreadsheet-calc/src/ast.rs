@@ -135,6 +135,14 @@ pub fn scan_raw_external_workbook_indices(formula: &str) -> Vec<u32> {
     out
 }
 
+/// The stack of a walk that starts at `root`, with room for what an ordinary formula puts on it:
+/// binding one walks it many times.
+pub(crate) fn walk_from<T>(root: T) -> Vec<T> {
+    let mut stack = Vec::with_capacity(8);
+    stack.push(root);
+    stack
+}
+
 /// Heap-boxed state for [`BoundAxis::PendingTail`] so [`BoundAxis`] stays compact (`16 B`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PendingTailAxis<Id> {
@@ -1565,7 +1573,7 @@ enum CloneTask<'a> {
 
 impl Clone for ExprAst {
     fn clone(&self) -> Self {
-        let mut tasks = vec![CloneTask::Visit(self)];
+        let mut tasks = walk_from(CloneTask::Visit(self));
         let mut vals: Vec<ExprAst> = Vec::new();
 
         while let Some(task) = tasks.pop() {
@@ -1791,7 +1799,7 @@ pub struct FormulaExport {
 impl ExprAst {
     /// Returns `true` if any node in this AST is a structured Excel table reference (`Bang1[Gia]`, `[@Gia]`).
     pub fn contains_structured_ref(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::StructuredRef(_) => return true,
@@ -1817,7 +1825,7 @@ impl ExprAst {
     /// Returns `true` if any node in this AST references an external workbook (`[n]Sheet!A1`,
     /// `'[n]Sheet 1'!A1:B10`, `[1]!GlobalName`, `'C:\...\[Book.xlsx]Sheet1'!A1`).
     pub fn contains_external_workbook_ref(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::CellRef(cr) if matches!(cr.sheet, BoundSheet::External(_)) => return true,
@@ -1852,7 +1860,7 @@ impl ExprAst {
     /// Returns `true` if this AST calls a function that is neither built in, a defined name, nor
     /// bound by `LET`/`LAMBDA` inside the formula (an add-in function, `GETPIVOTDATA`, ...).
     pub fn calls_unknown_function(&self, wb: &Workbook, sheet: SheetId) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         let mut unknown = Vec::new();
         let mut names = Vec::new();
         while let Some(node) = stack.pop() {
@@ -1881,12 +1889,40 @@ impl ExprAst {
             .any(|f| !names.iter().any(|n| n.to_lowercase() == f.to_lowercase()))
     }
 
+    /// Whether the formula calls the function `name` anywhere, not looking into defined names.
+    pub fn calls_function(&self, name: &str) -> bool {
+        let mut stack = walk_from(self);
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::NameRef(called) if called.eq_ignore_ascii_case(name) => return true,
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(called) => {
+                            if crate::xlfn::strip_openxml_prefix(called).0.eq_ignore_ascii_case(name) {
+                                return true;
+                            }
+                        }
+                        BuiltinOrLambda::Callee(callee) => stack.push(callee),
+                    }
+                    stack.extend(args);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns `Some(bad_index)` if any external workbook reference in this AST uses an index
     /// outside `1..=max_links` (or a non-numeric `[Book.xlsx]` external path, reported as `0`).
     /// Returns `None` when every external reference points to a valid `1..=max_links` link (or
     /// the formula has no external references).
     pub fn invalid_external_workbook_index(&self, max_links: u32) -> Option<u32> {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::CellRef(cr) => {
@@ -1942,7 +1978,7 @@ impl ExprAst {
 
     /// Returns `true` if any node in this AST invokes a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
     pub fn contains_volatile(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::Literal(_)
@@ -1978,7 +2014,7 @@ impl ExprAst {
 
     /// Returns `true` if this AST depends on visual row/column indices (`ROW`, `COLUMN`, `ROWS`, `COLUMNS`, `OFFSET`, `INDIRECT`, `SUBTOTAL`, `AGGREGATE`, `ADDRESS`).
     pub fn is_layout_sensitive(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::Literal(_)
@@ -2045,7 +2081,7 @@ impl ExprAst {
         ) {
             return false;
         }
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::ArrayLiteral(_) => return true,

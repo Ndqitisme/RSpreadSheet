@@ -315,7 +315,7 @@ pub(crate) fn apply_packed_row_visibility(
 pub(crate) struct CellRecord {
     value: CellValue,
     /// Localized formula text with the leading `=`.
-    formula: Option<String>,
+    pub(crate) formula: Option<String>,
     /// `Some((is_dynamic_array, is_cse_array, array_ref, unshifted))` when `formula` is an
     /// unparseable verbatim formula preserved outside `CalcGraph`.
     verbatim_meta: Option<(bool, bool, Option<VisualRect>, bool)>,

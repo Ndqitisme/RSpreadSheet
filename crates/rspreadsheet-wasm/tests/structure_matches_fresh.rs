@@ -166,3 +166,34 @@ fn edits_of_an_opened_file_read_as_if_typed_in() {
         run(engine, seed, &format!("opened file, seed {seed}"));
     }
 }
+
+#[test]
+fn undoing_a_bulk_format_recalculates_what_reads_formats() {
+    let mut engine = WorkbookEngine::new("en-US");
+    let numbers: String = (1..=400).map(|k| format!("{k}\t=A{k}*2\n")).collect();
+    engine.apply_batch_tsv_native(0, 0, 0, &numbers, NOW).unwrap();
+    let plain = read_sheet(&engine);
+    engine.apply_styles_native(0, "0 0 399 1\tfmt=percent", NOW).unwrap();
+    assert!(engine.undo(NOW));
+    assert!(read_sheet(&engine) == plain);
+
+    engine.apply_styles_native(0, "0 0 399 1\tfmt=percent", NOW).unwrap();
+    engine.set_cell_input_native(0, 0, 3, "=CELL(\"format\",A1)", NOW).unwrap();
+    assert_eq!(engine.get_cell_display(0, 0, 3), "P2");
+    assert!(engine.undo(NOW));
+    assert!(engine.undo(NOW));
+    engine.set_cell_input_native(0, 0, 3, "=CELL(\"format\",A1)", NOW).unwrap();
+    assert_eq!(engine.get_cell_display(0, 0, 3), "G");
+    engine.apply_styles_native(0, "0 0 399 1\tfmt=percent", NOW).unwrap();
+    engine.recalculate();
+    assert_eq!(engine.get_cell_display(0, 0, 3), "P2");
+    assert!(engine.undo(NOW));
+    assert_eq!(engine.get_cell_display(0, 0, 3), "G");
+}
+
+fn read_sheet(engine: &WorkbookEngine) -> Sheet {
+    (0..800)
+        .map(|i| (i / 2, i % 2))
+        .map(|(r, c)| (engine.get_cell_display(0, r, c), engine.get_cell_formula(0, r, c)))
+        .collect()
+}

@@ -16,7 +16,7 @@ use rspreadsheet_model::{
 use crate::ast::{
     AxisSpanWitness, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst, FormulaDialect,
     FormulaExport, SheetReferenceResolver, find_table_column_by_name, find_table_for_structured_ref,
-    format_expr_ast, resolve_range_axis_pair, resolve_structured_ref_rect,
+    format_expr_ast, resolve_range_axis_pair, resolve_structured_ref_rect, walk_from,
 };
 use crate::eval::{
     DynamicDep, EvalSession, OverlaySheetIndex, ReadFormulaTracker, RecalcPassCaches,
@@ -5339,7 +5339,7 @@ fn refine_unqualified_structured_refs(wb: &Workbook, owner: CellCoord, root_ast:
     let owner_vr_vc = wb.sheet(owner.sheet).and_then(|sh| {
         Some((sh.rows.index_of(owner.row)?, sh.cols.index_of(owner.col)?))
     });
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::StructuredRef(sr) => {
@@ -5394,7 +5394,7 @@ fn refine_unqualified_structured_refs(wb: &Workbook, owner: CellCoord, root_ast:
 }
 
 fn ast_has_structured_ref(root_ast: &ExprAst) -> bool {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::StructuredRef(_) => return true,
@@ -5418,7 +5418,7 @@ fn ast_has_structured_ref(root_ast: &ExprAst) -> bool {
 }
 
 fn collect_ast_name_refs(root_ast: &ExprAst, owner_sheet: SheetId, out: &mut Vec<(SheetId, String)>) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::NameRef(name) => out.push((owner_sheet, name.to_string())),
@@ -5441,7 +5441,7 @@ fn collect_ast_name_refs(root_ast: &ExprAst, owner_sheet: SheetId, out: &mut Vec
 }
 
 fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {
@@ -5609,7 +5609,7 @@ fn visit_static_precedent_subtree(
     ranges: &mut Vec<(SheetId, WatchedBoundRange)>,
     spills: &mut Vec<CellCoord>,
 ) {
-    let mut nodes: Vec<(&ExprAst, bool)> = vec![(tree, in_cond_pass)];
+    let mut nodes: Vec<(&ExprAst, bool)> = walk_from((tree, in_cond_pass));
     while let Some((ast, is_cond)) = nodes.pop() {
         if !in_cond_pass && is_cond {
             *has_cond = true;
@@ -5931,7 +5931,7 @@ fn collect_pending_tail_bounds(
     root_ast: &ExprAst,
     req: &mut HashMap<SheetId, (u32, u32)>,
 ) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {
@@ -6016,7 +6016,7 @@ fn upgrade_ast_axes(
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {
@@ -6205,7 +6205,7 @@ fn removal_may_change_ast(
     root_ast: &ExprAst,
 ) -> bool {
     let removed = |at: Option<u32>| at.map_or(true, |at| surviving_span(runs, at, at).is_none());
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {
@@ -6252,7 +6252,7 @@ fn upgrade_ast_pending_tails_on_sheet(
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {
@@ -6360,7 +6360,7 @@ fn shrink_ast_ranges_before_row_removal(
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             // The reference itself shows `#REF!` once its row is gone. Marking it changed has it captured
@@ -6445,7 +6445,7 @@ fn shrink_ast_ranges_before_col_removal(
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             // The reference itself shows `#REF!` once its col is gone. Marking it changed has it captured
@@ -6531,7 +6531,7 @@ fn shrink_ast_ranges_before_col_removal(
 /// Iteratively checks whether any cell or range reference in `root_ast` is broken (`#REF!`) (0 call-stack recursion).
 fn ast_has_broken_ref(wb: &Workbook, owner: CellCoord, root_ast: &ExprAst) -> bool {
     let owner_sheet = owner.sheet;
-    let mut stack = vec![root_ast];
+    let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::CellRef(cr) => {

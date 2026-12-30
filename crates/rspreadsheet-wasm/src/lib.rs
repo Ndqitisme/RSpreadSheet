@@ -1808,12 +1808,13 @@ impl WorkbookEngine {
             let now_u64 = sanitize_now_ms(now_ms);
             let oplog_before = self.collab.oplog_len();
             let dirty = self.collab.undo(&mut self.wb, now_u64);
+            let restyled = self.cells_only_restyled(oplog_before);
             let changed = self.collab.oplog_len() > oplog_before || !dirty.is_empty();
             if changed {
                 for &coord in &dirty {
                     self.recent_flash_seeds.remove(coord);
                 }
-                self.reconcile_formulas_from_collab(&dirty);
+                self.reconcile_formulas_after_undo(&dirty, &restyled);
             }
             changed
         }
@@ -1851,9 +1852,10 @@ impl WorkbookEngine {
             let now_u64 = sanitize_now_ms(now_ms);
             let oplog_before = self.collab.oplog_len();
             let dirty = self.collab.redo(&mut self.wb, now_u64);
+            let restyled = self.cells_only_restyled(oplog_before);
             let changed = self.collab.oplog_len() > oplog_before || !dirty.is_empty();
             if changed {
-                self.reconcile_formulas_from_collab(&dirty);
+                self.reconcile_formulas_after_undo(&dirty, &restyled);
             }
             changed
         }
@@ -4820,6 +4822,9 @@ impl WorkbookEngine {
         #[cfg(not(feature = "collab"))]
         self.record_fallback_step();
 
+        let formulas = rows.iter().flatten().filter(|cell| cell.starts_with('=')).count();
+        self.reserve_cell_edits(rows.iter().map(Vec::len).sum(), formulas);
+
         let batch_res = (|| -> Result<(), WasmEngineError> {
             for (r_off, cols) in rows.iter().enumerate() {
                 let Some(target_row) = (r_off as u32).checked_add(start_row) else {
@@ -5099,6 +5104,18 @@ impl WorkbookEngine {
     #[must_use]
     pub fn render_buffer_slice(&self) -> &[u8] {
         self.encoder.buffer()
+    }
+
+    /// Makes room for a bulk edit of `cells` cells, `formulas` of which hold a formula.
+    pub(crate) fn reserve_cell_edits(&mut self, cells: usize, formulas: usize) {
+        self.calc.reserve_formulas(formulas);
+        self.bound_formulas.reserve(formulas);
+        #[cfg(feature = "collab")]
+        if self.use_collab_for_mutation() {
+            self.collab.reserve_cell_edits(cells);
+        }
+        #[cfg(not(feature = "collab"))]
+        let _ = cells;
     }
 
     fn apply_single_cell_edit(
@@ -6383,6 +6400,49 @@ impl WorkbookEngine {
     /// structural sheet/row/column mutations.
     #[cfg(feature = "collab")]
     fn reconcile_formulas_from_collab(&mut self, dirty: &[CellCoord]) {
+        self.reconcile_formulas_after_undo(dirty, &CoordHashSet::default());
+    }
+
+    /// Cells of which the operations since `oplog_start` changed the look and not the content.
+    #[cfg(feature = "collab")]
+    fn cells_only_restyled(&self, oplog_start: usize) -> CoordHashSet<CellCoord> {
+        let ops = self.collab.oplog().get(oplog_start..).unwrap_or_default();
+        let mut cells: CoordHashSet<CellCoord> = ops
+            .iter()
+            .filter_map(|op| match op.payload {
+                OpPayload::SetCellStyle { coord, .. } => Some(coord),
+                _ => None,
+            })
+            .collect();
+        for op in ops {
+            if let OpPayload::SetCellContent { coord, .. } = op.payload {
+                cells.remove(&coord);
+            }
+        }
+        cells
+    }
+
+    /// Whether some formula may give another result for a cell that only looks different.
+    #[cfg(feature = "collab")]
+    fn formulas_read_looks(&self) -> bool {
+        self.wb
+            .defined_names
+            .iter()
+            .any(|name| name.formula.to_ascii_uppercase().contains("CELL"))
+            || self
+                .bound_formulas
+                .values()
+                .any(|rec| self.calc.ast_of(rec.fid).is_some_and(|ast| ast.calls_function("CELL")))
+    }
+
+    /// Like [`Self::reconcile_formulas_from_collab`]; the cells in `restyled` kept their content, and
+    /// with it their formula.
+    #[cfg(feature = "collab")]
+    fn reconcile_formulas_after_undo(
+        &mut self,
+        dirty: &[CellCoord],
+        restyled: &CoordHashSet<CellCoord>,
+    ) {
         self.preserved_cached_volatiles.clear();
         let incremental = self.attached_epoch == self.collab.projection_epoch()
             && self.formula_axes_unchanged();
@@ -6402,8 +6462,13 @@ impl WorkbookEngine {
                     .collect();
                 self.flush_pending_loaded_spill_ghosts(Some(&preserve));
             }
-            self.reconcile_dirty_formula_bindings(dirty);
-            for &coord in dirty {
+            let rewritten: Vec<CellCoord> = dirty
+                .iter()
+                .copied()
+                .filter(|coord| !restyled.contains(coord))
+                .collect();
+            self.reconcile_dirty_formula_bindings(&rewritten);
+            for &coord in &rewritten {
                 if let Some(rec) = self.bound_formulas.get(&coord) {
                     if let Some(store) = self.wb.sheet_mut(coord.sheet) {
                         store.set_formula(coord.row, coord.col, Some(rec.fid));
@@ -6414,7 +6479,13 @@ impl WorkbookEngine {
                     }
                 }
             }
-            let dirty_seeds: Vec<(SheetId, RowId, ColId)> = dirty
+            // Finding out that no formula reads looks takes a pass over all of them.
+            let seeds = if restyled.len() > 256 && !self.formulas_read_looks() {
+                &rewritten
+            } else {
+                dirty
+            };
+            let dirty_seeds: Vec<(SheetId, RowId, ColId)> = seeds
                 .iter()
                 .filter(|&&c| {
                     // Style-only CRDT ops add `coord` to `dirty` without changing cell content;

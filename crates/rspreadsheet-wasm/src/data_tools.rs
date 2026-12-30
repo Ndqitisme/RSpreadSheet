@@ -709,6 +709,8 @@ impl WorkbookEngine {
                 from.map_or_else(CellRecord::default, |(r, c)| self.read_record(sheet, r, c))
             })
             .collect();
+        let formulas = records.iter().filter(|rec| rec.formula.is_some()).count();
+        self.reserve_cell_edits(records.len(), formulas);
         self.edit_cells(now_ms, |engine, now| {
             let mut touched = Vec::with_capacity(moves.len());
             for (&(to, from), rec) in moves.iter().zip(records) {
