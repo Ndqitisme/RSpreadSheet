@@ -595,13 +595,14 @@ fn info_cell_and_info_functions() {
     );
     assert_num_close(
         &eval_formula(&mut wb, &mut graph, 1, 3, "=CELL(\"parentheses\", B3)"),
-        1.0,
+        // Microsoft: 1 only with parentheses "for positive or all values", not for negative ones.
+        0.0,
         1e-12,
         "CELL parentheses",
     );
     assert_eq!(
         eval_formula(&mut wb, &mut graph, 1, 4, "=CELL(\"format\", B3)"),
-        EvalScalar::text("F2")
+        EvalScalar::text(",2-")
     );
     assert_eq!(
         eval_formula(&mut wb, &mut graph, 1, 5, "=CELL(\"filename\", B3)"),
@@ -625,7 +626,7 @@ fn info_cell_and_info_functions() {
     );
     assert_eq!(
         eval_formula(&mut wb, &mut graph, 2, 7, "=INFO(\"origin\")"),
-        EvalScalar::text("$A$1")
+        EvalScalar::text("$A:$A$1")
     );
     assert_eq!(
         eval_formula(&mut wb, &mut graph, 2, 8, "=INFO(\"directory\")"),
