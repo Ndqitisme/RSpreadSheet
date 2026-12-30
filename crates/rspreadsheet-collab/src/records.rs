@@ -117,13 +117,9 @@ pub(crate) fn encode_record_key(w: &mut VarWriter, key: &RecordKey) {
             w.write_u8(5);
             w.write_u16_le(sheet.0);
         }
-        RecordKey::Drawing(sheet, id) => {
+        // A chart goes on the wire as a cell, see `chart_cell`.
+        RecordKey::Drawing(sheet, id) | RecordKey::Chart(sheet, id) => {
             w.write_u8(6);
-            w.write_u16_le(sheet.0);
-            w.write_u32_le(*id);
-        }
-        RecordKey::Chart(sheet, id) => {
-            w.write_u8(7);
             w.write_u16_le(sheet.0);
             w.write_u32_le(*id);
         }
@@ -152,10 +148,6 @@ pub(crate) fn decode_record_key(r: &mut VarReader<'_>) -> Result<RecordKey, Coll
             SheetId(r.read_u16_le("RecordKey.sheet")?),
             r.read_u32_le("RecordKey.drawing")?,
         ),
-        7 => RecordKey::Chart(
-            SheetId(r.read_u16_le("RecordKey.sheet")?),
-            r.read_u32_le("RecordKey.drawing")?,
-        ),
         _ => {
             return Err(CollabError::CorruptedPayload {
                 context: "RecordKey.tag",
@@ -180,7 +172,7 @@ pub(crate) fn encode_opt_record(w: &mut VarWriter, record: Option<&Record>) {
                 encode_anchor_coords(w, coords);
             }
         }
-        Some(Record::Chart(chart)) => w.write_str(&chart_to_text(chart)),
+        Some(Record::Chart(_)) => {}
     }
 }
 
@@ -208,7 +200,11 @@ pub(crate) fn decode_opt_record(
         } else {
             None
         }),
-        RecordKey::Chart(..) => chart_from_text(&r.read_str("Record.chart")?)?,
+        RecordKey::Chart(..) => {
+            return Err(CollabError::CorruptedPayload {
+                context: "RecordKey.chart",
+            });
+        }
     }))
 }
 

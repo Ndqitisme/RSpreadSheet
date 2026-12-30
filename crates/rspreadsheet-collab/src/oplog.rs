@@ -1014,13 +1014,9 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
         }
         OpPayload::SetRecord { key, record } => {
             if let Some(coord) = chart_cell(key) {
-                let text = match record {
-                    Some(Record::Chart(chart)) => CrdtValue::Text(chart_to_text(chart)),
-                    _ => CrdtValue::Empty,
-                };
                 w.write_u8(0x30);
                 encode_coord(w, coord);
-                encode_cell_content(w, &text.into());
+                encode_cell_content(w, &content_of_chart(record.as_ref()));
                 return;
             }
             w.write_u8(0x50);
@@ -1423,6 +1419,15 @@ pub(crate) fn decode_cell_content(r: &mut VarReader<'_>) -> Result<CellContent, 
         formula,
         is_cse_array,
     })
+}
+
+/// What the cell of `chart_cell` holds.
+pub(crate) fn content_of_chart(record: Option<&Record>) -> CellContent {
+    let value = match record {
+        Some(Record::Chart(chart)) => CrdtValue::Text(chart_to_text(chart)),
+        _ => CrdtValue::Empty,
+    };
+    value.into()
 }
 
 /// The chart a cell of `chart_key_of_cell` holds.

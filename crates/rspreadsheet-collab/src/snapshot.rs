@@ -21,14 +21,14 @@ use crate::error::CollabError;
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::oplog::{
-    CellContent, FreezePanes, OpId, StateVector, chart_of_content, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
+    CellContent, FreezePanes, OpId, StateVector, chart_of_content, content_of_chart, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
     decode_cell_style, decode_coord, decode_frackey, decode_freeze, decode_opt_cell_style, decode_opt_comment, decode_hlc, decode_merged_region,
     decode_op_id, decode_visibility, encode_axis_metric, encode_cell_content, encode_cell_style,
     encode_coord, encode_frackey, encode_freeze, encode_opt_cell_style, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
     encode_visibility,
 };
 use crate::records::{
-    Record, RecordKey, Records, UsedAxes, anchor_record, chart_key_of_cell, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
+    Record, RecordKey, Records, UsedAxes, anchor_record, chart_cell, chart_key_of_cell, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
 };
 use crate::replica::{
     AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt,
@@ -125,11 +125,17 @@ where
         encode_sheet_crdt(&mut w, sheet);
     }
 
-    w.write_var_u32(cell_count as u32);
+    let charts: Vec<_> = records.iter().filter_map(|(key, reg)| Some((chart_cell(key)?, reg))).collect();
+    w.write_var_u32((cell_count + charts.len()) as u32);
     emit_cells(&mut w);
+    for (coord, reg) in &charts {
+        encode_coord(&mut w, *coord);
+        encode_lww(&mut w, reg, |w, record| encode_cell_content(w, &content_of_chart(record.as_ref())));
+        encode_lww(&mut w, &LwwReg::zero(CellStyle::default()), encode_cell_style);
+    }
 
-    w.write_var_u32(records.len() as u32);
-    for (key, reg) in records {
+    w.write_var_u32((records.len() - charts.len()) as u32);
+    for (key, reg) in records.iter().filter(|(key, _)| chart_cell(key).is_none()) {
         encode_record_key(&mut w, key);
         encode_lww(&mut w, reg, |w, record| encode_opt_record(w, record.as_ref()));
     }
@@ -210,15 +216,14 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
         });
     }
     let mut cells = BTreeMap::new();
-    // Charts, where a program that knew none wrote the snapshot.
-    let mut kept_charts = Records::new();
+    let mut charts = Records::new();
     for _ in 0..cell_count {
         let coord = decode_coord(&mut r)?;
         let content: LwwReg<CellContent> = decode_lww(&mut r, decode_cell_content)?;
         let style: LwwReg<CellStyle> = decode_lww(&mut r, decode_cell_style)?;
         if let Some(key) = chart_key_of_cell(coord) {
             let chart = chart_of_content(&content.value)?;
-            kept_charts.insert(key, LwwReg::new(chart, content.hlc, content.origin_op));
+            charts.insert(key, LwwReg::new(chart, content.hlc, content.origin_op));
             continue;
         }
         if cells.insert(coord, CellRegister { content, style }).is_some() {
@@ -237,7 +242,7 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
             context: "CompactedState.records",
         });
     }
-    let mut records = kept_charts;
+    let mut records = charts;
     for _ in 0..record_count {
         let key = decode_record_key(&mut r)?;
         let reg = decode_lww(&mut r, |r| decode_opt_record(r, &key))?;

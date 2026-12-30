@@ -23,12 +23,12 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::oplog::{
     BorrowedCrdtValue, CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload,
     RsopStreamWriter, StateVector, decode_rsop_delta, encode_axis_metric,
-    encode_borrowed_cell_content, encode_cell_style, encode_coord, encode_frackey, encode_freeze,
+    content_of_chart, encode_borrowed_cell_content, encode_cell_content, encode_cell_style, encode_coord, encode_frackey, encode_freeze,
     encode_hlc, encode_merged_region, encode_op_header, encode_op_id, encode_opt_cell_style,
     encode_opt_comment, encode_visibility,
 };
 use crate::records::{
-    Record, RecordKey, Records, UsedAxes, anchor_record, encode_opt_record, encode_record_key,
+    Record, RecordKey, Records, UsedAxes, anchor_record, chart_cell, encode_opt_record, encode_record_key,
     project_rules, retarget_record_sheet,
 };
 use crate::rsws::{RswsPeerPresence, StableCellCoord, StableCellRange};
@@ -7912,6 +7912,12 @@ fn stream_core_ops_into(
     for (key, reg) in &base.records {
         if keep(reg.origin_op, reg.hlc) {
             writer.emit_with(|w| {
+                if let Some(coord) = chart_cell(key) {
+                    encode_op_header(w, reg.origin_op, reg.hlc, 0x30);
+                    encode_coord(w, coord);
+                    encode_cell_content(w, &content_of_chart(reg.value.as_ref()));
+                    return;
+                }
                 encode_op_header(w, reg.origin_op, reg.hlc, 0x50);
                 encode_record_key(w, key);
                 encode_opt_record(w, reg.value.as_ref());
