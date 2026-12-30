@@ -638,13 +638,41 @@ test('the home ribbon fits common window widths in every language, and never cut
       [locale, width],
     );
   for (const locale of ['vi-VN', 'en-US', 'zh-CN']) {
-    for (const width of [1366, 1240, 1000]) {
+    for (const width of [1366, 1240, 1100, 1000]) {
       const { hiddenPx } = await measure(locale, width);
       assert.ok(hiddenPx <= 2, `${locale} at ${width}px hides ${hiddenPx}px of the ribbon`);
     }
     const narrow = await measure(locale, 800);
     assert.equal(narrow.cut, 0, `${locale} at 800px cuts a group in half`);
   }
+});
+
+test('the category rail shows every category and tool at its smallest size, and its commands work', async (t) => {
+  const s = await open(t, { grid: { style: 'display:block;width:1100px;height:560px' } });
+  const rail = await s.host.evaluate((el) => {
+    const root = el.shadowRoot;
+    const bar = root.querySelector('.rs-ribbon-bar').getBoundingClientRect();
+    const grid = el.canvasElement.getBoundingClientRect();
+    const items = [...root.querySelectorAll('.rs-ribbon-bar button, .rs-ribbon-tab')].filter((b) => b.getClientRects().length);
+    const boxes = items.map((b) => b.getBoundingClientRect());
+    return {
+      nav: root.querySelector('.rs-root').dataset.nav,
+      besideGrid: bar.right <= grid.left && bar.top < grid.top && bar.bottom > grid.bottom,
+      tabs: root.querySelectorAll('.rs-ribbon-tab').length,
+      outside: boxes.filter((b) => b.top < bar.top || b.bottom > bar.bottom || b.left < bar.left || b.right > bar.right).length,
+      overlaps: boxes.some((a, i) => boxes.some((b, j) => j > i && a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)),
+    };
+  });
+  assert.deepEqual(rail, { nav: 'rail', besideGrid: true, tabs: 6, outside: 0, overlaps: false });
+
+  await s.fill([['a']]);
+  await s.click(0, 0);
+  await s.host.getByRole('button', { name: 'Định dạng', exact: true }).click();
+  await s.keys.press('Escape');
+  await s.host.locator('.rs-ribbon-tab', { hasText: 'Chèn' }).click();
+  await s.host.locator('[data-cmd="insert-row"]').click();
+  await s.settle();
+  assert.deepEqual([await shown(s, 0, 0), await shown(s, 1, 0)], ['', 'a']);
 });
 
 const shown = (s, r, c) => s.host.evaluate((el, [r, c]) => el.backend.getCellSnapshot(0, r, c).displayText, [r, c]);

@@ -207,7 +207,7 @@ export interface CanvasThemeTokens {
   - Quy tắc góc lồng nhau: `innerRadius = max(0, outerRadius - padding)`.
 
 - **Hai bố cục, một bộ thành phần:** `.rs-root[data-nav]` do `element.ts` đặt theo kích thước vùng chứa.
-  - `rail` khi rộng `>= 960px` và cao `>= 560px`: danh mục đứng dọc bên trái, mặt làm việc bo góc `14px` phía khung, lề `10px`, các tấm cách nhau `8px`.
+  - `rail` khi rộng `>= 1100px` và cao `>= 560px`: danh mục đứng dọc bên trái, mặt làm việc bo góc `14px` phía khung, lề `10px`, các tấm cách nhau `8px`.
   - `top` ở vùng nhỏ hơn, hoặc khi có `ribbon="top"`: danh mục nằm trong thanh đậm phía trên, lưới dùng trọn chiều rộng, thẻ lệnh bỏ tên nhóm. Dưới `640px` các nhóm dùng chung một thẻ.
 
 ### 4.2. Bảng kích thước chuẩn các thành phần (px ở 96 DPI / 100% zoom)

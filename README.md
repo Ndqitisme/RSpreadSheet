@@ -181,7 +181,7 @@ Formulas in a file show the results saved with it. For files written by a librar
 | `compact-toolbar` | Present or absent |
 | `hide-app-actions` | Present or absent. Hides host-level actions (Open, Save, Print, LAN Share, Theme) for embedded or desktop shells. |
 | `flat` | Present or absent. Removes outer border, border-radius, and shadow for full-bleed containers. |
-| `ribbon` | `top` keeps the command categories in a bar on top. By default they stand in a rail on the left when the element is at least 960 px wide and 560 px high. |
+| `ribbon` | `top` keeps the command categories in a bar on top. By default they stand in a rail on the left when the element is at least 1,100 px wide and 560 px high. |
 
 | Event | Raised when |
 |---|---|

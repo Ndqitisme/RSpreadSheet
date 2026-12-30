@@ -91,7 +91,11 @@ test('hidden sheets leave the tabs, stay in the file and come back from the list
 
 test('tab colours are drawn, undone and read from a file', async (t) => {
   const s = await threeSheets(t);
-  const drawn = (name) => tab(s, name).evaluate((el) => getComputedStyle(el).boxShadow);
+  const drawn = (name) =>
+    tab(s, name).evaluate((el) => {
+      const { content, backgroundColor } = getComputedStyle(el, '::before');
+      return content === 'none' ? 'none' : backgroundColor;
+    });
   await tab(s, 'Hai').click({ button: 'right' });
   await s.menu(/^Màu thẻ/).click();
   await s.host.getByRole('dialog').getByLabel('Màu').fill('#c0392b');

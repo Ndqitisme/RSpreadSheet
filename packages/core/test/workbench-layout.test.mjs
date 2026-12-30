@@ -26,8 +26,8 @@ test('the categories stand in a rail where the host is roomy and on top where it
   try {
     const { el, root, resize } = mount(dom);
     assert.equal(root.dataset.nav, 'rail', 'the first paint already has its layout');
-    assert.equal(resize(959, 800), 'top');
-    assert.equal(resize(960, 560), 'rail');
+    assert.equal(resize(1099, 800), 'top');
+    assert.equal(resize(1100, 560), 'rail');
     assert.equal(resize(1600, 559), 'top');
     assert.equal(resize(1600, 900), 'rail');
 

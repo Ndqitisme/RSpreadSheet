@@ -997,8 +997,8 @@ type MenuEntry = MenuItem | 'separator';
 /**How long the outcome of a command stays on screen. */
 const NOTICE_MS = 6000;
 
-/** Below this the categories lie in a bar on top: a rail would take width or be cut off at the foot. */
-const RAIL_MIN_WIDTH_PX = 960;
+/** Below this the categories lie in a bar on top: a rail would push commands out of sight or be cut off at the foot. */
+const RAIL_MIN_WIDTH_PX = 1100;
 const RAIL_MIN_HEIGHT_PX = 560;
 
 /** Commands whose keys open a search, reload or bookmark the page when the sheet lets them through. */
