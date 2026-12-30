@@ -32,6 +32,9 @@ use crate::value::{
     fold_unicode_lowercase, parse_scalar_text_to_number,
 };
 
+/// Most areas an intersection of unions may produce.
+const MAX_INTERSECTION_AREAS: usize = 4096;
+
 /// Maximum nested formula / recursive `LAMBDA` call depth before returning `#CALC!` safely.
 pub const MAX_EVAL_DEPTH: usize = 256;
 
@@ -2337,6 +2340,10 @@ impl<'a> EvalSession<'a> {
                         Err(e) => EvalValue::error(e),
                     }
                 }
+            }
+            // A formula without dynamic-array metadata shows the first value of an array.
+            EvalValue::Array(arr) if self.legacy_implicit_intersection && !arr.is_single() => {
+                EvalValue::Scalar(arr.get(0, 0).clone())
             }
             other => other,
         }
@@ -4653,19 +4660,35 @@ impl<'a> EvalSession<'a> {
         let (EvalValue::Reference(r1), EvalValue::Reference(r2)) = (lhs, rhs) else {
             return EvalValue::error(CellError::Value);
         };
-        let (Some(a1), Some(a2)) = (r1.first_area(), r2.first_area()) else {
-            return EvalValue::error(CellError::Ref);
-        };
-        if a1.target != a2.target || !a1.rect.intersects(a2.rect) {
+        // Every area of a union takes part: `(A1:A9,C1:C9) A3:F3` is `(A3,C3)`.
+        let mut areas = Vec::new();
+        for a1 in &r1.areas {
+            for a2 in &r2.areas {
+                if a1.target != a2.target {
+                    return EvalValue::error(CellError::Value);
+                }
+                if a1.rect.intersects(a2.rect) {
+                    if areas.len() >= MAX_INTERSECTION_AREAS {
+                        return EvalValue::error(CellError::Value);
+                    }
+                    areas.push(ResolvedArea {
+                        target: a1.target.clone(),
+                        rect: VisualRect {
+                            top_row: a1.rect.top_row.max(a2.rect.top_row),
+                            left_col: a1.rect.left_col.max(a2.rect.left_col),
+                            bottom_row: a1.rect.bottom_row.min(a2.rect.bottom_row),
+                            right_col: a1.rect.right_col.min(a2.rect.right_col),
+                        },
+                        whole_row_span: false,
+                        whole_col_span: false,
+                    });
+                }
+            }
+        }
+        if areas.is_empty() {
             return EvalValue::error(CellError::Null);
         }
-        let rect = VisualRect {
-            top_row: a1.rect.top_row.max(a2.rect.top_row),
-            left_col: a1.rect.left_col.max(a2.rect.left_col),
-            bottom_row: a1.rect.bottom_row.min(a2.rect.bottom_row),
-            right_col: a1.rect.right_col.min(a2.rect.right_col),
-        };
-        EvalValue::Reference(ResolvedRef::single(a1.target.clone(), rect, false, false))
+        EvalValue::Reference(ResolvedRef { areas })
     }
 
     fn eval_ref_union(&self, lhs: EvalValue, rhs: EvalValue) -> EvalValue {
@@ -4956,6 +4979,17 @@ fn eval_scalar_binary_op(
         return EvalScalar::Error(e);
     }
     if let Some(e) = b.as_error() {
+        // Arithmetic reads its operands from left to right: text on the left is `#VALUE!` before the
+        // error on the right counts.
+        let arithmetic = matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Pow
+        );
+        if arithmetic {
+            if let Err(left) = a.to_number(date1904) {
+                return EvalScalar::Error(left);
+            }
+        }
         return EvalScalar::Error(e);
     }
 

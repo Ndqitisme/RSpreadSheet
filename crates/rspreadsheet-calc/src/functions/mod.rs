@@ -712,7 +712,7 @@ pub fn eval_eager_builtin(
     upper_name: &str,
     args: &[EvalValue],
 ) -> EvalValue {
-    if matches!(upper_name, "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF") {
+    if matches!(upper_name, "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF" | "ISFORMULA" | "FORMULATEXT") {
         forget_position_only_reads(session, args);
     }
     let blank_as_zero;

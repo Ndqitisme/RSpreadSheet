@@ -53,9 +53,13 @@ fn bug2_vi_vn_engine_formulas_with_comma_and_semicolon_calculate_accurately() {
         .unwrap();
     assert_eq!(eng.get_cell_display(0, 4, 1), "0");
 
+    eng.set_cell_input_native(0, 4, 2, "=ROW(INDEX(1:10,2,1))", NOW)
+        .unwrap();
+    assert_eq!(eng.get_cell_display(0, 4, 2), "2"); // INDEX(1:10,2,1) resolves to A2
+    // One index does not say which cell of a two-dimensional range is meant.
     eng.set_cell_input_native(0, 4, 2, "=ROW(INDEX(1:10,2))", NOW)
         .unwrap();
-    assert_eq!(eng.get_cell_display(0, 4, 2), "2"); // INDEX(1:10,2) resolves to row 2 (A2)
+    assert_eq!(eng.get_cell_display(0, 4, 2), "#REF!");
     eng.set_cell_input_native(0, 4, 2, "=SUM(INDEX(1:10,2,0))", NOW)
         .unwrap();
     assert_eq!(eng.get_cell_display(0, 4, 2), "330"); // col_num=0 selects whole row 2: B2(30) + C2(300) = 330

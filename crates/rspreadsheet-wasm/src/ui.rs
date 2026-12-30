@@ -951,6 +951,8 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
                         by_filter.push((i, rid));
                     }
                 }
+                // The reader marks the rows that the filter of a table hides.
+                _ if store.rows.metric_of(rid).hidden_by_filter => {}
                 _ => {
                     by_hand.push((i, rid));
                 }

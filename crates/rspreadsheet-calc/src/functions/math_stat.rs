@@ -596,7 +596,7 @@ fn for_each_numeric_arg(
 #[derive(Clone, Copy)]
 enum SkippedRows {
     None,
-    /// Those the filter of the sheet hides.
+    /// Those a filter of the sheet or of a table hides.
     Filtered,
     Hidden,
 }
@@ -607,10 +607,9 @@ impl SkippedRows {
             Self::None => false,
             Self::Hidden => sheet.rows.metric_of(row).hidden,
             Self::Filtered => {
-                sheet.is_filtering() && {
-                    let metric = sheet.rows.metric_of(row);
-                    metric.hidden && (metric.hidden_by_filter || !metric.hidden_by_hand)
-                }
+                let metric = sheet.rows.metric_of(row);
+                metric.hidden
+                    && (metric.hidden_by_filter || !metric.hidden_by_hand && sheet.is_filtering())
             }
         }
     }
