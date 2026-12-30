@@ -80,12 +80,32 @@ export function useRSpreadsheet(): UseRSpreadsheetResult {
         if (!target) {
           throw new Error('RSpreadsheet is not mounted yet.');
         }
+        const hostEl = target.getElement() as
+          | (ReturnType<RSpreadsheetHandle['getElement']> & {
+              commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
+            })
+          | null;
+        if (hostEl?.commitActiveEdit?.({ keepEditing: true }) === false) {
+          throw new Error(
+            'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+          );
+        }
         return target.saveXlsx();
       },
       async saveCsv(sheetIdx?: number, delimiter?: number, utf8Bom?: boolean): Promise<Uint8Array> {
         const target = ref.current;
         if (!target) {
           throw new Error('RSpreadsheet is not mounted yet.');
+        }
+        const hostEl = target.getElement() as
+          | (ReturnType<RSpreadsheetHandle['getElement']> & {
+              commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
+            })
+          | null;
+        if (hostEl?.commitActiveEdit?.({ keepEditing: true }) === false) {
+          throw new Error(
+            'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+          );
         }
         return target.saveCsv(sheetIdx, delimiter, utf8Bom);
       },

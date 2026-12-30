@@ -1790,4 +1790,35 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
 
     await tree.unmount();
   });
+
+  test('BUG-1: saveXlsx and saveCsv commit valid active edits and throw when commitActiveEdit returns false', async () => {
+    let hookApi = null;
+    function SaveGuardApp() {
+      const { ref, api } = useRSpreadsheet();
+      hookApi = api;
+      return createElement(RSpreadsheet, { ref });
+    }
+
+    const tree = await mount(createElement(SaveGuardApp));
+    const el = hookApi.getElement();
+
+    let editValid = false;
+    let commitCalls = 0;
+    el.commitActiveEdit = () => {
+      commitCalls += 1;
+      return editValid;
+    };
+
+    await assert.rejects(() => hookApi.saveXlsx(), /active cell edit/i);
+    await assert.rejects(() => hookApi.saveCsv(), /active cell edit/i);
+    assert.ok(commitCalls >= 2);
+
+    editValid = true;
+    const xlsxOut = await hookApi.saveXlsx();
+    const csvOut = await hookApi.saveCsv();
+    assert.ok(xlsxOut instanceof Uint8Array);
+    assert.ok(csvOut instanceof Uint8Array);
+
+    await tree.unmount();
+  });
 });

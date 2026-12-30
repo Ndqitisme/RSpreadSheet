@@ -1095,6 +1095,51 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
 
       ed2.destroy();
       ed3.destroy();
+
+      // 9. BUG-1: Active uncommitted cell edit reports isDirty() === true, valid edit auto-commits on saveBytes()/saveBlob(),
+      //    and invalid formula / rejected validation throws CodedEditorError('SAVE_FAILED') without losing draft!
+      {
+        const hostBug1 = dom.createHost();
+        const edBug1 = init(hostBug1, { locale: 'vi-VN', theme: 'light', wasmUrl: rawWasm });
+        await edBug1.load(makeSampleXlsx('Chốt ô', 100, false));
+        assert.equal(edBug1.isDirty(), false);
+
+        const elBug1 = edBug1.getElement();
+        let activeDraft = '=SUM(A1:';
+        let draftIsInvalid = true;
+        elBug1.hasUncommittedEditChanges = () => activeDraft !== null;
+        elBug1.commitActiveEdit = () => {
+          if (activeDraft === null) return true;
+          if (draftIsInvalid) return false;
+          elBug1.backend.setCellInput(0, 1, 0, activeDraft, Date.now());
+          activeDraft = null;
+          return true;
+        };
+
+        assert.equal(edBug1.isDirty(), true, 'isDirty() must be true while an uncommitted cell edit draft exists');
+        await assert.rejects(
+          () => edBug1.saveBytes(),
+          (err) => {
+            assert.equal(err?.code, 'SAVE_FAILED');
+            assert.match(err.message, /công thức|kiểm tra dữ liệu/i);
+            return true;
+          },
+        );
+        await assert.rejects(
+          () => edBug1.saveBlob(),
+          (err) => err?.code === 'SAVE_FAILED',
+        );
+        assert.equal(activeDraft, '=SUM(A1:', 'rejected save MUST preserve the user active cell draft');
+
+        // User fixes the formula draft -> saveBytes() commits it BEFORE exporting .xlsx!
+        activeDraft = '98765';
+        draftIsInvalid = false;
+        const savedAfterCommit = await edBug1.saveBytes({ skipWarning: true });
+        assert.equal(activeDraft, null, 'valid active edit must be committed during saveBytes()');
+        assert.equal(elBug1.backend.getCellSnapshot(0, 1, 0).displayText, '98765');
+        assert.ok(savedAfterCommit.byteLength > 100);
+        edBug1.destroy();
+      }
     } finally {
       dom.cleanup();
     }

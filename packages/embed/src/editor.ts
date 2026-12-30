@@ -250,6 +250,13 @@ function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId,
             ? 'Bảng tính đã thay đổi trong lúc chờ xác nhận lưu; lưu lại.'
             : 'Workbook changed while save confirmation was open. Please save again.';
       }
+      if (lower.includes('invalid active cell') || lower.includes('uncommitted edit')) {
+        return isZh
+          ? '当前编辑的单元格公式无效或未通过数据验证，请修正后再保存。'
+          : isVi
+            ? 'Ô đang sửa chứa công thức lỗi cú pháp hoặc không đạt kiểm tra dữ liệu. Sửa ô đang gõ trước khi lưu.'
+            : 'Cannot save while the active cell edit has a formula error or fails data validation. Fix the cell edit before saving.';
+      }
       return isZh
         ? '保存工作簿失败，请重试。'
         : isVi
@@ -416,10 +423,23 @@ export function init(
     }
   };
 
+  const hasUncommittedEditDraft = (): boolean => {
+    if (destroyed) return false;
+    const hostRef = el as unknown as {
+      hasUncommittedEditChanges?: () => boolean;
+      inputController?: { isEditing?: boolean };
+    };
+    if (typeof hostRef.hasUncommittedEditChanges === 'function') {
+      return Boolean(hostRef.hasUncommittedEditChanges());
+    }
+    return Boolean(hostRef.inputController?.isEditing);
+  };
+
   const isDirtyNow = (): boolean =>
     pendingSheetMutation ||
     cleanCursor === null ||
     undoCursor !== cleanCursor ||
+    hasUncommittedEditDraft() ||
     (hasLoadedWorkbook && snapshotViewFlags() !== savedViewFlagsSnapshot);
 
   const listeners: { [K in keyof EditorEventMap]: Set<(payload: EditorEventMap[K]) => void> } = {
@@ -773,6 +793,26 @@ export function init(
     return new Blob([copy], { type: XLSX_MIME });
   };
 
+  const commitActiveEditOrThrow = (): void => {
+    const hostRef = el as unknown as {
+      commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
+      inputController?: { isEditing?: boolean; commitEdit?: () => void };
+    };
+    if (typeof hostRef.commitActiveEdit === 'function') {
+      if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
+        throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
+      }
+      return;
+    }
+    const ic = hostRef.inputController;
+    if (ic?.isEditing) {
+      ic.commitEdit?.();
+      if (ic.isEditing) {
+        throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
+      }
+    }
+  };
+
   const saveBytes = async (saveOptions?: EditorSaveOptions): Promise<Uint8Array> => {
     if (destroyed) {
       throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
@@ -783,6 +823,7 @@ export function init(
     if (!hasLoadedWorkbook) {
       throw localizedCodedError('SAVE_FAILED', 'No workbook has been loaded.');
     }
+    commitActiveEditOrThrow();
     const saveLoadGen = loadGeneration;
     if (!saveOptions?.skipWarning) {
       const report = el.getUnsupportedContent?.() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT;
@@ -796,6 +837,7 @@ export function init(
         }
         if (choice === 'save-as') {
           if (typeof options.onSaveAs === 'function') {
+            commitActiveEditOrThrow();
             const bytes = await exportXlsxBytesRaw();
             if (destroyed) {
               throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
@@ -820,6 +862,7 @@ export function init(
     if (destroyed) {
       throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
     }
+    commitActiveEditOrThrow();
     return exportXlsxBytesRaw();
   };
 

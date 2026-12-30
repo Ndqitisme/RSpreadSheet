@@ -312,6 +312,24 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           if (!el) {
             throw new Error('RSpreadsheet element is not mounted.');
           }
+          const hostRef = el as unknown as {
+            commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
+            inputController?: { isEditing?: boolean; commitEdit?: () => void };
+          };
+          if (typeof hostRef.commitActiveEdit === 'function') {
+            if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
+              throw new Error(
+                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+              );
+            }
+          } else if (hostRef.inputController?.isEditing) {
+            hostRef.inputController.commitEdit?.();
+            if (hostRef.inputController.isEditing) {
+              throw new Error(
+                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+              );
+            }
+          }
           return el.saveXlsx();
         },
 
@@ -319,6 +337,24 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           const el = elementRef.current;
           if (!el) {
             throw new Error('RSpreadsheet element is not mounted.');
+          }
+          const hostRef = el as unknown as {
+            commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
+            inputController?: { isEditing?: boolean; commitEdit?: () => void };
+          };
+          if (typeof hostRef.commitActiveEdit === 'function') {
+            if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
+              throw new Error(
+                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+              );
+            }
+          } else if (hostRef.inputController?.isEditing) {
+            hostRef.inputController.commitEdit?.();
+            if (hostRef.inputController.isEditing) {
+              throw new Error(
+                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+              );
+            }
           }
           return el.saveCsv(sheetIdx, delimiter, utf8Bom);
         },

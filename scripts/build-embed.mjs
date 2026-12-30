@@ -18,6 +18,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 
 import {
@@ -75,8 +76,224 @@ export function readGitVersionInfo(cwd = REPO_ROOT) {
  *    `@rspreadsheet/collab`, `node:fs/promises`, `node:zlib`) with zero-byte runtime stubs so
  *    esbuild produces 100% self-contained browser bundles with 0 B collab/xls startup weight.
  */
+const B91_ALPHABET = (() => {
+  let out = '';
+  for (let c = 33; c <= 126; c++) {
+    if (c === 34 || c === 92 || c === 96) continue;
+    out += String.fromCharCode(c);
+  }
+  return out;
+})();
+
+function encodeBase91(buf) {
+  let bitAcc = 0;
+  let bitCount = 0;
+  let out = '';
+  for (let i = 0; i < buf.length; i++) {
+    bitAcc |= buf[i] << bitCount;
+    bitCount += 8;
+    if (bitCount > 13) {
+      let val = bitAcc & 8191;
+      if (val > 88) {
+        bitAcc >>= 13;
+        bitCount -= 13;
+      } else {
+        val = bitAcc & 16383;
+        bitAcc >>= 14;
+        bitCount -= 14;
+      }
+      out += B91_ALPHABET[val % 91] + B91_ALPHABET[(val / 91) | 0];
+    }
+  }
+  if (bitCount > 0) {
+    out += B91_ALPHABET[bitAcc % 91];
+    if (bitCount > 7 || bitAcc > 90) {
+      out += B91_ALPHABET[(bitAcc / 91) | 0];
+    }
+  }
+  return out;
+}
+
+const B91_INFLATE_MODULE_ID = 'virtual:rs-b91-inflate';
+const B91_INFLATE_RUNTIME_ESM = `
+function buildHuffTree(lens, count) {
+  const blCount = new Int32Array(16);
+  const nextCode = new Int32Array(16);
+  let maxBits = 0;
+  for (let i = 0; i < count; i++) {
+    const l = lens[i];
+    if (l > 0) {
+      blCount[l]++;
+      if (l > maxBits) maxBits = l;
+    }
+  }
+  if (maxBits === 0) return { table: new Int32Array(2), maxBits: 1 };
+  let code = 0;
+  for (let b = 1; b <= 15; b++) {
+    code = (code + blCount[b - 1]) << 1;
+    nextCode[b] = code;
+  }
+  const table = new Int32Array(1 << maxBits).fill(-1);
+  for (let sym = 0; sym < count; sym++) {
+    const l = lens[sym];
+    if (l === 0) continue;
+    let c = nextCode[l]++;
+    let rev = 0;
+    for (let j = 0; j < l; j++) {
+      rev = (rev << 1) | (c & 1);
+      c >>= 1;
+    }
+    const step = 1 << l;
+    const packed = (sym << 4) | l;
+    for (let idx = rev; idx < table.length; idx += step) table[idx] = packed;
+  }
+  return { table, maxBits };
+}
+
+export function unpackB91Deflate(str, rawLen) {
+  const T = new Int32Array(128).fill(-1);
+  for (let c = 33, i = 0; c <= 126; c++) {
+    if (c !== 34 && c !== 92 && c !== 96) T[c] = i++;
+  }
+  const src = [];
+  let v = -1;
+  let b = 0;
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = T[str.charCodeAt(i)];
+    if (c < 0) continue;
+    if (v < 0) {
+      v = c;
+    } else {
+      v += c * 91;
+      b |= v << n;
+      n += (v & 8191) > 88 ? 13 : 14;
+      do {
+        src.push(b & 255);
+        b >>= 8;
+        n -= 8;
+      } while (n > 7);
+      v = -1;
+    }
+  }
+  if (v >= 0) src.push((b | (v << n)) & 255);
+
+  const out = new Uint8Array(rawLen);
+  let op = 0;
+  let pos = 0;
+  const bits = (k) => {
+    let r = 0;
+    for (let i = 0; i < k; i++, pos++) {
+      r |= (((src[pos >> 3] || 0) >> (pos & 7)) & 1) << i;
+    }
+    return r;
+  };
+  const decodeSym = (tree) => {
+    let look = 0;
+    for (let i = 0; i < tree.maxBits; i++) {
+      const p = pos + i;
+      look |= (((src[p >> 3] || 0) >> (p & 7)) & 1) << i;
+    }
+    const entry = tree.table[look];
+    pos += entry & 15;
+    return entry >> 4;
+  };
+
+  const FIXED_LIT = new Uint8Array(288);
+  FIXED_LIT.fill(8, 0, 144);
+  FIXED_LIT.fill(9, 144, 256);
+  FIXED_LIT.fill(7, 256, 280);
+  FIXED_LIT.fill(8, 280, 288);
+  const FIXED_DST = new Uint8Array(32).fill(5);
+  const LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const LEN_EXT = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  const DST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  const DST_EXT = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  const CL_ORD = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+
+  let bfinal = 0;
+  while (!bfinal) {
+    bfinal = bits(1);
+    const btype = bits(2);
+    if (btype === 0) {
+      pos = (pos + 7) & ~7;
+      const len = bits(16);
+      bits(16);
+      let byteIdx = pos >> 3;
+      for (let i = 0; i < len; i++) out[op++] = src[byteIdx++];
+      pos = byteIdx << 3;
+      continue;
+    }
+    let litTree;
+    let dstTree;
+    if (btype === 1) {
+      litTree = buildHuffTree(FIXED_LIT, 288);
+      dstTree = buildHuffTree(FIXED_DST, 32);
+    } else {
+      const hlit = bits(5) + 257;
+      const hdist = bits(5) + 1;
+      const hclen = bits(4) + 4;
+      const clLens = new Uint8Array(19);
+      for (let i = 0; i < hclen; i++) clLens[CL_ORD[i]] = bits(3);
+      const clTree = buildHuffTree(clLens, 19);
+      const allLens = new Uint8Array(hlit + hdist);
+      for (let i = 0; i < hlit + hdist; ) {
+        const s = decodeSym(clTree);
+        if (s < 16) {
+          allLens[i++] = s;
+        } else if (s === 16) {
+          let rep = bits(2) + 3;
+          const prev = allLens[i - 1];
+          while (rep-- > 0) allLens[i++] = prev;
+        } else if (s === 17) {
+          i += bits(3) + 3;
+        } else {
+          i += bits(7) + 11;
+        }
+      }
+      litTree = buildHuffTree(allLens, hlit);
+      dstTree = buildHuffTree(allLens.subarray(hlit), hdist);
+    }
+    for (;;) {
+      const sym = decodeSym(litTree);
+      if (sym === 256) break;
+      if (sym < 256) {
+        out[op++] = sym;
+      } else {
+        const li = sym - 257;
+        const length = LEN_BASE[li] + bits(LEN_EXT[li]);
+        const di = decodeSym(dstTree);
+        const dist = DST_BASE[di] + bits(DST_EXT[di]);
+        for (let i = 0; i < length; i++) {
+          out[op] = out[op - dist];
+          op++;
+        }
+      }
+    }
+  }
+  return new TextDecoder().decode(out);
+}
+`;
+
+let cachedVerifyUnpacker = null;
+function packDeflateBase91CallExpr(rawText, fnIdent = '__rsUnpackB91') {
+  const rawBuf = Buffer.from(rawText, 'utf8');
+  const deflated = zlib.deflateRawSync(rawBuf, { level: 9, memLevel: 9 });
+  const encoded = encodeBase91(deflated);
+  if (!cachedVerifyUnpacker) {
+    const sandbox = { Uint8Array, Int32Array, TextDecoder };
+    vm.runInNewContext(B91_INFLATE_RUNTIME_ESM.replace('export function ', 'function '), sandbox);
+    cachedVerifyUnpacker = sandbox.unpackB91Deflate;
+  }
+  const restored = cachedVerifyUnpacker(encoded, rawBuf.length);
+  if (restored !== rawText) {
+    throw new Error('packDeflateBase91CallExpr lossless round-trip assertion failed');
+  }
+  return `${fnIdent}(${JSON.stringify(encoded)},${rawBuf.length})`;
+}
+
 async function packCoreChromeModule(filePath, esbuild) {
-  let src = fs.readFileSync(filePath, 'utf8');
+  let src = `import { unpackB91Deflate as __rsUnpackB91 } from "${B91_INFLATE_MODULE_ID}";\n` + fs.readFileSync(filePath, 'utf8');
   const chromeMod = await import(pathToFileURL(filePath).href);
   const keys = Object.keys(chromeMod.VI_VN_MESSAGES);
   const enKeys = Object.keys(chromeMod.EN_US_MESSAGES);
@@ -88,17 +305,28 @@ async function packCoreChromeModule(filePath, esbuild) {
     mEnd > mStart &&
     keys.length === enKeys.length &&
     keys.length === zhKeys.length &&
-    keys.every((k, idx) => k === enKeys[idx] && k === zhKeys[idx] && !k.includes('|'));
+    keys.every(
+      (k, idx) =>
+        k === enKeys[idx] &&
+        k === zhKeys[idx] &&
+        !k.includes('|') &&
+        !String(chromeMod.VI_VN_MESSAGES[k]).includes('\0') &&
+        !String(chromeMod.EN_US_MESSAGES[k]).includes('\0') &&
+        !String(chromeMod.ZH_CN_MESSAGES[k]).includes('\0'),
+    );
   if (symmetric) {
-    const viVals = keys.map((k) => chromeMod.VI_VN_MESSAGES[k]);
-    const enVals = keys.map((k) => chromeMod.EN_US_MESSAGES[k]);
-    const zhVals = keys.map((k) => chromeMod.ZH_CN_MESSAGES[k]);
+    const viVals = keys.map((k) => chromeMod.VI_VN_MESSAGES[k]).join('\0');
+    const enVals = keys.map((k) => chromeMod.EN_US_MESSAGES[k]).join('\0');
+    const zhVals = keys.map((k) => chromeMod.ZH_CN_MESSAGES[k]).join('\0');
+    const combined = `${keys.join('|')}\x01${viVals}\x01${enVals}\x01${zhVals}`;
+    const unpackExpr = packDeflateBase91CallExpr(combined, '__rsUnpackB91');
     const packed =
-      `const _K=${JSON.stringify(keys.join('|'))}.split('|');` +
-      `const _M=(v)=>Object.freeze(Object.fromEntries(_K.map((k,i)=>[k,v[i]])));` +
-      `export const VI_VN_MESSAGES=_M(${JSON.stringify(viVals)});` +
-      `export const EN_US_MESSAGES=_M(${JSON.stringify(enVals)});` +
-      `export const ZH_CN_MESSAGES=_M(${JSON.stringify(zhVals)});\n`;
+      `const [_KS,_VS,_ES,_ZS]=${unpackExpr}.split("\\x01");` +
+      `const _K=_KS.split("|");` +
+      `const _M=(s)=>{const v=s.split("\\0");return Object.freeze(Object.fromEntries(_K.map((k,i)=>[k,v[i]])));};` +
+      `export const VI_VN_MESSAGES=_M(_VS);` +
+      `export const EN_US_MESSAGES=_M(_ES);` +
+      `export const ZH_CN_MESSAGES=_M(_ZS);\n`;
     src = src.slice(0, mStart) + packed + src.slice(mEnd);
   }
   const cssIdx = src.indexOf('export function buildSpreadsheetShadowCss()');
@@ -106,7 +334,10 @@ async function packCoreChromeModule(filePath, esbuild) {
     const minCss = (
       await esbuild.transform(chromeMod.buildSpreadsheetShadowCss(), { loader: 'css', minify: true })
     ).code.trim();
-    src = src.slice(0, cssIdx) + `export function buildSpreadsheetShadowCss(){return ${JSON.stringify(minCss)};}\n`;
+    const cssExpr = packDeflateBase91CallExpr(minCss, '__rsUnpackB91');
+    src =
+      src.slice(0, cssIdx) +
+      `let _rsCssCache;export function buildSpreadsheetShadowCss(){return _rsCssCache??(_rsCssCache=${cssExpr});}\n`;
   }
   return { contents: src, loader: 'js' };
 }
@@ -115,7 +346,7 @@ function packFormulaCatalogModule(filePath) {
   let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   const m = src.match(/const RAW_FUNCTIONS = \[([\s\S]*?)\n\];/);
   if (m) {
-    const rows = Function(`return [${m[1]}]`)();
+    const rows = vm.runInNewContext(`[${m[1]}]`, Object.create(null));
     const safe = rows.every(
       (r) =>
         Array.isArray(r) &&
@@ -125,12 +356,60 @@ function packFormulaCatalogModule(filePath) {
     if (safe) {
       const cats = [...new Set(rows.map((r) => r[1]))];
       const table = rows.map((r) => `${r[0]}\t${cats.indexOf(r[1])}\t${r[2]}\t${r[3]}\t${r[4]}\t${r[5]}`).join('\n');
+      const tableExpr = packDeflateBase91CallExpr(table, '__rsUnpackB91');
       const repl =
         `const _C=${JSON.stringify(cats)};` +
-        `const RAW_FUNCTIONS=${JSON.stringify(table)}.split('\\n').map((l)=>{` +
+        `const RAW_FUNCTIONS=${tableExpr}.split('\\n').map((l)=>{` +
         `const p=l.split('\\t');return[p[0],_C[+p[1]],p[2],p[3],p[4],p[5]];});`;
-      src = src.replace(m[0], repl);
+      src =
+        `import { unpackB91Deflate as __rsUnpackB91 } from "${B91_INFLATE_MODULE_ID}";\n` +
+        src.replace(m[0], () => repl);
     }
+  }
+  return { contents: src, loader: 'js' };
+}
+
+function packEngineErrorsModule(filePath) {
+  let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  const m = src.match(/const STATIC_WASM_ERRORS = (\{[\s\S]*?\n\});/);
+  const errors = m ? Object.entries(vm.runInNewContext(`(${m[1]})`, Object.create(null))) : [];
+  const rows = errors.map(([code, { vi, en, zh }]) => [code, vi, en, zh]);
+  const safe =
+    rows.length > 0 &&
+    rows.every((r) => r.every((c) => typeof c === 'string' && !/[\t\n]/.test(c)));
+  if (safe) {
+    const table = rows.map((r) => r.join('\t')).join('\n');
+    const repl =
+      `const STATIC_WASM_ERRORS=Object.fromEntries(${packDeflateBase91CallExpr(table, '__rsUnpackB91')}` +
+      `.split('\\n').map((l)=>{const[c,vi,en,zh]=l.split('\\t');return[c,{vi,en,zh}];}));`;
+    src =
+      `import { unpackB91Deflate as __rsUnpackB91 } from "${B91_INFLATE_MODULE_ID}";\n` +
+      src.replace(m[0], () => repl);
+  }
+  return { contents: src, loader: 'js' };
+}
+
+async function packThemeIconsModule(filePath) {
+  let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
+  const iconsMod = await import(pathToFileURL(filePath).href);
+  const start = src.indexOf('export const ICONS = Object.freeze({');
+  const end = src.indexOf('export const ICON_NAMES');
+  const entries = Object.entries(iconsMod.ICONS);
+  const safe =
+    start >= 0 &&
+    end > start &&
+    entries.every(([k, v]) => !k.includes('\t') && !k.includes('\n') && !String(v).includes('\n'));
+  if (safe) {
+    const table = entries.map(([k, v]) => `${k}\t${v}`).join('\n');
+    const expr = packDeflateBase91CallExpr(table, '__rsUnpackB91');
+    const repl =
+      `export const ICONS=Object.freeze(Object.fromEntries(${expr}.split('\\n').map((l)=>{` +
+      `const i=l.indexOf('\\t');return[l.slice(0,i),l.slice(i+1)];})));\n`;
+    src =
+      `import { unpackB91Deflate as __rsUnpackB91 } from "${B91_INFLATE_MODULE_ID}";\n` +
+      src.slice(0, start) +
+      repl +
+      src.slice(end);
   }
   return { contents: src, loader: 'js' };
 }
@@ -169,12 +448,26 @@ function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = nul
             'w as fallbackRemoveBlankRows,w as fallbackTrimWhitespace};',
           loader: 'js',
         }));
+        build.onResolve({ filter: /^virtual:rs-b91-inflate$/ }, () => ({
+          path: B91_INFLATE_MODULE_ID,
+          namespace: 'rs-iife-b91-inflate',
+        }));
+        build.onLoad({ filter: /.*/, namespace: 'rs-iife-b91-inflate' }, () => ({
+          contents: B91_INFLATE_RUNTIME_ESM,
+          loader: 'js',
+        }));
         if (esbuild) {
           build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]chrome\.js$/ }, (args) =>
             packCoreChromeModule(args.path, esbuild),
           );
           build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]formula-catalog\.js$/ }, (args) =>
             packFormulaCatalogModule(args.path),
+          );
+          build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]engine-errors\.js$/ }, (args) =>
+            packEngineErrorsModule(args.path),
+          );
+          build.onLoad({ filter: /[\\/]packages[\\/]theme[\\/]dist[\\/]icons\.js$/ }, (args) =>
+            packThemeIconsModule(args.path),
           );
         }
       }
@@ -229,32 +522,12 @@ function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = f
   const rawDest = path.join(outDir, rawName);
   const gzDest = path.join(outDir, gzName);
   fs.renameSync(tmpRaw, rawDest);
-  const gzBuf = zlib.gzipSync(rawBuf, { level: 9 });
+  const gzBuf = zlib.gzipSync(rawBuf, { level: 9, memLevel: 9 });
   fs.writeFileSync(gzDest, gzBuf);
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }
 
-/**
- * Builds the complete self-contained `@rspreadsheet/embed` runtime into `packages/embed/dist/`
- * (ESM + `.d.ts` + Viewer/Editor IIFEs + content-hashed `.wasm`/`.wasm.gz`/lazy loaders +
- * licenses + `README.zh-CN.md` + `VERSION.json`), so both npm consumers and CDN/static hosts
- * loading from `packages/embed/dist/` have every required runtime sidecar.
- */
-async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
-  fs.rmSync(EMBED_DIST_DIR, { recursive: true, force: true });
-  fs.mkdirSync(EMBED_DIST_DIR, { recursive: true });
-
-  const common = {
-    bundle: true,
-    minify: true,
-    sourcemap: false,
-    target: ['es2020'],
-    charset: 'utf8',
-    legalComments: 'none',
-    logLevel: 'info',
-  };
-
-  // 1. ESM entry (`@rspreadsheet/embed`) — keeps `@rspreadsheet/core` external for workspace consumers
+async function emitEmbedEsmAndDeclarations(esbuild, common) {
   await esbuild.build({
     ...common,
     entryPoints: [path.join(EMBED_PKG_DIR, 'src', 'index.ts')],
@@ -272,7 +545,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     ],
   });
 
-  // 2. Emit clean `.d.ts` files via tsc
   const typesOutDir = path.join(EMBED_DIST_DIR, 'types');
   fs.rmSync(typesOutDir, { recursive: true, force: true });
   const tscJs = resolveTscJsPath([EMBED_PKG_DIR]);
@@ -296,8 +568,9 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     }
     fs.rmSync(typesOutDir, { recursive: true, force: true });
   }
+}
 
-  // 3. Require all 3 WASM binaries + glue packages so `packages/embed/dist/` is always 100% self-contained
+function prepareAndVerifyEmbedWasms() {
   const viewerGlue = path.join(VIEWER_PKG_DIR, 'src', 'pkg', 'rspreadsheet_viewer.js');
   const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
   const xlsGlue = path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls.js');
@@ -312,8 +585,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
   }
 
   const wasmOpt = findWasmOpt();
-
-  // 4. Optimize & emit content-hashed `.wasm` + `.wasm.gz` binaries directly into `packages/embed/dist/`
   const viewerWasm = prepareOptimizedWasm(
     path.join(VIEWER_PKG_DIR, 'dist', 'rspreadsheet_viewer_bg.wasm'),
     EMBED_DIST_DIR,
@@ -336,7 +607,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     false,
   );
 
-  // 5. Verify all 3 emitted `.wasm` binaries (0 leaked dev paths, 0 banned .xls deps in core/viewer)
   runChecked(
     process.execPath,
     [
@@ -349,7 +619,10 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     { cwd: REPO_ROOT },
   );
 
-  // 6. Bundle hashed lazy `.xls` and full-engine recalculator ESM chunks (resolved relative to script URL)
+  return { viewerWasm, editorWasm, xlsWasm };
+}
+
+async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorWasm, xlsWasm }) {
   const xlsBuilt = await esbuild.build({
     ...common,
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'xls-loader.ts')],
@@ -384,7 +657,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
   const fullLoaderName = `rspreadsheet-full-loader.${shortHash(fullLoaderBuf)}.js`;
   fs.writeFileSync(path.join(EMBED_DIST_DIR, fullLoaderName), fullLoaderBuf);
 
-  // 7. Bundle stable-filename Viewer IIFE (`rspreadsheet-viewer.iife.js`) with hashed sidecar defines
   const viewerIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-viewer.iife.js');
   await esbuild.build({
     ...common,
@@ -403,7 +675,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     plugins: [createBrowserIifePlugin()],
   });
 
-  // 8. Bundle stable-filename Editor IIFE (`rspreadsheet-editor.iife.js`) with hashed sidecar defines
   const editorIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-editor.iife.js');
   await esbuild.build({
     ...common,
@@ -421,7 +692,6 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
   });
 
-  // 9. Verify emitted IIFE scripts contain zero unresolved `import.meta.url` or bare `@rspreadsheet/` imports
   for (const entryPath of [viewerIifePath, editorIifePath]) {
     const code = fs.readFileSync(entryPath, 'utf8');
     if (code.includes('import.meta.url')) {
@@ -432,7 +702,12 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     }
   }
 
-  // 10. Copy LICENSE-MIT, LICENSE-APACHE, and README.zh-CN.md into both package root (licenses) & dist
+  return { xlsLoaderBuf, xlsLoaderName, fullLoaderName, viewerIifePath, editorIifePath };
+}
+
+function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
+  const { viewerWasm, editorWasm, xlsWasm } = wasms;
+  const { xlsLoaderName, fullLoaderName } = loaders;
   const runtimeFiles = [
     'rspreadsheet-viewer.iife.js',
     'rspreadsheet-editor.iife.js',
@@ -467,17 +742,12 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     );
   }
 
-  // 11. Emit VERSION.json manifest with clean/dirty git commit, sidecar map, sizes & SHA-256 checksums
   const embedPkg = JSON.parse(fs.readFileSync(path.join(EMBED_PKG_DIR, 'package.json'), 'utf8'));
   const { gitCommit, gitDirty } = readGitVersionInfo(REPO_ROOT);
   const fileInventory = {};
   for (const name of [...runtimeFiles].sort()) {
-    const full = path.join(EMBED_DIST_DIR, name);
-    const buf = fs.readFileSync(full);
-    fileInventory[name] = {
-      bytes: buf.length,
-      sha256: sha256Hex(buf),
-    };
+    const buf = fs.readFileSync(path.join(EMBED_DIST_DIR, name));
+    fileInventory[name] = { bytes: buf.length, sha256: sha256Hex(buf) };
   }
   const versionManifest = {
     name: '@rspreadsheet/embed',
@@ -507,17 +777,41 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     'utf8',
   );
   runtimeFiles.push('VERSION.json');
-
   assertNoMapFiles(EMBED_DIST_DIR);
+  return runtimeFiles;
+}
+
+/**
+ * Builds the complete self-contained `@rspreadsheet/embed` runtime into `packages/embed/dist/`
+ * (ESM + `.d.ts` + Viewer/Editor IIFEs + content-hashed `.wasm`/`.wasm.gz`/lazy loaders +
+ * licenses + `README.zh-CN.md` + `VERSION.json`), so both npm consumers and CDN/static hosts
+ * loading from `packages/embed/dist/` have every required runtime sidecar.
+ */
+async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
+  fs.rmSync(EMBED_DIST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(EMBED_DIST_DIR, { recursive: true });
+
+  const common = {
+    bundle: true,
+    minify: true,
+    sourcemap: false,
+    target: ['es2020'],
+    charset: 'utf8',
+    legalComments: 'none',
+    logLevel: 'info',
+  };
+
+  await emitEmbedEsmAndDeclarations(esbuild, common);
+  const wasms = prepareAndVerifyEmbedWasms();
+  const loaders = await bundleEmbedLoadersAndIifes(esbuild, common, wasms);
+  const runtimeFiles = writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme });
 
   return {
     runtimeFiles,
-    viewerWasm,
-    editorWasm,
-    xlsWasm,
-    xlsLoaderBuf,
-    viewerIifePath,
-    editorIifePath,
+    ...wasms,
+    xlsLoaderBuf: loaders.xlsLoaderBuf,
+    viewerIifePath: loaders.viewerIifePath,
+    editorIifePath: loaders.editorIifePath,
   };
 }
 
