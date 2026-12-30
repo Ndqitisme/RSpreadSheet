@@ -1615,9 +1615,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let protocol_ipc_token = router.ipc_token().to_string();
     let protocol_rt = router.tokio_handle();
 
-    // Light page background `(241, 244, 247, 255)` = `#F1F4F7` prevents white flash.
+    // Light page background `(234, 240, 245, 255)` = `#EAF0F5` prevents white flash.
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_background_color((241, 244, 247, 255))
+        .with_background_color((234, 240, 245, 255))
         .with_clipboard(true)
         .with_asynchronous_custom_protocol(
             CUSTOM_PROTOCOL_NAME.to_string(),
@@ -2971,7 +2971,7 @@ fn apply_dispatch_outcome(
 
         HostSideEffect::SetWindowTheme { theme } => {
             let (bg, tao_theme) = match theme {
-                ActiveUiTheme::Light => ((241, 244, 247, 255), TaoTheme::Light), // #F1F4F7
+                ActiveUiTheme::Light => ((234, 240, 245, 255), TaoTheme::Light), // #EAF0F5
                 ActiveUiTheme::Dark => ((19, 23, 26, 255), TaoTheme::Dark),      // #13171A
             };
             window.set_theme(Some(tao_theme));

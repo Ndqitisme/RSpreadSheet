@@ -200,7 +200,8 @@ export interface RibbonDomHelpers {
   fontSelectPair(fontExtraClass?: string, sizeExtraClass?: string): [HTMLSelectElement, HTMLSelectElement];
   numberFormatSelect(extraClass?: string): HTMLSelectElement;
   matrix(rows: readonly [HTMLElement[], HTMLElement[]]): HTMLDivElement;
-  group(children: readonly HTMLElement[]): HTMLDivElement;
+  /** `caption` names the group: shown along the foot of its card and read out with its buttons. */
+  group(children: readonly HTMLElement[], caption?: string): HTMLDivElement;
   sep(): HTMLSpanElement;
 }
 
@@ -516,9 +517,13 @@ export function createRibbonDomHelpers(ctx: RibbonRenderContext): RibbonDomHelpe
     fontSelectPair: (fontExtra, sizeExtra) => buildFontSelectPair(ctx, edits, fontExtra, sizeExtra),
     numberFormatSelect: (extra) => buildNumberFormatSelect(ctx, edits, extra),
     matrix: buildMatrix,
-    group: (children) => {
+    group: (children, caption) => {
       const g = document.createElement('div');
       g.className = 'rs-ribbon-group';
+      if (caption) {
+        g.setAttribute('role', 'group');
+        g.setAttribute('aria-label', caption);
+      }
       g.append(...children);
       return g;
     },

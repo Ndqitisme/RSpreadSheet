@@ -1,13 +1,13 @@
 /**
  * @rspreadsheet/core — 4-Tier Grouped Ribbon Bar & Compact 40px Single-Row Fallback Orchestrator.
  *
- * Mounts Tier 2 (`.rs-ribbon-bar`) + Tier 3 (`.rs-ribbon-card`, rendering ONLY the active tab)
+ * Mounts Tier 2 (`.rs-ribbon-bar`, drawn as the rail on the left in wide hosts) + Tier 3 (`.rs-ribbon-card`, rendering ONLY the active tab)
  * or the 1-row `40px` `compact-toolbar` strip when collapsed.
  *
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { renderIconSvg } from '@rspreadsheet/theme';
+import { renderIconSvg, type IconName } from '@rspreadsheet/theme';
 import { safeRenderIcon, type ChromeMessages } from './chrome.js';
 import { featuresFor } from './features/index.js';
 import {
@@ -166,6 +166,15 @@ function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
   return qat;
 }
 
+const TAB_ICONS: Record<RibbonTabId, IconName> = {
+  home: 'file-spreadsheet',
+  insert: 'plus',
+  'page-layout': 'layout-template',
+  formulas: 'sum',
+  data: 'layers',
+  view: 'eye',
+};
+
 function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
   readonly shell: HTMLDivElement;
   readonly viewport: HTMLDivElement;
@@ -199,7 +208,13 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
     const selected = tabId === ctx.activeTab;
     tab.setAttribute('aria-checked', selected ? 'true' : 'false');
     tab.tabIndex = selected ? 0 : -1;
-    tab.textContent = tabLabels[tabId];
+    const icon = document.createElement('span');
+    icon.className = 'rs-ribbon-tab-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = renderIconSvg(TAB_ICONS[tabId], { size: 20, strokeWidth: 1.5 });
+    const label = document.createElement('span');
+    label.textContent = tabLabels[tabId];
+    tab.append(icon, label);
     tab.addEventListener('click', () => {
       if (ctx.ribbonCollapsed || ctx.activeTab !== tabId) ctx.onSelectRibbonTab(tabId);
     });
@@ -209,9 +224,8 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
         if (ctx.ribbonCollapsed || ctx.activeTab !== tabId) ctx.onSelectRibbonTab(tabId);
         return;
       }
-      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') {
-        return;
-      }
+      const step = /^Arrow(Right|Down)$/.test(e.key) ? 1 : /^Arrow(Left|Up)$/.test(e.key) ? -1 : 0;
+      if (step === 0 && e.key !== 'Home' && e.key !== 'End') return;
       e.preventDefault();
       const idx = RIBBON_TAB_ORDER.indexOf(tabId);
       const nextIdx =
@@ -219,7 +233,7 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
           ? 0
           : e.key === 'End'
             ? RIBBON_TAB_ORDER.length - 1
-            : (idx + (e.key === 'ArrowRight' ? 1 : -1) + RIBBON_TAB_ORDER.length) %
+            : (idx + step + RIBBON_TAB_ORDER.length) %
               RIBBON_TAB_ORDER.length;
       const nextId = RIBBON_TAB_ORDER[nextIdx]!;
       ctx.onSelectRibbonTab(nextId);
@@ -402,7 +416,8 @@ function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelp
 export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStripBinding {
   const tb = ctx.toolbarEl;
   const lastTab = tb.querySelector?.<HTMLElement>('.rs-ribbon-tab[aria-checked="true"]') ?? null;
-  const lastTabBox = indicatorBox(lastTab, '::after');
+  const parts = ['::before', '::after'] as const;
+  const lastBoxes = parts.map((part) => indicatorBox(lastTab, part));
   const lastTabIdx = RIBBON_TAB_ORDER.indexOf(lastTab?.dataset['ribbonTab'] as RibbonTabId);
   const hadCard = !!tb.querySelector?.('.rs-ribbon-card');
   tb.innerHTML = '';
@@ -488,7 +503,8 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStr
   // The ribbon is also rebuilt when the language or a permission changes; only another tab moves.
   const steps = RIBBON_TAB_ORDER.indexOf(ctx.activeTab) - lastTabIdx;
   if (hadCard && lastTabIdx >= 0 && steps !== 0) {
-    glideIndicator(lastTabBox, tabsBundle.viewport.querySelector<HTMLElement>('[aria-checked="true"]'), '::after');
+    const openTab = tabsBundle.viewport.querySelector<HTMLElement>('[aria-checked="true"]');
+    parts.forEach((part, i) => glideIndicator(lastBoxes[i]!, openTab, part));
     slideInFrom(track, steps > 0 ? 1 : -1);
   }
   return {

@@ -219,6 +219,22 @@ export interface ChromeMessages {
   readonly unshiftedFormulaHint: string;
   readonly ribbonCategoriesLabel: string;
   readonly ribbonHome: string;
+  readonly groupClipboard: string;
+  readonly groupFont: string;
+  readonly groupAlign: string;
+  readonly groupNumber: string;
+  readonly groupEditing: string;
+  readonly groupMore: string;
+  readonly groupTables: string;
+  readonly groupCells: string;
+  readonly groupLinks: string;
+  readonly groupSheet: string;
+  readonly groupPrint: string;
+  readonly groupFunctions: string;
+  readonly groupTools: string;
+  readonly groupSortFilter: string;
+  readonly groupCleanup: string;
+  readonly groupShow: string;
   readonly ribbonInsert: string;
   readonly ribbonPageLayout: string;
   readonly ribbonFormulas: string;
@@ -607,6 +623,22 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Tham chiếu công thức chưa tự cập nhật sau khi chèn/xóa dòng hoặc cột',
   ribbonCategoriesLabel: 'Nhóm thanh công cụ',
   ribbonHome: 'Trang đầu',
+  groupClipboard: 'Bảng tạm',
+  groupFont: 'Phông chữ',
+  groupAlign: 'Căn chỉnh',
+  groupNumber: 'Kiểu số',
+  groupEditing: 'Chỉnh sửa',
+  groupMore: 'Thêm',
+  groupTables: 'Bảng',
+  groupCells: 'Dòng và cột',
+  groupLinks: 'Liên kết và ghi chú',
+  groupSheet: 'Trang tính',
+  groupPrint: 'Trang in',
+  groupFunctions: 'Hàm',
+  groupTools: 'Công cụ',
+  groupSortFilter: 'Sắp xếp và lọc',
+  groupCleanup: 'Làm sạch và tổng hợp',
+  groupShow: 'Hiển thị',
   ribbonInsert: 'Chèn',
   ribbonPageLayout: 'Bố cục trang',
   ribbonFormulas: 'Công thức',
@@ -997,6 +1029,22 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Formula references were not shifted after row/column edit',
   ribbonCategoriesLabel: 'Ribbon Categories',
   ribbonHome: 'Home',
+  groupClipboard: 'Clipboard',
+  groupFont: 'Font',
+  groupAlign: 'Alignment',
+  groupNumber: 'Number',
+  groupEditing: 'Editing',
+  groupMore: 'More',
+  groupTables: 'Tables',
+  groupCells: 'Rows and columns',
+  groupLinks: 'Links and notes',
+  groupSheet: 'Sheet',
+  groupPrint: 'Page setup',
+  groupFunctions: 'Functions',
+  groupTools: 'Tools',
+  groupSortFilter: 'Sort and filter',
+  groupCleanup: 'Clean and summarise',
+  groupShow: 'Show',
   ribbonInsert: 'Insert',
   ribbonPageLayout: 'Page Layout',
   ribbonFormulas: 'Formulas',
@@ -1388,6 +1436,22 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '插入/删除行或列后该公式引用未自动调整',
   ribbonCategoriesLabel: '功能区选项卡',
   ribbonHome: '开始',
+  groupClipboard: '剪贴板',
+  groupFont: '字体',
+  groupAlign: '对齐',
+  groupNumber: '数字',
+  groupEditing: '编辑',
+  groupMore: '更多',
+  groupTables: '表格',
+  groupCells: '行和列',
+  groupLinks: '链接和批注',
+  groupSheet: '工作表',
+  groupPrint: '页面设置',
+  groupFunctions: '函数',
+  groupTools: '工具',
+  groupSortFilter: '排序和筛选',
+  groupCleanup: '清理和汇总',
+  groupShow: '显示',
   ribbonInsert: '插入',
   ribbonPageLayout: '页面布局',
   ribbonFormulas: '公式',
@@ -1778,7 +1842,7 @@ export function safeRenderIcon(iconNameOrText: string | undefined, size = 16): s
 }
 
 
-/** The logo's rust. Kept for brief signals (loading edge, unsaved dot), never for controls. */
+/** The logo's rust. Kept for brief signals (loading edge, unsaved dot) and the mark of the open category, never for controls. */
 const EMBER_LIGHT = '#D75A21';
 const EMBER_DARK = '#F18D57';
 
@@ -1830,6 +1894,14 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `--rs-on-accent:${tokens.onAccent};` +
     `--rs-ember:${isDark ? EMBER_DARK : EMBER_LIGHT};` +
     `--rs-desk:${isDark ? '#101418' : '#DFE5EA'};` +
+    // The dark frame around the workbench: the category rail and the desktop title bar.
+    `--rs-bg-card:${isDark ? '#20262B' : '#FFFFFF'};` +
+    `--rs-frame:${isDark ? '#0E1D28' : '#13384C'};` +
+    '--rs-on-frame:#BFD6E3;' +
+    '--rs-on-frame-strong:#FFFFFF;' +
+    '--rs-frame-mark:#F18D57;' +
+    '--rs-frame-hover:rgba(255,255,255,0.08);' +
+    '--rs-frame-active:rgba(255,255,255,0.16);' +
     `--rs-scrim:${isDark ? 'rgba(4,8,12,0.56)' : 'rgba(18,32,44,0.36)'};` +
     `--rs-success:${tokens.success};` +
     `--rs-success-soft:${tokens.successSoft};` +
@@ -1873,10 +1945,12 @@ export function buildSpreadsheetShadowCss(): string {
   box-sizing: border-box;
   --rs-font-ui: 'Segoe UI', 'Inter', 'Be Vietnam Pro', system-ui, -apple-system, 'Arial', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', sans-serif;
   --rs-font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
-  --rs-radius-sm: 6px;
-  --rs-radius-md: 8px;
-  --rs-radius-menu: 10px;
-  --rs-radius-lg: 12px;
+  --rs-radius-sm: 7px;
+  --rs-radius-md: 10px;
+  --rs-radius-menu: 12px;
+  --rs-radius-lg: 16px;
+  --rs-radius-card: 12px;
+  --rs-rail: 76px;
   --rs-duration-press: 80ms;
   --rs-duration-hover: 120ms;
   --rs-duration-glide: 160ms;
@@ -1913,7 +1987,7 @@ export function buildSpreadsheetShadowCss(): string {
   flex-direction: column;
   width: 100%;
   height: 100%;
-  background: var(--rs-bg-surface);
+  background: var(--rs-bg-page);
   color: var(--rs-text-primary);
   font-family: var(--rs-font-ui);
   font-size: 12.5px;
@@ -1965,19 +2039,35 @@ export function buildSpreadsheetShadowCss(): string {
   outline-offset: 1px;
 }
 
-/* Toolbar: Full 2-tier Ribbon (Tier 2 .rs-ribbon-bar + Tier 3 .rs-ribbon-card) or 1-row 40px compact mode */
+/*
+ * Workbench. Wide hosts get the category rail on the left (data-nav="rail"): the commands of the open
+ * category lie beside it as captioned cards, and formula bar and grid form one sheet below them.
+ * Small hosts keep the categories in a bar on top and give the grid the whole width.
+ */
 .rs-toolbar {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 0;
+  flex: 0 0 auto;
   min-height: 0;
-  padding: 0;
-  background: var(--rs-bg-subtle);
-  border-bottom: none;
 }
 
-:is(.rs-root[data-compact="true"] .rs-toolbar, .rs-ribbon-bar, .rs-ribbon-tabs, .rs-ribbon-track)::-webkit-scrollbar {
+.rs-root[data-nav="rail"] {
+  isolation: isolate;
+  padding-left: var(--rs-rail);
+  background: var(--rs-frame);
+}
+
+.rs-root[data-nav="rail"]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 var(--rs-rail);
+  z-index: -1;
+  border-radius: 14px 0 0 14px;
+  background: var(--rs-bg-page);
+}
+
+:is(.rs-root[data-compact="true"] .rs-toolbar, .rs-ribbon-tabs, .rs-ribbon-track)::-webkit-scrollbar {
   display: none;
 }
 
@@ -1988,8 +2078,12 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 4px;
   height: 40px;
   min-height: 40px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--rs-border);
+  margin: 8px 10px 0;
+  padding: 0 8px;
+  border: 1px solid var(--rs-separator);
+  border-radius: var(--rs-radius-card);
+  background: var(--rs-bg-surface);
+  box-shadow: var(--rs-shadow-e1);
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -1999,27 +2093,35 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 36px;
-  min-height: 36px;
-  padding: 0 12px;
-  background: var(--rs-bg-subtle);
+  height: 40px;
+  min-height: 40px;
+  padding: 0 8px;
+  background: var(--rs-frame);
+  color: var(--rs-on-frame);
   overflow: hidden;
 }
 
-.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-bar {
-  border-bottom: 1px solid var(--rs-border);
+.rs-ribbon-bar .rs-btn {
+  color: var(--rs-on-frame);
 }
 
-.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"] {
-  color: var(--rs-text-secondary);
+.rs-ribbon-bar .rs-btn:hover:not(:disabled) {
+  background: var(--rs-frame-hover);
+  color: var(--rs-on-frame-strong);
 }
 
-.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"]:hover {
-  color: var(--rs-text-primary);
+.rs-ribbon-bar .rs-btn:is(:active, [aria-pressed="true"]):not(:disabled) {
+  background: var(--rs-frame-active);
+  color: var(--rs-on-frame-strong);
 }
 
-.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"]::after {
-  display: none;
+.rs-ribbon-bar .rs-btn:disabled {
+  opacity: 0.45;
+}
+
+.rs-root .rs-ribbon-bar :is(button, [tabindex]):focus-visible {
+  outline-color: var(--rs-on-frame-strong);
+  outline-offset: -2px;
 }
 
 .rs-qat {
@@ -2030,20 +2132,20 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-btn.rs-qat-file-btn {
-  height: 28px;
   padding: 0 10px 0 8px;
   gap: 5px;
-  border-radius: var(--rs-radius-sm);
   font-size: 12.5px;
-  font-weight: 600;
-  color: var(--rs-text-primary);
+}
+
+.rs-ribbon-bar .rs-btn.rs-qat-file-btn {
+  color: var(--rs-on-frame-strong);
 }
 
 .rs-qat-sep {
   width: 1px;
   height: 16px;
   margin: 0 4px;
-  background: var(--rs-separator);
+  background: var(--rs-frame-active);
   flex: 0 0 auto;
 }
 
@@ -2053,17 +2155,15 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 2px;
   flex: 1 1 auto;
   min-width: 0;
-  height: 36px;
 }
 
 .rs-ribbon-tabs {
   position: relative;
   isolation: isolate;
   display: flex;
-  align-items: stretch;
+  align-items: center;
   gap: 2px;
-  height: 36px;
-  margin-left: 2px;
+  height: 40px;
   flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
@@ -2076,78 +2176,173 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 36px;
+  height: 28px;
   padding: 0 11px;
-  color: var(--rs-text-secondary);
+  border-radius: 8px;
+  color: var(--rs-on-frame);
   font-family: var(--rs-font-ui);
   font-size: 12.5px;
   font-weight: 600;
   line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
-  transition: color var(--rs-duration-hover) var(--rs-ease-out),
-              background-color var(--rs-duration-hover) var(--rs-ease-out);
+  transition: color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-ribbon-tab-icon {
+  display: none;
 }
 
 .rs-ribbon-tab::before {
   content: "";
   position: absolute;
-  inset: 5px 2px;
+  inset: 0;
   z-index: -1;
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-hover);
-  opacity: 0;
-  transition: opacity var(--rs-duration-hover) var(--rs-ease-out);
+  border-radius: inherit;
 }
 
-.rs-ribbon-tab:hover {
-  color: var(--rs-text-primary);
+.rs-ribbon-tab:is(:hover, [aria-checked="true"]) {
+  color: var(--rs-on-frame-strong);
 }
 
 .rs-ribbon-tab:hover::before {
-  opacity: 1;
+  background: var(--rs-frame-hover);
 }
 
-.rs-ribbon-tab[aria-checked="true"],
-.rs-ribbon-tab[aria-selected="true"] {
-  color: var(--rs-accent-text);
+.rs-ribbon-tab[aria-checked="true"]::before {
+  background: var(--rs-frame-active);
 }
 
-.rs-ribbon-tab[aria-checked="true"]::after,
-.rs-ribbon-tab[aria-selected="true"]::after {
+.rs-ribbon-tab[aria-checked="true"]::after {
   content: "";
   position: absolute;
   left: 10px;
   right: 10px;
-  bottom: 0;
+  bottom: -6px;
   height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: var(--rs-accent);
-  transform-origin: left center;
+  border-radius: 2px;
+  background: var(--rs-frame-mark);
+}
+
+.rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tab[aria-checked="true"]:is(:not(:hover)::before, ::after) {
+  display: none;
 }
 
 .rs-ribbon-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-left: auto;
   flex: 0 0 auto;
 }
 
 .rs-btn.rs-ribbon-collapse-btn {
   width: 28px;
-  min-width: 28px;
-  height: 28px;
   padding: 0;
   flex: 0 0 auto;
 }
 
 .rs-root[data-compact="true"] .rs-btn.rs-ribbon-collapse-btn {
   position: sticky;
-  right: 0;
+  right: -8px;
   z-index: 2;
-  background: var(--rs-bg-subtle);
-  box-shadow: -8px 0 8px var(--rs-bg-subtle);
+  width: 34px;
+  height: 38px;
+  margin-right: -8px;
+  border-radius: 0;
+  background: var(--rs-bg-surface);
+  box-shadow: -8px 0 8px var(--rs-bg-surface);
+}
+
+/* The rail: file menu on top, categories below it, the everyday tools in pairs at the foot. */
+.rs-root[data-nav="rail"] .rs-ribbon-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / repeat(2, minmax(0, 1fr));
+  grid-auto-rows: minmax(30px, auto);
+  gap: 2px 4px;
+  align-items: center;
+  justify-items: center;
+  width: var(--rs-rail);
+  height: auto;
+  padding: 8px 8px 10px;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-bar:not(:has(.rs-qat-file-btn)) {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.rs-root[data-nav="rail"] :is(.rs-qat, .rs-ribbon-right) {
+  display: contents;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-bar .rs-qat-sep {
+  display: none;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-bar :is([data-cmd="undo"], [data-cmd="redo"]) {
+  order: -1;
+}
+
+.rs-root[data-nav="rail"] .rs-btn.rs-qat-file-btn {
+  grid-area: 1 / 1 / auto / -1;
+  flex-direction: column;
+  gap: 2px;
+  width: 60px;
+  height: 46px;
+  padding: 0;
+  border-radius: var(--rs-radius-card);
+  background: var(--rs-frame-hover);
+  font-size: 11px;
+  line-height: 14px;
+  order: -3;
+}
+
+.rs-root[data-nav="rail"] .rs-btn.rs-qat-file-btn:hover {
+  background: var(--rs-frame-active);
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-tabs-shell {
+  order: -2;
+  grid-column: 1 / -1;
+  align-self: stretch;
+  align-items: flex-start;
+  width: var(--rs-rail);
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-tabs {
+  flex-direction: column;
+  height: auto;
+  max-height: 100%;
+  padding: 6px 0;
+  overflow: hidden auto;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-tab {
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 3px;
+  width: 60px;
+  height: auto;
+  min-height: 50px;
+  padding: 6px 2px 5px;
+  border-radius: var(--rs-radius-card);
+  font-size: 11px;
+  line-height: 13px;
+  text-align: center;
+  white-space: normal;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-tab-icon {
+  display: inline-flex;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-tab[aria-checked="true"]::after {
+  inset: 13px auto 13px -8px;
+  width: 3px;
+  height: auto;
+  border-radius: 0 3px 3px 0;
 }
 
 .rs-compact-spacer {
@@ -2159,22 +2354,16 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 76px;
-  margin: 0 10px 6px 10px;
-  padding: 8px 10px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e1);
-  overflow: hidden;
+  margin: 8px 9px 0;
 }
 
 .rs-ribbon-track {
   display: flex;
-  align-items: center;
-  gap: 0;
+  align-items: stretch;
+  gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
+  padding: 1px 1px 2px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -2186,16 +2375,18 @@ export function buildSpreadsheetShadowCss(): string {
   height: 52px;
   padding: 0;
   flex: 0 0 auto;
-  border: 1px solid var(--rs-border);
-  background: var(--rs-bg-subtle);
+  background: var(--rs-bg-surface);
   color: var(--rs-text-secondary);
+  box-shadow: var(--rs-shadow-e1);
 }
 
 .rs-btn.rs-ribbon-nav-btn.rs-ribbon-tab-nav {
   width: 20px;
   min-width: 20px;
   height: 26px;
-  border-color: transparent;
+  background: none;
+  color: inherit;
+  box-shadow: none;
 }
 
 .rs-btn.rs-ribbon-nav-btn[data-disabled="true"] {
@@ -2210,17 +2401,48 @@ export function buildSpreadsheetShadowCss(): string {
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  height: 60px;
   flex: 0 0 auto;
 }
 
+.rs-rb-pair-stack {
+  height: 60px;
+}
+
+/* A group is a card with its name along the foot; the bar on top leaves the names out to stay low. */
+.rs-ribbon-group {
+  position: relative;
+  padding: 6px 8px;
+  border-radius: var(--rs-radius-card);
+  background: var(--rs-bg-card);
+  box-shadow: 0 0 0 1px var(--rs-separator), var(--rs-shadow-e1);
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-group {
+  padding-bottom: 20px;
+}
+
+.rs-root[data-nav="rail"] .rs-ribbon-group::after {
+  content: attr(aria-label);
+  position: absolute;
+  inset: auto 6px 4px;
+  overflow: hidden;
+  color: var(--rs-text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 14px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .rs-rb-sep {
+  display: none;
+  align-self: center;
+  flex: 0 0 auto;
   width: 1px;
-  height: 48px;
+  height: 44px;
   margin: 0 5px;
   background: var(--rs-separator);
-  flex: 0 0 auto;
-  align-self: center;
 }
 
 .rs-btn.rs-rb-tile {
@@ -2243,6 +2465,11 @@ export function buildSpreadsheetShadowCss(): string {
   width: 20px;
   height: 20px;
   flex: 0 0 auto;
+  color: var(--rs-accent-text);
+}
+
+.rs-btn:disabled .rs-rb-tile-icon {
+  color: inherit;
 }
 
 .rs-rb-tile-label {
@@ -2293,7 +2520,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-select.rs-tb-font-family { width: 110px; }
 .rs-select.rs-rb-font-size,
 .rs-select.rs-tb-font-size { width: 52px; padding: 0 18px 0 6px; }
-.rs-select.rs-rb-num-format { width: 132px; }
+.rs-select.rs-rb-num-format { width: 118px; }
 .rs-select.rs-tb-num-format { width: 132px; }
 
 .rs-rb-menu-grid {
@@ -2337,13 +2564,8 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 /* Adaptive Ribbon Density Tiers (medium < 1200px, compact < 890px) */
-.rs-toolbar[data-ribbon-density="medium"] .rs-ribbon-card {
-  margin: 0 8px 6px 8px;
-  padding: 6px 8px;
-}
-
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-sep {
-  margin: 0 4px;
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-ribbon-group {
+  padding-inline: 6px;
 }
 
 .rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-matrix, .rs-rb-matrix-row) {
@@ -2416,12 +2638,18 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 4px;
 }
 
-.rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-pill-chev {
+.rs-toolbar[data-ribbon-tight="true"] :is(.rs-rb-menu-pill-chev, .rs-rb-menu-pill-text) {
   display: none;
 }
 
+.rs-toolbar[data-ribbon-tight="true"] .rs-btn .rs-rb-menu-pill-icon {
+  display: inline-flex;
+}
+
 .rs-toolbar[data-ribbon-tight="true"] .rs-btn.rs-rb-menu-pill {
-  min-width: 0;
+  justify-content: center;
+  min-width: 28px;
+  padding: 0;
 }
 
 .rs-toolbar[data-ribbon-tight="true"] .rs-select.rs-rb-num-format {
@@ -2453,9 +2681,8 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 12px;
 }
 
-.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-card {
-  margin: 0 8px 6px 8px;
-  padding: 6px;
+.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-track {
+  gap: 4px;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-md {
@@ -2491,11 +2718,37 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 1 0 100%;
   width: 100%;
   height: 32px;
-  border-top: 1px solid var(--rs-border);
 }
 
 .rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tabs {
   height: 32px;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tab::after {
+  bottom: -2px;
+}
+
+/* On a phone every pixel of width is a command: the groups share one card. */
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-card {
+  margin: 6px 6px 0;
+  padding: 4px;
+  border-radius: var(--rs-radius-card);
+  background: var(--rs-bg-card);
+  box-shadow: 0 0 0 1px var(--rs-separator);
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-track {
+  gap: 0;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-group {
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.rs-toolbar[data-ribbon-narrow="true"] .rs-rb-sep {
+  display: block;
 }
 
 .rs-btn:is(.rs-rb-pill-sm, .rs-rb-pill-md, .rs-rb-pill-lg) {
@@ -2660,7 +2913,7 @@ export function buildSpreadsheetShadowCss(): string {
               box-shadow var(--rs-duration-hover) var(--rs-ease-out);
 }
 
-:is(.rs-select, .rs-input, .rs-name-box, .rs-formula-capsule):hover:not(:disabled, :focus-within) {
+:is(.rs-select, .rs-input, .rs-name-box):hover:not(:disabled, :focus-within) {
   border-color: var(--rs-text-secondary);
 }
 
@@ -2707,16 +2960,24 @@ export function buildSpreadsheetShadowCss(): string {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23A3AEB7' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
 
-.rs-zoom-select {
-  height: 24px;
+/* Among the commands a list is a quiet field; its strong outline belongs to forms. */
+.rs-root :is(.rs-toolbar, .rs-footer) .rs-select {
+  border-color: var(--rs-border);
+  background-color: var(--rs-bg-subtle);
+}
+
+.rs-root .rs-footer .rs-zoom-select {
+  border-color: transparent;
+  background-color: var(--rs-bg-surface);
+  box-shadow: 0 0 0 1px var(--rs-separator);
 }
 
 /* Inline Alert Banner & Dialog Error Notice */
 .rs-error-banner {
   position: absolute;
-  right: 16px;
-  bottom: 44px;
-  left: 16px;
+  right: 20px;
+  bottom: 56px;
+  left: 20px;
   z-index: 60;
   display: flex;
   align-items: center;
@@ -2732,6 +2993,10 @@ export function buildSpreadsheetShadowCss(): string {
   font-weight: 600;
   line-height: 18px;
   animation: rs-rise-in var(--rs-duration-dialog-in) var(--rs-ease-out);
+}
+
+.rs-root[data-nav="rail"] .rs-error-banner {
+  left: calc(var(--rs-rail) + 20px);
 }
 
 .rs-error-banner-text {
@@ -2912,30 +3177,42 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 2px 6px;
 }
 
-/* Tier 4 Formula Bar (36px compact capsule aligned to exact 12px horizontal axis of .rs-ribbon-card) */
+/* The sheet: the formula bar is its head, the grid its body. */
 .rs-formula-bar {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  flex: 0 0 auto;
   min-height: 36px;
-  padding: 0 12px 6px 12px;
-  background: var(--rs-bg-subtle);
-  border-bottom: 1px solid var(--rs-border);
+  background: var(--rs-bg-surface);
+  border-block: 1px solid var(--rs-border);
 }
 
-.rs-root[data-compact="true"] .rs-formula-bar,
-.rs-root[data-ribbon-collapsed="true"] .rs-formula-bar {
-  padding-top: 6px;
+.rs-root:is([data-nav="rail"], [data-compact="true"]) .rs-formula-bar {
+  margin: 8px 10px 0;
+  border: 1px solid var(--rs-border);
+  border-bottom-color: var(--rs-separator);
+  border-radius: var(--rs-radius-card) var(--rs-radius-card) 0 0;
+}
+
+.rs-root:is([data-nav="rail"], [data-compact="true"]) :is(.rs-filter-view-bar, .rs-workspace) {
+  margin: 0 10px;
+  border-inline: 1px solid var(--rs-border);
+}
+
+.rs-root:is([data-nav="rail"], [data-compact="true"]) .rs-workspace {
+  border-bottom: 1px solid var(--rs-border);
+  border-radius: 0 0 var(--rs-radius-card) var(--rs-radius-card);
 }
 
 .rs-name-box {
-  width: 96px;
-  height: 30px;
+  width: 104px;
+  height: 28px;
+  margin: 3px;
   padding: 0 8px;
-  border: 1px solid var(--rs-border-control);
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-surface);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--rs-bg-page);
   color: var(--rs-text-primary);
   font-family: var(--rs-font-mono);
   font-size: 12.5px;
@@ -2948,29 +3225,24 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-formula-capsule {
   position: relative;
   flex: 1 1 auto;
+  align-self: stretch;
   min-width: 0;
-  min-height: 30px;
   display: flex;
   align-items: stretch;
-  border: 1px solid var(--rs-border-control);
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-surface);
-  transition: border-color var(--rs-duration-hover) var(--rs-ease-out),
-              box-shadow var(--rs-duration-hover) var(--rs-ease-out);
+  border-left: 1px solid var(--rs-separator);
+  transition: box-shadow var(--rs-duration-hover) var(--rs-ease-out);
 }
 
 .rs-formula-capsule:focus-within {
-  border-color: var(--rs-accent);
-  box-shadow: 0 0 0 1px var(--rs-accent), 0 0 0 4px var(--rs-accent-soft);
+  box-shadow: inset 0 -2px 0 var(--rs-accent);
 }
 
 .rs-fx-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  min-height: 28px;
-  border-right: 1px solid var(--rs-separator);
+  width: 34px;
+  height: 34px;
   color: var(--rs-text-muted);
   font-family: var(--rs-font-mono);
   font-size: 13.5px;
@@ -2993,11 +3265,10 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-formula-input {
   width: 100%;
-  min-height: 28px;
+  min-height: 34px;
   max-height: 76px;
-  padding: 4px 10px;
+  padding: 7px 10px 7px 2px;
   border: 0;
-  border-radius: 0 var(--rs-radius-sm) var(--rs-radius-sm) 0;
   background: transparent;
   color: var(--rs-text-primary);
   font-family: var(--rs-font-mono);
@@ -3425,17 +3696,21 @@ export function buildSpreadsheetShadowCss(): string {
   border: 0;
 }
 
-/* Sheet Tabs & Status Footer (32px height, tabs 30px max 200px — docs/DESIGN.md §4.2) */
+/* The dock under the sheet: sheet tabs left, the selection's figures, views and zoom right (docs/DESIGN.md §4.2) */
 .rs-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 32px;
-  padding: 0 12px 0 8px;
-  background: var(--rs-bg-subtle);
-  border-top: 1px solid var(--rs-border);
+  flex: 0 0 auto;
+  height: 36px;
+  padding: 0 8px;
   overflow: hidden;
+}
+
+.rs-root:is([data-nav="rail"], [data-compact="true"]) .rs-footer {
+  height: 42px;
+  padding: 0 11px 0 10px;
 }
 
 .rs-tabs-strip {
@@ -3453,7 +3728,9 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 4px;
   min-width: 0;
   flex: 0 1 auto;
+  padding: 2px;
   overflow-x: auto;
+  isolation: isolate;
   scrollbar-width: none;
 }
 
@@ -3479,12 +3756,11 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   flex: 0 0 auto;
   gap: 6px;
-  height: 30px;
+  height: 28px;
   max-width: 200px;
-  padding: 0 12px;
-  border: 1px solid transparent;
-  border-bottom: 2px solid transparent;
-  border-radius: 6px 6px 0 0;
+  padding: 0 13px;
+  border: 0;
+  border-radius: 9px;
   background: transparent;
   color: var(--rs-text-secondary);
   font-family: var(--rs-font-ui);
@@ -3503,32 +3779,34 @@ export function buildSpreadsheetShadowCss(): string {
   text-overflow: ellipsis;
 }
 
-.rs-sheet-tab:hover {
+.rs-sheet-tab:hover:not([aria-selected="true"]) {
   background: var(--rs-bg-hover);
   color: var(--rs-text-primary);
 }
 
 .rs-sheet-tab[aria-selected="true"] {
-  background: var(--rs-bg-surface);
   color: var(--rs-accent-text);
   font-weight: 600;
-  border-color: var(--rs-border);
-  border-bottom-color: transparent;
 }
 
+/* The open sheet: one pill that moves from tab to tab. */
 .rs-sheet-tab[aria-selected="true"]::after {
   content: "";
   position: absolute;
-  left: -1px;
-  right: -1px;
-  bottom: -2px;
-  height: 2px;
-  background: var(--rs-accent);
-  transform-origin: left center;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--rs-bg-surface);
+  box-shadow: 0 0 0 1px var(--rs-separator), var(--rs-shadow-e1);
 }
 
-.rs-tab-colored {
-  box-shadow: inset 0 -4px 0 var(--rs-tab-color);
+.rs-tab-colored::before {
+  content: "";
+  position: absolute;
+  inset: auto 13px 3px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--rs-tab-color);
 }
 
 /* Where a dragged tab lands. */
@@ -3603,7 +3881,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-status-right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex: 0 1 auto;
   min-width: 0;
   font-size: 12px;
@@ -3631,7 +3909,13 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-agg-text {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  height: 28px;
+  margin: 2px 1px;
+  padding: 0 3px;
+  border-radius: 9px;
+  background: var(--rs-bg-surface);
+  box-shadow: 0 0 0 1px var(--rs-separator);
 }
 
 .rs-agg-item {
@@ -3656,7 +3940,6 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-agg-item:hover {
   background: var(--rs-bg-hover);
   color: var(--rs-text-primary);
-  border-color: var(--rs-border);
 }
 
 .rs-agg-item:active {
@@ -3665,7 +3948,8 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-agg-item strong {
   color: var(--rs-text-primary);
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .rs-sync-chip {
@@ -3714,10 +3998,9 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px;
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-surface);
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--rs-bg-active);
   isolation: isolate;
   flex: 0 0 auto;
 }
@@ -3727,16 +4010,17 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-view-mode-btn[aria-pressed="true"]::before {
-  background: var(--rs-accent-soft);
+  background: var(--rs-bg-surface);
+  box-shadow: var(--rs-shadow-e1);
 }
 
 .rs-btn.rs-view-mode-btn {
   position: relative;
-  width: 24px;
-  min-width: 24px;
-  height: 22px;
+  width: 26px;
+  min-width: 26px;
+  height: 24px;
   padding: 0;
-  border-radius: 4px;
+  border-radius: 7px;
 }
 
 /* Context Menu & Toolbar Dropdowns (min-width 188px, 32px item height, 10px outer / 6px inner radius — docs/DESIGN.md §4.2) */
@@ -3746,7 +4030,7 @@ export function buildSpreadsheetShadowCss(): string {
   min-width: 188px;
   max-height: min(calc(100vh - 80px), calc(100% - 16px));
   overflow-y: auto;
-  padding: 4px;
+  padding: 6px;
   border-radius: var(--rs-radius-menu);
   isolation: isolate;
   transform-origin: var(--rs-origin, top left);
@@ -3830,7 +4114,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-menu-sep {
   height: 1px;
-  margin: 4px 0;
+  margin: 6px 8px;
   background: var(--rs-separator);
 }
 
@@ -4531,10 +4815,9 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 10px;
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-bg-subtle);
+  padding: 10px 12px;
+  border-radius: var(--rs-radius-md);
+  background: var(--rs-bg-page);
 }
 
 .rs-stats-label {
@@ -4543,8 +4826,8 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-stats-value {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 16px;
+  font-weight: 700;
   color: var(--rs-text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4646,7 +4929,7 @@ export function buildSpreadsheetShadowCss(): string {
   pointer-events: none;
   align-items: stretch;
   justify-content: flex-end;
-  padding: 8px 16px 36px 8px;
+  padding: 8px 10px 42px 8px;
 }
 
 .rs-modal-scrim[data-dock="right"] > .rs-dialog {
@@ -4717,6 +5000,11 @@ export function buildSpreadsheetShadowCss(): string {
   animation-name: rs-dock-in;
 }
 
+.rs-modal-scrim[data-dock="right"] .rs-dialog-body {
+  flex: 1 1 auto;
+  align-content: flex-start;
+}
+
 /* One dialog opening the next keeps the backdrop as it is. */
 .rs-modal-scrim[data-chained] {
   animation: none;
@@ -4730,24 +5018,28 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--rs-border);
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 22px;
+  padding: 16px 16px 8px 20px;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 24px;
 }
 
 .rs-dialog-body {
   display: flex;
   flex-wrap: wrap;
   gap: 16px;
-  padding: 16px;
+  padding: 8px 20px 20px;
   overflow-y: auto;
 }
 
 .rs-dialog.rs-dialog-print {
   width: min(1040px, 100%);
   height: min(740px, calc(100% - 24px));
+}
+
+.rs-dialog-print .rs-dialog-head {
+  padding-bottom: 14px;
 }
 
 .rs-dialog-print .rs-dialog-body {
@@ -4765,8 +5057,7 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 10px;
   width: 340px;
   flex: 0 0 340px;
-  padding: 14px 16px;
-  border-right: 1px solid var(--rs-border);
+  padding: 4px 16px 14px 20px;
   overflow-y: auto;
 }
 
@@ -4901,7 +5192,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-dialog > .rs-dialog-error {
   flex: none;
-  margin: 0 16px 12px;
+  margin: 0 20px 12px;
 }
 
 .rs-field-row {
@@ -5185,7 +5476,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-notice {
   position: absolute;
   left: 50%;
-  bottom: 44px;
+  bottom: 56px;
   z-index: 70;
   max-width: calc(100% - 32px);
   padding: 8px 14px;
@@ -5218,7 +5509,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-error-banner:not([hidden]) ~ .rs-notice {
-  bottom: 92px;
+  bottom: 104px;
 }
 
 .rs-notice[data-tone="error"] {
@@ -5237,8 +5528,15 @@ export function buildSpreadsheetShadowCss(): string {
   flex: none;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 16px;
-  border-top: 1px solid var(--rs-border);
+  padding: 12px 20px;
+  background: var(--rs-bg-page);
+}
+
+.rs-dialog-foot .rs-btn {
+  height: 34px;
+  min-width: 84px;
+  padding: 0 16px;
+  border-radius: 10px;
 }
 
 @keyframes rs-fade-in {
@@ -5286,9 +5584,6 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* 1280px..1360px compact density preserving exact Row 1 == Row 2 matrix parity (220px == 220px) */
 @media (max-width: 1360px) {
-  .rs-rb-sep {
-    margin: 0 6px;
-  }
   .rs-btn.rs-rb-tile {
     min-width: 46px;
     padding: 6px 5px;
@@ -5305,6 +5600,9 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Touch targets & iOS Safari zoom prevention (Mobile 44x44px hit targets) */
 @media (pointer: coarse) {
+  :host {
+    --rs-rail: 112px;
+  }
   .rs-btn,
   .rs-select,
   .rs-zoom-select,
@@ -5341,8 +5639,7 @@ export function buildSpreadsheetShadowCss(): string {
     padding: 0 8px;
   }
   .rs-ribbon-card {
-    margin: 0 8px 4px 8px;
-    padding: 6px 8px;
+    margin: 6px 8px;
   }
   .rs-root[data-compact="true"] .rs-toolbar {
     flex-wrap: nowrap;
@@ -5377,7 +5674,6 @@ export function buildSpreadsheetShadowCss(): string {
   }
   .rs-formula-bar {
     min-height: 56px;
-    padding: 6px 10px;
     align-items: center;
   }
   .rs-name-box {

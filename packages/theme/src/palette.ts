@@ -107,7 +107,7 @@ export type WcagLevel = 'normal-text' | 'large-text' | 'ui-component';
 /** Crisp Neutral Studio Light palette (Google Sheets / Excel high-contrast clarity — exact mirror of docs/DESIGN.md). */
 export const LIGHT_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
   mode: 'light',
-  pageBg: '#F1F4F7',
+  pageBg: '#EAF0F5',
   cellBg: '#FFFFFF',
   headerBg: '#F4F7F9',
   footerBg: '#F7F9FA',

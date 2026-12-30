@@ -997,6 +997,10 @@ type MenuEntry = MenuItem | 'separator';
 /**How long the outcome of a command stays on screen. */
 const NOTICE_MS = 6000;
 
+/** Below this the categories lie in a bar on top: a rail would take width or be cut off at the foot. */
+const RAIL_MIN_WIDTH_PX = 960;
+const RAIL_MIN_HEIGHT_PX = 560;
+
 /** Commands whose keys open a search, reload or bookmark the page when the sheet lets them through. */
 const KEYS_KEPT_FROM_BROWSER = new Set(['flash-fill', 'fill-right', 'fill-down', 'edit-link']);
 
@@ -1024,6 +1028,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       'hide-app-actions',
       'host-actions',
       'flat',
+      'ribbon',
     ];
   }
 
@@ -1388,6 +1393,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.rootEl) {
       this.rootEl.dataset['viewer'] = isViewer ? 'true' : 'false';
     }
+    this.syncNavPlacement();
     if (this.toolbarEl) {
       this.toolbarEl.hidden = isViewer;
     }
@@ -1912,6 +1918,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         if (this.rootEl) {
           this.rootEl.dataset['flat'] = this.hasAttribute('flat') ? 'true' : 'false';
         }
+        break;
+      }
+      case 'ribbon': {
+        this.syncRibbonResponsiveLayout();
         break;
       }
     }
@@ -4228,8 +4238,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.renderer.renderNow();
   }
 
+  /** The categories stand on the left where the host has room for them, and on top elsewhere. */
+  private syncNavPlacement(): void {
+    const root = this.rootEl;
+    if (!root) return;
+    const box = root.getBoundingClientRect?.();
+    const wantsRail =
+      !this.isViewerMode && !this.hasAttribute('compact-toolbar') && this.getAttribute('ribbon') !== 'top';
+    const next = wantsRail && box && box.width >= RAIL_MIN_WIDTH_PX && box.height >= RAIL_MIN_HEIGHT_PX ? 'rail' : 'top';
+    if (root.dataset['nav'] !== next) root.dataset['nav'] = next;
+  }
+
   private syncRibbonResponsiveLayout(fallbackWidthPx?: number): void {
     if (!this.toolbarEl) return;
+    this.syncNavPlacement();
     const rectW = this.toolbarEl.getBoundingClientRect?.().width ?? 0;
     const width = Math.round(rectW > 0 ? rectW : (fallbackWidthPx ?? this.cachedStageWidth));
     if (width > 0) {
@@ -4831,6 +4853,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private rebuildToolbarDom(): void {
     if (!this.toolbarEl) return;
+    this.syncNavPlacement();
     this.lastRibbonStateKey = '';
     const msg = this.controller.messages;
     const compact = this.hasAttribute('compact-toolbar');

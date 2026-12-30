@@ -132,20 +132,27 @@
     <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 506 Excel & Google Sheets functions) -->
     <main class="rs-workspace" role="main">
       <section id="rs-start-screen" class="rs-start-screen" aria-labelledby="rs-start-heading">
-        <aside class="rs-start-recent" aria-labelledby="rs-recent-heading">
-          <div class="rs-start-recent-header">
-            <h2 id="rs-recent-heading" class="rs-start-recent-title">Gần đây</h2>
-          </div>
-
-          <div id="rs-recent-list" class="rs-recent-list" role="list"></div>
-
-          <div id="rs-recent-empty" class="rs-recent-empty">
-            <p id="rs-recent-empty-title" class="rs-recent-empty-title">Chưa có bảng tính mở gần đây</p>
-            <p id="rs-recent-empty-hint" class="rs-recent-empty-hint">Các tệp .xlsx, .xls và .csv đã mở hoặc lưu sẽ xuất hiện tại đây.</p>
-          </div>
-
-          <div class="rs-start-recent-footer">
-            <button id="btn-start-open-other" type="button" class="rs-start-open-other-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
+        <header class="rs-start-hero">
+          <div class="rs-start-hero-inner">
+            <div class="rs-start-title-group">
+              <h1 id="rs-start-heading" class="rs-start-title">Tạo bảng tính mới</h1>
+              <p id="rs-start-subtitle" class="rs-start-subtitle">Chọn bảng tính trống hoặc mẫu nghiệp vụ tích hợp sẵn công thức Excel.</p>
+            </div>
+            <div class="rs-start-quick">
+              <button id="btn-start-back" type="button" class="rs-action-btn rs-start-back-btn" hidden>
+                <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+                <span id="rs-start-back-label">Quay lại bảng tính (Esc)</span>
+              </button>
+              <button id="btn-start-blank" type="button" class="rs-start-blank-btn" title="Tạo bảng tính mới (Ctrl+N)">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14M12 5v14" />
+                </svg>
+                <span id="rs-start-blank-label">Bảng tính trống</span>
+                <kbd class="rs-kbd-hint">Ctrl+N</kbd>
+              </button>
+              <button id="btn-start-open-other" type="button" class="rs-start-open-other-btn" title="Mở tệp .xlsx, .xls, .csv (Ctrl+O)">
               <span class="rs-open-other-main">
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
@@ -154,32 +161,36 @@
               </span>
               <kbd class="rs-kbd-hint">Ctrl+O</kbd>
             </button>
+            </div>
+          </div>
+        </header>
+
+        <div class="rs-start-body">
+          <div class="rs-start-main">
+            <div id="rs-template-grid" class="rs-template-grid" role="list" aria-labelledby="rs-start-heading"></div>
+          </div>
+
+          <aside class="rs-start-recent" aria-labelledby="rs-recent-heading">
+            <div class="rs-start-recent-header">
+              <h2 id="rs-recent-heading" class="rs-start-recent-title">Gần đây</h2>
+            </div>
+
+            <div id="rs-recent-list" class="rs-recent-list" role="list"></div>
+
+            <div id="rs-recent-empty" class="rs-recent-empty">
+              <p id="rs-recent-empty-title" class="rs-recent-empty-title">Chưa có bảng tính mở gần đây</p>
+              <p id="rs-recent-empty-hint" class="rs-recent-empty-hint">Các tệp .xlsx, .xls và .csv đã mở hoặc lưu sẽ xuất hiện tại đây.</p>
+            </div>
+
+            <div class="rs-start-recent-footer">
             <button id="btn-start-donate" type="button" class="rs-start-donate-btn" title="Giới thiệu &amp; Ủng hộ tác giả">
               <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
               </svg>
               <span id="rs-start-donate-label">Ủng hộ tác giả</span>
             </button>
-          </div>
-        </aside>
-
-        <div class="rs-start-main">
-          <div class="rs-start-stage">
-            <div class="rs-start-header">
-              <div class="rs-start-title-group">
-                <h1 id="rs-start-heading" class="rs-start-title">Tạo bảng tính mới</h1>
-                <p id="rs-start-subtitle" class="rs-start-subtitle">Chọn bảng tính trống hoặc mẫu nghiệp vụ tích hợp sẵn công thức Excel.</p>
-              </div>
-              <button id="btn-start-back" type="button" class="rs-action-btn rs-start-back-btn" hidden>
-                <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m15 18-6-6 6-6" />
-                </svg>
-                <span id="rs-start-back-label">Quay lại bảng tính (Esc)</span>
-              </button>
             </div>
-
-            <div id="rs-template-grid" class="rs-template-grid" role="list" aria-labelledby="rs-start-heading"></div>
-          </div>
+          </aside>
         </div>
       </section>
 

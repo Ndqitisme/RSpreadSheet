@@ -13,7 +13,7 @@
   1. **Các ứng dụng bảng tính cộng tác hiện đại theo phong cách Warm Stone desktop** (thanh công cụ tinh gọn, bảng lọc ảo hóa, hệ màu tách biệt Light/Dark, bóng đổ nhiều lớp ấm).
   2. **unvell.ReoGrid (MIT)** (`ReoGridLooks` / `GridPalette`, `CellInkMap`, `CellTextFallback`, `NormalViewportController`, `CellsViewport`).
 - **5 điểm cụ thể học từ mẫu thật:**
-  1. **Bảng màu tách riêng Light và Dark theo độ cao lớp:** Light đi từ nền trang `#F1F4F7` → thẻ/ô `#FFFFFF` → header `#F4F7F9` → lưới `#DCE0E4` → viền `#C9D0D6`; Dark thiết kế riêng (không đảo màu) từ nền trang `#13171A` → thẻ/ô `#1A1F23` → header `#22282D` → lưới `#2D3339` → viền `#373E45`, kết hợp `CellInkMap` tự động giữ độ đọc (≥ 3,0:1 / 4,5:1) ở chế độ xem mà không sửa màu dữ liệu lưu trong file `.xlsx`.
+  1. **Bảng màu tách riêng Light và Dark theo độ cao lớp:** Light đi từ nền trang `#EAF0F5` → thẻ/ô `#FFFFFF` → header `#F4F7F9` → lưới `#DCE0E4` → viền `#C9D0D6`; Dark thiết kế riêng (không đảo màu) từ nền trang `#13171A` → thẻ/ô `#1A1F23` → header `#22282D` → lưới `#2D3339` → viền `#373E45`, kết hợp `CellInkMap` tự động giữ độ đọc (≥ 3,0:1 / 4,5:1) ở chế độ xem mà không sửa màu dữ liệu lưu trong file `.xlsx`.
   2. **Hai diện mạo lưới (`Sheet` và `Table`) có kích thước chuẩn hóa theo 96 DPI:** hàng mặc định `30px`, cột mặc định `120px`, header cột `28px` (Sheet, căn giữa) hoặc `32px` (Table, căn trái), cột số dòng `44px` (Sheet) / `40px` (Table), đệm ô ngang `8px` (Sheet) / `10px` (Table), căn dọc mặc định giữa ô (`middle`) và cắt tràn trong ô (`clip`).
   3. **Một màu nhấn duy nhất (`#107EB7` / `#44A2D9`) cho chọn và thao tác chính:** vùng chọn phủ `rgba(16, 126, 183, 0.10)` vẽ **dưới** vạch lưới và nội dung (`SelectionFillUnderContent = true`), viền vùng `1px`, viền ô hiện hành `2px` giữ nguyên nền ô, nút kéo fill-handle `8×8px` có viền `1px` trùng nền ô; header cột/dòng chứa vùng chọn tô `#CFEAFA` (Sáng) / `#1C3A4E` (Tối) kèm thanh nhấn `2px` ở mép trong.
   4. **Cố định hàng/cột và khung sao chép không gây nhiễu thị giác:** thay đường kẻ xám cứng toàn khung bằng bóng cạnh mềm `6px` (`FrozenEdgeShadow`) chỉ xuất hiện khi khung chính đã cuộn qua vị trí cố định; khung kiến bò sao chép (`MarchingAnts`) dùng nét đứt `2px` kèm viền lót `4px` (`MarchingAntsGapColor`) để luôn nổi rõ trên cả viền vùng chọn lẫn Dark Mode.
@@ -69,7 +69,7 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 
 | Token CSS | Canvas Key | Light Mode | Dark Mode | Tỉ lệ tương phản WCAG (đã tính đo) | Vai trò sử dụng |
 |---|---|---:|---:|---|---|
-| `--rs-bg-page` | `pageBg` | `#F1F4F7` | `#13171A` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
+| `--rs-bg-page` | `pageBg` | `#EAF0F5` | `#13171A` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
 | `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#1A1F23` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
 | `--rs-bg-header` | `headerBg` | `#F4F7F9` | `#22282D` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
 | `--rs-bg-subtle` | `footerBg` | `#F7F9FA` | `#161A1F` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |

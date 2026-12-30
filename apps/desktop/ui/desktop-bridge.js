@@ -1705,6 +1705,7 @@ async function bootstrap() {
       nameEl.className = 'rs-template-name';
       const localizedName = resolveLocalizedTemplateCopy(spec.name, currentLocale);
       nameEl.textContent = localizedName;
+      if (spec.id === 'blank') setElementText('rs-start-blank-label', localizedName);
       const subEl = document.createElement('span');
       subEl.className = 'rs-template-sub';
       subEl.textContent = resolveLocalizedTemplateCopy(spec.subtitle, currentLocale);
@@ -1972,6 +1973,8 @@ async function bootstrap() {
     setElementText('rs-recent-empty-title', m.startRecentEmptyTitle);
     setElementText('rs-recent-empty-hint', m.startRecentEmptyHint);
     setElementText('rs-open-other-label', m.startOpenOtherLabel);
+    const startBlankBtn = document.getElementById('btn-start-blank');
+    if (startBlankBtn) startBlankBtn.title = m.newTabTitle;
     const openOtherBtn = document.getElementById('btn-start-open-other');
     if (openOtherBtn) openOtherBtn.title = m.openTitle;
     setElementText('rs-start-donate-label', m.startDonateLabel);
@@ -5377,6 +5380,7 @@ async function bootstrap() {
 
   document.getElementById('btn-new-tab')?.addEventListener('click', () => void handleNewTab());
   document.getElementById('btn-open-file')?.addEventListener('click', () => void handleOpenDialog());
+  document.getElementById('btn-start-blank')?.addEventListener('click', () => void handleNewTab());
   document.getElementById('btn-start-open-other')?.addEventListener('click', () => void handleOpenDialog());
 
   function openDonateDialog() {
