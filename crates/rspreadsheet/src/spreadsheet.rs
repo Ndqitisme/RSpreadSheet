@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rspreadsheet_calc::{
     CalcGraph, CustomFunction, FormulaDialect, RecalcReport, SheetReferenceResolver,
+    typed_formula_format,
 };
 use rspreadsheet_locale::{
     FormattedText, LocaleId, NumberCulture, builtin_num_fmt_code_for_locale, format_excel_text,
@@ -412,28 +413,25 @@ impl Spreadsheet {
                     fid,
                     !df.is_dynamic_array && df.array_ref.is_none(),
                 );
-                if df.is_dynamic_array {
-                    if let Some(rect) = df.array_ref {
-                        if !rect.is_single_cell() {
-                            if let Some(sheet) = wb.sheet(df.coord.sheet) {
-                                for vr in rect.top_row..=rect.bottom_row {
-                                    let Some(rid) = sheet.rows.id_at(vr) else {
-                                        continue;
-                                    };
-                                    for vc in rect.left_col..=rect.right_col {
-                                        let Some(cid) = sheet.cols.id_at(vc) else {
-                                            continue;
-                                        };
-                                        let c = CellCoord::new(df.coord.sheet, rid, cid);
-                                        if c != df.coord && !formula_coord_set.contains(&c) {
-                                            loaded_spill_ghosts.insert(c);
-                                            loaded_spill_owners.insert(c, df.coord);
-                                        }
-                                    }
+                // The saved results of a spilled or Ctrl+Shift+Enter array belong to its first cell.
+                if let Some(rect) = df.array_ref.filter(|rect| !rect.is_single_cell()) {
+                    if let Some(sheet) = wb.sheet(df.coord.sheet) {
+                        for vr in rect.top_row..=rect.bottom_row {
+                            for vc in rect.left_col..=rect.right_col {
+                                let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) else {
+                                    continue;
+                                };
+                                let c = CellCoord::new(df.coord.sheet, rid, cid);
+                                if c != df.coord && !formula_coord_set.contains(&c) {
+                                    loaded_spill_ghosts.insert(c);
+                                    loaded_spill_owners.insert(c, df.coord);
                                 }
                             }
                         }
                     }
+                }
+                if let (false, Some(rect)) = (df.is_dynamic_array, df.array_ref) {
+                    calc.set_array_area(df.coord, rect.row_span(), rect.col_span());
                 }
                 let is_cse_array = !df.is_dynamic_array && df.array_ref.is_some();
                 if is_cse_array || df.is_dynamic_array || df.array_ref.is_some() {
@@ -868,6 +866,17 @@ impl Spreadsheet {
         }
     }
 
+    /// Recalculates the formulas that inserting or removing rows or columns of `sheet` can change.
+    fn recalculate_after_shift(&mut self, sheet: SheetId) {
+        if self.recalc_paused || self.dirty_full || !self.dirty_seeds.is_empty() {
+            self.schedule_full_recalc();
+            return;
+        }
+        self.flush_pending_loaded_spill_ghosts();
+        self.preserved_cached_volatiles.clear();
+        let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
+    }
+
     fn flush_pending_loaded_spill_ghosts(&mut self) {
         if self.pending_loaded_spill_ghosts.is_empty() {
             return;
@@ -974,6 +983,22 @@ impl Spreadsheet {
             }
             ClassifiedInput::Formula(raw_formula) => {
                 self.install_formula_at(coord, &raw_formula)?;
+                let format = is_general_num_fmt
+                    .then(|| self.calc.formula_id_at((sid, rid, cid)))
+                    .flatten()
+                    .and_then(|fid| self.calc.ast_of(fid))
+                    .and_then(|ast| {
+                        typed_formula_format(&self.wb, &self.locale.culture(), sid, ast)
+                    });
+                if let Some((id, code)) = format {
+                    let style = self.wb.styles.try_modify(cur_style_id, |s| {
+                        s.num_fmt_id = id;
+                        s.num_fmt_code = code;
+                    })?;
+                    if let Some(store) = self.wb.sheet_mut(sid) {
+                        store.set_style(rid, cid, style);
+                    }
+                }
             }
             ClassifiedInput::Number { value, auto_format } => {
                 self.clear_cell_formula_binding(coord);
@@ -1486,7 +1511,7 @@ impl Spreadsheet {
             let _ = store.insert_rows_at(at_row, count, 0)?;
         }
         self.mark_all_verbatim_unshifted();
-        self.schedule_full_recalc();
+        self.recalculate_after_shift(sid);
         Ok(())
     }
 
@@ -1513,7 +1538,7 @@ impl Spreadsheet {
             let removed_set: HashSet<RowId> = removed.into_iter().collect();
             self.purge_deleted_row_formulas(sid, &removed_set);
             self.mark_all_verbatim_unshifted();
-            self.schedule_full_recalc();
+            self.recalculate_after_shift(sid);
         }
         Ok(())
     }
@@ -1542,7 +1567,7 @@ impl Spreadsheet {
             let _ = store.insert_cols_at(at_col, count, 0)?;
         }
         self.mark_all_verbatim_unshifted();
-        self.schedule_full_recalc();
+        self.recalculate_after_shift(sid);
         Ok(())
     }
 
@@ -1568,7 +1593,7 @@ impl Spreadsheet {
             let removed_set: HashSet<ColId> = removed.into_iter().collect();
             self.purge_deleted_col_formulas(sid, &removed_set);
             self.mark_all_verbatim_unshifted();
-            self.schedule_full_recalc();
+            self.recalculate_after_shift(sid);
         }
         Ok(())
     }

@@ -336,7 +336,7 @@ pub(crate) fn tgamma(x: f64) -> f64 {
     if x > 171.624_376_956_302_7 {
         return f64::INFINITY;
     }
-    if x > 0.0 && x <= 23.0 && x.trunc() == x {
+    if x > 0.0 && x.trunc() == x {
         let n = x as u32;
         let mut fact = 1.0f64;
         for k in 2..n {
@@ -368,7 +368,9 @@ pub(crate) fn tgamma(x: f64) -> f64 {
         let t = z + 7.5;
         return (2.0 * PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * sum;
     }
-    ln_gamma(x).exp()
+    // Stirling's formula; the power in two halves, since x^x alone overflows before the result does.
+    let half_power = x.powf(0.5 * x - 0.25);
+    (2.0 * PI).sqrt() * half_power * (-x).exp() * half_power / stirling_ratio(x)
 }
 
 /// Computes $\ln(1 + x) - x$ without catastrophic cancellation near $x = 0$.

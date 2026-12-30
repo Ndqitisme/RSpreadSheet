@@ -1850,7 +1850,8 @@ fn eval_numbervalue(
     group_arg: Option<&EvalScalar>,
     culture: &NumberCulture,
 ) -> Result<f64, CellError> {
-    if let EvalScalar::Number(n) = text {
+    // A number is read in its written form too, so `NUMBERVALUE(0.5,",",".")` is 5.
+    if let (EvalScalar::Number(n), None, None) = (text, decimal_arg, group_arg) {
         return Ok(*n);
     }
     let text = text.to_text(culture)?;

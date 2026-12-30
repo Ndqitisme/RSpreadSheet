@@ -332,7 +332,7 @@ pub fn try_eval_eager(
             if n < 0.0 || k < 0.0 || k > n {
                 return Err(CellError::Num);
             }
-            binom_coeff(n as u64, k as u64)
+            binom_coeff(n, k)
         })),
         "COMBINA" => Some(lift_num_2(session, args, |n_f, k_f| {
             let n = n_f.trunc();
@@ -343,7 +343,7 @@ pub fn try_eval_eager(
             if k == 0.0 {
                 return Ok(1.0);
             }
-            binom_coeff((n as u64) + (k as u64) - 1, k as u64)
+            binom_coeff(n + k - 1.0, k)
         })),
         "PERMUT" => Some(lift_num_2(session, args, |n_f, k_f| {
             let n = n_f.trunc();
@@ -351,13 +351,17 @@ pub fn try_eval_eager(
             if n < 0.0 || k < 0.0 || k > n {
                 return Err(CellError::Num);
             }
-            let nu = n as u64;
-            let ku = k as u64;
             let mut acc = 1.0f64;
-            for i in 0..ku {
-                acc *= (nu - i) as f64;
+            let mut i = 0.0f64;
+            // Past 170 factors no product fits in a number.
+            while i < k {
+                acc *= n - i;
+                if !acc.is_finite() {
+                    return Err(CellError::Num);
+                }
+                i += 1.0;
             }
-            if acc.is_finite() { Ok(acc) } else { Err(CellError::Num) }
+            Ok(acc)
         })),
         "PERMUTATIONA" => Some(lift_num_2(session, args, |n_f, k_f| {
             let n = n_f.trunc();
@@ -403,14 +407,18 @@ fn check_angle(x: f64) -> Result<(), CellError> {
     }
 }
 
-fn binom_coeff(n: u64, k: u64) -> Result<f64, CellError> {
+/// `n` over `k` for whole numbers. Every factor is at least 2, so a result too large for a number
+/// ends the loop within about a thousand steps, whatever the arguments.
+fn binom_coeff(n: f64, k: f64) -> Result<f64, CellError> {
     let k = k.min(n - k);
     let mut res = 1.0f64;
-    for i in 1..=k {
-        res = res * ((n - k + i) as f64) / (i as f64);
+    let mut i = 1.0f64;
+    while i <= k {
+        res = res * (n - k + i) / i;
         if !res.is_finite() {
             return Err(CellError::Num);
         }
+        i += 1.0;
     }
     Ok(res.round())
 }
@@ -3752,8 +3760,8 @@ fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) ->
     let descending = EvalValue::number(0.0);
     let order = args.get(2).filter(|v| !v.is_omitted()).unwrap_or(&descending);
     session.lift_binary(&args[0], order, |number, order| {
-        match (number.to_number(date1904), sorted, order.to_i64_trunc(date1904)) {
-            (Ok(target), Ok(sorted), Ok(order)) => rank_in_sorted(sorted, target, order != 0, avg_ties),
+        match (number.to_number(date1904), sorted, order.to_number(date1904)) {
+            (Ok(target), Ok(sorted), Ok(order)) => rank_in_sorted(sorted, target, order != 0.0, avg_ties),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => EvalScalar::Error(e),
         }
     })
@@ -4309,14 +4317,14 @@ fn fn_multinomial(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    let mut total: u64 = 0;
+    let mut total = 0.0f64;
     let mut res = 1.0f64;
     for x in nums {
         if x < 0.0 {
             return EvalValue::error(CellError::Num);
         }
-        let k = x.trunc() as u64;
-        total = total.saturating_add(k);
+        let k = x.trunc();
+        total += k;
         match binom_coeff(total, k) {
             Ok(c) => res *= c,
             Err(e) => return EvalValue::error(e),
