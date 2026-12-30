@@ -198,6 +198,13 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
     out
 }
 
+/// Whether a word is the name of a month or a day of the week.
+pub(super) fn is_date_name(word: &str) -> bool {
+    let is_weekday =
+        |name: &&str| word.eq_ignore_ascii_case(name) || word.eq_ignore_ascii_case(&name[..3]);
+    month_by_name(word).is_some() || WEEKDAYS.iter().any(is_weekday)
+}
+
 fn month_by_name(word: &str) -> Option<u32> {
     if word.len() < 3 || !word.is_ascii() {
         return None;

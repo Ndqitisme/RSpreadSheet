@@ -273,3 +273,32 @@ fn a_second_column_can_take_another_part_of_the_same_source() {
     assert_eq!(column(&e, 1), ["An", "Binh", "Chi"]);
     assert_eq!(column(&e, 2), ["Nguyen", "Tran", "Le"]);
 }
+
+#[test]
+fn one_example_leaves_unlike_results_uncertain() {
+    // A date that stays as it is, and rows written in another way.
+    let mut e = sheet(&[&["6/28/2137"], &["7/14/2140"], &["15.3.1902"]]);
+    type_in(&mut e, 0, 1, "6/28/2137");
+    let result = e.flash_fill(0, 0, 1, 0, 1);
+    assert!(
+        result.contains("\"uncertain\":1,\"checkRow\":2"),
+        "{result}"
+    );
+
+    // The month in the example is fixed text for all that is known.
+    let mut e = sheet(&[&["Kho 10 kệ 6 mã 2143"], &["Kho 3 kệ 30 mã 2002"]]);
+    type_in(&mut e, 0, 1, "October 6, 2143");
+    let result = e.flash_fill(0, 0, 1, 0, 1);
+    assert!(result.contains("\"uncertain\":1"), "{result}");
+
+    // Longer and shorter names are written alike.
+    let mut e = sheet(&[
+        &["Nguyễn Văn An (2)"],
+        &["Lê Bình (15)"],
+        &["Trần Thị Thu Hà (7)"],
+    ]);
+    type_in(&mut e, 0, 1, "Nguyễn Văn An");
+    let result = e.flash_fill(0, 0, 1, 0, 1);
+    assert_eq!(column(&e, 1, 1..3), ["Lê Bình", "Trần Thị Thu Hà"]);
+    assert!(result.contains("\"uncertain\":0"), "{result}");
+}

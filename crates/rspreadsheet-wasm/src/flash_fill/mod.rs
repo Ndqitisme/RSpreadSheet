@@ -78,12 +78,15 @@ pub(crate) struct Learned {
     /// Part of the output is a guess in every row.
     guess: bool,
     cost: u32,
+    /// How the output of the only example is written.
+    form: Option<String>,
 }
 
 /// What a program gives for a row.
 pub(crate) struct Filled {
     pub(crate) text: String,
-    /// Another program that fits the examples gives something else.
+    /// Another program that fits the examples gives something else, or the text is not written
+    /// like the only example.
     pub(crate) uncertain: bool,
 }
 
@@ -92,6 +95,10 @@ impl Learned {
         let row = cells(sources);
         let text = self.program.run(&row).filter(|text| !text.is_empty())?;
         let uncertain = self.guess
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|form| *form != text::form(&text))
             || self
                 .rivals
                 .iter()

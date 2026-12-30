@@ -299,6 +299,50 @@ pub(super) fn phone_core(text: &str) -> Option<String> {
     ((9..=10).contains(&core.len()) && !core.starts_with('0')).then(|| core.to_string())
 }
 
+/// How a text is written, with the length of its words and numbers left out: `W (N)` for both
+/// `Green Bay (2)` and `Hà Nội (15)`. `X` is a word with letters and digits in it.
+pub(super) fn form(text: &str) -> String {
+    let text = text.trim();
+    let mut form: Vec<char> = Vec::new();
+    let mut end = 0;
+    let marks = |text: &str| -> Vec<char> {
+        text.chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect()
+    };
+    for (from, to) in class_runs(text, Class::Alnum) {
+        let run = &text[from..to];
+        let digits = run.bytes().filter(u8::is_ascii_digit).count();
+        let mark = match digits {
+            0 => 'W',
+            n if n == run.len() => 'N',
+            _ => 'X',
+        };
+        let between = &text[end..from];
+        end = to;
+        // `1.500` and `1.500.000`.
+        let grouped = mark == 'N'
+            && form.last() == Some(&'N')
+            && matches!(between, "." | ",")
+            && run.len() == 3;
+        // `An` and `Văn An`.
+        let same_words = mark == 'W' && form.last() == Some(&'W') && between == " ";
+        if grouped || same_words {
+            continue;
+        }
+        form.extend(marks(between));
+        form.push(mark);
+        // `a-b` and `a-b-c`.
+        if let [.., 'W', a, 'W', b, 'W'] = form[..] {
+            if a == b {
+                form.truncate(form.len() - 2);
+            }
+        }
+    }
+    form.extend(marks(&text[end..]));
+    form.into_iter().collect()
+}
+
 /// Kind of value a text is, for noticing outputs that are not like the examples.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Shape {
@@ -348,6 +392,26 @@ mod tests {
         );
         assert_eq!(compose("Đặng"), "Đặng");
         assert_eq!(fold_accents("Đặng Thị Ứng"), "Dang Thi Ung");
+    }
+
+    #[test]
+    fn form_leaves_out_lengths() {
+        for (a, b) in [
+            ("Nguyễn Văn An", "Lê Bình"),
+            ("Green Bay (2)", "Hà Nội (15)"),
+            ("850.000 đ", "1.500.000 đ"),
+            ("giay-the-thao", "ao-thun"),
+        ] {
+            assert_eq!(form(a), form(b));
+        }
+        for (a, b) in [
+            ("6/28/2137", "15.3.1902"),
+            ("18", "5.2"),
+            ("531gm", "g"),
+            ("525-949-2246", "014-2967"),
+        ] {
+            assert_ne!(form(a), form(b));
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::collections::{BinaryHeap, HashMap};
 
 use super::candidates::{collect, Edge};
 use super::program::{Atom, Base, Kind, Part, Program};
-use super::text::{same_class, Cell, Shape, LOOKS, LOOK_FOLD};
-use super::value::DatePart;
+use super::text::{form, same_class, Cell, Shape, LOOKS, LOOK_FOLD};
+use super::value::{is_date_name, DatePart};
 use super::{Example, Hints, Learned, MAX_OUTPUT_BYTES};
 
 /// Examples followed at once; the others only have to agree with the result.
@@ -431,21 +431,36 @@ fn finishes_a_number(program: &Program, row: &[Cell]) -> bool {
     })
 }
 
-/// A number written the same way everywhere, when the only example has numbers in its source too:
-/// it may be one of those, changed in a way that we do not know.
-fn guesses_a_number(program: &Program, examples: &[&Example]) -> bool {
+/// Signs that the only example (or several with one output) hides what was meant:
+/// - a number, a month or a day of the week written the same way everywhere, when the source has
+///   numbers too: it may be one of those, changed in a way that we do not know;
+/// - the same piece of the source twice: two different ones may just have the same value here.
+fn is_guess(program: &Program, examples: &[&Example]) -> bool {
     let Program::Join(parts) = program else {
         return false;
     };
+    if examples.iter().any(|e| e.out != examples[0].out) {
+        return false;
+    }
     let has_digit = |s: &str| s.bytes().any(|b| b.is_ascii_digit());
-    examples.iter().all(|e| e.out == examples[0].out)
-        && parts[1..]
+    // `0` and `84` in front of a phone number are fixed.
+    let is_prefix = |at: usize, text: &str| {
+        at == 0 && ["0", "84", "+"].iter().any(|start| text.starts_with(start))
+    };
+    let has_date_name = |text: &str| text.split(|c: char| !c.is_alphabetic()).any(is_date_name);
+    let from_digits = parts.iter().any(|p| match p {
+        Part::Atom(atom) => has_digit(&examples[0].row[atom.col].text),
+        Part::Text(_) => false,
+    });
+    let fixed = |(at, part): (usize, &Part)| match part {
+        Part::Text(text) => has_digit(text) && !is_prefix(at, text) || has_date_name(text),
+        Part::Atom(_) => false,
+    };
+    from_digits && parts.iter().enumerate().any(fixed)
+        || parts
             .iter()
-            .any(|p| matches!(p, Part::Text(t) if has_digit(t)))
-        && parts.iter().any(|p| match p {
-            Part::Atom(atom) => has_digit(&examples[0].row[atom.col].text),
-            Part::Text(_) => false,
-        })
+            .enumerate()
+            .any(|(i, p)| matches!(p, Part::Atom(_)) && parts[..i].contains(p))
 }
 
 /// One example whose output has fixed words needs more than a letter from the source, unless the
@@ -529,9 +544,10 @@ fn rank(
         .map(|i| programs[i].0.clone())
         .collect();
     Some(Learned {
-        guess: guesses_a_number(&programs[best].0, examples),
+        guess: is_guess(&programs[best].0, examples),
         program: programs.swap_remove(best).0,
         rivals,
         cost,
+        form: (examples.len() == 1).then(|| form(&examples[0].out)),
     })
 }

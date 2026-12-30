@@ -17,6 +17,7 @@ fn text_program(text: &str) -> Learned {
         rivals: Vec::new(),
         guess: false,
         cost: 40,
+        form: None,
     }
 }
 
@@ -126,6 +127,7 @@ pub(super) fn learn_if(
             rivals,
             guess: yes.guess || no.guess,
             cost,
+            form: None,
         });
     }
     best
@@ -231,5 +233,6 @@ fn match_on(
         rivals: Vec::new(),
         guess: false,
         cost,
+        form: None,
     })
 }
