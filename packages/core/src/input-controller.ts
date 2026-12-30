@@ -438,6 +438,34 @@ const COMMAND_KEYS: Readonly<Record<string, string>> = {
 /** View-only command shortcuts that stay available in `readOnly` mode. */
 const READONLY_SAFE_COMMANDS = new Set<string>(['toggle-show-formulas']);
 
+/** Name of a key as `COMMAND_KEYS` writes it, whatever the keyboard layout. */
+function commandKeyName(ev: GridKeyEventLike): string {
+  const { key } = ev;
+  const shift = Boolean(ev.shiftKey);
+  const digit = /^Digit(\d)$/.exec(ev.code ?? '')?.[1];
+  return (
+    ev.code === 'Backquote' || key === '`' || (shift && key === '~')
+      ? '`'
+      : ev.code === 'Equal' && !shift
+        ? '='
+        : ev.code === 'Equal' && shift
+          ? '+'
+          : ev.code === 'NumpadAdd' || key === '+'
+            ? '+'
+            : ev.code === 'Minus' || ev.code === 'NumpadSubtract' || key === '-'
+              ? '-'
+              : (digit ?? key.toUpperCase())
+  );
+}
+
+/** The command a key runs, if any. */
+export function commandForKey(ev: GridKeyEventLike): string | undefined {
+  const ctrl = ev.ctrlKey || ev.metaKey;
+  return COMMAND_KEYS[
+    `${ctrl ? 'Ctrl+' : ''}${ev.altKey ? 'Alt+' : ''}${ev.shiftKey ? 'Shift+' : ''}${commandKeyName(ev)}`
+  ];
+}
+
 const drawingCursor = (handle: DrawingHandle | null): string => {
   if (!handle) return 'move';
   if (handle.dx === 0) return 'ns-resize';
@@ -1850,6 +1878,38 @@ export class SpreadsheetInputController {
    * Excel Keyboard Navigation & Shortcuts
    * -------------------------------------------------------------------------- */
 
+  /**
+   * Runs the command of a key. While a cell is being typed the key still belongs to the sheet, not to
+   * the browser: a fill stores the text first and starts from it, any other command waits.
+   */
+  handleCommandKey(ev: GridKeyEventLike): boolean {
+    const command = commandForKey(ev);
+    if (!command || (this.readOnly && !READONLY_SAFE_COMMANDS.has(command))) return false;
+    // AltGr arrives as Ctrl+Alt and types a character.
+    if (this.editing && ev.altKey) return false;
+    ev.preventDefault?.();
+    const run = (): void => this.callbacks.onRequestCommand?.(command);
+    if (!this.editing || (this.fillsFromDraft(command) && this.leaveEdit(run))) run();
+    return true;
+  }
+
+  /** Whether a command fills other cells from the one being typed, rather than writing over it. */
+  private fillsFromDraft(command: string): boolean {
+    const range = this.currentPrimaryRange;
+    const cell = this.editCoord;
+    if (!range || !cell) return false;
+    switch (command) {
+      case 'flash-fill':
+        return true;
+      case 'fill-down':
+        return range.endRow > range.startRow && cell.row === range.startRow;
+      case 'fill-right':
+        return range.endCol > range.startCol && cell.col === range.startCol;
+      default:
+        return false;
+    }
+  }
+
   handleKeyDown(ev: GridKeyEventLike): boolean {
     // Two clicks with typing between them are not a double click.
     this.lastPrimaryDownMs = 0;
@@ -1987,7 +2047,7 @@ export class SpreadsheetInputController {
         if (this.leaveEdit(move)) move();
         return true;
       }
-      return false;
+      return this.handleCommandKey(ev);
     }
 
     if (this.handleDrawingKey(ev)) return true;
@@ -2009,19 +2069,7 @@ export class SpreadsheetInputController {
       return true;
     }
 
-    const digit = /^Digit(\d)$/.exec(ev.code ?? '')?.[1];
-    const normalizedKey =
-      ev.code === 'Backquote' || key === '`' || (shift && key === '~')
-        ? '`'
-        : ev.code === 'Equal' && !shift
-          ? '='
-          : ev.code === 'Equal' && shift
-            ? '+'
-            : ev.code === 'NumpadAdd' || key === '+'
-              ? '+'
-              : ev.code === 'Minus' || ev.code === 'NumpadSubtract' || key === '-'
-                ? '-'
-                : (digit ?? key.toUpperCase());
+    const normalizedKey = commandKeyName(ev);
     if (!this.readOnly && ctrl && shift && !alt) {
       const quickFmt =
         normalizedKey === '5' || key === '%'
@@ -2049,15 +2097,7 @@ export class SpreadsheetInputController {
         return true;
       }
     }
-    const command =
-      COMMAND_KEYS[
-        `${ctrl ? 'Ctrl+' : ''}${alt ? 'Alt+' : ''}${shift ? 'Shift+' : ''}${normalizedKey}`
-      ];
-    if (command && (!this.readOnly || READONLY_SAFE_COMMANDS.has(command))) {
-      ev.preventDefault?.();
-      this.callbacks.onRequestCommand?.(command);
-      return true;
-    }
+    if (this.handleCommandKey(ev)) return true;
 
     // 4. Global Grid Shortcuts (Ctrl+Z/Y, Ctrl+C/X/V, Ctrl+B/I/U, Ctrl+F, Ctrl+P, Ctrl+A)
     if (ctrl && !alt) {
@@ -2093,7 +2133,7 @@ export class SpreadsheetInputController {
         this.toggleSelectionStyleFlag('underline');
         return true;
       }
-      if (!shift && (key === '5' || digit === '5') && !this.readOnly) {
+      if (!shift && normalizedKey === '5' && !this.readOnly) {
         ev.preventDefault?.();
         this.toggleSelectionStyleFlag('strike');
         return true;

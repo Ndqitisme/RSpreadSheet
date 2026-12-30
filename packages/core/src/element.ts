@@ -78,6 +78,7 @@ import {
 import type { HyperlinkTarget } from './rules.js';
 import {
   SpreadsheetInputController,
+  commandForKey,
   neighbourSheet,
   toggleFormulaReferenceLock,
   type FillAction,
@@ -975,6 +976,9 @@ type MenuEntry = MenuItem | 'separator';
 
 /**How long the outcome of a command stays on screen. */
 const NOTICE_MS = 6000;
+
+/** Commands whose keys open a search, reload or bookmark the page when the sheet lets them through. */
+const KEYS_KEPT_FROM_BROWSER = new Set(['flash-fill', 'fill-right', 'fill-down', 'edit-link']);
 
 /** Portable view snapshot of a document tab (active sheet, per-sheet scroll, zoom, selection & edit draft). */
 export interface SpreadsheetViewState {
@@ -4134,6 +4138,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     // Root-level sheet switch shortcut (`Ctrl+PageUp/Down` & `Alt+PageUp/Down`) works from any non-modal focus inside `<r-spreadsheet>`
     this.rootEl?.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (!this.readOnly && KEYS_KEPT_FROM_BROWSER.has(commandForKey(e) ?? '')) {
+        e.preventDefault();
+        return;
+      }
       const ctrl = Boolean(e.ctrlKey || e.metaKey);
       const alt = Boolean(e.altKey);
       if ((ctrl !== alt) && !e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
@@ -6591,6 +6599,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     if (this.inputController?.handleFormulaBarEditKey(e)) {
       return;
+    }
+
+    const wasEditing = this.inputController?.isEditing;
+    if (this.inputController?.handleCommandKey(e) && wasEditing && !this.inputController.isEditing) {
+      this.hideAutocomplete();
+      this.mirrorEl?.focus({ preventScroll: true });
     }
   }
 

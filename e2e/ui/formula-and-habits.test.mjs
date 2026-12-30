@@ -281,3 +281,55 @@ test('vi-VN omitted args (`,,2`), Alt+= blank-cell ArrowUp Point Mode, Ctrl+1 cu
   await s.keys.press('Escape');
   await s.settle();
 });
+
+test('Ctrl+E, Ctrl+R and Ctrl+D belong to the sheet while a cell is typed, and to the browser when it is read-only or not focused', async (t) => {
+  const s = await open(t);
+  await s.page.evaluate(() => {
+    window.kept = [];
+    window.addEventListener('keydown', (e) => e.key.length === 1 && e.ctrlKey && window.kept.push(e.defaultPrevented));
+    document.body.append(Object.assign(document.createElement('input'), { id: 'outside' }));
+  });
+  const press = async (...keys) => {
+    await s.page.evaluate(() => (window.kept.length = 0));
+    for (const key of keys) await s.page.keyboard.press(key);
+    await s.settle();
+    return s.page.evaluate(() => window.kept);
+  };
+  const column = (col) => Promise.all([0, 1, 2].map((row) => s.show(row, col)));
+  const names = [['Nguyen Van An'], ['Tran Thi Binh'], ['Le Hoang Chi']];
+  await s.fill(names);
+
+  // The text being typed is stored and is the example Flash Fill follows.
+  await s.click(0, 1);
+  await s.keys.type('An');
+  assert.deepEqual(await press('Control+e'), [true]);
+  assert.deepEqual(await column(1), ['An', 'Binh', 'Chi']);
+
+  // The same from the formula bar.
+  await s.click(0, 2);
+  const bar = s.host.locator('.rs-formula-input');
+  await bar.click();
+  await s.page.keyboard.type('Nguyen');
+  assert.deepEqual(await press('Control+e'), [true]);
+  assert.deepEqual(await column(2), ['Nguyen', 'Tran', 'Le']);
+
+  // A fill from the typed cell runs; one that would write over it leaves the text being typed.
+  await s.select(5, 1, 5, 3);
+  await s.keys.type('x');
+  assert.deepEqual(await press('Control+r'), [true]);
+  assert.deepEqual([await s.show(5, 1), await s.show(5, 2), await s.show(5, 3)], ['x', 'x', 'x']);
+  await s.click(1, 3);
+  await s.keys.type('abc');
+  assert.deepEqual(await press('Control+r', 'Control+d', 'Control+k'), [true, true, true]);
+  await s.page.keyboard.press('Enter');
+  await s.settle();
+  assert.equal(await s.show(1, 3), 'abc');
+
+  await s.host.locator('.rs-name-box').click();
+  assert.deepEqual(await press('Control+e', 'Control+r'), [true, true]);
+  await s.page.locator('#outside').click();
+  assert.deepEqual(await press('Control+e', 'Control+r'), [false, false]);
+  await s.host.evaluate((el) => el.setAttribute('readonly', ''));
+  await s.click(1, 1);
+  assert.deepEqual(await press('Control+e', 'Control+r'), [false, false]);
+});
