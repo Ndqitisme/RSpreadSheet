@@ -225,12 +225,13 @@ jobs:
           <fontconfig>
             <alias binding="same">
               <family>Segoe UI</family>
-              <accept><family>Liberation Sans</family></accept>
+              <prefer><family>Liberation Sans</family></prefer>
             </alias>
           </fontconfig>
           XML
           fc-cache -f
-          fc-match "Segoe UI" | tee /dev/stderr | grep -q Liberation
+          # Chrome takes a substitute only when it comes first, before the font that was asked for.
+          fc-pattern --config --format '%{family[0]}\n' "Segoe UI" | tee /dev/stderr | grep -qx "Liberation Sans"
 
       - name: Test the grid in Chrome and against the collaboration server
         run: pnpm --filter rspreadsheet-e2e run e2e
