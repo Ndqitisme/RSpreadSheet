@@ -410,6 +410,7 @@ mod tests {
             source_part: None,
             source_anchor_index: None,
             initial_anchor_coords: None,
+            edit: Default::default(),
         }
     }
 

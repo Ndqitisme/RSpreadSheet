@@ -118,6 +118,7 @@ export interface ChromeMessages {
   readonly insertColLeft: string;
   readonly deleteCol: string;
   readonly clearContents: string;
+  readonly deleteDrawing: string;
   readonly toggleCheckbox: string;
   readonly statusCount: string;
   readonly statusNumericCount: string;
@@ -464,6 +465,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   insertColLeft: 'Chèn cột bên trái',
   deleteCol: 'Xóa cột đang chọn',
   clearContents: 'Xóa nội dung ô',
+  deleteDrawing: 'Xóa hình',
   toggleCheckbox: 'Bật hoặc tắt hộp kiểm',
   statusCount: 'Đếm',
   statusNumericCount: 'Đếm số',
@@ -846,6 +848,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   insertColLeft: 'Insert Column Left',
   deleteCol: 'Delete Selected Columns',
   clearContents: 'Clear Cell Contents',
+  deleteDrawing: 'Delete Picture',
   toggleCheckbox: 'Toggle Checkbox',
   statusCount: 'Count',
   statusNumericCount: 'Count numbers',
@@ -1229,6 +1232,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   insertColLeft: '在左侧插入列',
   deleteCol: '删除所选列',
   clearContents: '清除单元格内容',
+  deleteDrawing: '删除图片',
   toggleCheckbox: '切换复选框',
   statusCount: '计数',
   statusNumericCount: '数值计数',

@@ -9,7 +9,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_model::{
-    AnchorPoint, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
+    AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
     EXCEL_MAX_COLS, EXCEL_MAX_ROWS, InitialAnchorCoords, MediaAsset, MediaId, MediaMime,
     MediaPayload, SheetDrawing, SheetId, SheetStore, Workbook,
 };
@@ -294,6 +294,7 @@ impl<'a> DrawingParseCtx<'a> {
                 source_part: Some(self.drawing_path.to_string()),
                 source_anchor_index: Some(anchor_idx),
                 initial_anchor_coords: initial_coords,
+                edit: DrawingEdit::None,
             });
         }
         Ok(())
@@ -2317,28 +2318,30 @@ fn normalize_deg(deg: f32) -> f32 {
  * Lossless Drawing XML Anchor Shifting (for `.xlsx` save after insert/delete rows/cols)
  * ============================================================================ */
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShiftedAnchorCoords {
-    pub from_col: u32,
-    pub from_row: u32,
-    pub to_col: Option<u32>,
-    pub to_row: Option<u32>,
+/// What saving changes in one top-level anchor of a preserved drawing part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AnchorUpdate {
+    /// Child of the anchor, its own child element or attribute, and the new value.
+    Set(Vec<(&'static str, &'static str, i64)>),
+    Remove,
 }
 
-/// Inspects all drawings on `sheet` and returns `source_part -> (anchor_ordinal -> new coords)`
-/// ONLY for drawing parts where at least one anchor actually shifted relative to load time.
-pub(crate) fn collect_shifted_drawing_parts(
+/// Inspects all drawings on `sheet` and returns `source_part -> (anchor_ordinal -> update)` ONLY
+/// for drawing parts where at least one anchor differs from load time.
+pub(crate) fn collect_changed_drawing_parts(
     sheet: &SheetStore,
-) -> HashMap<String, HashMap<usize, ShiftedAnchorCoords>> {
-    let mut by_part: HashMap<String, (bool, HashMap<usize, ShiftedAnchorCoords>)> = HashMap::new();
+) -> HashMap<String, HashMap<usize, AnchorUpdate>> {
+    let mut by_part: HashMap<String, (bool, HashMap<usize, AnchorUpdate>)> = HashMap::new();
 
     for d in &sheet.drawings {
-        let (Some(ref part), Some(anchor_idx), Some(init)) = (
-            &d.source_part,
-            d.source_anchor_index,
-            d.initial_anchor_coords,
-        ) else {
+        let (Some(ref part), Some(anchor_idx)) = (&d.source_part, d.source_anchor_index) else {
             continue;
+        };
+        let placed = d.edit == DrawingEdit::Placed;
+        let init = match d.initial_anchor_coords {
+            Some(init) => init,
+            None if d.edit != DrawingEdit::None => InitialAnchorCoords::default(),
+            None => continue,
         };
 
         let resolved = match d.anchor {
@@ -2373,48 +2376,67 @@ pub(crate) fn collect_shifted_drawing_parts(
                         (clamped, clamped)
                     }
                 };
-                Some(ShiftedAnchorCoords {
-                    from_col: cur_fc,
-                    from_row: cur_fr,
-                    to_col: Some(cur_tc),
-                    to_row: Some(cur_tr),
-                })
+                // An edge whose row or column was deleted lies on the start of the one it is at now.
+                let edge = |at: AnchorPoint, row: Option<u32>, col: Option<u32>| {
+                    let now = AnchorPoint::new(
+                        at.col,
+                        col.map_or(0, |_| at.col_off_emu),
+                        at.row,
+                        row.map_or(0, |_| at.row_off_emu),
+                    );
+                    (placed || now != at).then_some(now)
+                };
+                let (from, to) = (edge(from, fr, fc), edge(to, tr, tc));
+                let moved = (cur_fr, cur_fc, Some(cur_tr), Some(cur_tc))
+                    != (init.from_row, init.from_col, init.to_row, init.to_col)
+                    || from.is_some()
+                    || to.is_some();
+                let mut set = cell_updates("from", cur_fc, cur_fr, from);
+                set.extend(cell_updates("to", cur_tc, cur_tr, to));
+                (moved, set)
             }
-            DrawingAnchor::OneCell { from, .. } => {
-                let cur_fr = sheet
-                    .rows
-                    .index_of(from.row)
-                    .unwrap_or_else(|| init.from_row.min(sheet.rows.len().saturating_sub(1)));
-                let cur_fc = sheet
-                    .cols
-                    .index_of(from.col)
-                    .unwrap_or_else(|| init.from_col.min(sheet.cols.len().saturating_sub(1)));
-                Some(ShiftedAnchorCoords {
-                    from_col: cur_fc,
-                    from_row: cur_fr,
-                    to_col: None,
-                    to_row: None,
-                })
+            DrawingAnchor::OneCell {
+                from,
+                ext_cx_emu,
+                ext_cy_emu,
+            } => {
+                let ((cur_fr, row_off), (cur_fc, col_off)) = d.one_cell_origin(from, sheet);
+                let at = AnchorPoint::new(from.col, col_off, from.row, row_off);
+                let exact = (placed || at != from).then_some(at);
+                let moved = (cur_fr, cur_fc) != (init.from_row, init.from_col) || exact.is_some();
+                let mut set = cell_updates("from", cur_fc, cur_fr, exact);
+                if placed {
+                    set.extend([("ext", "cx", ext_cx_emu), ("ext", "cy", ext_cy_emu)]);
+                }
+                (moved, set)
             }
-            DrawingAnchor::Absolute { .. } => None,
+            DrawingAnchor::Absolute {
+                x_emu,
+                y_emu,
+                cx_emu,
+                cy_emu,
+            } => (
+                false,
+                vec![
+                    ("pos", "x", x_emu),
+                    ("pos", "y", y_emu),
+                    ("ext", "cx", cx_emu),
+                    ("ext", "cy", cy_emu),
+                ],
+            ),
         };
-
-        let Some(cur) = resolved else {
-            continue;
+        let (moved, set) = resolved;
+        let update = if d.edit == DrawingEdit::Deleted {
+            AnchorUpdate::Remove
+        } else {
+            AnchorUpdate::Set(set)
         };
-
-        let changed = cur.from_row != init.from_row
-            || cur.from_col != init.from_col
-            || cur.to_row != init.to_row
-            || cur.to_col != init.to_col;
 
         let entry = by_part
             .entry(part.clone())
             .or_insert_with(|| (false, HashMap::new()));
-        if changed {
-            entry.0 = true;
-        }
-        entry.1.entry(anchor_idx).or_insert(cur);
+        entry.0 |= moved || d.edit != DrawingEdit::None;
+        entry.1.entry(anchor_idx).or_insert(update);
     }
 
     by_part
@@ -2423,169 +2445,141 @@ pub(crate) fn collect_shifted_drawing_parts(
         .collect()
 }
 
+fn cell_updates(
+    corner: &'static str,
+    col: u32,
+    row: u32,
+    exact: Option<AnchorPoint>,
+) -> Vec<(&'static str, &'static str, i64)> {
+    let mut set = vec![(corner, "col", i64::from(col)), (corner, "row", i64::from(row))];
+    if let Some(at) = exact {
+        set.extend([(corner, "colOff", at.col_off_emu), (corner, "rowOff", at.row_off_emu)]);
+    }
+    set
+}
+
 /// Inspects drawings on `sheet` whose `source_part` matches `target_part` (case-insensitively)
-/// and returns `Some(anchor_ordinal -> new coords)` when at least one anchor shifted relative to
-/// load time (`None` when unshifted).
-pub(crate) fn collect_shifted_anchors_for_part(
+/// and returns `Some(anchor_ordinal -> update)` when at least one anchor differs from load time.
+pub(crate) fn collect_changed_anchors_for_part(
     sheet: &SheetStore,
     target_part: &str,
-) -> Option<HashMap<usize, ShiftedAnchorCoords>> {
-    collect_shifted_drawing_parts(sheet)
+) -> Option<HashMap<usize, AnchorUpdate>> {
+    collect_changed_drawing_parts(sheet)
         .into_iter()
         .find(|(part, _)| part.eq_ignore_ascii_case(target_part))
         .map(|(_, updates)| updates)
 }
 
-/// Streams a preserved `xl/drawings/drawing*.xml` part verbatim while patching ONLY `<col>` and
-/// `<row>` text inside `<from>` / `<to>` of top-level anchors listed in `updates`.
+/// Streams a preserved `xl/drawings/drawing*.xml` part verbatim while patching ONLY the position of
+/// the top-level anchors listed in `updates`, and leaving out those to remove.
 pub(crate) fn rewrite_drawing_xml_anchors(
     orig_xml: &[u8],
-    updates: &HashMap<usize, ShiftedAnchorCoords>,
+    updates: &HashMap<usize, AnchorUpdate>,
 ) -> Result<Vec<u8>, IoError> {
+    let xml_err = |e: &dyn std::fmt::Display| IoError::Xml(e.to_string());
     let mut reader = Reader::from_reader(orig_xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(orig_xml.len() + 64));
 
     let mut anchor_ordinal: usize = 0;
-    let mut active_anchor: Option<(usize, ShiftedAnchorCoords)> = None;
+    let mut active: Option<&AnchorUpdate> = None;
     let mut anchor_depth: usize = 0;
     let mut in_alt_content = false;
     let mut in_choice = false;
     let mut in_fallback = false;
-    let mut choice_shifted: VecDeque<Option<ShiftedAnchorCoords>> = VecDeque::new();
-    let mut in_from = false;
-    let mut in_to = false;
-    let mut replace_text: Option<String> = None;
-    let mut replaced_already = false;
+    let mut choice_updates: VecDeque<Option<&AnchorUpdate>> = VecDeque::new();
+    // Child of the anchor being read.
+    let mut section = String::new();
+    let mut replace_text: Option<i64> = None;
     let mut buf = Vec::new();
+
+    let value_of = |active: Option<&AnchorUpdate>, section: &str, name: &str| match active {
+        Some(AnchorUpdate::Set(set)) => set
+            .iter()
+            .find(|(s, n, _)| *s == section && *n == name)
+            .map(|(_, _, value)| *value),
+        _ => None,
+    };
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf).map_err(|e| xml_err(&e))?;
+        let mut leaves_anchor = false;
+        let mut patched: Option<Event<'static>> = None;
+        let mut write = true;
         match ev {
-            Event::Start(ref e) => {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_start = matches!(ev, Event::Start(_));
                 let local = e.local_name();
                 let name = local.as_ref();
+                let is_anchor = matches!(name, "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor");
                 if anchor_depth == 0 {
-                    match name {
-                        "AlternateContent" => {
-                            in_alt_content = true;
-                            in_choice = false;
-                            in_fallback = false;
-                            choice_shifted.clear();
-                        }
-                        "Choice" if in_alt_content => {
-                            in_choice = true;
-                        }
-                        "Fallback" if in_alt_content => {
-                            in_fallback = true;
-                        }
-                        "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor" => {
-                            let ord = anchor_ordinal;
-                            anchor_ordinal += 1;
+                    if is_anchor {
+                        let ord = anchor_ordinal;
+                        anchor_ordinal += 1;
+                        if is_start {
                             anchor_depth = 1;
-                            if let Some(&coords) = updates.get(&ord) {
-                                active_anchor = Some((ord, coords));
-                                if in_choice {
-                                    choice_shifted.push_back(Some(coords));
-                                }
-                            } else if in_choice {
-                                choice_shifted.push_back(None);
-                            } else if in_fallback {
-                                if let Some(Some(coords)) = choice_shifted.pop_front() {
-                                    active_anchor = Some((ord, coords));
-                                }
+                            active = updates.get(&ord);
+                            if in_choice {
+                                choice_updates.push_back(active);
+                            } else if in_fallback && active.is_none() {
+                                active = choice_updates.pop_front().flatten();
                             }
                         }
-                        _ => {}
-                    }
-                } else {
-                    anchor_depth += 1;
-                    if let Some((_, coords)) = active_anchor {
-                        if anchor_depth == 2 {
-                            if name == "from" {
-                                in_from = true;
-                            } else if name == "to" {
-                                in_to = true;
+                    } else if is_start {
+                        match name {
+                            "AlternateContent" => {
+                                in_alt_content = true;
+                                in_choice = false;
+                                in_fallback = false;
+                                choice_updates.clear();
                             }
-                        } else if anchor_depth == 3 {
-                            if in_from && name == "col" {
-                                replace_text = Some(coords.from_col.to_string());
-                                replaced_already = false;
-                            } else if in_from && name == "row" {
-                                replace_text = Some(coords.from_row.to_string());
-                                replaced_already = false;
-                            } else if in_to && name == "col" {
-                                if let Some(tc) = coords.to_col {
-                                    replace_text = Some(tc.to_string());
-                                    replaced_already = false;
-                                }
-                            } else if in_to && name == "row" {
-                                if let Some(tr) = coords.to_row {
-                                    replace_text = Some(tr.to_string());
-                                    replaced_already = false;
-                                }
-                            }
+                            "Choice" if in_alt_content => in_choice = true,
+                            "Fallback" if in_alt_content => in_fallback = true,
+                            _ => {}
                         }
                     }
-                }
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-            }
-            Event::Empty(ref e) => {
-                if anchor_depth == 0
-                    && matches!(
-                        e.local_name().as_ref(),
-                        "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"
-                    )
-                {
-                    anchor_ordinal += 1;
-                }
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-            }
-            Event::Text(_) => {
-                if let Some(ref repl) = replace_text {
-                    if !replaced_already {
-                        writer
-                            .write_event(Event::Text(BytesText::new(repl)))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
-                        replaced_already = true;
-                    }
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    if anchor_depth == 1 {
+                        section.clear();
+                        section.push_str(name);
+                        let has_attrs = matches!(name, "ext" | "pos");
+                        if has_attrs && matches!(active, Some(AnchorUpdate::Set(_))) {
+                            let mut tag = e.to_owned();
+                            tag.clear_attributes();
+                            for attr in e.attributes().with_checks(false).flatten() {
+                                let key = attr.key.local_name();
+                                match value_of(active, name, key.as_ref()) {
+                                    Some(v) => {
+                                        tag.push_attribute((attr.key.as_ref(), v.to_string().as_str()));
+                                    }
+                                    None => tag.push_attribute(attr),
+                                }
+                            }
+                            patched = Some(if is_start {
+                                Event::Start(tag)
+                            } else {
+                                Event::Empty(tag)
+                            });
+                        }
+                    } else if anchor_depth == 2 && is_start {
+                        replace_text = value_of(active, &section, name);
+                    }
+                    if is_start {
+                        anchor_depth += 1;
+                    }
                 }
             }
+            Event::Text(_) if replace_text.is_some() => write = false,
             Event::End(ref e) => {
-                if let Some(repl) = replace_text.take() {
-                    if !replaced_already {
-                        writer
-                            .write_event(Event::Text(BytesText::new(&repl)))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
-                    }
-                    replaced_already = false;
+                if let Some(value) = replace_text.take() {
+                    writer
+                        .write_event(Event::Text(BytesText::new(&value.to_string())))
+                        .map_err(|e| xml_err(&e))?;
                 }
                 if anchor_depth > 0 {
-                    if anchor_depth == 2 {
-                        let local = e.local_name();
-                        if local.as_ref() == "from" {
-                            in_from = false;
-                        } else if local.as_ref() == "to" {
-                            in_to = false;
-                        }
-                    }
                     anchor_depth -= 1;
-                    if anchor_depth == 0 {
-                        active_anchor = None;
-                        in_from = false;
-                        in_to = false;
-                    }
+                    leaves_anchor = anchor_depth == 0;
                 } else if in_alt_content {
                     match e.local_name().as_ref() {
                         "Choice" => in_choice = false,
@@ -2594,25 +2588,36 @@ pub(crate) fn rewrite_drawing_xml_anchors(
                             in_alt_content = false;
                             in_choice = false;
                             in_fallback = false;
-                            choice_shifted.clear();
+                            choice_updates.clear();
                         }
                         _ => {}
                     }
                 }
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
             }
             Event::Eof => break,
-            other => {
-                writer
-                    .write_event(other.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-            }
+            _ => {}
+        }
+        if write && active != Some(&AnchorUpdate::Remove) {
+            writer
+                .write_event(patched.unwrap_or(ev))
+                .map_err(|e| xml_err(&e))?;
+        }
+        if leaves_anchor {
+            active = None;
         }
     }
 
     Ok(writer.into_inner())
+}
+
+/// Relationships of a rewritten drawing part without the pictures it no longer shows.
+pub(crate) fn drop_unused_image_rels(rels: &mut Vec<OpcRelationship>, drawing_xml: &[u8]) {
+    let xml = String::from_utf8_lossy(drawing_xml);
+    rels.retain(|r| {
+        !r.rel_type.ends_with("/image")
+            || xml.contains(&format!("\"{}\"", r.id))
+            || xml.contains(&format!("'{}'", r.id))
+    });
 }
 
 /// Helper converting raw `Vec<u8>` into shared `Arc<[u8]>`.

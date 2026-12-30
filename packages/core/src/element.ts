@@ -3195,6 +3195,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const pos = this.stageToRootCoords(info.clientX, info.clientY);
           this.showContextMenu(info.target, pos.x, pos.y, info.row, info.col);
         },
+        onRequestDrawingMenu: ({ clientX, clientY }) => {
+          const remove: MenuItem = {
+            icon: 'delete',
+            label: this.controller.messages.deleteDrawing,
+            shortcut: 'Delete',
+            danger: true,
+            run: () => this.inputController?.deleteSelectedDrawing(),
+          };
+          this.openMenu([remove], this.stageToRootCoords(clientX, clientY));
+        },
         onRequestCommand: (id) => {
           if (id === 'quick-sum') {
             if (!this.readOnly) this.insertQuickSum();

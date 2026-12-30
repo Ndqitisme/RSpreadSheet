@@ -34,8 +34,16 @@ import {
   type ClipboardSerializedPayload,
   type SupportedLocaleId,
 } from './clipboard.js';
-import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend } from './backend.js';
+import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend, type SheetDrawingItem } from './backend.js';
 import type { CanvasViewportRenderer } from './canvas-renderer.js';
+import {
+  drawingAt,
+  drawingFrame,
+  drawingHandleAt,
+  dragDrawingRect,
+  type DrawingHandle,
+  type DrawingRect,
+} from './drawing-geometry.js';
 import {
   autoCloseFormulaParentheses,
   canInsertFormulaReferenceAt,
@@ -430,6 +438,13 @@ const COMMAND_KEYS: Readonly<Record<string, string>> = {
 /** View-only command shortcuts that stay available in `readOnly` mode. */
 const READONLY_SAFE_COMMANDS = new Set<string>(['toggle-show-formulas']);
 
+const drawingCursor = (handle: DrawingHandle | null): string => {
+  if (!handle) return 'move';
+  if (handle.dx === 0) return 'ns-resize';
+  if (handle.dy === 0) return 'ew-resize';
+  return handle.dx === handle.dy ? 'nwse-resize' : 'nesw-resize';
+};
+
 /** Part of the grid that is dragged by itself. */
 type Handle =
   | { readonly kind: 'col-edge'; readonly col: number }
@@ -482,6 +497,7 @@ export interface InputControllerCallbacks {
     readonly row: number;
     readonly col: number;
   }): void;
+  onRequestDrawingMenu?(at: { readonly clientX: number; readonly clientY: number }): void;
   onRequestCommand?(featureId: string): void;
   /** Undoes or redoes one step; returns whether there was one. */
   onRequestHistoryStep?(redo: boolean): boolean;
@@ -600,6 +616,8 @@ export class SpreadsheetInputController {
     cancelled: boolean;
   } | null = null;
 
+  private selectedDrawing: { readonly sheetIdx: number; readonly id: number } | null = null;
+
   // Pointer drag tracking
   private dragMode:
     | null
@@ -623,6 +641,14 @@ export class SpreadsheetInputController {
         readonly initialSizes: readonly { readonly index: number; readonly size: number }[];
       }
     | { readonly kind: 'fill-handle'; readonly sourceRange: CellRange }
+    | {
+        readonly kind: 'drawing';
+        readonly item: SheetDrawingItem;
+        readonly handle: DrawingHandle | null;
+        /** Where on the sheet it was grabbed. */
+        readonly grabbed: { readonly x: number; readonly y: number };
+        placement: DrawingRect | null;
+      }
     | {
         readonly kind: 'move-selection';
         readonly sourceRange: CellRange;
@@ -1146,6 +1172,7 @@ export class SpreadsheetInputController {
       this.syncSelectionToBackend();
     }
     if (this.editing) return true;
+    this.selectDrawing(null);
 
     const sheetIdx = this.backend.getActiveSheetIndex();
     const coord = { ...this.activeCell };
@@ -1962,6 +1989,8 @@ export class SpreadsheetInputController {
       }
       return false;
     }
+
+    if (this.handleDrawingKey(ev)) return true;
 
     // 3. Recovery from `ClearSelection()` (ReoGrid NOTICE.md 2026-10-20)
     if (
@@ -3051,6 +3080,8 @@ export class SpreadsheetInputController {
       this.selectionAnchor = { row: drag.sourceRange.startRow, col: drag.sourceRange.startCol };
       this.selectionEnd = { row: drag.sourceRange.endRow, col: drag.sourceRange.endCol };
       this.syncSelectionToBackend();
+    } else if (drag.kind === 'drawing') {
+      this.selectDrawing(drag.item.id);
     } else if (drag.kind === 'move-selection') {
       this.renderer?.setDragMovePreview(null);
       this.activeCell = { ...drag.initialActiveCell };
@@ -3144,6 +3175,89 @@ export class SpreadsheetInputController {
     return null;
   }
 
+  /** Point of the sheet, in its own pixels, that is drawn at (`x`, `y`). */
+  private sheetPointAt(
+    metrics: ReturnType<SheetBackend['getSheetMetrics']>,
+    x: number,
+    y: number,
+    scrollX: number,
+    scrollY: number,
+  ): { readonly x: number; readonly y: number } {
+    const inX = x - metrics.rowHeaderWidthPx;
+    const inY = y - metrics.colHeaderHeightPx;
+    return {
+      x: inX + (inX < metrics.frozenWidthPx ? 0 : scrollX),
+      y: inY + (inY < metrics.frozenHeightPx ? 0 : scrollY),
+    };
+  }
+
+  /** The drawing under the pointer, and which of its handles when it is the selected one. */
+  private drawingUnder(
+    ev: GridPointerEventLike,
+  ): { readonly item: SheetDrawingItem; readonly handle: DrawingHandle | null } | null {
+    if (this.readOnly || this.formatPainter || !this.backend.placeDrawing) return null;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const drawings = this.backend.getSheetDrawings?.(sheetIdx) ?? [];
+    if (drawings.length === 0) return null;
+    const metrics = this.backend.getSheetMetrics(sheetIdx);
+    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
+    if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
+    const at = this.sheetPointAt(metrics, x, y, scrollX, scrollY);
+    const selected = this.currentDrawing;
+    const handle = selected && drawingHandleAt(selected, at.x, at.y, zoom);
+    if (handle) return { item: selected, handle };
+    const item = drawingAt(drawings, at.x, at.y, zoom);
+    return item && { item, handle: null };
+  }
+
+  private get currentDrawing(): SheetDrawingItem | null {
+    const selected = this.selectedDrawing;
+    if (!selected || selected.sheetIdx !== this.backend.getActiveSheetIndex()) return null;
+    const drawings = this.backend.getSheetDrawings?.(selected.sheetIdx) ?? [];
+    return drawings.find((d) => d.id === selected.id && !d.hidden) ?? null;
+  }
+
+  private selectDrawing(id: number | null, placement: DrawingRect | null = null): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    this.selectedDrawing = id === null ? null : { sheetIdx, id };
+    this.renderer?.setDrawingSelection(id === null ? null : { sheetIndex: sheetIdx, id, placement });
+  }
+
+  private placeDrawing(item: SheetDrawingItem, rect: DrawingRect | null): void {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    this.edit((b) => b.placeDrawing?.(sheetIdx, item.id, rect));
+    this.selectDrawing(rect ? item.id : null);
+  }
+
+  deleteSelectedDrawing(): void {
+    const item = this.currentDrawing;
+    if (item) this.placeDrawing(item, null);
+  }
+
+  private handleDrawingKey(ev: GridKeyEventLike): boolean {
+    if (this.dragMode?.kind === 'drawing') {
+      if (ev.key === 'Escape') this.cancelActivePointerInteraction();
+      ev.preventDefault?.();
+      return true;
+    }
+    const item = this.currentDrawing;
+    if (!item || ev.altKey || ev.shiftKey) return false;
+    const step = ev.ctrlKey || ev.metaKey ? 1 : 5;
+    const nudge = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[ev.key];
+    if (nudge) {
+      this.placeDrawing(item, dragDrawingRect(drawingFrame(item), null, nudge[0]!, nudge[1]!, false));
+    } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+      this.placeDrawing(item, null);
+    } else if (ev.key === 'Escape') {
+      this.selectDrawing(null);
+    } else {
+      return false;
+    }
+    ev.preventDefault?.();
+    return true;
+  }
+
   /** CSS cursor for the pointer over the grid (`'default'` over headers & docked scrollbars). */
   cursorAt(ev: GridPointerEventLike): string {
     if (this.dragMode?.kind === 'scrollbar-thumb' || this.dragMode?.kind === 'scrollbar-track') {
@@ -3152,6 +3266,7 @@ export class SpreadsheetInputController {
     if (this.dragMode?.kind === 'move-selection') {
       return ev.ctrlKey || ev.metaKey ? 'copy' : 'move';
     }
+    if (this.dragMode?.kind === 'drawing') return drawingCursor(this.dragMode.handle);
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const sb = this.getCurrentScrollbarLayout(metrics);
@@ -3159,6 +3274,8 @@ export class SpreadsheetInputController {
       return 'default';
     }
     if (this.dragMode) return '';
+    const drawing = this.drawingUnder(ev);
+    if (drawing) return drawingCursor(drawing.handle);
     const zoom = this.renderer?.viewport.zoom ?? 1;
     const x = ev.offsetX / zoom;
     const y = ev.offsetY / zoom;
@@ -3176,7 +3293,7 @@ export class SpreadsheetInputController {
     return '';
   }
 
-  /** The cell under the pointer, `null` over the headers or docked `14px` scrollbars. */
+  /** The cell under the pointer, `null` over a drawing, the headers or docked `14px` scrollbars. */
   cellAt(ev: GridPointerEventLike): CellCoord | null {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
@@ -3185,6 +3302,7 @@ export class SpreadsheetInputController {
     const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
     const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
     if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
+    if (this.drawingUnder(ev)) return null;
     return this.hitTestGridCoord(sheetIdx, metrics, x, y, scrollX, scrollY);
   }
 
@@ -3440,6 +3558,28 @@ export class SpreadsheetInputController {
     const frozenX = headerW + metrics.frozenWidthPx;
     const frozenY = headerH + metrics.frozenHeightPx;
     const ctrl = Boolean(ev.ctrlKey || ev.metaKey);
+
+    const drawing = this.drawingUnder({ offsetX, offsetY });
+    if (drawing && (button === 2 || (button ?? 0) === 0)) {
+      ev.preventDefault?.();
+      this.lastPrimaryDownMs = 0;
+      this.textarea.focus({ preventScroll: true });
+      this.selectDrawing(drawing.item.id);
+      if (button === 2) {
+        this.callbacks.onRequestDrawingMenu?.({ clientX: offsetX, clientY: offsetY });
+        return;
+      }
+      this.downPointerCss = { x: offsetX, y: offsetY };
+      this.lastDragPointerCss = { x: offsetX, y: offsetY };
+      this.hasDraggedMove = false;
+      this.dragMode = {
+        kind: 'drawing',
+        ...drawing,
+        grabbed: this.sheetPointAt(metrics, x, y, vp.scrollX, vp.scrollY),
+        placement: null,
+      };
+      return;
+    }
 
     // Right-click opens Context Menu while keeping multi-cell selection if clicked inside it
     if (ev.button === 2) {
@@ -3779,6 +3919,16 @@ export class SpreadsheetInputController {
     scrollY: number,
   ): void {
     if (!this.dragMode) return;
+    if (this.dragMode.kind === 'drawing') {
+      if (!this.hasDraggedMove) return;
+      const { item, handle, grabbed } = this.dragMode;
+      const at = this.sheetPointAt(metrics, logicalX, logicalY, scrollX, scrollY);
+      const keepRatio = item.kind === 'picture' || item.frame !== undefined;
+      const from = drawingFrame(item);
+      this.dragMode.placement = dragDrawingRect(from, handle, at.x - grabbed.x, at.y - grabbed.y, keepRatio);
+      this.selectDrawing(item.id, this.dragMode.placement);
+      return;
+    }
     const hit = this.hitTestGridCoord(sheetIdx, metrics, logicalX, logicalY, scrollX, scrollY);
 
     if (this.dragMode.kind === 'point-mode') {
@@ -3907,6 +4057,7 @@ export class SpreadsheetInputController {
       kind !== 'point-mode' &&
       kind !== 'ref-edit' &&
       kind !== 'fill-handle' &&
+      kind !== 'drawing' &&
       kind !== 'move-selection'
     ) {
       return;
@@ -3923,6 +4074,7 @@ export class SpreadsheetInputController {
         curKind !== 'point-mode' &&
         curKind !== 'ref-edit' &&
         curKind !== 'fill-handle' &&
+        curKind !== 'drawing' &&
         curKind !== 'move-selection'
       ) {
         return;
@@ -3934,7 +4086,7 @@ export class SpreadsheetInputController {
       const step = computeDragEdgeAutoScrollStep({
         pointerXCss: this.lastDragPointerCss.x,
         pointerYCss: this.lastDragPointerCss.y,
-        dragKind: curKind === 'ref-edit' ? 'cells' : curKind,
+        dragKind: curKind === 'ref-edit' || curKind === 'drawing' ? 'cells' : curKind,
         metrics,
         sb,
         scrollX: vp.scrollX,
@@ -4106,7 +4258,8 @@ export class SpreadsheetInputController {
     const step = computeDragEdgeAutoScrollStep({
       pointerXCss: ev.offsetX,
       pointerYCss: ev.offsetY,
-      dragKind: this.dragMode.kind === 'ref-edit' ? 'cells' : this.dragMode.kind,
+      dragKind:
+        this.dragMode.kind === 'ref-edit' || this.dragMode.kind === 'drawing' ? 'cells' : this.dragMode.kind,
       metrics,
       sb,
       scrollX: vp.scrollX,
@@ -4204,6 +4357,8 @@ export class SpreadsheetInputController {
       const dest = this.currentPrimaryRange;
       const grown = dest && (['startRow', 'startCol', 'endRow', 'endCol'] as const).some((k) => dest[k] !== src[k]);
       if (grown) this.fill(src, dest, ev?.ctrlKey ? 'inverted' : 'auto');
+    } else if (drag.kind === 'drawing') {
+      if (drag.placement) this.placeDrawing(drag.item, drag.placement);
     } else if (drag.kind === 'move-selection') {
       this.renderer?.setDragMovePreview(null);
       const src = drag.sourceRange;
@@ -4691,6 +4846,7 @@ export class SpreadsheetInputController {
   }
 
   private syncSelectionToBackend(): void {
+    this.selectDrawing(null);
     const primary = this.currentPrimaryRange;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const sheetId = this.backend.listSheets()[sheetIdx]?.id ?? sheetIdx;

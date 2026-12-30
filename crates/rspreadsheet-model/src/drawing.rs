@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::ids::{ColId, RowId};
+use crate::sheet::SheetStore;
 
 /// OpenXML English Metric Units per CSS pixel at 96 DPI (`914_400 / 96 = 9525`).
 pub const EMU_PER_PX: f64 = 9525.0;
@@ -414,15 +415,55 @@ pub enum DrawingAnchor {
     },
 }
 
-/// Original visual anchor coordinates captured when loading `xl/drawings/drawing*.xml`, used by
-/// the `.xlsx` writer to skip touching drawing XML when no anchor shifted and to patch only
+impl DrawingAnchor {
+    /// Bottom-right cell the anchor holds on to.
+    pub fn last_cell(&self) -> Option<AnchorPoint> {
+        match *self {
+            Self::TwoCell { to, .. } => Some(to),
+            Self::OneCell { from, .. } => Some(from),
+            Self::Absolute { .. } => None,
+        }
+    }
+}
+
+/// Visual anchor coordinates captured when loading `xl/drawings/drawing*.xml`, or when the drawing
+/// was last put somewhere, for when a row or column of the anchor is deleted. Also used by the `.xlsx` writer to skip touching drawing XML when no anchor shifted and to patch only
 /// shifted `<xdr:from>`/`<xdr:to>` coordinates when rows/columns were inserted or deleted.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct InitialAnchorCoords {
     pub from_row: u32,
     pub from_col: u32,
     pub to_row: Option<u32>,
     pub to_col: Option<u32>,
+}
+
+/// Where a drawing was put.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DrawingPlacement {
+    pub anchor: DrawingAnchor,
+    /// Where the cells of `anchor` were at that moment.
+    pub coords: InitialAnchorCoords,
+}
+
+impl DrawingPlacement {
+    pub fn new(anchor: DrawingAnchor, sheet: &SheetStore) -> Self {
+        let row = |at: AnchorPoint| sheet.rows.index_of(at.row);
+        let col = |at: AnchorPoint| sheet.cols.index_of(at.col);
+        let (from, to) = match anchor {
+            DrawingAnchor::TwoCell { from, to, .. } => (Some(from), Some(to)),
+            DrawingAnchor::OneCell { from, .. } => (Some(from), None),
+            DrawingAnchor::Absolute { .. } => (None, None),
+        };
+        Self {
+            anchor,
+            coords: InitialAnchorCoords {
+                from_row: from.and_then(row).unwrap_or(0),
+                from_col: from.and_then(col).unwrap_or(0),
+                to_row: to.and_then(row),
+                to_col: to.and_then(col),
+            },
+        }
+    }
 }
 
 /// Rendered drawing payload kind.
@@ -467,6 +508,17 @@ pub enum DrawingKind {
     },
 }
 
+/// What was done to a drawing since its workbook was loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DrawingEdit {
+    #[default]
+    None,
+    /// Moved or resized: every part of its anchor may differ from the source part.
+    Placed,
+    /// Deleted: kept, hidden, so that saving can take it out of the source part.
+    Deleted,
+}
+
 /// Single resolved drawing object on a worksheet, ordered by document `z_order`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SheetDrawing {
@@ -484,8 +536,69 @@ pub struct SheetDrawing {
     pub source_part: Option<String>,
     /// 0-based anchor ordinal within `source_part` (matching top-level `<xdr:*Anchor>` order).
     pub source_anchor_index: Option<usize>,
-    /// Original load-time visual coordinates of the top-level XML anchor.
+    /// Visual coordinates of the top-level XML anchor when loaded or last placed.
     pub initial_anchor_coords: Option<InitialAnchorCoords>,
+    pub edit: DrawingEdit,
+}
+
+impl SheetDrawing {
+    /// Puts the drawing somewhere else, or deletes it.
+    pub fn place(&mut self, placement: Option<DrawingPlacement>) {
+        match placement {
+            Some(DrawingPlacement { anchor, coords }) => {
+                self.anchor = anchor;
+                self.initial_anchor_coords = Some(coords);
+                self.edit = DrawingEdit::Placed;
+            }
+            None => {
+                self.hidden = true;
+                self.edit = DrawingEdit::Deleted;
+            }
+        }
+    }
+
+    pub fn placement(&self) -> DrawingPlacement {
+        DrawingPlacement {
+            anchor: self.anchor,
+            coords: self.initial_anchor_coords.unwrap_or_default(),
+        }
+    }
+
+    /// Row and column of a `OneCell` anchor and the way into them. Where the row or column was
+    /// deleted, the one that took its place, from its start.
+    pub fn one_cell_origin(&self, from: AnchorPoint, sheet: &SheetStore) -> ((u32, i64), (u32, i64)) {
+        let was = self.initial_anchor_coords.unwrap_or_default();
+        let row = sheet.rows.index_of(from.row).map(|row| (row, from.row_off_emu));
+        let col = sheet.cols.index_of(from.col).map(|col| (col, from.col_off_emu));
+        (
+            row.unwrap_or_else(|| (was.from_row.min(sheet.rows.len().saturating_sub(1)), 0)),
+            col.unwrap_or_else(|| (was.from_col.min(sheet.cols.len().saturating_sub(1)), 0)),
+        )
+    }
+
+    /// Whether both came out of the same top-level anchor, as the members of a group do.
+    pub fn shares_anchor(&self, other: &Self) -> bool {
+        self.id == other.id
+            || (self.source_part.is_some()
+                && self.source_anchor_index.is_some()
+                && self.source_anchor_index == other.source_anchor_index
+                && self.source_part == other.source_part)
+    }
+
+    /// `hidden` and `edit` as one byte: 0 and 1 mean what they did before `edit` existed.
+    pub fn state_byte(&self) -> u8 {
+        u8::from(self.hidden) | (self.edit as u8) << 1
+    }
+
+    pub fn state_from_byte(raw: u8) -> Option<(bool, DrawingEdit)> {
+        let edit = match raw >> 1 {
+            0 => DrawingEdit::None,
+            1 => DrawingEdit::Placed,
+            2 => DrawingEdit::Deleted,
+            _ => return None,
+        };
+        Some((raw & 1 != 0, edit))
+    }
 }
 
 #[cfg(test)]

@@ -254,12 +254,15 @@ impl WorkbookEngine {
         self.require_sheet_id(sheet)?;
         let store = &self.wb.sheets[sheet as usize];
         let used = store.used_visual_bounds();
+        let pictures = store.drawings.iter().filter(|d| d.edit != DrawingEdit::Deleted);
         let (len, max, used_len) = if cols {
             let used_len = used.map_or(0, |r| r.right_col + 1);
-            (store.cols.len(), EXCEL_MAX_COLS, used_len)
+            let last = pictures.filter_map(|d| store.cols.index_of(d.anchor.last_cell()?.col)).max();
+            (store.cols.len(), EXCEL_MAX_COLS, used_len.max(last.map_or(0, |c| c + 1)))
         } else {
             let used_len = used.map_or(0, |r| r.bottom_row + 1);
-            (store.rows.len(), EXCEL_MAX_ROWS, used_len)
+            let last = pictures.filter_map(|d| store.rows.index_of(d.anchor.last_cell()?.row)).max();
+            (store.rows.len(), EXCEL_MAX_ROWS, used_len.max(last.map_or(0, |r| r + 1)))
         };
         if at < used_len && used_len.saturating_add(count) > max {
             return Err(WasmEngineError::InsertDoesNotFit);
@@ -623,14 +626,6 @@ impl WorkbookEngine {
                 .collect();
             let id = self.wb.add_sheet(name.clone())?;
             let orig_name = self.wb.sheets[sheet as usize].name.clone();
-            let next_drawing_id = self
-                .wb
-                .sheets
-                .iter()
-                .flat_map(|s| &s.drawings)
-                .map(|d| d.id.saturating_add(1))
-                .max()
-                .unwrap_or(1);
             let next_table_id = self
                 .wb
                 .sheets
@@ -674,9 +669,6 @@ impl WorkbookEngine {
                     }
                 }
                 table_renames.push((old_name, new_name));
-            }
-            for (offset, d) in copy.drawings.iter_mut().enumerate() {
-                d.id = next_drawing_id.saturating_add(offset as u32);
             }
             copy.raw_ext_lst = None;
             for ext in copy.data_bar_exts.values_mut() {
@@ -819,14 +811,6 @@ impl WorkbookEngine {
             .collect();
 
         let id = self.wb.add_sheet(name.to_string())?;
-        let next_drawing_id = self
-            .wb
-            .sheets
-            .iter()
-            .flat_map(|s| &s.drawings)
-            .map(|d| d.id.saturating_add(1))
-            .max()
-            .unwrap_or(1);
         let next_table_id = self
             .wb
             .sheets
@@ -873,9 +857,6 @@ impl WorkbookEngine {
                 }
             }
             table_map.push((old_id, new_id, old_name, new_name));
-        }
-        for (offset, d) in copy.drawings.iter_mut().enumerate() {
-            d.id = next_drawing_id.saturating_add(offset as u32);
         }
         copy.raw_ext_lst = None;
         for ext in copy.data_bar_exts.values_mut() {

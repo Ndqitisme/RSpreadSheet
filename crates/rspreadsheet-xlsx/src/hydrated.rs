@@ -3266,7 +3266,7 @@ fn encode_sheet_drawing(w: &mut Writer, d: &SheetDrawing) {
             w.write_opt_str(title.as_deref());
         }
     }
-    w.write_bool(d.hidden);
+    w.write_u8(d.state_byte());
     encode_opt_rect_f32(w, d.group_sub_rect);
     w.write_opt_str(d.source_part.as_deref());
     w.write_opt_u32(d.source_anchor_index.map(|i| i as u32));
@@ -3358,7 +3358,8 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         },
         _ => return Err(r.err("RSWB invalid DrawingKind")),
     };
-    let hidden = r.read_bool("Drawing.hidden")?;
+    let (hidden, edit) = SheetDrawing::state_from_byte(r.read_u8("Drawing.state")?)
+        .ok_or_else(|| r.err("RSWB invalid drawing state"))?;
     let group_sub_rect = decode_opt_rect_f32(r)?;
     let source_part = r.read_opt_string("Drawing.source_part")?;
     let source_anchor_index = r.read_opt_u32("Drawing.source_anchor_idx")?.map(|i| i as usize);
@@ -3382,6 +3383,7 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         source_part,
         source_anchor_index,
         initial_anchor_coords,
+        edit,
     })
 }
 

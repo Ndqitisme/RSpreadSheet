@@ -21,6 +21,7 @@ import {
   unpackArgb,
   type CanvasThemeTokens,
 } from '@rspreadsheet/theme';
+import type { DrawingRect } from './drawing-geometry.js';
 import type {
   CellCoord,
   CellRange,
@@ -753,6 +754,8 @@ export interface SheetDrawingItem {
   readonly wPx: number;
   readonly hPx: number;
   readonly hidden: boolean;
+  /** Members of a group: what they share is where the whole group is. */
+  readonly frame?: DrawingRect & { readonly group: number };
   readonly fromRow: number;
   readonly fromCol: number;
   readonly toRow?: number;
@@ -1237,6 +1240,8 @@ export interface SheetBackend {
 
   // --- Drawings, embedded media, formula cache & save-warning metadata ---
   getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
+  /** Moves and resizes a drawing, together with its group, or deletes it with `null`. */
+  placeDrawing?(sheet: number, id: number, rect: DrawingRect | null, nowMs?: number): void;
   getMediaAsset?(mediaId: number): MediaAsset | null;
   hasUncachedFormulas?(): boolean;
   /** Reports unsupported `.xlsx` content that would be dropped when saving back to `.xlsx`. */
@@ -1352,6 +1357,7 @@ export interface SheetEdit {
     | 'hyperlink'
     | 'name'
     | 'sheet'
+    | 'drawing'
     | 'undo'
     | 'redo'
     | 'remote-delta'
@@ -1467,6 +1473,7 @@ const EDIT_METHODS: EditMethods = {
   setSheetHidden: editOf('sheet'),
   setSheetTabColor: editOf('sheet'),
   setSheetPageSetup: editOf('sheet'),
+  placeDrawing: editOf('drawing'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
   flashFill: ([sheetIndex, range], res) =>
     res.filled > 0 ? { kind: 'fill', sheetIndex, range: res.appliedRange ?? range } : null,
@@ -1960,6 +1967,7 @@ export interface WasmWorkbookEngineInstance {
   // Two-phase Print Pagination & Persisted OpenXML PageSetup
   get_sheet_page_setup_json?(sheet: number): string;
   set_sheet_page_setup_json?(sheet: number, json: string, nowMs: number): void;
+  place_drawing?(sheet: number, id: number, rect: Float64Array, nowMs: number): void;
   compute_print_plan_json?(sheet: number, overrideJson: string): string;
   render_print_pages_html?(
     sheet: number,
@@ -2239,6 +2247,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'set_sheet_hidden',
   'set_sheet_tab_color',
   'set_sheet_page_setup_json',
+  'place_drawing',
   'set_row_height',
   'set_col_width',
   'auto_fit_col',
@@ -4940,6 +4949,11 @@ export class WasmBackendAdapter implements SheetBackend {
         return [];
       }
     });
+  }
+
+  placeDrawing(sheet: number, id: number, rect: DrawingRect | null, nowMs = Date.now()): void {
+    const to = Float64Array.from(rect ? [rect.x, rect.y, rect.w, rect.h] : []);
+    this.edit((e) => e.place_drawing?.(sheet, id, to, nowMs), undefined);
   }
 
   getMediaAsset(mediaId: number): MediaAsset | null {

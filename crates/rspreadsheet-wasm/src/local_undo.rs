@@ -161,6 +161,10 @@ pub(crate) enum LocalUndoEntry {
         sheet: SheetId,
         prev_setup: Box<PageSetup>,
     },
+    Drawing {
+        sheet: SheetId,
+        prev: Box<SheetDrawing>,
+    },
     SheetRename {
         seq: u64,
         sheet: SheetId,
@@ -288,6 +292,7 @@ pub(crate) enum UndoTargetKey {
     DataValidation(SheetId, RuleId),
     DefinedName(Option<SheetId>, String),
     PageSetup(SheetId),
+    Drawing(SheetId, u32),
     Structural(u64),
 }
 
@@ -311,6 +316,7 @@ impl LocalUndoEntry {
                 scope, lower_name, ..
             } => UndoTargetKey::DefinedName(*scope, lower_name.clone()),
             Self::PageSetup { sheet, .. } => UndoTargetKey::PageSetup(*sheet),
+            Self::Drawing { sheet, prev } => UndoTargetKey::Drawing(*sheet, prev.id),
             Self::SheetRename { seq, .. }
             | Self::SheetOrder { seq, .. }
             | Self::SheetProps { seq, .. }

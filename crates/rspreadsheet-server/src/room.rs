@@ -2391,7 +2391,7 @@ fn validate_client_delta_ops(
                         )?;
                     }
                 }
-                Record::Hyperlink(_) | Record::PageSetup(_) => {}
+                Record::Hyperlink(_) | Record::PageSetup(_) | Record::Drawing(_) => {}
             },
             _ => {}
         }

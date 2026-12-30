@@ -317,7 +317,7 @@ export interface CanvasThemeTokens {
 
 | Thành phần | Kích thước chuẩn | Chi tiết cấu tạo |
 |---|---|---|
-| **Hàng dữ liệu (`Row`)** | Cao mặc định `30px` (tối thiểu `20px`) | Đệm chữ trái/phải `8px` (Sheet) / `10px` (Table); căn dọc mặc định `middle`; chữ dài hơn ô vẽ tràn sang các ô trống liền kề theo hướng căn lề và dừng trước ô có dữ liệu; số, ô gộp và ô bật ngắt dòng không tràn. |
+| **Hàng dữ liệu (`Row`)** | Cao mặc định `30px` (tối thiểu `20px`) | Đệm chữ trái/phải `8px` (Sheet) / `10px` (Table); căn dọc mặc định `middle`; chữ dài hơn ô vẽ tràn sang các ô trống liền kề theo hướng căn lề và dừng trước ô có dữ liệu; số, ô gộp và ô bật ngắt dòng không tràn. Hình đang chọn: khung `1px` + 8 núm `8×8px` nền trắng viền `--rs-accent`. |
 | **Cột dữ liệu (`Column`)** | Rộng mặc định `120px` (tối thiểu `36px`) | Vùng bắt kéo giãn cột `±4px` tại mép phải header; nháy đúp tự động auto-fit cộng đệm + nút lọc. |
 | **Header cột (`Column Header`)** | Cao `28px` (Sheet) · `32px` (Table) | Chữ `12px/600`; Sheet căn giữa (`A, B, C`), Table căn trái đệm `10px`; nút phễu lọc `18×18px` bo `4px` cách mép phải `4px`. |
 | **Header dòng (`Row Header`)** | Rộng `44px` (Sheet) · `40px` (Table) | Chữ `11px/600` `tabular-nums` căn giữa; tự mở rộng khi số dòng vượt 5 chữ số (`>= 100.000`). Ô góc `44×28px` chứa tam giác `8px` cách mép `4px`. |

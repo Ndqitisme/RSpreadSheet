@@ -23,11 +23,11 @@ use rspreadsheet_layout::{
 };
 use rspreadsheet_locale::{LocaleId, is_date_num_fmt, serial_to_ymdhms};
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra, CellView,
-    ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
-    DrawingAnchor, DrawingKind, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId, MergedRegion,
-    PageSetup, RuleId, SortOrder, StableRange, StyleId, UnderlineStyle, VerticalAlign,
-    resolve_stable_range,
+    AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra,
+    CellView, ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
+    DrawingAnchor, DrawingEdit, DrawingKind, DrawingPlacement, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId,
+    MergedRegion, PageSetup, RuleId, SheetDrawing, SortOrder, StableRange, StyleId, UnderlineStyle,
+    VerticalAlign, resolve_stable_range,
 };
 use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
@@ -232,6 +232,8 @@ pub(crate) enum SheetEdit {
     Hyperlink(CellCoord, Option<Hyperlink>),
     Name(Option<SheetId>, String, Option<DefinedName>),
     PageSetup(SheetId, Box<PageSetup>),
+    /// Drawing id and where it goes; `None` deletes it.
+    Drawing(SheetId, u32, Option<DrawingPlacement>),
 }
 
 #[cfg(feature = "collab")]
@@ -1181,7 +1183,7 @@ fn clamp_emu_off_px(emu: i64, cell_span_px: f64) -> f64 {
 fn resolve_drawing_geometry(
     store: &SheetStore,
     spatial: &ViewportSpatialIndex,
-    d: &rspreadsheet_model::SheetDrawing,
+    d: &SheetDrawing,
     is_connector: bool,
 ) -> (f64, f64, f64, f64, bool, u32, u32, Option<u32>, Option<u32>) {
     match d.anchor {
@@ -1279,25 +1281,11 @@ fn resolve_drawing_geometry(
             ext_cx_emu,
             ext_cy_emu,
         } => {
-            let (Some(fr), Some(fc)) = (store.rows.index_of(from.row), store.cols.index_of(from.col))
-            else {
-                let init = d.initial_anchor_coords;
-                return (
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    true,
-                    init.map_or(0, |i| i.from_row),
-                    init.map_or(0, |i| i.from_col),
-                    None,
-                    None,
-                );
-            };
+            let ((fr, row_off), (fc, col_off)) = d.one_cell_origin(from, store);
             let x_px = col_offset_extrapolated(spatial, store, fc)
-                + clamp_emu_off_px(from.col_off_emu, col_width_extrapolated(spatial, store, fc));
+                + clamp_emu_off_px(col_off, col_width_extrapolated(spatial, store, fc));
             let y_px = row_offset_extrapolated(spatial, store, fr)
-                + clamp_emu_off_px(from.row_off_emu, row_height_extrapolated(spatial, store, fr));
+                + clamp_emu_off_px(row_off, row_height_extrapolated(spatial, store, fr));
             let w_px = (ext_cx_emu as f64 / EMU_PER_PX).max(0.0);
             let h_px = (ext_cy_emu as f64 / EMU_PER_PX).max(0.0);
             let anchor_hidden = spatial.is_row_hidden(fr) || spatial.is_col_hidden(fc);
@@ -1363,6 +1351,19 @@ impl WorkbookEngine {
         format!("{{\"showGridlines\":{show_gridlines},\"showFormulas\":{show_formulas}}}")
     }
 
+    /// Moves and resizes a drawing to `[x, y, w, h]` in sheet pixels, or deletes it without them.
+    /// The members of a group go together.
+    pub fn place_drawing(
+        &mut self,
+        sheet: u16,
+        id: u32,
+        rect: Vec<f64>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.place_drawing_native(sheet, id, &rect, now_ms)
+            .map_err(js_err)
+    }
+
     /// Returns resolved drawings (pictures, shapes, connectors, chart placeholders) on `sheet`
     /// as a JSON array matching `SheetDrawingItem[]` in `packages/core/src/backend.ts`.
     ///
@@ -1409,6 +1410,7 @@ impl WorkbookEngine {
             let (mut x_px, mut y_px, mut w_px, mut h_px, mut hidden, from_row, from_col, to_row, to_col) =
                 resolve_drawing_geometry(store, &spatial, d, is_connector);
 
+            let frame = d.group_sub_rect.map(|_| [x_px, y_px, w_px, h_px]);
             if let Some([u0, v0, uw, vh]) = d.group_sub_rect {
                 let gx = x_px;
                 let gy = y_px;
@@ -1442,6 +1444,15 @@ impl WorkbookEngine {
             push_json_f64_2dp(json.key("wPx"), w_px);
             push_json_f64_2dp(json.key("hPx"), h_px);
             let _ = write!(json.key("hidden"), "{hidden}");
+            if let Some(frame) = frame {
+                let group = store.drawings.iter().find(|o| o.shares_anchor(d)).map_or(d.id, |o| o.id);
+                let mut at = JsonFields::open(json.key("frame"));
+                let _ = write!(at.key("group"), "{group}");
+                for (name, px) in ["x", "y", "w", "h"].into_iter().zip(frame) {
+                    push_json_f64_2dp(at.key(name), px);
+                }
+                at.close();
+            }
             let _ = write!(json.key("fromRow"), "{from_row}");
             let _ = write!(json.key("fromCol"), "{from_col}");
             if let Some(tr) = to_row {
@@ -2790,7 +2801,8 @@ impl WorkbookEngine {
             | SheetEdit::Unmerge(s, _)
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
-            | SheetEdit::PageSetup(s, _) => Some(*s),
+            | SheetEdit::PageSetup(s, _)
+            | SheetEdit::Drawing(s, ..) => Some(*s),
             SheetEdit::Name(scope, ..) => *scope,
         };
         let mutation = match edit {
@@ -2836,6 +2848,10 @@ impl WorkbookEngine {
                 key: RecordKey::PageSetup(sheet),
                 record: Some(Record::PageSetup(setup)),
             },
+            SheetEdit::Drawing(sheet, id, placement) => LocalMutation::SetRecord {
+                key: RecordKey::Drawing(sheet, id),
+                record: Some(Record::Drawing(placement)),
+            },
         };
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, now)?;
@@ -2876,7 +2892,8 @@ impl WorkbookEngine {
             | SheetEdit::Unmerge(s, _)
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
-            | SheetEdit::PageSetup(s, _) => *s,
+            | SheetEdit::PageSetup(s, _)
+            | SheetEdit::Drawing(s, ..) => *s,
         };
         let style_id = match &edit {
             SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
@@ -2919,6 +2936,11 @@ impl WorkbookEngine {
             SheetEdit::PageSetup(_, setup) => {
                 store.page_setup = *setup;
             }
+            SheetEdit::Drawing(_, id, placement) => {
+                if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
+                    d.place(placement);
+                }
+            }
             SheetEdit::Name(..) => {}
             SheetEdit::Merge(_, region) => {
                 let _ = store.add_merge(region);
@@ -2945,6 +2967,86 @@ impl WorkbookEngine {
 
     /// Stable coordinate of a cell, extending the grid when needed. Extending can rebuild the
     /// workbook, so bulk edits ask for their bottom-right cell before reading anything.
+    pub(crate) fn place_drawing_native(
+        &mut self,
+        sheet: u16,
+        id: u32,
+        rect: &[f64],
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let sheet_id = self.require_sheet_id(sheet)?;
+        self.ensure_spatials_synced();
+        let store = &self.wb.sheets[sheet as usize];
+        let live = |d: &&SheetDrawing| d.id == id && d.edit != DrawingEdit::Deleted;
+        let Some(target) = store.drawings.iter().find(live) else {
+            return Ok(());
+        };
+        let anchor = target.anchor;
+        let ids: Vec<u32> = store
+            .drawings
+            .iter()
+            .filter(|d| d.shares_anchor(target))
+            .map(|d| d.id)
+            .collect();
+        let placed = match *rect {
+            [x, y, w, h] if rect.iter().all(|v| v.is_finite()) => {
+                let (x, y, w, h) = (x.max(0.0), y.max(0.0), w.max(0.0), h.max(0.0));
+                let emu = |px: f64| (px * EMU_PER_PX).round() as i64;
+                Some(match anchor {
+                    DrawingAnchor::TwoCell { edit_as, .. } => DrawingAnchor::TwoCell {
+                        from: self.anchor_point_at(sheet, x, y)?,
+                        to: self.anchor_point_at(sheet, x + w, y + h)?,
+                        edit_as,
+                    },
+                    DrawingAnchor::OneCell { .. } => DrawingAnchor::OneCell {
+                        from: self.anchor_point_at(sheet, x, y)?,
+                        ext_cx_emu: emu(w),
+                        ext_cy_emu: emu(h),
+                    },
+                    DrawingAnchor::Absolute { .. } => DrawingAnchor::Absolute {
+                        x_emu: emu(x),
+                        y_emu: emu(y),
+                        cx_emu: emu(w),
+                        cy_emu: emu(h),
+                    },
+                })
+            }
+            _ => None,
+        };
+        let store = &self.wb.sheets[sheet as usize];
+        let placed = placed.map(|anchor| DrawingPlacement::new(anchor, store));
+        let edits = ids
+            .into_iter()
+            .map(|id| SheetEdit::Drawing(sheet_id, id, placed))
+            .collect();
+        self.apply_edits(edits, now_ms)
+    }
+
+    /// Cell under a point of the sheet, growing the sheet to reach it, and the way into that cell.
+    fn anchor_point_at(&mut self, sheet: u16, x: f64, y: f64) -> Result<AnchorPoint, WasmEngineError> {
+        let store = &self.wb.sheets[sheet as usize];
+        let spatial = &self.spatials[sheet as usize];
+        let past = |px: f64, total: u64, size: u16| ((px - total as f64) / f64::from(size)) as u32;
+        let (width, height) = (spatial.total_width_px(), spatial.total_height_px());
+        let col = if x < width as f64 {
+            spatial.col_at_x(x).0
+        } else {
+            spatial.col_count() + past(x, width, store.cols.default_size_px())
+        }
+        .min(EXCEL_MAX_COLS - 1);
+        let row = if y < height as f64 {
+            spatial.row_at_y(y).0
+        } else {
+            spatial.row_count() + past(y, height, store.rows.default_size_px())
+        }
+        .min(EXCEL_MAX_ROWS - 1);
+        let col_off = x - col_offset_extrapolated(spatial, store, col);
+        let row_off = y - row_offset_extrapolated(spatial, store, row);
+        let at = self.coord_at(sheet, row, col)?;
+        let emu = |px: f64| (px.max(0.0) * EMU_PER_PX).round() as i64;
+        Ok(AnchorPoint::new(at.col, emu(col_off), at.row, emu(row_off)))
+    }
+
     pub(crate) fn coord_at(&mut self, sheet: u16, row: u32, col: u32) -> Result<CellCoord, WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
         if row >= EXCEL_MAX_ROWS || col >= EXCEL_MAX_COLS {

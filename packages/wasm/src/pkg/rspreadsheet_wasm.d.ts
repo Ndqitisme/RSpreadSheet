@@ -476,6 +476,11 @@ export class WorkbookEngine {
      */
     paste_cells_with_values(sheet: number, target: Uint32Array | number[], origin: Uint32Array | number[], tsv: string, values_tsv: string, styles: string, merges: Uint32Array | number[], what: string, operation: string, skip_blanks: boolean, transpose: boolean, now_ms: number): Uint32Array;
     /**
+     * Moves and resizes a drawing to `[x, y, w, h]` in sheet pixels, or deletes it without them.
+     * The members of a group go together.
+     */
+    place_drawing(sheet: number, id: number, rect: Float64Array | number[], now_ms: number): void;
+    /**
      * Shows a new column width while the user is still dragging, without recording an edit.
      */
     preview_col_width(sheet: number, col: number, px: number): void;
@@ -983,6 +988,7 @@ export interface InitOutput {
     readonly workbookengine_paste_cells: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
     readonly workbookengine_paste_cells_same_workbook: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number) => [number, number, number, number];
     readonly workbookengine_paste_cells_with_values: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number, u: number) => [number, number, number, number];
+    readonly workbookengine_place_drawing: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_preview_col_width: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_preview_row_height: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_randomize_range: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];

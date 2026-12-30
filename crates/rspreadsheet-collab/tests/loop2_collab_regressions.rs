@@ -59,6 +59,7 @@ fn l2_3_rssn_v2_preserves_media_raw_and_deflated_and_sheet_drawings_with_backwar
             to_row: Some(5),
             to_col: Some(4),
         }),
+        edit: Default::default(),
     };
     let drawing_one = SheetDrawing {
         id: 102,
@@ -88,6 +89,7 @@ fn l2_3_rssn_v2_preserves_media_raw_and_deflated_and_sheet_drawings_with_backwar
         source_part: None,
         source_anchor_index: None,
         initial_anchor_coords: None,
+        edit: Default::default(),
     };
     wb.sheets[0].drawings = vec![drawing_two.clone(), drawing_one.clone()];
     let _ = MediaId(0);

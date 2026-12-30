@@ -58,7 +58,7 @@ use rspreadsheet_model::{
     RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 #[cfg(feature = "collab")]
-use rspreadsheet_model::{StableRange, StyleId, resolve_stable_range};
+use rspreadsheet_model::{DrawingEdit, StableRange, StyleId, resolve_stable_range};
 use rspreadsheet_xlsx::{
     DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions, RSWB_MAGIC,
     RswbStreamDecoder, SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase,
@@ -2131,25 +2131,14 @@ impl WorkbookEngine {
         }
         self.ensure_collab_bootstrapped();
         let saved_media = self.wb.media.clone();
-        let saved_drawings: Vec<(SheetId, Vec<rspreadsheet_model::SheetDrawing>)> = self
-            .wb
-            .sheets
-            .iter()
-            .filter(|s| !s.drawings.is_empty())
-            .map(|s| (s.id, s.drawings.clone()))
-            .collect();
         let snap = self.collab.export_compacted_snapshot(&self.wb);
         let mut next_replica = CollabReplica::new(safe_id).without_drift_limit();
         if next_replica
             .import_compacted_snapshot(&mut self.wb, &snap)
             .is_ok()
         {
-            if !saved_media.is_empty() || !saved_drawings.is_empty() {
-                next_replica.restore_local_media_and_drawings(
-                    &mut self.wb,
-                    saved_media,
-                    &saved_drawings,
-                );
+            if !saved_media.is_empty() {
+                next_replica.restore_local_media(&mut self.wb, saved_media);
             }
             self.collab = next_replica;
             // Force full formula re-attachment & recalc because `import_compacted_snapshot`
@@ -3105,6 +3094,13 @@ impl WorkbookEngine {
                     prev_setup: Box::new(ps),
                 }
             }
+            LocalUndoEntry::Drawing { sheet, prev } => LocalUndoEntry::Drawing {
+                sheet: *sheet,
+                prev: wb_cursor
+                    .sheet(*sheet)
+                    .and_then(|s| s.drawings.iter().find(|d| d.id == prev.id))
+                    .map_or_else(|| prev.clone(), |d| Box::new(d.clone())),
+            },
             LocalUndoEntry::SheetRename { seq, sheet, .. } => {
                 let cur_name = wb_cursor
                     .sheet(*sheet)
@@ -3365,6 +3361,14 @@ impl WorkbookEngine {
             LocalUndoEntry::PageSetup { sheet, prev_setup } => {
                 if let Some(store) = wb_cursor.sheet_mut(*sheet) {
                     store.page_setup = (**prev_setup).clone();
+                }
+            }
+            LocalUndoEntry::Drawing { sheet, prev } => {
+                let live = wb_cursor
+                    .sheet_mut(*sheet)
+                    .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
+                if let Some(live) = live {
+                    *live = (**prev).clone();
                 }
             }
             LocalUndoEntry::SheetRename {
@@ -3874,6 +3878,20 @@ impl WorkbookEngine {
                     LocalMutation::SetRecord {
                         key: RecordKey::PageSetup(*sheet),
                         record: Some(Record::PageSetup(prev_setup.clone())),
+                    },
+                    now_u64,
+                );
+            }
+            LocalUndoEntry::Drawing { sheet, prev } => {
+                let _ = replica.try_apply_local_mutation(
+                    wb_base,
+                    LocalMutation::SetRecord {
+                        key: RecordKey::Drawing(*sheet, prev.id),
+                        record: match prev.edit {
+                            DrawingEdit::None => None,
+                            DrawingEdit::Placed => Some(Record::Drawing(Some(prev.placement()))),
+                            DrawingEdit::Deleted => Some(Record::Drawing(None)),
+                        },
                     },
                     now_u64,
                 );
@@ -7114,6 +7132,19 @@ impl WorkbookEngine {
                 }
                 *s
             }
+            ui::SheetEdit::Drawing(s, id, _) => {
+                let live = self
+                    .wb
+                    .sheet(*s)
+                    .and_then(|store| store.drawings.iter().find(|d| d.id == *id));
+                if let Some(live) = live {
+                    self.local_undo.record_entry(LocalUndoEntry::Drawing {
+                        sheet: *s,
+                        prev: Box::new(live.clone()),
+                    });
+                }
+                *s
+            }
             ui::SheetEdit::Name(scope, name, defined) => {
                 let lower_name = name.to_lowercase();
                 let prev_defined = self
@@ -7180,6 +7211,11 @@ impl WorkbookEngine {
             }
             ui::SheetEdit::PageSetup(_, setup) => {
                 store.page_setup = *setup;
+            }
+            ui::SheetEdit::Drawing(_, id, placement) => {
+                if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
+                    d.place(placement);
+                }
             }
             ui::SheetEdit::Name(..) => {}
             ui::SheetEdit::Merge(_, region) => {
@@ -7479,6 +7515,17 @@ impl WorkbookEngine {
                             sheet,
                             prev_setup: Box::new(cur),
                         });
+                        touched_sheets.insert(sheet);
+                    }
+                }
+                LocalUndoEntry::Drawing { sheet, mut prev } => {
+                    let live = self
+                        .wb
+                        .sheet_mut(sheet)
+                        .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
+                    if let Some(live) = live {
+                        std::mem::swap(live, &mut *prev);
+                        inverse_entries.push(LocalUndoEntry::Drawing { sheet, prev });
                         touched_sheets.insert(sheet);
                     }
                 }

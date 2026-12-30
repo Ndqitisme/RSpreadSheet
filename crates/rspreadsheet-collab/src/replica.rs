@@ -2149,17 +2149,6 @@ impl CrdtCoreState {
                             }
                         }
                     }
-                    let next_drawing = self
-                        .sheets
-                        .iter()
-                        .filter(|(&sid, _)| sid != *to)
-                        .flat_map(|(_, s)| &s.baseline.drawings)
-                        .map(|d| d.id.saturating_add(1))
-                        .max()
-                        .unwrap_or(1);
-                    for (offset, drawing) in baseline.drawings.iter_mut().enumerate() {
-                        drawing.id = next_drawing.saturating_add(offset as u32);
-                    }
                     let dst = self
                         .sheets
                         .entry(*to)
@@ -2957,25 +2946,11 @@ impl CollabReplica {
         Arc::make_mut(&mut self.state).wb_baseline.unknown_parts = unknown_parts;
     }
 
-    /// Re-attaches local workbook media and per-sheet drawings onto this replica's baseline after
-    /// an RSSN v2 snapshot round-trip (e.g. `set_collab_peer_id`), preserving them across edits.
-    pub fn restore_local_media_and_drawings(
-        &mut self,
-        wb: &mut Workbook,
-        media: rspreadsheet_model::MediaStore,
-        drawings: &[(SheetId, Vec<rspreadsheet_model::SheetDrawing>)],
-    ) {
-        let state = Arc::make_mut(&mut self.state);
-        state.wb_baseline.media = media.clone();
+    /// Re-attaches local workbook media onto this replica's baseline after an RSSN v2 snapshot
+    /// round-trip (e.g. `set_collab_peer_id`), preserving them across edits.
+    pub fn restore_local_media(&mut self, wb: &mut Workbook, media: rspreadsheet_model::MediaStore) {
+        Arc::make_mut(&mut self.state).wb_baseline.media = media.clone();
         wb.media = media;
-        for (sid, list) in drawings {
-            if let Some(sc) = state.sheets.get_mut(sid) {
-                sc.baseline.drawings = list.clone();
-            }
-            if let Some(sh) = wb.sheet_mut(*sid) {
-                sh.drawings = list.clone();
-            }
-        }
     }
 
     /// Returns the current fractional position key of a live or tombstoned row on `sheet`.
@@ -4481,6 +4456,9 @@ impl CollabReplica {
                             RecordKey::DefinedName(Some(to), name_lower.clone())
                         }
                         RecordKey::PageSetup(sheet) if *sheet == from => RecordKey::PageSetup(to),
+                        RecordKey::Drawing(sheet, id) if *sheet == from => {
+                            RecordKey::Drawing(to, *id)
+                        }
                         _ => continue,
                     };
                     if let Some(mut record) = reg.value.clone() {

@@ -919,7 +919,7 @@ fn resolve_anchor_geom(
             Some((x1.min(x2), y1.min(y2), w_px, h_px, lo_r, lo_c, Some(hi_r), Some(hi_c)))
         }
         DrawingAnchor::OneCell { from, ext_cx_emu, ext_cy_emu } => {
-            let (fr, fc) = (sheet.rows.index_of(from.row)?, sheet.cols.index_of(from.col)?);
+            let ((fr, off_r), (fc, off_c)) = d.one_cell_origin(from, sheet);
             if spatial.is_row_hidden(fr) || spatial.is_col_hidden(fc) {
                 return None;
             }
@@ -927,7 +927,7 @@ fn resolve_anchor_geom(
             if !valid_dim(w_px, h_px) {
                 return None;
             }
-            Some((col_off(fc) + clamp_emu(from.col_off_emu, col_w(fc)), row_off(fr) + clamp_emu(from.row_off_emu, row_h(fr)), w_px, h_px, fr, fc, None, None))
+            Some((col_off(fc) + clamp_emu(off_c, col_w(fc)), row_off(fr) + clamp_emu(off_r, row_h(fr)), w_px, h_px, fr, fc, None, None))
         }
         DrawingAnchor::Absolute { x_emu, y_emu, cx_emu, cy_emu } => {
             let (x_px, y_px) = ((x_emu as f64 / EMU_PER_PX).max(0.0), (y_emu as f64 / EMU_PER_PX).max(0.0));

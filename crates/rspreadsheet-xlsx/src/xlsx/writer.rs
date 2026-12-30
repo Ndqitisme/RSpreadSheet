@@ -36,7 +36,7 @@ use crate::xlsx::comments::{
 };
 use crate::xlsx::drawing::{
     REL_TYPE_CHART, REL_TYPE_CHART_STRICT, REL_TYPE_DRAWING_STRICT,
-    collect_shifted_anchors_for_part, rewrite_drawing_xml_anchors,
+    collect_changed_anchors_for_part, drop_unused_image_rels, rewrite_drawing_xml_anchors,
 };
 use crate::xlsx::metadata::{
     CONTENT_TYPE_CHART, CONTENT_TYPE_DRAWING, CONTENT_TYPE_SHEET_METADATA, CONTENT_TYPE_TABLE,
@@ -856,6 +856,7 @@ pub fn write_xlsx_bytes_with_xf0(
         }
     }
     let mut drawing_parts_to_write: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut pictures_dropped = false;
     let mut extra_ct_overrides: Vec<(String, &'static str)> = Vec::new();
     for (zip_path, _, content_type) in &rich_error_plan.rich_parts_to_write {
         extra_ct_overrides.push((format!("/{zip_path}"), *content_type));
@@ -1086,11 +1087,23 @@ pub fn write_xlsx_bytes_with_xf0(
             for src_part in distinct_src_parts {
                 let src_lower = src_part.to_ascii_lowercase();
                 if owned_set.contains(&src_lower) {
-                    if let Some(updates) = collect_shifted_anchors_for_part(sh, &src_part) {
+                    if let Some(updates) = collect_changed_anchors_for_part(sh, &src_part) {
                         if let Some(orig_xml) =
                             find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &src_part)
                         {
                             let patched = rewrite_drawing_xml_anchors(orig_xml, &updates)?;
+                            let rels_path = rels_path_for(&src_part);
+                            if let Some(raw) =
+                                find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &rels_path)
+                            {
+                                let mut rels = parse_rels_xml(raw)?;
+                                let before = rels.len();
+                                drop_unused_image_rels(&mut rels, &patched);
+                                if rels.len() != before {
+                                    pictures_dropped = true;
+                                    drawing_parts_to_write.insert(rels_path, write_rels_xml(&rels)?);
+                                }
+                            }
                             drawing_parts_to_write.insert(src_part, patched);
                         }
                     }
@@ -1099,7 +1112,7 @@ pub fn write_xlsx_bytes_with_xf0(
                 {
                     let new_dpath =
                         alloc_unique_opc_part("xl/drawings/drawing", ".xml", &mut taken_paths);
-                    let new_dxml = match collect_shifted_anchors_for_part(sh, &src_part) {
+                    let new_dxml = match collect_changed_anchors_for_part(sh, &src_part) {
                         Some(updates) => rewrite_drawing_xml_anchors(orig_xml, &updates)?,
                         None => orig_xml.to_vec(),
                     };
@@ -1111,6 +1124,9 @@ pub fn write_xlsx_bytes_with_xf0(
                         find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &orig_drels_path)
                     {
                         let mut drels = parse_rels_xml(orig_drels_raw)?;
+                        let before = drels.len();
+                        drop_unused_image_rels(&mut drels, &drawing_parts_to_write[&new_dpath]);
+                        pictures_dropped |= drels.len() != before;
                         let src_drawing_dir =
                             src_part.rsplit_once('/').map_or("", |(dir, _)| dir);
                         let new_drawing_dir =
@@ -1177,6 +1193,54 @@ pub fn write_xlsx_bytes_with_xf0(
         }
 
         planned_sheet_rels.push((sh_rels_path, cur_sh_rels, rels_changed));
+    }
+
+    // A deleted picture must not stay behind in the file: leave out media nothing refers to now.
+    if pictures_dropped {
+        // Nor may the drawings of deleted worksheets hold on to it.
+        for ws in all_orig_ws_zip_paths_lower.difference(&used_ws_targets_lower) {
+            let raw = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &rels_path_for(ws));
+            let dir = ws.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for rel in raw.map(parse_rels_xml).transpose()?.unwrap_or_default() {
+                let part = resolve_opc_target(dir, &rel.target).to_ascii_lowercase();
+                if matches!(rel.rel_type.as_str(), REL_TYPE_DRAWING | REL_TYPE_DRAWING_STRICT)
+                    && !globally_claimed_drawings_lower.contains(&part)
+                {
+                    deleted_part_paths_lower.insert(rels_path_for(&part).to_ascii_lowercase());
+                    deleted_part_paths_lower.insert(part);
+                }
+            }
+        }
+        let mut used: HashSet<String> = HashSet::new();
+        // What an unreadable part refers to is unknown: then all media stays.
+        let mut all_read = true;
+        let kept = wb
+            .unknown_parts
+            .raw_zip_entries
+            .iter()
+            .filter(|(path, _)| {
+                !drawing_parts_to_write.contains_key(*path)
+                    && !deleted_part_paths_lower.contains(&path.to_ascii_lowercase())
+            })
+            .map(|(path, raw)| (path, raw.as_ref()));
+        let written = drawing_parts_to_write.iter().map(|(path, raw)| (path, raw.as_slice()));
+        for (path, raw) in kept.chain(written).filter(|(path, _)| path.ends_with(".rels")) {
+            // `xl/drawings/_rels/drawing1.xml.rels` holds the targets of `xl/drawings/drawing1.xml`.
+            let dir = path.rsplit_once("_rels/").map_or("", |(dir, _)| dir.trim_end_matches('/'));
+            let Ok(rels) = parse_rels_xml(raw) else {
+                all_read = false;
+                break;
+            };
+            for rel in rels {
+                used.insert(resolve_opc_target(dir, &rel.target).to_ascii_lowercase());
+            }
+        }
+        for (_, asset) in wb.media.iter() {
+            let lower = asset.path.to_ascii_lowercase();
+            if all_read && !used.contains(&lower) {
+                deleted_part_paths_lower.insert(lower);
+            }
+        }
     }
 
     for detached_lower in detached_table_paths_lower {

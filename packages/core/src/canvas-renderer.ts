@@ -76,6 +76,13 @@ export interface PageBreakGridOverlay {
   readonly pageWatermarkTemplate?: string;
 }
 
+export interface DrawingSelectionOverlay {
+  readonly sheetIndex: number;
+  readonly id: number;
+  /** Where it is being dragged to. */
+  readonly placement: DrawingRect | null;
+}
+
 export interface DragMovePreviewOverlay {
   readonly sheetIndex: number;
   readonly range: CellRange;
@@ -122,6 +129,13 @@ import {
   type ScrollbarAxis,
   type SmartUsedSpanOffsets,
 } from './scrollbar.js';
+import {
+  drawingFrame,
+  drawingHandles,
+  placedDrawing,
+  sameDrawingFrame,
+  type DrawingRect,
+} from './drawing-geometry.js';
 import { CJK_CHAR_RE, splitCjkTextRuns, wrapText, type TextRunSegment } from './text-wrap.js';
 
 export {
@@ -484,6 +498,7 @@ export class CanvasViewportRenderer {
   private formulaRefHighlights: readonly FormulaRefHighlight[] = [];
   private pageBreakOverlay: PageBreakGridOverlay | null = null;
   private dragMovePreview: DragMovePreviewOverlay | null = null;
+  private drawingSelection: DrawingSelectionOverlay | null = null;
   private editedCell: (CellCoord & { readonly sheetIndex: number }) | null = null;
   private editedCellAt: { readonly x: number; readonly y: number } | null = null;
   private gridHasSpills = false;
@@ -825,6 +840,13 @@ export class CanvasViewportRenderer {
     this.invalidate();
   }
 
+  /** Marks the selected drawing, and shows it at `placement` while it is dragged. */
+  setDrawingSelection(selection: DrawingSelectionOverlay | null): void {
+    if (this.drawingSelection === null && selection === null) return;
+    this.drawingSelection = selection;
+    this.invalidateOverlay();
+  }
+
   setViewport(next: Partial<ViewportScrollState>, renderSync = false): void {
     let changed = false;
     if (next.scrollX !== undefined && Number.isFinite(next.scrollX)) {
@@ -1019,14 +1041,71 @@ export class CanvasViewportRenderer {
     }
     const key = `${contentVersion}|${sheetIdx}`;
     if (contentVersion >= 0 && this.sheetDrawingsCache && this.sheetDrawingsCache.key === key) {
-      return this.sheetDrawingsCache.items;
+      return this.withDraggedDrawing(sheetIdx, this.sheetDrawingsCache.items);
     }
     const raw = this.backend.getSheetDrawings(sheetIdx);
     const sorted = !raw || raw.length === 0 ? EMPTY_DRAWINGS : sortDrawingsByZOrder(raw);
     if (contentVersion >= 0) {
       this.sheetDrawingsCache = { key, items: sorted };
     }
-    return sorted;
+    return this.withDraggedDrawing(sheetIdx, sorted);
+  }
+
+  private withDraggedDrawing(
+    sheetIdx: number,
+    drawings: readonly SheetDrawingItem[],
+  ): readonly SheetDrawingItem[] {
+    const selection = this.drawingSelection;
+    const placement = selection?.sheetIndex === sheetIdx ? selection.placement : null;
+    const dragged = placement && drawings.find((d) => d.id === selection!.id);
+    if (!dragged) return drawings;
+    return drawings.map((d) => (sameDrawingFrame(d, dragged) ? placedDrawing(d, placement) : d));
+  }
+
+  private paintDrawingSelection(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    drawings: readonly SheetDrawingItem[],
+    metrics: SheetLayoutMetrics,
+    paneClipMap: ReadonlyMap<number, PaneClipRect>,
+    dpr: number,
+  ): void {
+    const selection = this.drawingSelection;
+    const item =
+      selection?.sheetIndex === sheetIdx ? drawings.find((d) => d.id === selection.id && !d.hidden) : undefined;
+    if (!item) return;
+    const frame = drawingFrame(item);
+    const px = 1 / this.zoom;
+    const size = 8 * px;
+    const { panes, headerW, headerH } = this.buildDrawingFrameContext(drawings, metrics, paneClipMap);
+    for (const pane of panes) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pane.clipX, pane.clipY, pane.clipW, pane.clipH);
+      ctx.clip();
+      ctx.translate(headerW - pane.offX, headerH - pane.offY);
+      ctx.strokeStyle = this.tokens.accent;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.lineWidth = px;
+      ctx.save();
+      if (!item.frame && item.rotDeg) {
+        const [cx, cy] = [frame.x + frame.w / 2, frame.y + frame.h / 2];
+        ctx.translate(cx, cy);
+        ctx.rotate?.((item.rotDeg * Math.PI) / 180);
+        ctx.translate(-cx, -cy);
+      }
+      const box = (x: number, y: number, w: number, h: number): void => {
+        const [left, top] = [crispLine(x, dpr), crispLine(y, dpr)];
+        ctx.strokeRect(left, top, crispLine(x + w, dpr) - left, crispLine(y + h, dpr) - top);
+      };
+      box(frame.x, frame.y, frame.w, frame.h);
+      ctx.restore();
+      for (const { x, y } of drawingHandles(item, frame, this.zoom)) {
+        ctx.fillRect(x - size / 2, y - size / 2, size, size);
+        box(x - size / 2, y - size / 2, size, size);
+      }
+      ctx.restore();
+    }
   }
 
   private buildDrawingFrameContext(
@@ -1986,6 +2065,8 @@ export class CanvasViewportRenderer {
       ctx.restore();
     }
 
+    this.paintDrawingSelection(ctx, sheetIdx, drawings, metrics, paneClipMap, dpr);
+
     // 5. Headers, FrozenEdgeShadow & Google Sheets 14px Docked Scrollbars
     this.paintChromeOverlays(
       metrics,
@@ -2249,6 +2330,8 @@ export class CanvasViewportRenderer {
         ctx.restore();
       }
     }
+
+    this.paintDrawingSelection(ctx, sheetIdx, drawings, metrics, paneClipMap, dpr);
 
     // 3-5. Headers, FrozenEdgeShadow & Google Sheets 14px Docked Scrollbars
     this.paintChromeOverlays(

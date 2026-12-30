@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use rspreadsheet_model::formula_refs::{split_formula_refs, AxisRef, FormulaPiece};
 use rspreadsheet_model::{
     quote_sheet_name, resolve_stable_range, rule_base_cell, AxisIndex, CellCoord, ColId,
-    ConditionalFormatRule, DataValidationRule, DefinedName, Hyperlink, PageSetup, RowId, RuleId,
-    SheetId, SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS,
+    ConditionalFormatRule, DataValidationRule, DefinedName, DrawingAnchor, DrawingPlacement,
+    Hyperlink, PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS,
 };
 
@@ -25,8 +25,9 @@ use crate::oplog::{decode_coord, encode_coord, VarReader, VarWriter};
 use crate::replica::{AxisEntry, LwwReg, SheetCrdt};
 use crate::snapshot::{
     decode_conditional_format, decode_data_validation, decode_defined_name, decode_hyperlink,
-    decode_page_setup, encode_conditional_format, encode_data_validation, encode_defined_name,
-    encode_hyperlink, encode_page_setup,
+    decode_anchor_coords, decode_drawing_anchor, decode_page_setup, encode_anchor_coords,
+    encode_conditional_format, encode_data_validation, encode_defined_name,
+    encode_drawing_anchor, encode_hyperlink, encode_page_setup,
 };
 
 /// What a [`Record`] is attached to.
@@ -38,6 +39,8 @@ pub enum RecordKey {
     /// Scope and lowercase name.
     DefinedName(Option<SheetId>, String),
     PageSetup(SheetId),
+    /// Sheet and drawing id.
+    Drawing(SheetId, u32),
 }
 
 impl RecordKey {
@@ -51,7 +54,8 @@ impl RecordKey {
         match *self {
             Self::ConditionalFormat(sheet, _)
             | Self::DataValidation(sheet, _)
-            | Self::PageSetup(sheet) => Some(sheet),
+            | Self::PageSetup(sheet)
+            | Self::Drawing(sheet, _) => Some(sheet),
             Self::Hyperlink(coord) => Some(coord.sheet),
             Self::DefinedName(scope, _) => scope,
         }
@@ -65,6 +69,9 @@ pub enum Record {
     Hyperlink(Hyperlink),
     DefinedName(DefinedName),
     PageSetup(Box<PageSetup>),
+    /// Where a drawing was moved to; `None` once it is deleted. Without a record it is where the
+    /// loaded file has it.
+    Drawing(Option<DrawingPlacement>),
 }
 
 pub type Records = BTreeMap<RecordKey, LwwReg<Option<Record>>>;
@@ -105,6 +112,11 @@ pub(crate) fn encode_record_key(w: &mut VarWriter, key: &RecordKey) {
             w.write_u8(5);
             w.write_u16_le(sheet.0);
         }
+        RecordKey::Drawing(sheet, id) => {
+            w.write_u8(6);
+            w.write_u16_le(sheet.0);
+            w.write_u32_le(*id);
+        }
     }
 }
 
@@ -126,6 +138,10 @@ pub(crate) fn decode_record_key(r: &mut VarReader<'_>) -> Result<RecordKey, Coll
             r.read_str("RecordKey.name")?,
         ),
         5 => RecordKey::PageSetup(SheetId(r.read_u16_le("RecordKey.sheet")?)),
+        6 => RecordKey::Drawing(
+            SheetId(r.read_u16_le("RecordKey.sheet")?),
+            r.read_u32_le("RecordKey.drawing")?,
+        ),
         _ => {
             return Err(CollabError::CorruptedPayload {
                 context: "RecordKey.tag",
@@ -143,6 +159,13 @@ pub(crate) fn encode_opt_record(w: &mut VarWriter, record: Option<&Record>) {
         Some(Record::Hyperlink(link)) => encode_hyperlink(w, link),
         Some(Record::DefinedName(name)) => encode_defined_name(w, name),
         Some(Record::PageSetup(ps)) => encode_page_setup(w, ps),
+        Some(Record::Drawing(placement)) => {
+            w.write_bool(placement.is_some());
+            if let Some(DrawingPlacement { anchor, coords }) = placement {
+                encode_drawing_anchor(w, anchor);
+                encode_anchor_coords(w, coords);
+            }
+        }
     }
 }
 
@@ -162,6 +185,14 @@ pub(crate) fn decode_opt_record(
         RecordKey::Hyperlink(_) => Record::Hyperlink(decode_hyperlink(r)?),
         RecordKey::DefinedName(..) => Record::DefinedName(decode_defined_name(r)?),
         RecordKey::PageSetup(_) => Record::PageSetup(Box::new(decode_page_setup(r)?)),
+        RecordKey::Drawing(..) => Record::Drawing(if r.read_bool("Drawing.placed")? {
+            Some(DrawingPlacement {
+                anchor: decode_drawing_anchor(r)?,
+                coords: decode_anchor_coords(r)?,
+            })
+        } else {
+            None
+        }),
     }))
 }
 
@@ -187,6 +218,17 @@ pub(crate) fn anchor_record(
         Record::Hyperlink(_) => {
             if let RecordKey::Hyperlink(at) = key {
                 used.push((at.sheet, Some(at.row), Some(at.col)));
+            }
+            return record;
+        }
+        Record::Drawing(placement) => {
+            let points = match placement.as_ref().map(|p| &p.anchor) {
+                Some(DrawingAnchor::TwoCell { from, to, .. }) => vec![*from, *to],
+                Some(DrawingAnchor::OneCell { from, .. }) => vec![*from],
+                Some(DrawingAnchor::Absolute { .. }) | None => Vec::new(),
+            };
+            if let Some(sid) = key.sheet() {
+                used.extend(points.iter().map(|p| (sid, Some(p.row), Some(p.col))));
             }
             return record;
         }
@@ -265,7 +307,7 @@ pub(crate) fn retarget_record_sheet(record: &mut Record, from: SheetId, to: Shee
             }
             vec![&mut name.formula]
         }
-        Record::Hyperlink(_) | Record::PageSetup(_) => return,
+        Record::Hyperlink(_) | Record::PageSetup(_) | Record::Drawing(_) => return,
     };
     for formula in formulas {
         *formula = retarget_anchored_formula(formula, from, to);
@@ -643,6 +685,27 @@ fn project_page_setup(state: &SheetCrdt, sheet: &SheetStore, ps: &PageSetup) -> 
     out
 }
 
+/// Drawings of `sheet` as loaded, with the recorded moves and deletions; `None` without any record.
+pub(crate) fn project_drawings(
+    records: &Records,
+    sheet: SheetId,
+    loaded: &[SheetDrawing],
+) -> Option<Vec<SheetDrawing>> {
+    let mut range = records
+        .range(RecordKey::Drawing(sheet, 0)..=RecordKey::Drawing(sheet, u32::MAX))
+        .peekable();
+    range.peek()?;
+    let mut drawings = loaded.to_vec();
+    for (key, reg) in range {
+        if let (RecordKey::Drawing(_, id), Some(Record::Drawing(placement))) = (key, &reg.value) {
+            if let Some(d) = drawings.iter_mut().find(|d| d.id == *id) {
+                d.place(*placement);
+            }
+        }
+    }
+    Some(drawings)
+}
+
 /// Rebuilds the conditional formats, data validations and defined names of `wb`.
 pub(crate) fn project_rules(
     records: &Records,
@@ -721,6 +784,12 @@ pub(crate) fn project_rules(
             sheet.page_setup = ps;
         } else if let Some(sc) = sheets.get(&sheet.id) {
             sheet.page_setup = project_page_setup(sc, sheet, &sc.baseline.page_setup);
+        }
+        if let Some(drawings) = sheets
+            .get(&sheet.id)
+            .and_then(|sc| project_drawings(records, sheet.id, &sc.baseline.drawings))
+        {
+            sheet.drawings = drawings;
         }
     }
 }

@@ -2309,6 +2309,60 @@ fn decode_media_store(r: &mut VarReader<'_>) -> Result<MediaStore, CollabError> 
     Ok(store)
 }
 
+pub(crate) fn encode_anchor_coords(w: &mut VarWriter, coords: &InitialAnchorCoords) {
+    w.write_u32_le(coords.from_row);
+    w.write_u32_le(coords.from_col);
+    w.write_opt_u32_le(coords.to_row);
+    w.write_opt_u32_le(coords.to_col);
+}
+
+pub(crate) fn decode_anchor_coords(
+    r: &mut VarReader<'_>,
+) -> Result<InitialAnchorCoords, CollabError> {
+    Ok(InitialAnchorCoords {
+        from_row: r.read_u32_le("InitialAnchorCoords.from_row")?,
+        from_col: r.read_u32_le("InitialAnchorCoords.from_col")?,
+        to_row: r.read_opt_u32_le("InitialAnchorCoords.to_row")?,
+        to_col: r.read_opt_u32_le("InitialAnchorCoords.to_col")?,
+    })
+}
+
+pub(crate) fn encode_drawing_anchor(w: &mut VarWriter, anchor: &DrawingAnchor) {
+    match *anchor {
+        DrawingAnchor::TwoCell { from, to, edit_as } => {
+            w.write_u8(0);
+            encode_anchor_point(w, from);
+            encode_anchor_point(w, to);
+            w.write_u8(match edit_as {
+                DrawingEditAs::TwoCell => 0,
+                DrawingEditAs::OneCell => 1,
+                DrawingEditAs::Absolute => 2,
+            });
+        }
+        DrawingAnchor::OneCell {
+            from,
+            ext_cx_emu,
+            ext_cy_emu,
+        } => {
+            w.write_u8(1);
+            encode_anchor_point(w, from);
+            w.write_u64_le(ext_cx_emu as u64);
+            w.write_u64_le(ext_cy_emu as u64);
+        }
+        DrawingAnchor::Absolute {
+            x_emu,
+            y_emu,
+            cx_emu,
+            cy_emu,
+        } => {
+            w.write_u8(2);
+            for emu in [x_emu, y_emu, cx_emu, cy_emu] {
+                w.write_u64_le(emu as u64);
+            }
+        }
+    }
+}
+
 fn encode_anchor_point(w: &mut VarWriter, pt: AnchorPoint) {
     w.write_u64_le(pt.col.0);
     w.write_u64_le(pt.col_off_emu as u64);
@@ -2325,46 +2379,48 @@ fn decode_anchor_point(r: &mut VarReader<'_>) -> Result<AnchorPoint, CollabError
     })
 }
 
+pub(crate) fn decode_drawing_anchor(r: &mut VarReader<'_>) -> Result<DrawingAnchor, CollabError> {
+    Ok(match r.read_u8("SheetDrawing.anchor_tag")? {
+        0 => {
+            let from = decode_anchor_point(r)?;
+            let to = decode_anchor_point(r)?;
+            let edit_as = match r.read_u8("DrawingEditAs")? {
+                0 => DrawingEditAs::TwoCell,
+                1 => DrawingEditAs::OneCell,
+                2 => DrawingEditAs::Absolute,
+                _ => {
+                    return Err(CollabError::CorruptedPayload {
+                        context: "DrawingEditAs",
+                    });
+                }
+            };
+            DrawingAnchor::TwoCell { from, to, edit_as }
+        }
+        1 => DrawingAnchor::OneCell {
+            from: decode_anchor_point(r)?,
+            ext_cx_emu: r.read_u64_le("OneCell.ext_cx_emu")? as i64,
+            ext_cy_emu: r.read_u64_le("OneCell.ext_cy_emu")? as i64,
+        },
+        2 => DrawingAnchor::Absolute {
+            x_emu: r.read_u64_le("Absolute.x_emu")? as i64,
+            y_emu: r.read_u64_le("Absolute.y_emu")? as i64,
+            cx_emu: r.read_u64_le("Absolute.cx_emu")? as i64,
+            cy_emu: r.read_u64_le("Absolute.cy_emu")? as i64,
+        },
+        _ => {
+            return Err(CollabError::CorruptedPayload {
+                context: "SheetDrawing.anchor_tag",
+            });
+        }
+    })
+}
+
 pub(crate) fn encode_sheet_drawings(w: &mut VarWriter, drawings: &[SheetDrawing]) {
     w.write_var_u32(drawings.len() as u32);
     for d in drawings {
         w.write_u32_le(d.id);
         w.write_u32_le(d.z_order);
-        match d.anchor {
-            DrawingAnchor::TwoCell { from, to, edit_as } => {
-                w.write_u8(0);
-                encode_anchor_point(w, from);
-                encode_anchor_point(w, to);
-                let ea = match edit_as {
-                    DrawingEditAs::TwoCell => 0u8,
-                    DrawingEditAs::OneCell => 1,
-                    DrawingEditAs::Absolute => 2,
-                };
-                w.write_u8(ea);
-            }
-            DrawingAnchor::OneCell {
-                from,
-                ext_cx_emu,
-                ext_cy_emu,
-            } => {
-                w.write_u8(1);
-                encode_anchor_point(w, from);
-                w.write_u64_le(ext_cx_emu as u64);
-                w.write_u64_le(ext_cy_emu as u64);
-            }
-            DrawingAnchor::Absolute {
-                x_emu,
-                y_emu,
-                cx_emu,
-                cy_emu,
-            } => {
-                w.write_u8(2);
-                w.write_u64_le(x_emu as u64);
-                w.write_u64_le(y_emu as u64);
-                w.write_u64_le(cx_emu as u64);
-                w.write_u64_le(cy_emu as u64);
-            }
-        }
+        encode_drawing_anchor(w, &d.anchor);
         match &d.kind {
             DrawingKind::Picture {
                 media_id,
@@ -2454,7 +2510,7 @@ pub(crate) fn encode_sheet_drawings(w: &mut VarWriter, drawings: &[SheetDrawing]
                 w.write_opt_str(title.as_deref());
             }
         }
-        w.write_bool(d.hidden);
+        w.write_u8(d.state_byte());
         match d.group_sub_rect {
             None => w.write_u8(0),
             Some(arr) => {
@@ -2476,10 +2532,7 @@ pub(crate) fn encode_sheet_drawings(w: &mut VarWriter, drawings: &[SheetDrawing]
             None => w.write_u8(0),
             Some(ic) => {
                 w.write_u8(1);
-                w.write_u32_le(ic.from_row);
-                w.write_u32_le(ic.from_col);
-                w.write_opt_u32_le(ic.to_row);
-                w.write_opt_u32_le(ic.to_col);
+                encode_anchor_coords(w, &ic);
             }
         }
     }
@@ -2498,39 +2551,7 @@ pub(crate) fn decode_sheet_drawings(
     for _ in 0..count {
         let id = r.read_u32_le("SheetDrawing.id")?;
         let z_order = r.read_u32_le("SheetDrawing.z_order")?;
-        let anchor = match r.read_u8("SheetDrawing.anchor_tag")? {
-            0 => {
-                let from = decode_anchor_point(r)?;
-                let to = decode_anchor_point(r)?;
-                let edit_as = match r.read_u8("DrawingEditAs")? {
-                    0 => DrawingEditAs::TwoCell,
-                    1 => DrawingEditAs::OneCell,
-                    2 => DrawingEditAs::Absolute,
-                    _ => {
-                        return Err(CollabError::CorruptedPayload {
-                            context: "DrawingEditAs",
-                        });
-                    }
-                };
-                DrawingAnchor::TwoCell { from, to, edit_as }
-            }
-            1 => DrawingAnchor::OneCell {
-                from: decode_anchor_point(r)?,
-                ext_cx_emu: r.read_u64_le("OneCell.ext_cx_emu")? as i64,
-                ext_cy_emu: r.read_u64_le("OneCell.ext_cy_emu")? as i64,
-            },
-            2 => DrawingAnchor::Absolute {
-                x_emu: r.read_u64_le("Absolute.x_emu")? as i64,
-                y_emu: r.read_u64_le("Absolute.y_emu")? as i64,
-                cx_emu: r.read_u64_le("Absolute.cx_emu")? as i64,
-                cy_emu: r.read_u64_le("Absolute.cy_emu")? as i64,
-            },
-            _ => {
-                return Err(CollabError::CorruptedPayload {
-                    context: "SheetDrawing.anchor_tag",
-                });
-            }
-        };
+        let anchor = decode_drawing_anchor(r)?;
         let kind = match r.read_u8("SheetDrawing.kind_tag")? {
             0 => {
                 let media_id = MediaId(r.read_u32_le("Picture.media_id")?);
@@ -2629,7 +2650,10 @@ pub(crate) fn decode_sheet_drawings(
                 });
             }
         };
-        let hidden = r.read_bool("SheetDrawing.hidden")?;
+        let (hidden, edit) = SheetDrawing::state_from_byte(r.read_u8("SheetDrawing.state")?)
+            .ok_or(CollabError::CorruptedPayload {
+                context: "SheetDrawing.state",
+            })?;
         let group_sub_rect = match r.read_u8("SheetDrawing.group_sub_rect_flag")? {
             0 => None,
             1 => Some([
@@ -2664,12 +2688,7 @@ pub(crate) fn decode_sheet_drawings(
         };
         let initial_anchor_coords = match r.read_u8("SheetDrawing.initial_anchor_coords_flag")? {
             0 => None,
-            1 => Some(InitialAnchorCoords {
-                from_row: r.read_u32_le("InitialAnchorCoords.from_row")?,
-                from_col: r.read_u32_le("InitialAnchorCoords.from_col")?,
-                to_row: r.read_opt_u32_le("InitialAnchorCoords.to_row")?,
-                to_col: r.read_opt_u32_le("InitialAnchorCoords.to_col")?,
-            }),
+            1 => Some(decode_anchor_coords(r)?),
             _ => {
                 return Err(CollabError::CorruptedPayload {
                     context: "SheetDrawing.initial_anchor_coords_flag",
@@ -2686,6 +2705,7 @@ pub(crate) fn decode_sheet_drawings(
             source_part,
             source_anchor_index,
             initial_anchor_coords,
+            edit,
         });
     }
     Ok(out)

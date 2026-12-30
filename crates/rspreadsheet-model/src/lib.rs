@@ -25,7 +25,8 @@ pub use axis::{
     TABLE_ROW_HEADER_WIDTH_PX,
 };
 pub use drawing::{
-    AnchorPoint, DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
+    AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
+    DrawingPlacement, DrawingVAlign,
     EMU_PER_PX, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore,
     SheetDrawing,
 };
