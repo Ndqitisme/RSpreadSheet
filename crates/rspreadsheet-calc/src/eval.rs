@@ -27,7 +27,7 @@ use crate::functions;
 use crate::graph::CalcGraph;
 use crate::value::{
     Array2D, CustomEvalContext, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedArea,
-    ResolvedRef, ScalarKey, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
+    ResolvedRef, ScalarKey, SheetTarget, TextDateLocaleScope, excel_scalar_cmp, excel_scalar_eq,
     fold_unicode_lowercase, parse_scalar_text_to_number,
 };
 
@@ -457,6 +457,7 @@ pub struct EvalSession<'a> {
     pub(crate) legacy_implicit_intersection: bool,
     /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
     pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
+    pub(crate) _text_date_locale: TextDateLocaleScope,
 }
 
 impl<'a> EvalSession<'a> {

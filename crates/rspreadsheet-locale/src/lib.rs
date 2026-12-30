@@ -13,8 +13,8 @@ pub use culture::{
     CellFormatKind, LocaleId, NumberCulture, has_significant_leading_zero, try_read_strict,
 };
 pub use date::{
-    gregorian_days_in_month, is_gregorian_leap_year, parse_date_input, serial_to_ymdhms,
-    ymd_to_serial, ymdhms_to_serial,
+    gregorian_days_in_month, is_gregorian_leap_year, parse_date_input, parse_date_text,
+    parse_time_text, serial_to_ymdhms, ymd_to_serial, ymdhms_to_serial,
 };
 pub use math::{
     excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, round_15_significant,

@@ -1,13 +1,14 @@
 //! Runtime evaluation values (`EvalScalar`, `Array2D`, `ResolvedRef`, `LambdaCallable`, `EvalValue`),
 //! Excel IEEE 754 15-digit coercion/comparison semantics, 2D array broadcasting, and `CustomFunction` SDK trait.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{
-    NumberCulture, excel_float_cmp, excel_float_eq, format_general, parse_date_input,
-    round_15_significant,
+    LocaleId, NumberCulture, excel_float_cmp, excel_float_eq, format_general, parse_date_text,
+    parse_time_text, round_15_significant,
 };
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, SheetId, SheetStore, StringInterner, VisualRect, Workbook,
@@ -228,72 +229,37 @@ impl EvalScalar {
     }
 }
 
-/// Parses a standalone Excel time string (`"12:30"`, `"24:00:00"`, `"23:60:00"`, `"3:30 PM"`,
+/// Parses a standalone Excel time string (`"12:30"`, `"24:00:00"`, `"23:60:00"`, `"3:30 PM"`, `"4 pm"`,
 /// `"12:00:30.5 AM"`) into its numeric serial fraction (may be `>= 1.0` for overflowed hours such as
 /// `"25:30"` -> `1.0625`, matching Excel coercion and `TIMEVALUE`).
+#[inline]
 pub fn parse_standalone_time_serial(s: &str) -> Option<f64> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || !trimmed.contains(':') {
-        return None;
-    }
-    let (core, am_pm) = {
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(prefix) = lower.strip_suffix("am") {
-            let cut = prefix.len();
-            (&trimmed[..cut], Some(false))
-        } else if let Some(prefix) = lower.strip_suffix("pm") {
-            let cut = prefix.len();
-            (&trimmed[..cut], Some(true))
-        } else {
-            (trimmed, None)
-        }
-    };
-    let core = core.trim();
-    let parts: Vec<&str> = core.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return None;
-    }
-    if parts[0].is_empty()
-        || !parts[0].bytes().all(|b| b.is_ascii_digit())
-        || parts[1].is_empty()
-        || !parts[1].bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut hours: u64 = parts[0].parse().ok()?;
-    let mins: u64 = parts[1].parse().ok()?;
-    let secs: f64 = if let Some(sp) = parts.get(2) {
-        if sp.is_empty() || sp.starts_with('+') || sp.starts_with('-') {
-            return None;
-        }
-        let v: f64 = sp.parse().ok()?;
-        if !v.is_finite() || v < 0.0 {
-            return None;
-        }
-        v
-    } else {
-        0.0
-    };
-    if hours > 9999 || mins > 9999 || secs > 9999.0 {
-        return None;
-    }
-    if let Some(is_pm) = am_pm {
-        if hours > 12 {
-            return None;
-        }
-        if is_pm {
-            if hours < 12 {
-                hours += 12;
-            }
-        } else if hours == 12 {
-            hours = 0;
+    parse_time_text(s)
+}
+
+thread_local! {
+    static TEXT_DATE_LOCALE: Cell<LocaleId> = const { Cell::new(LocaleId::ViVn) };
+}
+
+/// Makes text-to-number coercion read all-number dates in the workbook's day and month order for as
+/// long as it lives. [`EvalScalar::to_number`] has no access to the workbook's culture, so an
+/// evaluation session holds one of these.
+pub(crate) struct TextDateLocaleScope {
+    previous: LocaleId,
+}
+
+impl TextDateLocaleScope {
+    pub(crate) fn enter(locale: LocaleId) -> Self {
+        Self {
+            previous: TEXT_DATE_LOCALE.with(|active| active.replace(locale)),
         }
     }
-    let total_secs = (hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs;
-    if !total_secs.is_finite() || total_secs < 0.0 {
-        return None;
+}
+
+impl Drop for TextDateLocaleScope {
+    fn drop(&mut self) {
+        TEXT_DATE_LOCALE.with(|active| active.set(self.previous));
     }
-    Some(total_secs / 86_400.0)
 }
 
 /// Strips optional currency symbol (`$`, `€`, `£`, `¥`, `₫`), optional accounting parentheses
@@ -413,7 +379,11 @@ pub fn parse_scalar_text_to_number(s: &str, date1904: bool) -> Option<f64> {
     if let Some(t) = parse_standalone_time_serial(trimmed) {
         return Some(t);
     }
-    parse_date_input(trimmed, date1904)
+    // A space in front keeps a date as text in Excel, though not a number or a time.
+    if s.starts_with(char::is_whitespace) {
+        return None;
+    }
+    parse_date_text(trimmed, TEXT_DATE_LOCALE.with(Cell::get), date1904, None)
 }
 
 /// Excel equality test (`=` and `<>`) with exact 15-digit IEEE 754 float precision,

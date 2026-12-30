@@ -4,7 +4,8 @@ use rspreadsheet_locale::{
     CellFormatKind, LocaleId, NumberCulture, builtin_num_fmt_code, builtin_num_fmt_code_for_locale,
     excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, format_excel_text,
     format_excel_value, format_excel_value_for_locale, is_date_num_fmt, parse_date_input,
-    round_15_significant, serial_to_ymdhms, ymd_to_serial, ymdhms_to_serial,
+    parse_date_text, parse_time_text, round_15_significant, serial_to_ymdhms, ymd_to_serial,
+    ymdhms_to_serial,
 };
 
 #[test]
@@ -959,4 +960,54 @@ fn indexed_colors_1_through_56_and_negative_1904_dates() {
         format_excel_value(-2.0, "m/d/yyyy", &en, false).text,
         "########"
     );
+}
+
+#[test]
+fn formula_date_text_follows_the_locale_and_excel_rules() {
+    let day = |y, m, d| ymd_to_serial(y, m, d, false);
+    let parse = |text: &str, locale| parse_date_text(text, locale, false, Some(2026));
+
+    // All-number dates: the order depends on the locale unless a four-digit year leads.
+    assert_eq!(parse("3/4/2026", LocaleId::EnUs), day(2026, 3, 4));
+    assert_eq!(parse("3/4/2026", LocaleId::ViVn), day(2026, 4, 3));
+    assert_eq!(parse("26/3/4", LocaleId::ZhCn), day(2026, 3, 4));
+    for locale in [LocaleId::EnUs, LocaleId::ViVn, LocaleId::ZhCn] {
+        assert_eq!(parse("2026-3-4", locale), day(2026, 3, 4));
+        assert_eq!(parse("2026 - 03 - 04", locale), day(2026, 3, 4));
+        assert_eq!(parse("4-Mar-2026", locale), day(2026, 3, 4));
+        assert_eq!(parse("Mar 4, 2026", locale), day(2026, 3, 4));
+        assert_eq!(parse("March 2026", locale), day(2026, 3, 1));
+        assert_eq!(parse("4-MAR", locale), day(2026, 3, 4));
+        assert_eq!(parse("2026-03-04 4:35 PM", locale), day(2026, 3, 4).map(|d| d + 995.0 / 1440.0));
+        assert_eq!(parse("2026-03-04 25:00", locale), day(2026, 3, 5).map(|d| d + 1.0 / 24.0));
+        for text in [
+            "", "8", "10.0", "abc", "2026.01.01", "2026-01-01x", "-2026-01-01", "2026-13-01",
+            "2026-02-29", "June 22 2000", "2000 June 22", "1/2-2026", "1/1/10000", "1/1/026",
+            "May June", "1/2/", "ngày 4/3/2026",
+        ] {
+            assert_eq!(parse(text, locale), None, "{text:?}");
+        }
+    }
+    assert_eq!(parse("22/6/2000", LocaleId::EnUs), None);
+    assert_eq!(parse("6/22/2000", LocaleId::ViVn), None);
+
+    // Two-digit years split at 30; without a clock a date needs its year.
+    assert_eq!(parse("1/1/29", LocaleId::EnUs), day(2029, 1, 1));
+    assert_eq!(parse("1/1/30", LocaleId::EnUs), day(1930, 1, 1));
+    assert_eq!(parse_date_text("4-Mar", LocaleId::EnUs, false, None), None);
+    assert_eq!(parse_date_text("1/2", LocaleId::EnUs, false, None), None);
+}
+
+#[test]
+fn formula_time_text_follows_excel_rules() {
+    let minutes = |text: &str| parse_time_text(text).map(|t| (t * 1440.0).round());
+    assert_eq!(minutes("4:35"), Some(275.0));
+    assert_eq!(minutes(" 4 : 35 PM "), Some(995.0));
+    assert_eq!(minutes("4 pm"), Some(960.0));
+    assert_eq!(minutes("12 AM"), Some(0.0));
+    assert_eq!(minutes("12:00 pm"), Some(720.0));
+    assert_eq!(minutes("23:59:60"), Some(1440.0));
+    for text in ["8", "1600", "4.35", ":35", "4::35", "13:00 PM", "4:35 A.M.", "0:0:86400", "-4:35", "pm", "4:35:1e1"] {
+        assert_eq!(parse_time_text(text), None, "{text:?}");
+    }
 }
