@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use rspreadsheet_calc::{EvalScalar, EvalValue, ResolvedArea, SheetTarget};
+use rspreadsheet_calc::{Array2D, EvalScalar, EvalValue, ResolvedArea, SheetTarget};
 use rspreadsheet_locale::format_excel_value;
 use rspreadsheet_model::{
     DrawingAnchor, DrawingChart, DrawingEdit, DrawingEditAs, DrawingPlacement, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
@@ -17,9 +17,6 @@ use rspreadsheet_xlsx::xlsx::chart::{chart_formulas, chart_source};
 use super::rules::CalcRuleFormulas;
 use super::ui::{JsonFields, SheetEdit, effective_num_fmt_code, push_css_color, push_json_str};
 use super::*;
-
-/// More cells than this in one formula are left out: no chart shows them apart.
-const MAX_CHART_CELLS: usize = 1 << 20;
 
 #[wasm_bindgen]
 impl WorkbookEngine {
@@ -139,21 +136,17 @@ impl WorkbookEngine {
             }
             let mut json = JsonFields::open(out);
             push_json_str(json.key("f"), formula);
-            match self.chart_value(sheet, formula) {
-                Some(EvalValue::Reference(reference)) => self.push_chart_areas(json, &reference.areas),
-                Some(EvalValue::Array(array)) => {
-                    let _ = write!(json.key("rows"), "{}", array.rows);
-                    let _ = write!(json.key("cols"), "{}", array.cols);
-                    push_values(json.key("v"), &array.values);
-                    json.close();
-                }
-                _ => json.close(),
+            if let Some(areas) = self.chart_areas(sheet, formula) {
+                self.push_chart_areas(&mut json, &areas);
             }
+            json.close();
         }
         out.push(']');
     }
 
-    fn chart_value(&self, sheet: u16, formula: &str) -> Option<EvalValue> {
+    /// The values of `formula`, by area where it is a reference; nothing where it leads out of the
+    /// workbook or nowhere.
+    fn chart_areas(&self, sheet: u16, formula: &str) -> Option<Vec<(Option<ResolvedArea>, Array2D)>> {
         let store = self.wb.sheets.get(sheet as usize)?;
         let (row, col) = store.cell_ids_at(0, 0)?;
         let formulas = CalcRuleFormulas {
@@ -165,87 +158,74 @@ impl WorkbookEngine {
         // A name of the workbook itself is written as one of the external workbook 0.
         let formula = formula.strip_prefix("[0]!").unwrap_or(formula);
         let at = (CellCoord::new(store.id, row, col), (0, 0));
-        formulas.with_value(formula, (0, 0), at, &CoordHashMap::default(), |_, value| value)
+        formulas.with_value(formula, (0, 0), at, &CoordHashMap::default(), |session, value| match value {
+            EvalValue::Reference(reference) => {
+                let mut parts = Vec::new();
+                for mut area in reference.areas {
+                    if !matches!(area.target, SheetTarget::Local(_)) {
+                        return None;
+                    }
+                    // Whole columns end where the sheet does, also those written as `$A$1:$A$1048576`.
+                    area.whole_row_span |= area.rect.bottom_row + 1 >= EXCEL_MAX_ROWS;
+                    area.whole_col_span |= area.rect.right_col + 1 >= EXCEL_MAX_COLS;
+                    area.rect = session.effective_materialized_rect(&area)?;
+                    let values = session.materialize_area(&area).ok()?;
+                    parts.push((Some(area), values));
+                }
+                Some(parts)
+            }
+            EvalValue::Array(array) => Some(vec![(None, array)]),
+            _ => None,
+        })?
     }
 
-    fn push_chart_areas(&self, mut json: JsonFields<'_>, areas: &[ResolvedArea]) {
-        let mut values: Vec<EvalScalar> = Vec::new();
+    fn push_chart_areas(&self, json: &mut JsonFields<'_>, areas: &[(Option<ResolvedArea>, Array2D)]) {
         let mut hidden: Vec<(usize, usize)> = Vec::new();
         let mut format = None;
-        let mut shape = (0, 0);
-        for area in areas {
-            let SheetTarget::Local(id) = area.target else {
-                return json.close();
+        let mut first = 0;
+        for (area, array) in areas {
+            let Some(ResolvedArea { target: SheetTarget::Local(id), rect, .. }) = area else {
+                continue;
             };
-            let Some(index) = self.wb.sheets.iter().position(|s| s.id == id) else {
-                return json.close();
+            let Some(index) = self.wb.sheets.iter().position(|s| s.id == *id) else {
+                continue;
             };
             let store = &self.wb.sheets[index];
-            let mut rect = area.rect;
-            // Whole rows and columns end where the sheet does.
-            let used = store.used_visual_bounds();
-            if area.whole_row_span || rect.right_col + 1 >= EXCEL_MAX_COLS {
-                rect.right_col = used.map_or(0, |u| u.right_col).max(rect.left_col);
-            }
-            if area.whole_col_span || rect.bottom_row + 1 >= EXCEL_MAX_ROWS {
-                rect.bottom_row = used.map_or(0, |u| u.bottom_row).max(rect.top_row);
-            }
-            let (rows, cols) = (rect.row_span() as usize, rect.col_span() as usize);
-            let first = values.len();
-            if first + rows * cols > MAX_CHART_CELLS {
-                return json.close();
-            }
-            values.resize(first + rows * cols, EvalScalar::Empty);
-            store.for_each_cell_in_visual_rect(rect, |row, col, _, _, view| {
-                let at = (row - rect.top_row) as usize * cols + (col - rect.left_col) as usize;
-                let value = EvalScalar::from_cell_value(&view.value, &self.wb.strings);
+            for (i, value) in array.values.iter().enumerate() {
+                let (row, col) = (rect.top_row + (i / array.cols) as u32, rect.left_col + (i % array.cols) as u32);
                 if format.is_none() && !value.is_empty() {
-                    format = Some(effective_num_fmt_code(self.wb.styles.get(view.style)).unwrap_or("General"));
+                    let style = store.cell_ids_at(row, col).map(|(r, c)| self.wb.styles.get(store.get_style(r, c)));
+                    format = style.map(|style| effective_num_fmt_code(style).unwrap_or("General"));
                 }
-                values[first + at] = value;
-            });
-            for row in 0..rows {
-                let row_hidden = self.is_row_hidden(index as u16, rect.top_row + row as u32);
-                for col in 0..cols {
-                    if row_hidden || self.is_col_hidden(index as u16, rect.left_col + col as u32) {
-                        let at = first + row * cols + col;
-                        match hidden.last_mut() {
-                            Some((_, last)) if *last + 1 == at => *last = at,
-                            _ => hidden.push((at, at)),
-                        }
+                if self.is_row_hidden(index as u16, row) || self.is_col_hidden(index as u16, col) {
+                    match hidden.last_mut() {
+                        Some((_, last)) if *last + 1 == first + i => *last = first + i,
+                        _ => hidden.push((first + i, first + i)),
                     }
                 }
             }
-            shape = if areas.len() == 1 { (rows, cols) } else { (values.len(), 1) };
+            first += array.values.len();
             if areas.len() == 1 {
                 let VisualRect { top_row, left_col, bottom_row, right_col } = rect;
                 let _ = write!(json.key("at"), "[{index},{top_row},{left_col},{bottom_row},{right_col}]");
             }
         }
-        let _ = write!(json.key("rows"), "{}", shape.0);
-        let _ = write!(json.key("cols"), "{}", shape.1);
+        let (rows, cols) = match areas {
+            [(_, one)] => (one.rows, one.cols),
+            _ => (first, 1),
+        };
+        let _ = write!(json.key("rows"), "{rows}");
+        let _ = write!(json.key("cols"), "{cols}");
         if let Some(format) = format {
             push_json_str(json.key("fmt"), format);
         }
         if !hidden.is_empty() {
-            let list = json.key("hidden");
-            for (i, (first, last)) in hidden.into_iter().enumerate() {
-                let _ = write!(list, "{}{first},{last}", if i == 0 { '[' } else { ',' });
-            }
-            list.push(']');
+            push_list(json.key("hidden"), &hidden, |out, (first, last)| {
+                let _ = write!(out, "{first},{last}");
+            });
         }
-        push_values(json.key("v"), &values);
-        json.close();
-    }
-}
-
-fn push_values(out: &mut String, values: &[EvalScalar]) {
-    out.push('[');
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        match value {
+        let values: Vec<_> = areas.iter().flat_map(|(_, array)| &array.values).collect();
+        push_list(json.key("v"), &values, |out, value| match value {
             EvalScalar::Number(n) if n.is_finite() => {
                 let _ = write!(out, "{n}");
             }
@@ -255,7 +235,17 @@ fn push_values(out: &mut String, values: &[EvalScalar]) {
                 let _ = write!(out, "[\"{error}\"]");
             }
             EvalScalar::Empty | EvalScalar::Number(_) => out.push_str("null"),
+        });
+    }
+}
+
+fn push_list<T>(out: &mut String, list: &[T], push: impl Fn(&mut String, &T)) {
+    out.push('[');
+    for (i, item) in list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
+        push(out, item);
     }
     out.push(']');
 }

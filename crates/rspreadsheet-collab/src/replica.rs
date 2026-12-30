@@ -3043,27 +3043,24 @@ impl CollabReplica {
 
             // Capture preserved worksheet baseline metadata & extras.
             if let Some(sc) = core.sheets.get_mut(&sheet_store.id) {
+                let mut drawings = sheet_store.drawings.clone();
+                for drawing in &mut drawings {
+                    // What a chart shows is a record of its own.
+                    drawing.chart = None;
+                }
+                let mut data_bar_exts = BTreeMap::new();
+                for (&rule, ext) in &sheet_store.data_bar_exts {
+                    data_bar_exts.insert(rule, ext.clone());
+                }
                 sc.baseline = SheetBaselineMeta {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
                     tables: sheet_store.tables.clone(),
-                    // What a chart shows is a record of its own.
-                    drawings: sheet_store
-                        .drawings
-                        .iter()
-                        .map(|d| SheetDrawing {
-                            chart: None,
-                            ..d.clone()
-                        })
-                        .collect(),
+                    drawings,
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
                     extras: BTreeMap::new(),
-                    data_bar_exts: sheet_store
-                        .data_bar_exts
-                        .iter()
-                        .map(|(&rid, ext)| (rid, ext.clone()))
-                        .collect(),
+                    data_bar_exts,
                 };
             }
 

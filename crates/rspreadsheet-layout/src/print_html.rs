@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
     col_index_to_letters, BorderEdge, BorderStyle, CellValue, DrawingAnchor, DrawingKind, MediaId,
-    MediaMime, PageMargins, SheetDrawing, SheetStore, Workbook, EMU_PER_PX,
+    MediaMime, PageMargins, SheetDrawing, SheetId, SheetStore, Workbook, EMU_PER_PX,
 };
 
 use crate::encoder::{
@@ -786,6 +786,7 @@ fn append_checkbox_svg(out: &mut String, checked: bool, scale: f32) {
  * ============================================================================ */
 
 struct ResolvedPrintDrawing<'a> {
+    sheet: SheetId,
     drawing: &'a SheetDrawing,
     x_px: f64,
     y_px: f64,
@@ -851,7 +852,7 @@ fn resolve_print_drawings<'a>(
                 continue;
             }
         }
-        out.push(ResolvedPrintDrawing { drawing: d, x_px, y_px, w_px, h_px, from_row, from_col, to_row, to_col });
+        out.push(ResolvedPrintDrawing { sheet: sheet.id, drawing: d, x_px, y_px, w_px, h_px, from_row, from_col, to_row, to_col });
     }
     out
 }
@@ -1226,7 +1227,12 @@ fn render_single_drawing_html(
             out.push_str("</div>");
         }
         DrawingKind::Placeholder { kind_label, title } => {
-            append_placeholder_html(out, id, "placeholder", left_px, top_px, w_px, h_px, z_index, 0.0, kind_label, title.as_deref(), scale);
+            // The user interface finds charts by this and draws them in place of the frame.
+            let kind = match &item.drawing.chart {
+                Some(_) => format!("chart-{}", item.sheet.0),
+                None => "placeholder".to_string(),
+            };
+            append_placeholder_html(out, id, &kind, left_px, top_px, w_px, h_px, z_index, 0.0, kind_label, title.as_deref(), scale);
         }
     }
 }

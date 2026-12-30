@@ -66,6 +66,7 @@ import { showDialog, type DialogSpec } from './features/dialog.js';
 import { conditionEntry, openCondition } from './features/filter.js';
 import { FILL_OPTIONS } from './features/fill.js';
 import { canFollow, findPlace, type Place } from './features/links.js';
+import { whenChartsCanPrint, withCharts } from './charts/print.js';
 import { DELETE_CHART, EDIT_CHART, editChart } from './features/on-demand.js';
 import { quickSort } from './features/sort.js';
 import { validationAlertDialog } from './features/validation-alert.js';
@@ -517,13 +518,14 @@ export class RSpreadsheetController {
       ...override,
     };
     if (typeof this._backend.renderPrintPagesHtml === 'function') {
-      return this._backend.renderPrintPagesHtml(
+      const html = this._backend.renderPrintPagesHtml(
         sheetIdx,
         startPage,
         endPage,
         workbookTitle,
         mergedOverride,
       );
+      return withCharts(html, this._backend);
     }
     return '';
   }
@@ -2462,7 +2464,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   openPrintPreview(): void {
     this.ensureActiveEditCommittedOrThrow();
-    this.showPrintPreviewDialog();
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog());
   }
 
   setTheme(pref: ThemePreference): void {
@@ -2518,7 +2520,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.hideAppActions && !triggerBtn) {
       return false;
     }
-    this.showPrintPreviewDialog(triggerBtn);
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog(triggerBtn));
     return true;
   }
 
@@ -8339,7 +8341,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.pageLayoutHudPrintBtnEl.textContent = msg.tilePrintSetup;
       this.pageLayoutHudPrintBtnEl.title = msg.printPdf;
     }
-    this.renderVisiblePageLayoutCards();
+    whenChartsCanPrint(this.backend, () => this.renderVisiblePageLayoutCards());
   }
 
   private renderVisiblePageLayoutCards(): void {

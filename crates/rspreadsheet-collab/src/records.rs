@@ -267,30 +267,26 @@ pub(crate) fn chart_from_text(text: &str) -> Result<Record, CollabError> {
         context: "Record.chart",
     };
     let mut parts = text.split(PART_MARK);
-    let numbers: Vec<u64> = parts
-        .next()
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-        .map(|n| n.parse().map_err(|_| bad()))
-        .collect::<Result<_, _>>()?;
-    let small = |n: u64| u32::try_from(n).map_err(|_| bad());
-    let placement = match numbers[..] {
-        [] => None,
-        [c1, cx, r1, ry, c2, cx2, r2, ry2, row, col, to_row, to_col] => Some(DrawingPlacement {
-            anchor: DrawingAnchor::TwoCell {
-                from: AnchorPoint::new(ColId(c1), cx as i64, RowId(r1), ry as i64),
-                to: AnchorPoint::new(ColId(c2), cx2 as i64, RowId(r2), ry2 as i64),
-                edit_as: DrawingEditAs::TwoCell,
-            },
-            coords: InitialAnchorCoords {
-                from_row: small(row)?,
-                from_col: small(col)?,
-                to_row: Some(small(to_row)?),
-                to_col: Some(small(to_col)?),
-            },
-        }),
-        _ => return Err(bad()),
-    };
+    let mut numbers = [0u64; 12];
+    let mut count = 0;
+    for number in parts.next().unwrap_or_default().split_ascii_whitespace() {
+        *numbers.get_mut(count).ok_or_else(bad)? = number.parse().map_err(|_| bad())?;
+        count += 1;
+    }
+    let [c1, cx, r1, ry, c2, cx2, r2, ry2, row, col, to_row, to_col] = numbers;
+    let placement = (count == numbers.len()).then(|| DrawingPlacement {
+        anchor: DrawingAnchor::TwoCell {
+            from: AnchorPoint::new(ColId(c1), cx as i64, RowId(r1), ry as i64),
+            to: AnchorPoint::new(ColId(c2), cx2 as i64, RowId(r2), ry2 as i64),
+            edit_as: DrawingEditAs::TwoCell,
+        },
+        coords: InitialAnchorCoords {
+            from_row: row as u32,
+            from_col: col as u32,
+            to_row: Some(to_row as u32),
+            to_col: Some(to_col as u32),
+        },
+    });
     let mut text = || parts.next().filter(|t| !t.is_empty());
     let (part, xml) = (text().map(str::to_owned), text().map(Into::into));
     let formulas = parts.map(str::to_owned).collect();

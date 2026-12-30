@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WasmBackendAdapter } from '../../core/dist/index.js';
-import { chartSvg, drawChart, insertChart, openChart } from '../../core/dist/extras.js';
+import { chartSvg } from '../../core/dist/charts/index.js';
+import { drawChart, insertChart, openChart, printCharts } from '../../core/dist/extras.js';
 import { DialogForm } from '../../core/dist/features/dialog.js';
 import { MiniEl, MiniEvent } from '../../core/test/_mini-dom.mjs';
 import { loadWasmModule } from '../dist/index.js';
@@ -248,4 +249,17 @@ test('a chart that is drawn on a canvas gets the same calls as the picture for p
   const pen = new Proxy({ measureText: (t) => ({ width: t.length * 6 }), fillText: (t) => texts.push(t) }, { get: (o, k) => o[k] ?? (() => undefined) });
   assert.equal(drawChart(pen, backend.getChart(0, charts()[0].id), 480, 288, (c, v) => backend.formatValues(c, v), { dark: true }), true);
   assert.ok(texts.includes('T3') && texts.includes('Chi phí'));
+});
+
+test('printed pages show the chart, a kind that is not drawn keeps its frame', async () => {
+  const { backend, host, charts, chart } = await workbook();
+  insertChart(host);
+  const page = () => backend.renderPrintPagesHtml(0, 1, 0, 'T', { locale: 'vi-VN' });
+  const drawn = printCharts(page(), backend);
+  assert.match(page(), /data-drawing-kind="chart-/);
+  assert.match(drawn, /<svg [^>]*width="100%" height="100%" viewBox="0 0 480 288">.*Doanh thu/s);
+  assert.doesNotMatch(drawn, /rs-print-badge/);
+  const [{ id }] = charts();
+  backend.setChart(0, id, chart(id).xml.replaceAll('barChart>', 'radarChart>'));
+  assert.equal(printCharts(page(), backend), page());
 });

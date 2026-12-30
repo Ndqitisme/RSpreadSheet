@@ -5,7 +5,7 @@ export { openTextToColumns } from './features/text-to-columns.js';
 export { openFilterViewsDialog } from './features/filter-views.js';
 export { openGoalSeek } from './features/goal-seek.js';
 export { openSubtotal } from './features/subtotal.js';
-export { drawChart, chartSvg } from './charts/index.js';
+export { drawChart, printCharts } from './charts/index.js';
 export { insertChart, openChart } from './charts/dialog.js';
 export { openPivot } from './features/pivot.js';
 export { openCleanupSuggestionsDialog, runTrimWhitespace, runConvertTextToNumbers, openChangeCaseDialog, runRemoveBlankRows, runRandomizeRange } from './features/data-cleanup.js';

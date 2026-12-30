@@ -18,6 +18,8 @@ export async function loadExtras(): Promise<Extras> {
   return (loaded ??= await load());
 }
 
+export const loadedExtras = (): Extras | undefined => loaded;
+
 /** Runs `use` with the extras, at once when they are here; tells the user when they cannot be loaded. */
 export function withExtras(host: Pick<FeatureHost, 'say' | 'notify'>, use: (extras: Extras) => void): void {
   if (loaded) {

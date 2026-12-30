@@ -7,6 +7,8 @@ use std::ops::Range;
 use rspreadsheet_model::formula_refs::pin_formula_refs;
 use rspreadsheet_model::{DrawingAnchor, SheetDrawing, SheetStore, UnknownPartsStore};
 
+use super::xml_util::push_entity;
+
 /// The colours of `DEFAULT_OFFICE_THEME_COLORS` as the theme of a file that has none.
 pub(crate) const OFFICE_THEME: &str = "\
 <?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -62,14 +64,23 @@ fn formula_spans(xml: &str) -> Vec<Range<usize>> {
 }
 
 fn unescape(text: &str) -> String {
-    quick_xml::escape::unescape(text).map_or_else(|_| text.to_string(), |t| t.into_owned())
+    let mut parts = text.trim().split('&');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let (name, rest) = part.split_once(';').unwrap_or((part, ""));
+        if push_entity(name, &mut out).is_err() {
+            out.push_str(name);
+        }
+        out.push_str(rest);
+    }
+    out
 }
 
 /// The formulas inside a chart part, in document order.
 #[must_use]
 pub fn chart_formulas(xml: &str) -> Vec<String> {
     let spans = formula_spans(xml);
-    spans.into_iter().map(|span| unescape(xml[span].trim())).collect()
+    spans.into_iter().map(|span| unescape(&xml[span])).collect()
 }
 
 /// Whether two formulas of a chart mean the same cells, however they are written.
@@ -84,9 +95,16 @@ pub fn with_chart_formulas(xml: &str, formulas: &[String]) -> Option<String> {
     let mut out = String::new();
     let mut done = 0;
     for (span, formula) in formula_spans(xml).into_iter().zip(formulas) {
-        if !same_refs(&unescape(xml[span.clone()].trim()), formula) {
+        if !same_refs(&unescape(&xml[span.clone()]), formula) {
             out.push_str(&xml[done..span.start]);
-            out.push_str(&quick_xml::escape::partial_escape(formula.as_str()));
+            for c in formula.chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    c => out.push(c),
+                }
+            }
             done = span.end;
         }
     }
@@ -161,31 +179,25 @@ pub(crate) fn chart_anchor_xml(
     out
 }
 
-/// The highest `id` of an object in a drawing part.
-pub(crate) fn last_object_id(drawing_xml: &str) -> u32 {
-    let ids = drawing_xml.split("cNvPr ").skip(1).filter_map(|rest| {
-        let tag = rest.split('>').next()?;
-        let value = tag.split("id=").nth(1)?.get(1..)?;
-        value.split(['"', '\'']).next()?.parse::<u32>().ok()
-    });
-    ids.max().unwrap_or(1)
-}
-
 /// A drawing part with `anchors` after the ones it has.
 pub(crate) fn append_anchors(drawing_xml: Option<&str>, anchors: &str) -> String {
     const EMPTY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-        <xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\">\
-        </xdr:wsDr>";
-    let mut out = drawing_xml.unwrap_or(EMPTY).trim_end().to_string();
-    if out.ends_with("/>") && !out.contains("</") {
-        let start = out.rfind('<').map_or(0, |i| i + 1);
-        let name = out[start..].split_ascii_whitespace().next().unwrap_or_default().trim_end_matches("/>");
-        let close = format!("></{name}>");
-        out.truncate(out.len() - 2);
-        out.push_str(&close);
+        <xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\"/>";
+    let mut out = drawing_xml.unwrap_or(EMPTY).to_string();
+    let open = out.rfind('<').unwrap_or(0);
+    if !out[open..].starts_with("</") {
+        // The root element is empty: `<xdr:wsDr/>`.
+        let slash = out.rfind('/').unwrap_or(out.len());
+        let name = out[open + 1..slash].split_ascii_whitespace().next().unwrap_or_default().to_string();
+        out.truncate(slash);
+        out.push('>');
+        out.push_str(anchors);
+        out.push_str("</");
+        out.push_str(&name);
+        out.push('>');
+    } else {
+        out.insert_str(open, anchors);
     }
-    let at = out.rfind("</").unwrap_or(out.len());
-    out.insert_str(at, anchors);
     out
 }
 
@@ -212,6 +224,5 @@ mod tests {
         assert_eq!(append_anchors(Some("<x:wsDr a=\"1\"/>\n"), "<new/>"), "<x:wsDr a=\"1\"><new/></x:wsDr>");
         assert_eq!(append_anchors(Some("<wsDr><old/></wsDr>"), "<new/>"), "<wsDr><old/><new/></wsDr>");
         assert!(append_anchors(None, "<new/>").ends_with("\"><new/></xdr:wsDr>"));
-        assert_eq!(last_object_id("<xdr:cNvPr id=\"4\" name=\"a\"/><cNvPr name=\"b\" id='17'/>"), 17);
     }
 }

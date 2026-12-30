@@ -1098,15 +1098,12 @@ impl WorkbookEngine {
     fn grow_rows(
         &mut self,
         sheet: u16,
-        tallest: BTreeMap<u32, f32>,
+        mut tallest: BTreeMap<u32, f32>,
         now: u64,
     ) -> Result<(), WasmEngineError> {
         let mut edits = Vec::new();
-        let larger = tallest
-            .into_iter()
-            .filter(|&(_, pt)| pt > DEFAULT_FONT_SIZE_PT)
-            .collect();
-        self.push_taller_rows(sheet, larger, &mut edits)?;
+        tallest.retain(|_, pt| *pt > DEFAULT_FONT_SIZE_PT);
+        self.push_taller_rows(sheet, tallest, &mut edits)?;
         edits
             .into_iter()
             .try_for_each(|edit| self.apply_edit(edit, now))
