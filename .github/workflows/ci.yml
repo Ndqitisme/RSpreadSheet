@@ -213,6 +213,25 @@ jobs:
       - name: Run @rspreadsheet/server integration tests against the built binary
         run: pnpm --filter @rspreadsheet/server run test
 
+      # The ribbon is laid out for Segoe UI, which Linux does not have. Liberation Sans is about as wide.
+      - name: Use a font as wide as Segoe UI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-liberation
+          mkdir -p ~/.config/fontconfig
+          cat > ~/.config/fontconfig/fonts.conf <<'XML'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <alias binding="same">
+              <family>Segoe UI</family>
+              <accept><family>Liberation Sans</family></accept>
+            </alias>
+          </fontconfig>
+          XML
+          fc-cache -f
+          fc-match "Segoe UI" | tee /dev/stderr | grep -q Liberation
+
       - name: Test the grid in Chrome and against the collaboration server
         run: pnpm --filter rspreadsheet-e2e run e2e
 
