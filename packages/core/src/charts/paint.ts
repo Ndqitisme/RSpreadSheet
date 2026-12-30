@@ -534,9 +534,15 @@ class Painter {
       }
       // Half a label hangs over the ends of an axis.
       const hang = Math.max(...frames.map((f) => (sideways ? f.category : f.value.axis).text.size)) / 2 + 1;
-      const right = Math.max(need.r, frames.some((f) => f.across || sideways) ? 14 : 4);
-      const l = Math.min(need.l, box.w * 0.45);
-      const r = Math.min(right, box.w * 0.4);
+      const ends = [0, 4];
+      for (const { frame, value, category } of texts) {
+        const [axis, text] = sideways ? [frame.value.axis, value] : [frame.category, category];
+        if (!axis.shown || text.turn !== 0 || (!sideways && !frame.across && frame.slots.between)) continue;
+        this.font(axis.text);
+        [text.texts[0], text.texts[text.texts.length - 1]].forEach((label, i) => (ends[i] = Math.max(ends[i]!, this.width(label ?? '') / 2 + 2)));
+      }
+      const l = Math.min(Math.max(need.l, ends[0]!), box.w * 0.45);
+      const r = Math.min(Math.max(need.r, ends[1]!), box.w * 0.4);
       const t = Math.max(need.t, hang);
       const b = Math.min(Math.max(need.b, hang), box.h * 0.6);
       inner = { x: box.x + l, y: box.y + t, w: Math.max(10, box.w - l - r), h: Math.max(10, box.h - t - b) };

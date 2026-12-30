@@ -35,13 +35,13 @@ use crate::opc::{OpcWriter, ZipCompression};
 use crate::xlsx::comments::{
     CT_COMMENTS, CT_VML_DRAWING, REL_TYPE_VML_DRAWING, plan_sheet_comments,
 };
-use crate::xlsx::chart::{append_anchors, changed_chart_xml, chart_anchor_xml, last_object_id};
+use crate::xlsx::chart::{OFFICE_THEME, append_anchors, changed_chart_xml, chart_anchor_xml, last_object_id};
 use crate::xlsx::drawing::{
-    REL_TYPE_CHART, REL_TYPE_CHART_STRICT, REL_TYPE_DRAWING_STRICT,
+    REL_TYPE_CHART, REL_TYPE_CHART_STRICT, REL_TYPE_DRAWING_STRICT, REL_TYPE_THEME,
     collect_changed_anchors_for_part, drop_unused_rels, rewrite_drawing_xml_anchors,
 };
 use crate::xlsx::metadata::{
-    CONTENT_TYPE_CHART, CONTENT_TYPE_DRAWING, CONTENT_TYPE_SHEET_METADATA, CONTENT_TYPE_TABLE,
+    CONTENT_TYPE_CHART, CONTENT_TYPE_DRAWING, CONTENT_TYPE_SHEET_METADATA, CONTENT_TYPE_TABLE, CONTENT_TYPE_THEME,
     INTERNAL_ROUNDTRIP_SIDECAR_PATH, OpcRelationship, PreservedCellMeta, PreservedTableAnchor,
     PreservedWorkbookTab, REL_TYPE_SHEET_METADATA, REL_TYPE_TABLE_STRICT, RoundtripSidecar,
     UnsupportedContentReport, build_or_merge_xldapr_metadata, decode_roundtrip_sidecar,
@@ -868,6 +868,7 @@ pub fn write_xlsx_bytes_with_xf0(
     let mut drawing_parts_to_write: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut pictures_dropped = false;
     let mut extra_ct_overrides: Vec<(String, &'static str)> = Vec::new();
+    let mut wants_theme = false;
     for (zip_path, _, content_type) in &rich_error_plan.rich_parts_to_write {
         extra_ct_overrides.push((format!("/{zip_path}"), *content_type));
     }
@@ -1221,6 +1222,7 @@ pub fn write_xlsx_bytes_with_xf0(
             .filter_map(|d| Some((d, changed_chart_xml(d, &wb.unknown_parts)?)))
             .collect();
         if !new_charts.is_empty() {
+            wants_theme = true;
             let is_drawing = |r: &&OpcRelationship| {
                 matches!(r.rel_type.as_str(), REL_TYPE_DRAWING | REL_TYPE_DRAWING_STRICT)
             };
@@ -1440,6 +1442,17 @@ pub fn write_xlsx_bytes_with_xf0(
                 target_mode: None,
             });
         }
+    }
+    // Without a theme the colours of a chart have nothing to stand for.
+    if wants_theme && !has_rel_with_suffix(&final_wb_rels, "/theme") {
+        final_wb_rels.push(OpcRelationship {
+            id: alloc_next_rel_id(&mut used_rel_ids),
+            rel_type: REL_TYPE_THEME.to_string(),
+            target: "theme/theme1.xml".to_string(),
+            target_mode: None,
+        });
+        extra_ct_overrides.push(("/xl/theme/theme1.xml".to_string(), CONTENT_TYPE_THEME));
+        drawing_parts_to_write.insert("xl/theme/theme1.xml".to_string(), OFFICE_THEME.into());
     }
 
     let wb_rels_xml = write_rels_xml(&final_wb_rels)?;

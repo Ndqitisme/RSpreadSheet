@@ -62,12 +62,14 @@ export function axisScale(low: number, high: number, limits: AxisLimits, atMost:
   const wantTo = limits.max === undefined && to > 0 ? to + room : to;
   const wantFrom = limits.min === undefined && from < 0 ? from - room : from;
 
+  // 0 between both ends takes a step on either side.
+  atMost = Math.max(wantFrom < 0 && wantTo > 0 ? 2 : 1, atMost);
   let step = limits.major && limits.major > 0 ? limits.major : 0;
   if (!step || (wantTo - wantFrom) / step > 500) {
-    step = niceStep((wantTo - wantFrom) / Math.max(1, atMost));
+    step = niceStep((wantTo - wantFrom) / atMost);
     // Rounding both ends out to whole steps can take one step more than there is room for.
     const steps = (s: number): number => Math.ceil(wantTo / s - 1e-9) - Math.floor(wantFrom / s + 1e-9);
-    while (steps(step) > Math.max(1, atMost)) step = niceStep(step * 1.5);
+    while (steps(step) > atMost) step = niceStep(step * 1.5);
   }
   const min = limits.min ?? Math.floor(wantFrom / step + 1e-9) * step;
   const max = limits.max ?? Math.ceil(wantTo / step - 1e-9) * step;

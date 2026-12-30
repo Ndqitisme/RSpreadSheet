@@ -32,6 +32,9 @@ pub const REL_TYPE_CHART: &str =
 pub const REL_TYPE_CHART_STRICT: &str =
     "http://purl.oclc.org/ooxml/officeDocument/relationships/chart";
 
+pub const REL_TYPE_THEME: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+
 const EMU_PER_PX_F64: f64 = 9525.0;
 
 /// Maximum recursive nesting depth for `<xdr:grpSp>` and `<mc:AlternateContent>` drawing elements,
