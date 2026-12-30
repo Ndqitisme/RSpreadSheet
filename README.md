@@ -41,7 +41,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Data tools**
 
-- **Flash Fill (`Ctrl+E`)**: pure-Rust multi-tier pattern synthesis from user examples.
+- **Flash Fill (`Ctrl+E`)**: learns from one or more examples how to split, join and reorder columns, change case, drop Vietnamese accents, and rewrite dates, numbers and phone numbers, with conditions where needed. It skips rows that do not fit and tells which filled cells to check.
 - **Smart Data Cleanup**: Trim Whitespace, Cleanup Suggestions, Convert Text to Numbers, Change Case (Unicode and Vietnamese-aware), and Remove Blank Rows.
 - **Column Stats and Randomize Range**: summary metrics and top values per column, plus Fisher-Yates range shuffling.
 - **Local Filter Views**: per-viewer local filtering applied directly to the viewport spatial index without mutating shared sheet filters or emitting collaboration operations.
