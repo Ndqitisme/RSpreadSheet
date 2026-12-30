@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+mod column_index;
 pub mod criteria;
 pub mod diagnostics;
 pub mod eval;

@@ -165,7 +165,7 @@ impl CalcRuleFormulas<'_> {
         formula: &str,
         base: CellPos,
         at: (CellCoord, CellPos),
-        typed: &HashMap<CellCoord, EvalScalar>,
+        typed: &CoordHashMap<CellCoord, EvalScalar>,
         read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
     ) -> Option<T> {
         self.with_value_and_spills(formula, base, at, typed, None, read)
@@ -176,8 +176,8 @@ impl CalcRuleFormulas<'_> {
         formula: &str,
         base: CellPos,
         at: (CellCoord, CellPos),
-        typed: &HashMap<CellCoord, EvalScalar>,
-        spills: Option<&HashMap<CellCoord, Option<VisualRect>>>,
+        typed: &CoordHashMap<CellCoord, EvalScalar>,
+        spills: Option<&CoordHashMap<CellCoord, Option<VisualRect>>>,
         read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
     ) -> Option<T> {
         let formula = translate_shared_formula(formula, base, at.1);
@@ -194,7 +194,7 @@ impl RuleFormulas for CalcRuleFormulas<'_> {
             return RuleValue::Invalid;
         };
         let at = (CellCoord::new(sheet, row, col), at);
-        let value = self.with_value(formula, base, at, &HashMap::new(), |session, value| {
+        let value = self.with_value(formula, base, at, &CoordHashMap::default(), |session, value| {
             session.to_scalar(&value)
         });
         match value {
@@ -1085,7 +1085,7 @@ impl WorkbookEngine {
             verbatim_formulas: &self.verbatim_formulas,
             verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
-        let none = HashMap::new();
+        let none = CoordHashMap::default();
 
         let is_text = is_explicit_text_style(self.wb.styles.get(store.get_cell(row, col).style));
         let value = match classify_user_input(
@@ -1228,7 +1228,7 @@ impl WorkbookEngine {
             verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
         let place = (CellCoord::new(store.id, row, col), at);
-        let value = formulas.with_value(source, base, place, &HashMap::new(), |_, value| value);
+        let value = formulas.with_value(source, base, place, &CoordHashMap::default(), |_, value| value);
         match value {
             Some(EvalValue::Reference(reference)) => {
                 let mut items = Vec::new();
@@ -1774,7 +1774,7 @@ impl WorkbookEngine {
         if !name.eq_ignore_ascii_case("HYPERLINK") {
             return None;
         }
-        let typed = HashMap::new();
+        let typed = CoordHashMap::default();
         let mut session = self.calc.session_at(&self.wb, at, &typed);
         let address = session.eval_expr(at.sheet, args.first()?, &Default::default());
         let EvalScalar::Text(address) = session.to_scalar(&address) else {

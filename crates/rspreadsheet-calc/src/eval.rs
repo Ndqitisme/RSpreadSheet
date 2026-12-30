@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{
@@ -22,9 +22,10 @@ use crate::ast::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
     SheetReferenceResolver, UnaryOp, resolve_range_axis_pair,
 };
+use crate::column_index::{ColumnCaches, MatchedRows};
 use crate::criteria::{CmpOp, CompiledCriteria};
 use crate::functions;
-use crate::graph::CalcGraph;
+use crate::graph::{CalcGraph, QueuedSpatialIndex};
 use crate::value::{
     Array2D, CustomEvalContext, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedArea,
     ResolvedRef, ScalarKey, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
@@ -68,6 +69,10 @@ pub(crate) struct OverlaySheetIndex {
     pub(crate) col_gen: CoordHashMap<(SheetId, u32), u64>,
     pub(crate) row_gen: CoordHashMap<(SheetId, u32), u64>,
     pub(crate) next_gen: u64,
+    /// Rows written so far in each column, in order and with repeats.
+    log: CoordHashMap<(SheetId, u32), Vec<u32>>,
+    /// Counts calculated formulas that went back into the queue.
+    pub(crate) reopened: u64,
 }
 
 impl OverlaySheetIndex {
@@ -83,6 +88,7 @@ impl OverlaySheetIndex {
         let gen_id = self.next_gen;
         self.col_gen.insert((coord.sheet, vc), gen_id);
         self.row_gen.insert((coord.sheet, vr), gen_id);
+        self.log.entry((coord.sheet, vc)).or_default().push(vr);
 
         let bucket = self.sheets.entry(coord.sheet).or_default();
         bucket.bbox = Some(match bucket.bbox {
@@ -102,6 +108,10 @@ impl OverlaySheetIndex {
         if bucket.seen_coords.insert(coord) {
             bucket.by_col.entry(vc).or_default().push((vr, coord));
         }
+    }
+
+    pub(crate) fn write_log(&self, sheet: SheetId, col: u32) -> &[u32] {
+        self.log.get(&(sheet, col)).map_or(&[], Vec::as_slice)
     }
 
     #[inline]
@@ -176,7 +186,21 @@ pub(crate) struct RecalcPassCaches {
     pub(crate) sorted_numeric: CoordHashMap<(SheetId, VisualRect), CachedSortedColumn>,
     pub(crate) sorted_agg_pair:
         CoordHashMap<(SheetId, VisualRect, SheetId, VisualRect), CachedSortedAggPair>,
+    pub(crate) columns: ColumnCaches,
+    /// The cells of the ranges most recently searched one by one.
+    pub(crate) searched: Vec<SearchedRange>,
 }
+
+/// The values of a one-row or one-column range, as of `write_gen`.
+pub(crate) struct SearchedRange {
+    sheet: SheetId,
+    rect: VisualRect,
+    write_gen: u64,
+    values: Arc<Vec<EvalScalar>>,
+}
+
+/// Approximate and wildcard lookups usually share one table; keep a few.
+const MAX_SEARCHED_RANGES: usize = 16;
 
 #[inline]
 pub(crate) fn canonical_numeric_bits_15(n: f64) -> u64 {
@@ -382,6 +406,7 @@ impl<'b> EvalVm<'b> {
     }
 }
 
+/// Cells in the order they were first seen, each once.
 #[derive(Default)]
 pub(crate) struct ReadFormulaTracker {
     pub(crate) vec: Vec<CellCoord>,
@@ -390,7 +415,7 @@ pub(crate) struct ReadFormulaTracker {
 
 impl ReadFormulaTracker {
     #[inline]
-    fn record(&mut self, coord: CellCoord) {
+    pub(crate) fn record(&mut self, coord: CellCoord) {
         if self.vec.len() < 16 {
             if !self.vec.contains(&coord) {
                 self.vec.push(coord);
@@ -422,7 +447,7 @@ pub struct EvalSession<'a> {
     /// Active call-stack coordinates actually read during this evaluation (cannot be masked by `IFERROR`!).
     pub cycle_targets: RefCell<Vec<CellCoord>>,
     /// Freshly evaluated cell values computed earlier in the current recalculation pass.
-    pub overlay_values: &'a HashMap<CellCoord, EvalScalar>,
+    pub overlay_values: &'a CoordHashMap<CellCoord, EvalScalar>,
     /// Optional spatial index over `overlay_values` (populated during `recalculate_dirty`).
     pub(crate) overlay_index: Option<&'a OverlaySheetIndex>,
     /// Optional per-pass lookup/criteria/defined-name caches (populated during `recalculate_dirty`).
@@ -430,21 +455,25 @@ pub struct EvalSession<'a> {
     /// Optional overlay spill rects computed during read-only hypothetical evaluation
     /// (e.g. Custom Data Validation); `Some(rect)` overrides the spill bounds of `anchor`,
     /// `None` indicates `anchor` no longer spills in the overlay (`#SPILL!` or scalar).
-    pub(crate) overlay_spills: Option<&'a HashMap<CellCoord, Option<VisualRect>>>,
+    pub(crate) overlay_spills: Option<&'a CoordHashMap<CellCoord, Option<VisualRect>>>,
     /// Active evaluation call stack for cycle detection when evaluating nested dirty precedents.
     pub active_cells: &'a [CellCoord],
-    pub(crate) active_set: Option<&'a HashSet<CellCoord>>,
-    pub(crate) evaluated_cells: Option<&'a HashSet<CellCoord>>,
+    pub(crate) active_set: Option<&'a CoordHashSet<CellCoord>>,
+    pub(crate) evaluated_cells: Option<&'a CoordHashSet<CellCoord>>,
     /// Populated when evaluating a formula with lazy conditional branches (`IF`/`IFS`/`SWITCH`/
     /// `CHOOSE`/`IFERROR`/`IFNA`) so dirty branch precedents skipped by `ForcePrecs` are evaluated
     /// on-demand via `AfterLateDirty` only when their branch is actually taken.
-    pub(crate) queued_cells: Option<&'a HashSet<CellCoord>>,
+    pub(crate) queued_cells: Option<&'a CoordHashSet<CellCoord>>,
+    /// The same cells by position.
+    pub(crate) queued_index: Option<&'a RefCell<QueuedSpatialIndex>>,
     pub(crate) include_evaluated_reads: bool,
     /// True only when at least one cell on `active_cells` has downstream dependents (so clean
     /// formula reads by leaf formulas skip `read_formulas` tracking and forward BFS completely).
     pub(crate) track_uneval_reads: bool,
     pub(crate) empty_env: LexicalEnv,
     pub(crate) read_formulas: RefCell<ReadFormulaTracker>,
+    /// Long ranges read here that hold formulas this pass has not calculated.
+    pub(crate) settled_reads: RefCell<Vec<(SheetId, VisualRect)>>,
     /// Set to `true` whenever evaluating this cell hits a missing external workbook sheet,
     /// uncached external cell/range, or unresolved external defined name.
     pub(crate) external_cache_miss: std::cell::Cell<bool>,
@@ -559,10 +588,7 @@ impl<'a> EvalSession<'a> {
                 });
         }
         if !hit && self.queued_cells.is_some() {
-            self.graph
-                .record_queued_formulas_in_rect(self.wb, sheet, rect, |fc| {
-                    self.record_unevaluated_formula_read(fc);
-                });
+            self.record_formula_reads_in_rect(sheet, rect);
         }
         hit
     }
@@ -710,6 +736,11 @@ impl<'a> EvalSession<'a> {
     ) -> Option<Result<Option<usize>, CellError>> {
         if let Some(e) = needle.as_error() {
             return Some(Err(e));
+        }
+        if is_vertical {
+            if let Some(hit) = self.find_in_column(sid, key_rect, needle, reverse) {
+                return Some(Ok(hit));
+            }
         }
         let caches_cell = self.pass_caches?;
         let sheet = self.wb.sheet(sid)?;
@@ -953,7 +984,7 @@ impl<'a> EvalSession<'a> {
         rect: VisualRect,
         crit: &CompiledCriteria,
         date1904: bool,
-    ) -> Option<Arc<Vec<u32>>> {
+    ) -> Option<MatchedRows> {
         let is_vertical = if rect.left_col == rect.right_col {
             true
         } else if rect.top_row == rect.bottom_row {
@@ -984,6 +1015,22 @@ impl<'a> EvalSession<'a> {
                 return None;
             }
         };
+        if is_vertical {
+            let key = match crit {
+                CompiledCriteria::Text { raw, .. } => {
+                    ScalarKey::Text(fold_unicode_lowercase(raw))
+                }
+                CompiledCriteria::Numeric { target, .. } => {
+                    ScalarKey::Number(canonical_numeric_bits_15(*target))
+                }
+                CompiledCriteria::Boolean { target, .. } => ScalarKey::Bool(*target),
+                CompiledCriteria::Error { target, .. } => ScalarKey::Error(*target),
+                _ => return None,
+            };
+            if let Some(matched) = self.matching_rows_in_column(sid, rect, &key) {
+                return Some(matched);
+            }
+        }
         let caches_cell = self.pass_caches?;
         let sheet = self.wb.sheet(sid)?;
         let flags = self.area_scan_flags(&SheetTarget::Local(sid), sheet, rect);
@@ -1030,7 +1077,7 @@ impl<'a> EvalSession<'a> {
                     if self.track_uneval_reads && entry.has_formula_or_spill {
                         return None;
                     }
-                    return Some(lookup_from(entry));
+                    return Some(MatchedRows::all(lookup_from(entry)));
                 }
             }
         }
@@ -1171,7 +1218,7 @@ impl<'a> EvalSession<'a> {
             .borrow_mut()
             .criteria_exact
             .insert(cache_key, built);
-        Some(res)
+        Some(MatchedRows::all(res))
     }
 
     /// Returns a per-recalc-pass cached ascending `Arc<Vec<f64>>` of all finite numeric cells in a
@@ -2225,6 +2272,60 @@ impl<'a> EvalSession<'a> {
             }
         }
         Some(rect)
+    }
+
+    /// The values of a one-row or one-column range that a lookup searches one by one, shared by the
+    /// formulas of a pass.
+    pub(crate) fn searched_values(
+        &mut self,
+        target: &SheetTarget,
+        rect: VisualRect,
+    ) -> Result<Arc<Vec<EvalScalar>>, CellError> {
+        let is_vertical = rect.left_col == rect.right_col;
+        let mut shared = None;
+        if let (SheetTarget::Local(sid), Some(caches), Some(overlay)) =
+            (target, self.pass_caches, self.overlay_index)
+        {
+            if let Some(sheet) = self.wb.sheet(*sid) {
+                let flags = self.area_scan_flags(target, sheet, rect);
+                if !flags.check_active
+                    && !self.graph.has_any_spills()
+                    && !self.graph.has_any_circular_spills()
+                {
+                    self.record_formula_reads_in_rect(sheet, rect);
+                    let write_gen = overlay.axis_write_gen(*sid, rect, is_vertical);
+                    let known = caches.borrow().searched.iter().find_map(|s| {
+                        (s.sheet == *sid && s.rect == rect && s.write_gen == write_gen)
+                            .then(|| Arc::clone(&s.values))
+                    });
+                    if let Some(values) = known {
+                        return Ok(values);
+                    }
+                    shared = Some((*sid, caches, write_gen));
+                }
+            }
+        }
+        let area = ResolvedArea {
+            target: target.clone(),
+            rect,
+            whole_row_span: false,
+            whole_col_span: false,
+        };
+        let values = Arc::new(self.materialize_area(&area)?.values);
+        if let Some((sheet, caches, write_gen)) = shared {
+            let searched = &mut caches.borrow_mut().searched;
+            searched.retain(|s| s.sheet != sheet || s.rect != rect);
+            if searched.len() >= MAX_SEARCHED_RANGES {
+                searched.remove(0);
+            }
+            searched.push(SearchedRange {
+                sheet,
+                rect,
+                write_gen,
+                values: Arc::clone(&values),
+            });
+        }
+        Ok(values)
     }
 
     /// Materializes a [`ResolvedArea`] into a dense [`Array2D`].

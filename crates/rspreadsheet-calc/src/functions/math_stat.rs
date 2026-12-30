@@ -9,6 +9,7 @@ use rspreadsheet_locale::{
 use rspreadsheet_model::{CellError, FormulaId};
 
 use crate::ast::{BuiltinOrLambda, ExprAst};
+use crate::column_index::{Fold, MatchedRows};
 use crate::criteria::CompiledCriteria;
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::value::{Array2D, EvalScalar, EvalValue, ResolvedArea, ScalarKey, SheetTarget};
@@ -498,6 +499,21 @@ fn for_each_numeric_arg(
     Ok(())
 }
 
+/// Sum, count, smallest and largest of the numbers of a single range, shared by the formulas of a
+/// pass that read it from the same first row.
+fn shared_fold(session: &EvalSession<'_>, args: &[EvalValue]) -> Option<Result<Fold, CellError>> {
+    let [EvalValue::Reference(range)] = args else {
+        return None;
+    };
+    let [area] = range.areas.as_slice() else {
+        return None;
+    };
+    let SheetTarget::Local(sheet) = area.target else {
+        return None;
+    };
+    session.fold_numbers(sheet, area.rect)
+}
+
 /// Rows `SUBTOTAL` and `AGGREGATE` leave out.
 #[derive(Clone, Copy)]
 enum SkippedRows {
@@ -900,6 +916,9 @@ fn fn_sum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
+    if let Some(fold) = shared_fold(session, args) {
+        return EvalValue::Scalar(fold.map_or_else(EvalScalar::Error, |f| EvalScalar::from_f64(f.sum)));
+    }
     let mut acc = 0.0f64;
     match for_each_numeric_arg(session, args, false, &mut |n| {
         acc = excel_snap_add(acc, n);
@@ -1198,6 +1217,15 @@ fn fn_average(session: &mut EvalSession<'_>, args: &[EvalValue], include_a: bool
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
+    if !include_a {
+        if let Some(fold) = shared_fold(session, args) {
+            return EvalValue::Scalar(match fold {
+                Ok(f) if f.count == 0 => EvalScalar::Error(CellError::Div0),
+                Ok(f) => EvalScalar::from_f64(f.sum / (f.count as f64)),
+                Err(e) => EvalScalar::Error(e),
+            });
+        }
+    }
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
     match for_each_numeric_arg(session, args, include_a, &mut |n| {
@@ -1223,6 +1251,15 @@ fn fn_min_or_max(
 ) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
+    }
+    if !include_a {
+        if let Some(fold) = shared_fold(session, args) {
+            return EvalValue::Scalar(match fold {
+                Ok(f) if f.count == 0 => EvalScalar::Number(0.0),
+                Ok(f) => EvalScalar::from_f64(if is_min { f.min } else { f.max }),
+                Err(e) => EvalScalar::Error(e),
+            });
+        }
     }
     let mut best: Option<f64> = None;
     match for_each_numeric_arg(session, args, include_a, &mut |n| {
@@ -1465,7 +1502,7 @@ impl<'a> RangeOrArray<'a> {
         sess: &EvalSession<'_>,
         crit: &CompiledCriteria,
         date1904: bool,
-    ) -> Option<std::sync::Arc<Vec<u32>>> {
+    ) -> Option<MatchedRows> {
         if let Self::Ref(area) = self {
             if let SheetTarget::Local(sid) = area.target {
                 return sess.criteria_exact_offsets_in_local_1d(sid, area.rect, crit, date1904);
@@ -1602,46 +1639,6 @@ impl<'a, 'b> FastRoaReader<'a, 'b> {
 
 /// Intersects two strictly ascending sorted offset slices into `out` (galloping binary search
 /// when one slice is much smaller than the other, linear merge otherwise).
-fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    if small.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(small.len());
-    if large.len() >= small.len().saturating_mul(8) {
-        let mut lo = 0usize;
-        for &x in small {
-            if lo >= large.len() {
-                break;
-            }
-            match large[lo..].binary_search(&x) {
-                Ok(pos) => {
-                    out.push(x);
-                    lo += pos + 1;
-                }
-                Err(pos) => {
-                    lo += pos;
-                }
-            }
-        }
-    } else {
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < small.len() && j < large.len() {
-            match small[i].cmp(&large[j]) {
-                Ordering::Less => i += 1,
-                Ordering::Greater => j += 1,
-                Ordering::Equal => {
-                    out.push(small[i]);
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-    }
-    out
-}
-
 enum CriteriaGrid {
     Scalar(EvalScalar),
     Array(Array2D),
@@ -1741,11 +1738,11 @@ fn collect_indexed_candidates(
     crits: &[CompiledCriteria],
     date1904: bool,
 ) -> Option<(Vec<u32>, Vec<usize>)> {
-    let mut indexed: Vec<(usize, std::sync::Arc<Vec<u32>>)> = Vec::new();
+    let mut indexed: Vec<MatchedRows> = Vec::new();
     let mut unindexed: Vec<usize> = Vec::new();
     for (idx, (roa, crit)) in roas.iter().zip(crits.iter()).enumerate() {
         if let Some(offsets) = roa.try_exact_offsets(sess, crit, date1904) {
-            indexed.push((idx, offsets));
+            indexed.push(offsets);
         } else {
             unindexed.push(idx);
         }
@@ -1753,16 +1750,13 @@ fn collect_indexed_candidates(
     if indexed.is_empty() {
         return None;
     }
-    indexed.sort_unstable_by_key(|(_, list)| list.len());
-    if indexed[0].1.is_empty() {
-        return Some((Vec::new(), unindexed));
-    }
-    let mut cur: Vec<u32> = indexed[0].1.as_ref().clone();
-    for (_, next_list) in &indexed[1..] {
-        cur = intersect_sorted_u32(&cur, next_list);
+    indexed.sort_by_key(MatchedRows::len);
+    let mut cur: Vec<u32> = indexed[0].offsets().collect();
+    for next in &indexed[1..] {
         if cur.is_empty() {
             break;
         }
+        next.retain_matched(&mut cur);
     }
     Some((cur, unindexed))
 }
@@ -2315,7 +2309,7 @@ fn eval_sumif_or_averageif_single(
             let mut cnt = 0u64;
             let mut err_hit: Option<CellError> = None;
             let mut cycle_hit: Option<rspreadsheet_model::CellCoord> = None;
-            for &off in offsets.iter() {
+            for off in offsets.offsets() {
                 let (r_off, c_off) = if is_vertical { (off, 0) } else { (0, off) };
                 match val_reader.get_offset(session, r_off, c_off, &mut cycle_hit) {
                     EvalScalar::Error(e) => {

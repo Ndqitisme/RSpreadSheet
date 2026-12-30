@@ -246,6 +246,64 @@ struct SpillEntry {
     is_dynamic_result: bool,
 }
 
+impl SpillEntry {
+    /// Whether the entry concerns cells other than its anchor. Every `XLOOKUP` or `FILTER` that returns
+    /// one value has an entry that does not.
+    fn is_spread(&self) -> bool {
+        self.attempted_rect.is_some() || !self.ghost_cells.is_empty() || !self.blocked_cells.is_empty()
+    }
+}
+
+/// Spill state by anchor, with the few anchors that can touch other cells kept apart, so that questions
+/// about a range do not go through every single-value entry.
+#[derive(Default)]
+struct SpillTable {
+    entries: CoordHashMap<CellCoord, SpillEntry>,
+    spread: CoordHashSet<CellCoord>,
+}
+
+impl SpillTable {
+    fn insert(&mut self, anchor: CellCoord, entry: SpillEntry) {
+        if entry.is_spread() {
+            self.spread.insert(anchor);
+        } else {
+            self.spread.remove(&anchor);
+        }
+        self.entries.insert(anchor, entry);
+    }
+
+    fn remove(&mut self, anchor: &CellCoord) {
+        self.spread.remove(anchor);
+        self.entries.remove(anchor);
+    }
+
+    #[inline]
+    fn get(&self, anchor: &CellCoord) -> Option<&SpillEntry> {
+        self.entries.get(anchor)
+    }
+
+    fn get_mut(&mut self, anchor: &CellCoord) -> Option<&mut SpillEntry> {
+        self.entries.get_mut(anchor)
+    }
+
+    fn contains_key(&self, anchor: &CellCoord) -> bool {
+        self.entries.contains_key(anchor)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &CellCoord> + '_ {
+        self.entries.keys()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&CellCoord, &SpillEntry)> + '_ {
+        self.entries.iter()
+    }
+
+    #[inline]
+    fn has_spread(&self) -> bool {
+        !self.spread.is_empty()
+    }
+}
+
 /// Ghost spill cell slot retained for an anchor locked in `#CALC!`, tracking its relative
 /// visual offset `(dr, dc)` from `anchor` so intervening `insert_rows_at` / `insert_cols_at`
 /// never trap cells pushed outside the spill footprint in a stale circular reference.
@@ -282,6 +340,8 @@ struct SingleEvalResult {
     dyn_deps: Vec<DynamicDep>,
     sp_deps: Vec<CellCoord>,
     uneval_formula_reads: Vec<CellCoord>,
+    /// Ranges holding settled formulas that the search for a runtime cycle looks through.
+    settled_reads: Vec<(SheetId, VisualRect)>,
     cycle_targets: Vec<CellCoord>,
     external_cache_miss: bool,
     unparseable_dep_miss: bool,
@@ -517,10 +577,10 @@ struct SheetQueuedIndex {
 }
 
 #[derive(Default)]
-struct QueuedSpatialIndex {
-    sheets: HashMap<SheetId, SheetQueuedIndex>,
-    positions: HashMap<CellCoord, (u32, u32)>,
-    live_flags: HashMap<CellCoord, bool>,
+pub(crate) struct QueuedSpatialIndex {
+    sheets: CoordHashMap<SheetId, SheetQueuedIndex>,
+    positions: CoordHashMap<CellCoord, (u32, u32)>,
+    live_flags: CoordHashMap<CellCoord, bool>,
 }
 
 impl QueuedSpatialIndex {
@@ -592,11 +652,11 @@ impl QueuedSpatialIndex {
         }
     }
 
-    fn for_each_live_in_rect<F: FnMut(CellCoord)>(
+    pub(crate) fn for_each_live_in_rect<F: FnMut(CellCoord)>(
         &mut self,
         sid: SheetId,
         rect: VisualRect,
-        evaluated: &HashSet<CellCoord>,
+        evaluated: &CoordHashSet<CellCoord>,
         mut f: F,
     ) {
         let Some(sh) = self.sheets.get_mut(&sid) else {
@@ -672,7 +732,7 @@ type DefinedNameAstSlot = (String, Option<Arc<ExprAst>>);
 #[derive(Default)]
 struct DefinedNameAstCache {
     sheet_stamps: Vec<DefinedNameSheetStamp>,
-    entries: HashMap<SheetId, HashMap<String, DefinedNameAstSlot>>,
+    entries: CoordHashMap<SheetId, HashMap<String, DefinedNameAstSlot>>,
 }
 
 /// Compact inline reverse-dependency set for `point_dependents` and `spill_dependents`.
@@ -798,53 +858,53 @@ pub struct CalcGraph {
     /// Reverse point-dependency edges: `precedent -> {dependent_formulas}`.
     point_dependents: CoordHashMap<CellCoord, SmallDepSet>,
     /// Per-sheet static range watchers: `sheet_id -> [(dependent_formula, watched_range)]`.
-    range_watchers: HashMap<SheetId, WatcherList<WatchedBoundRange>>,
+    range_watchers: CoordHashMap<SheetId, WatcherList<WatchedBoundRange>>,
     /// Per-sheet runtime dynamic range watchers (`INDIRECT` / `OFFSET` / `SUMIF` / `AVERAGEIF`): `sheet_id -> [(dependent, rect)]`.
-    dynamic_watchers: HashMap<SheetId, WatcherList<VisualRect>>,
+    dynamic_watchers: CoordHashMap<SheetId, WatcherList<VisualRect>>,
     /// Spill-reference watchers (`A1#`): `spill_anchor -> {dependent_formulas}`.
     spill_dependents: CoordHashMap<CellCoord, SmallDepSet>,
     /// Formulas invoking volatile functions (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
-    volatiles: HashSet<CellCoord>,
+    volatiles: CoordHashSet<CellCoord>,
     /// Cells whose result depends on which rows are hidden.
-    hidden_row_readers: HashSet<CellCoord>,
+    hidden_row_readers: CoordHashSet<CellCoord>,
     /// Hidden rows of each sheet, as a checksum, when those cells were last calculated.
-    last_hidden_rows: HashMap<SheetId, u64>,
+    last_hidden_rows: CoordHashMap<SheetId, u64>,
     /// Formula cells currently locked in an unresolved circular reference (`#CALC!`).
-    active_circulars: HashSet<CellCoord>,
+    active_circulars: CoordHashSet<CellCoord>,
 
     /// Spill state keyed by anchor cell coordinate.
-    spills: HashMap<CellCoord, SpillEntry>,
+    spills: SpillTable,
     /// Reverse lookup from non-anchor ghost cell -> owning spill anchor.
-    spill_owners: HashMap<CellCoord, CellCoord>,
+    spill_owners: CoordHashMap<CellCoord, CellCoord>,
     /// Historical ghost spill footprint retained for anchors currently locked in `active_circulars`
     /// so cycles passing through ghost spill cells (`B2` of `B1 = =VSTACK(...)`) never lose their
     /// dependency link when `clear_spill_of_anchor` clears `B2` to `CellValue::Empty`.
-    circular_spill_ghosts: HashMap<CellCoord, Vec<CircularGhostSlot>>,
+    circular_spill_ghosts: CoordHashMap<CellCoord, Vec<CircularGhostSlot>>,
     /// Reverse lookup from cleared circular ghost cell -> `(circular_spill_anchor, dr, dc)`.
-    circular_spill_owners: HashMap<CellCoord, (CellCoord, u32, u32)>,
+    circular_spill_owners: CoordHashMap<CellCoord, (CellCoord, u32, u32)>,
     /// Former ghost cells whose spill or circular anchor was replaced/removed prior to `recalculate_dirty`.
-    pending_wake_coords: HashSet<CellCoord>,
+    pending_wake_coords: CoordHashSet<CellCoord>,
 
     /// Observed `(rows.layout_epoch(), cols.layout_epoch())` per sheet to detect raw row/col insertions, deletions, or moves.
-    last_sheet_epochs: HashMap<SheetId, (u64, u64)>,
+    last_sheet_epochs: CoordHashMap<SheetId, (u64, u64)>,
     /// Observed `SheetStore::formula_clear_epoch()` per sheet to skip `O(ALL_FORMULAS)` overwrite scans.
-    last_sheet_formula_clear_epochs: HashMap<SheetId, u64>,
+    last_sheet_formula_clear_epochs: CoordHashMap<SheetId, u64>,
     /// Verified sparse populated-row index per local sheet (`O(populated_rows)` full-column scans).
-    sheet_row_caches: std::sync::RwLock<HashMap<SheetId, CachedPopulatedRows>>,
+    sheet_row_caches: std::sync::RwLock<CoordHashMap<SheetId, CachedPopulatedRows>>,
     /// Spatial bucket index over watched ranges per sheet, invalidated on static edge or axis changes.
-    watched_rects: std::sync::RwLock<HashMap<SheetId, Arc<WatchedRects>>>,
+    watched_rects: std::sync::RwLock<CoordHashMap<SheetId, Arc<WatchedRects>>>,
     /// Persistent parsed AST cache for `DefinedName` (`NameRef`) lookups.
     defined_name_asts: std::sync::RwLock<DefinedNameAstCache>,
     /// Formula coordinates whose latest evaluation encountered a missing external workbook cache entry.
-    stale_external_cells: HashSet<CellCoord>,
+    stale_external_cells: CoordHashSet<CellCoord>,
     /// Verbatim/unparseable formula cells tracked outside `CalcGraph` whose cached `<v>` cannot be recalculated.
-    opaque_cached_cells: HashSet<CellCoord>,
+    opaque_cached_cells: CoordHashSet<CellCoord>,
     /// Formula coordinates whose latest evaluation encountered an unparseable local `DefinedName`.
-    stale_unparseable_dep_cells: HashSet<CellCoord>,
+    stale_unparseable_dep_cells: CoordHashSet<CellCoord>,
     /// Bound formula coordinates transitively downstream of any stale external, opaque, or unparseable cell.
-    stale_downstream_cells: HashSet<CellCoord>,
+    stale_downstream_cells: CoordHashSet<CellCoord>,
     /// Bound formula coordinates transitively downstream of a missing external workbook cache cell.
-    stale_external_downstream_cells: HashSet<CellCoord>,
+    stale_external_downstream_cells: CoordHashSet<CellCoord>,
 
     custom_fns: HashMap<String, Box<dyn CustomFunction>>,
     resolver: Option<Arc<dyn SheetReferenceResolver>>,
@@ -876,28 +936,28 @@ impl CalcGraph {
             pending_tail_fids: CoordHashSet::default(),
             needs_initial_eval_coords: CoordHashSet::default(),
             point_dependents: CoordHashMap::default(),
-            range_watchers: HashMap::new(),
-            dynamic_watchers: HashMap::new(),
+            range_watchers: CoordHashMap::default(),
+            dynamic_watchers: CoordHashMap::default(),
             spill_dependents: CoordHashMap::default(),
-            volatiles: HashSet::new(),
-            hidden_row_readers: HashSet::new(),
-            last_hidden_rows: HashMap::new(),
-            active_circulars: HashSet::new(),
-            spills: HashMap::new(),
-            spill_owners: HashMap::new(),
-            circular_spill_ghosts: HashMap::new(),
-            circular_spill_owners: HashMap::new(),
-            pending_wake_coords: HashSet::new(),
-            last_sheet_epochs: HashMap::new(),
-            last_sheet_formula_clear_epochs: HashMap::new(),
-            sheet_row_caches: std::sync::RwLock::new(HashMap::new()),
-            watched_rects: std::sync::RwLock::new(HashMap::new()),
+            volatiles: CoordHashSet::default(),
+            hidden_row_readers: CoordHashSet::default(),
+            last_hidden_rows: CoordHashMap::default(),
+            active_circulars: CoordHashSet::default(),
+            spills: SpillTable::default(),
+            spill_owners: CoordHashMap::default(),
+            circular_spill_ghosts: CoordHashMap::default(),
+            circular_spill_owners: CoordHashMap::default(),
+            pending_wake_coords: CoordHashSet::default(),
+            last_sheet_epochs: CoordHashMap::default(),
+            last_sheet_formula_clear_epochs: CoordHashMap::default(),
+            sheet_row_caches: std::sync::RwLock::new(CoordHashMap::default()),
+            watched_rects: std::sync::RwLock::new(CoordHashMap::default()),
             defined_name_asts: std::sync::RwLock::new(DefinedNameAstCache::default()),
-            stale_external_cells: HashSet::new(),
-            opaque_cached_cells: HashSet::new(),
-            stale_unparseable_dep_cells: HashSet::new(),
-            stale_downstream_cells: HashSet::new(),
-            stale_external_downstream_cells: HashSet::new(),
+            stale_external_cells: CoordHashSet::default(),
+            opaque_cached_cells: CoordHashSet::default(),
+            stale_unparseable_dep_cells: CoordHashSet::default(),
+            stale_downstream_cells: CoordHashSet::default(),
+            stale_external_downstream_cells: CoordHashSet::default(),
             custom_fns: HashMap::new(),
             resolver: None,
             empty_env: Arc::new(HashMap::new()),
@@ -1021,8 +1081,8 @@ impl CalcGraph {
         &self,
         wb: &Workbook,
         excluded: &HashSet<CellCoord>,
-    ) -> HashSet<CellCoord> {
-        let mut visited = HashSet::new();
+    ) -> CoordHashSet<CellCoord> {
+        let mut visited = CoordHashSet::default();
         let mut q = VecDeque::new();
         for &vc in &self.volatiles {
             if !excluded.contains(&vc)
@@ -1060,7 +1120,7 @@ impl CalcGraph {
         self.stale_downstream_cells.clear();
         self.stale_external_downstream_cells.clear();
         if !self.stale_external_cells.is_empty() {
-            let mut ext_visited: HashSet<CellCoord> = HashSet::new();
+            let mut ext_visited: CoordHashSet<CellCoord> = CoordHashSet::default();
             let mut ext_q: VecDeque<CellCoord> = VecDeque::new();
             for &c in &self.stale_external_cells {
                 if ext_visited.insert(c) {
@@ -1082,7 +1142,7 @@ impl CalcGraph {
         {
             return;
         }
-        let mut visited: HashSet<CellCoord> = HashSet::new();
+        let mut visited: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut q: VecDeque<CellCoord> = VecDeque::new();
         for &c in self
             .stale_external_cells
@@ -1444,7 +1504,48 @@ impl CalcGraph {
 
     #[inline]
     pub(crate) fn has_any_spills(&self) -> bool {
-        !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty()
+        self.spills.has_spread() || !self.circular_spill_ghosts.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_any_active_circular(&self) -> bool {
+        !self.active_circulars.is_empty()
+    }
+
+    /// Formulas in the visual column `col` that can depend on another formula, by row.
+    pub(crate) fn dependent_formulas_in_column(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        col: u32,
+    ) -> Vec<(u32, CellCoord)> {
+        let Some(cid) = sheet.cols.id_at(col) else {
+            return Vec::new();
+        };
+        if self.needs_initial_eval_coords.is_empty() {
+            let column = VisualRect {
+                top_row: 0,
+                left_col: col,
+                bottom_row: sheet.rows.len().saturating_sub(1),
+                right_col: col,
+            };
+            let mut out = Vec::new();
+            sheet.for_each_cell_in_visual_rect(column, |row, _, rid, cid, view| {
+                let c = CellCoord::new(sheet.id, rid, cid);
+                if view.formula.is_some() && self.formula_can_depend_on_other_formula(c) {
+                    out.push((row, c));
+                }
+            });
+            return out;
+        }
+        let mut out: Vec<(u32, CellCoord)> = self
+            .cell_to_fid
+            .keys()
+            .filter(|c| c.sheet == sheet.id && c.col == cid)
+            .filter(|&&c| self.formula_can_depend_on_other_formula(c))
+            .filter_map(|&c| Some((sheet.rows.index_of(c.row)?, c)))
+            .collect();
+        out.sort_unstable_by_key(|&(row, _)| row);
+        out
     }
 
     #[inline]
@@ -1999,7 +2100,7 @@ impl CalcGraph {
     /// Removes any formula bound to `cell`, clearing its DAG edges and any ghost spill cells it owned on `wb`.
     pub fn remove_formula(&mut self, wb: &mut Workbook, cell: (SheetId, RowId, ColId)) {
         let coord = CellCoord::new(cell.0, cell.1, cell.2);
-        let cleared = self.clear_spill_of_anchor(wb, coord, &HashSet::new());
+        let cleared = self.clear_spill_of_anchor(wb, coord, &CoordHashSet::default());
         self.pending_wake_coords
             .extend(cleared.into_iter().map(|(g, _)| g));
         let former_circ = self.clear_circular_spill_of_anchor(coord);
@@ -2166,7 +2267,7 @@ impl CalcGraph {
         if self.hidden_row_readers.is_empty() {
             return Vec::new();
         }
-        let now: HashMap<SheetId, u64> = wb
+        let now: CoordHashMap<SheetId, u64> = wb
             .sheets
             .iter()
             .map(|sheet| {
@@ -2432,7 +2533,7 @@ impl CalcGraph {
         excluded_volatiles: Option<&HashSet<CellCoord>>,
     ) -> RecalcReport {
         let mut report = RecalcReport::default();
-        let seed_set: HashSet<CellCoord> = dirty_seeds
+        let seed_set: CoordHashSet<CellCoord> = dirty_seeds
             .iter()
             .map(|&(s, r, c)| CellCoord::new(s, r, c))
             .collect();
@@ -2443,8 +2544,8 @@ impl CalcGraph {
         // Step 0: Detect sheet axis layout shifts (`insert_rows_at`, `remove_row_at`, `move_row`),
         // deleted sheets, or out-of-band `SheetStore` formula clears in `O(sheets)` BEFORE touching
         // any formula entries!
-        let mut shifted_sheets = HashSet::new();
-        let mut formula_cleared_sheets = HashSet::new();
+        let mut shifted_sheets = CoordHashSet::default();
+        let mut formula_cleared_sheets = CoordHashSet::default();
         for sheet in &wb.sheets {
             let cur_epochs = (sheet.rows.layout_epoch(), sheet.cols.layout_epoch());
             let prev = self.last_sheet_epochs.insert(sheet.id, cur_epochs);
@@ -2462,7 +2563,7 @@ impl CalcGraph {
                 formula_cleared_sheets.insert(sheet.id);
             }
         }
-        let live_sheet_ids: HashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
+        let live_sheet_ids: CoordHashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
         let mut had_deleted_sheet = false;
         self.last_sheet_epochs.retain(|sid, _| {
             let keep = live_sheet_ids.contains(sid);
@@ -2488,8 +2589,8 @@ impl CalcGraph {
         // Step 2: Detect formulas overwritten on `SheetStore` by plain constants or deleted rows/cols.
         // Fast O(|dirty_seeds|) path when no sheet deleted rows/cols/sheets or cleared formulas out-of-band!
         let mut worklist: VecDeque<CellCoord> = VecDeque::new();
-        let mut queued: HashSet<CellCoord> = HashSet::new();
-        let mut queued_index = QueuedSpatialIndex::default();
+        let mut queued: CoordHashSet<CellCoord> = CoordHashSet::default();
+        let queued_index = RefCell::new(QueuedSpatialIndex::default());
 
         let mut overwritten_formulas = Vec::new();
         if had_deleted_sheet || !shifted_sheets.is_empty() || !formula_cleared_sheets.is_empty() {
@@ -2537,7 +2638,7 @@ impl CalcGraph {
         }
 
         let mut init_work: Vec<CellCoord> = Vec::new();
-        if !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty() {
+        if self.spills.has_spread() || !self.circular_spill_ghosts.is_empty() {
             let mut spill_work = VecDeque::new();
             self.reconcile_spill_edits(wb, &seed_set, &mut spill_work, &mut queued);
             init_work.extend(spill_work);
@@ -2590,7 +2691,7 @@ impl CalcGraph {
 
         for &seed in &seed_set {
             let mut seed_deps = VecDeque::new();
-            let mut seed_dep_set = HashSet::new();
+            let mut seed_dep_set = CoordHashSet::default();
             self.collect_formula_output_dependents(wb, seed, &mut seed_deps, &mut seed_dep_set);
             for dep in seed_deps {
                 if !self.volatiles.contains(&dep) && queued.insert(dep) {
@@ -2602,7 +2703,7 @@ impl CalcGraph {
             let pending_wakes: Vec<CellCoord> = self.pending_wake_coords.drain().collect();
             for wc in pending_wakes {
                 let mut wake_deps = VecDeque::new();
-                let mut wake_set = HashSet::new();
+                let mut wake_set = CoordHashSet::default();
                 self.collect_direct_dependents_of_cell(wb, wc, &mut wake_deps, &mut wake_set);
                 for dep in wake_deps {
                     if !self.volatiles.contains(&dep) && queued.insert(dep) {
@@ -2613,7 +2714,7 @@ impl CalcGraph {
         }
         sort_coords_deterministic(wb, &mut init_work);
         for c in init_work {
-            queued_index.record_queued(wb, c);
+            queued_index.borrow_mut().record_queued(wb, c);
             worklist.push_back(c);
         }
 
@@ -2626,21 +2727,21 @@ impl CalcGraph {
                 .iter()
                 .any(|vc| !is_skipped_volatile(vc) && self.cell_to_fid.contains_key(vc));
         if worklist.is_empty() && !has_live_volatiles {
-            self.populate_report_active_states(&HashSet::new(), &mut report);
+            self.populate_report_active_states(&CoordHashSet::default(), &mut report);
             self.refresh_stale_downstream_cells(wb);
             return report;
         }
 
         // Step 5: Heap-stack wavefront evaluation with on-demand precedent ordering, runtime cycle reachability,
         // two-wave volatile scheduling, unrestricted precedent-change requeueing, and value-equality pruning!
-        let mut evaluated_this_pass: HashSet<CellCoord> = HashSet::new();
-        let mut requeue_counts: HashMap<CellCoord, u8> = HashMap::new();
-        let mut probed_dyn_cycles: HashSet<(CellCoord, CellCoord)> = HashSet::new();
-        let mut overlay_values: HashMap<CellCoord, EvalScalar> = HashMap::new();
+        let mut evaluated_this_pass: CoordHashSet<CellCoord> = CoordHashSet::default();
+        let mut requeue_counts: CoordHashMap<CellCoord, u8> = CoordHashMap::default();
+        let mut probed_dyn_cycles: CoordHashSet<(CellCoord, CellCoord)> = CoordHashSet::default();
+        let mut overlay_values: CoordHashMap<CellCoord, EvalScalar> = CoordHashMap::default();
         let mut overlay_index = OverlaySheetIndex::default();
         let pass_caches = RefCell::new(RecalcPassCaches::default());
-        let mut changed_set: HashSet<CellCoord> = HashSet::new();
-        let mut circular_set: HashSet<CellCoord> = HashSet::new();
+        let mut changed_set: CoordHashSet<CellCoord> = CoordHashSet::default();
+        let mut circular_set: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut volatiles_seeded = false;
 
         loop {
@@ -2654,7 +2755,7 @@ impl CalcGraph {
                     &seed_set,
                     &mut worklist,
                     &mut queued,
-                    &mut queued_index,
+                    &queued_index,
                     &mut evaluated_this_pass,
                     &mut requeue_counts,
                     &mut probed_dyn_cycles,
@@ -2682,7 +2783,7 @@ impl CalcGraph {
                 for vc in vol_wave {
                     queued.insert(vc);
                     worklist.push_back(vc);
-                    queued_index.record_queued(wb, vc);
+                    queued_index.borrow_mut().record_queued(wb, vc);
                 }
                 if !worklist.is_empty() {
                     continue;
@@ -2862,12 +2963,12 @@ impl CalcGraph {
 
     fn populate_report_active_states(
         &mut self,
-        pass_circulars: &HashSet<CellCoord>,
+        pass_circulars: &CoordHashSet<CellCoord>,
         report: &mut RecalcReport,
     ) {
         self.active_circulars
             .retain(|c| self.cell_to_fid.contains_key(c));
-        let mut circ_union: HashSet<CellCoord> = self.active_circulars.clone();
+        let mut circ_union: CoordHashSet<CellCoord> = self.active_circulars.clone();
         for &c in pass_circulars {
             if self.cell_to_fid.contains_key(&c) {
                 circ_union.insert(c);
@@ -2896,18 +2997,18 @@ impl CalcGraph {
         &mut self,
         wb: &mut Workbook,
         root_cell: CellCoord,
-        seed_set: &HashSet<CellCoord>,
+        seed_set: &CoordHashSet<CellCoord>,
         worklist: &mut VecDeque<CellCoord>,
-        queued: &mut HashSet<CellCoord>,
-        queued_index: &mut QueuedSpatialIndex,
-        evaluated_this_pass: &mut HashSet<CellCoord>,
-        requeue_counts: &mut HashMap<CellCoord, u8>,
-        probed_dyn_cycles: &mut HashSet<(CellCoord, CellCoord)>,
-        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        queued: &mut CoordHashSet<CellCoord>,
+        queued_index: &RefCell<QueuedSpatialIndex>,
+        evaluated_this_pass: &mut CoordHashSet<CellCoord>,
+        requeue_counts: &mut CoordHashMap<CellCoord, u8>,
+        probed_dyn_cycles: &mut CoordHashSet<(CellCoord, CellCoord)>,
+        overlay_values: &mut CoordHashMap<CellCoord, EvalScalar>,
         overlay_index: &mut OverlaySheetIndex,
         pass_caches: &RefCell<RecalcPassCaches>,
-        changed_set: &mut HashSet<CellCoord>,
-        circular_set: &mut HashSet<CellCoord>,
+        changed_set: &mut CoordHashSet<CellCoord>,
+        circular_set: &mut CoordHashSet<CellCoord>,
         report: &mut RecalcReport,
     ) {
         if evaluated_this_pass.contains(&root_cell) {
@@ -2918,7 +3019,7 @@ impl CalcGraph {
         };
 
         let mut active_stack: Vec<CellCoord> = Vec::new();
-        let mut active_set: HashSet<CellCoord> = HashSet::new();
+        let mut active_set: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut frames: Vec<EvalCellFrame> = Vec::new();
 
         active_stack.push(root_cell);
@@ -2980,7 +3081,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
-                        queued_index.mark_evaluated(cell);
+                        queued_index.borrow_mut().mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -3019,7 +3120,7 @@ impl CalcGraph {
                             debug_assert_eq!(popped, Some(cell));
                             active_set.remove(&cell);
                             evaluated_this_pass.insert(cell);
-                            queued_index.mark_evaluated(cell);
+                            queued_index.borrow_mut().mark_evaluated(cell);
                             report.evaluated_count += 1;
                             self.commit_cell_outcome(
                                 wb,
@@ -3062,6 +3163,7 @@ impl CalcGraph {
                         &active_set,
                         evaluated_this_pass,
                         has_cond_branch.then_some(&*queued),
+                        queued_index,
                         include_evaluated_reads,
                         track_uneval_reads,
                     );
@@ -3075,23 +3177,21 @@ impl CalcGraph {
                     );
 
                     // 2. Check `dyn_deps`, `sp_deps`, AND `uneval_formula_reads`.
-                    let mut late_dirty: Vec<CellCoord> = Vec::new();
-                    let mut runtime_formula_targets: Vec<CellCoord> = Vec::new();
+                    let mut late_dirty = ReadFormulaTracker::default();
+                    let mut runtime_formula_targets = ReadFormulaTracker::default();
 
                     for &rf in &res1.uneval_formula_reads {
                         if !active_set.contains(&rf) {
                             if queued.contains(&rf)
                                 && !evaluated_this_pass.contains(&rf)
-                                && !late_dirty.contains(&rf)
                             {
-                                late_dirty.push(rf);
+                                late_dirty.record(rf);
                             }
-                            if (!evaluated_this_pass.contains(&rf)
+                            if !evaluated_this_pass.contains(&rf)
                                 || include_evaluated_reads
-                                || self.active_circulars.contains(&rf))
-                                && !runtime_formula_targets.contains(&rf)
+                                || self.active_circulars.contains(&rf)
                             {
-                                runtime_formula_targets.push(rf);
+                                runtime_formula_targets.record(rf);
                             }
                         }
                     }
@@ -3126,16 +3226,14 @@ impl CalcGraph {
                                     }
                                     if queued.contains(&fc)
                                         && !evaluated_this_pass.contains(&fc)
-                                        && !late_dirty.contains(&fc)
                                     {
-                                        late_dirty.push(fc);
+                                        late_dirty.record(fc);
                                     }
-                                    if (!evaluated_this_pass.contains(&fc)
+                                    if !evaluated_this_pass.contains(&fc)
                                         || include_evaluated_reads
-                                        || self.active_circulars.contains(&fc))
-                                        && !runtime_formula_targets.contains(&fc)
+                                        || self.active_circulars.contains(&fc)
                                     {
-                                        runtime_formula_targets.push(fc);
+                                        runtime_formula_targets.record(fc);
                                     }
                                 };
                                 st.for_each_cell_in_visual_rect(
@@ -3159,7 +3257,7 @@ impl CalcGraph {
                                         }
                                     }
                                 }
-                                for &anchor in self.spills.keys() {
+                                for &anchor in &self.spills.spread {
                                     if anchor.sheet == dep.sheet
                                         && self.active_cell_spills_into_rect(st, anchor, dep.rect)
                                     {
@@ -3188,37 +3286,39 @@ impl CalcGraph {
                         } else {
                             if queued.contains(&sp)
                                 && !evaluated_this_pass.contains(&sp)
-                                && !late_dirty.contains(&sp)
                             {
-                                late_dirty.push(sp);
+                                late_dirty.record(sp);
                             }
                             if self.cell_to_fid.contains_key(&sp)
                                 && !evaluated_this_pass.contains(&sp)
-                                && !runtime_formula_targets.contains(&sp)
                             {
-                                runtime_formula_targets.push(sp);
+                                runtime_formula_targets.record(sp);
                             }
                         }
                     }
 
-                    if !hit_cycle && track_uneval_reads && !runtime_formula_targets.is_empty() {
+                    if !hit_cycle
+                        && track_uneval_reads
+                        && !(runtime_formula_targets.vec.is_empty() && res1.settled_reads.is_empty())
+                    {
                         let (reached_targets, path_nodes) = self.find_downstream_paths_from_stack(
                             wb,
                             &active_stack,
-                            &runtime_formula_targets,
+                            &runtime_formula_targets.vec,
+                            &res1.settled_reads,
+                            evaluated_this_pass,
                         );
                         for target in reached_targets {
                             if probed_dyn_cycles.insert((cell, target)) {
                                 for &pnode in &path_nodes {
                                     if !active_set.contains(&pnode) {
                                         evaluated_this_pass.remove(&pnode);
+                                        overlay_index.reopened += 1;
                                         queued.insert(pnode);
-                                        queued_index.record_queued(wb, pnode);
+                                        queued_index.borrow_mut().record_queued(wb, pnode);
                                     }
                                 }
-                                if !late_dirty.contains(&target) {
-                                    late_dirty.push(target);
-                                }
+                                late_dirty.record(target);
                             }
                         }
                     }
@@ -3229,7 +3329,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
-                        queued_index.mark_evaluated(cell);
+                        queued_index.borrow_mut().mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -3247,7 +3347,8 @@ impl CalcGraph {
                             overlay_index,
                             changed_set,
                         );
-                    } else if !late_dirty.is_empty() {
+                    } else if !late_dirty.vec.is_empty() {
+                        let mut late_dirty = late_dirty.vec;
                         sort_coords_deterministic(wb, &mut late_dirty);
                         frames.push(EvalCellFrame {
                             cell,
@@ -3295,7 +3396,7 @@ impl CalcGraph {
                         debug_assert_eq!(popped, Some(cell));
                         active_set.remove(&cell);
                         evaluated_this_pass.insert(cell);
-                        queued_index.mark_evaluated(cell);
+                        queued_index.borrow_mut().mark_evaluated(cell);
                         report.evaluated_count += 1;
                         self.commit_cell_outcome(
                             wb,
@@ -3383,6 +3484,7 @@ impl CalcGraph {
                             &active_set,
                             evaluated_this_pass,
                             has_cond_branch.then_some(&*queued),
+                            queued_index,
                             include_evaluated_reads,
                             false,
                         );
@@ -3453,7 +3555,7 @@ impl CalcGraph {
                     debug_assert_eq!(popped, Some(cell));
                     active_set.remove(&cell);
                     evaluated_this_pass.insert(cell);
-                    queued_index.mark_evaluated(cell);
+                    queued_index.borrow_mut().mark_evaluated(cell);
                     report.evaluated_count += 1;
                     self.commit_cell_outcome(
                         wb,
@@ -3530,22 +3632,25 @@ impl CalcGraph {
     }
 
     /// Forward-BFS from `active_stack` over the formula dependency graph to check whether any
-    /// dynamic target in `targets` actually depends (directly or transitively) on a cell currently
+    /// dynamic target in `targets`, or formula of `target_ranges` that this pass has not calculated,
+    /// actually depends (directly or transitively) on a cell currently
     /// on `active_stack`. Returns `(reached_targets, all_intermediate_nodes_on_paths)`.
     fn find_downstream_paths_from_stack(
         &self,
         wb: &Workbook,
         active_stack: &[CellCoord],
         targets: &[CellCoord],
+        target_ranges: &[(SheetId, VisualRect)],
+        evaluated: &CoordHashSet<CellCoord>,
     ) -> (Vec<CellCoord>, Vec<CellCoord>) {
-        let stack_set: HashSet<CellCoord> = active_stack.iter().copied().collect();
+        let stack_set: CoordHashSet<CellCoord> = active_stack.iter().copied().collect();
         let mut bfs_q: VecDeque<CellCoord> = VecDeque::new();
-        let mut visited: HashSet<CellCoord> = stack_set.clone();
-        let mut reverse_parents: HashMap<CellCoord, Vec<CellCoord>> = HashMap::new();
+        let mut visited: CoordHashSet<CellCoord> = stack_set.clone();
+        let mut reverse_parents: CoordHashMap<CellCoord, Vec<CellCoord>> = CoordHashMap::default();
 
         for &ac in active_stack {
             let mut direct_q = VecDeque::new();
-            let mut direct_s = HashSet::new();
+            let mut direct_s = CoordHashSet::default();
             self.collect_formula_output_dependents(wb, ac, &mut direct_q, &mut direct_s);
             for dep in direct_q {
                 if !stack_set.contains(&dep) {
@@ -3563,7 +3668,7 @@ impl CalcGraph {
 
         while let Some(cur) = bfs_q.pop_front() {
             let mut direct_q = VecDeque::new();
-            let mut direct_s = HashSet::new();
+            let mut direct_s = CoordHashSet::default();
             self.collect_formula_output_dependents(wb, cur, &mut direct_q, &mut direct_s);
             for dep in direct_q {
                 if !stack_set.contains(&dep) {
@@ -3584,12 +3689,33 @@ impl CalcGraph {
                 reached.push(t);
             }
         }
+        if !target_ranges.is_empty() {
+            for &c in &visited {
+                let in_range = |&(sid, rect): &(SheetId, VisualRect)| {
+                    sid == c.sheet
+                        && wb.sheet(sid).is_some_and(|s| {
+                            s.rows
+                                .index_of(c.row)
+                                .zip(s.cols.index_of(c.col))
+                                .is_some_and(|(vr, vc)| rect.contains(vr, vc))
+                        })
+                };
+                if !stack_set.contains(&c)
+                    && !evaluated.contains(&c)
+                    && target_ranges.iter().any(in_range)
+                    && self.formula_can_depend_on_other_formula(c)
+                    && !reached.contains(&c)
+                {
+                    reached.push(c);
+                }
+            }
+        }
         if reached.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
         // Trace backwards from `reached` to collect only nodes lying on directed paths `active_stack -> ... -> t`.
-        let mut path_set: HashSet<CellCoord> = HashSet::new();
+        let mut path_set: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut back_q: VecDeque<CellCoord> = VecDeque::new();
         for &t in &reached {
             if path_set.insert(t) {
@@ -3615,7 +3741,7 @@ impl CalcGraph {
         &'a self,
         wb: &'a Workbook,
         at: CellCoord,
-        values: &'a HashMap<CellCoord, EvalScalar>,
+        values: &'a CoordHashMap<CellCoord, EvalScalar>,
     ) -> EvalSession<'a> {
         self.session_at_with_spills(wb, at, values, None)
     }
@@ -3626,8 +3752,8 @@ impl CalcGraph {
         &'a self,
         wb: &'a Workbook,
         at: CellCoord,
-        values: &'a HashMap<CellCoord, EvalScalar>,
-        overlay_spills: Option<&'a HashMap<CellCoord, Option<VisualRect>>>,
+        values: &'a CoordHashMap<CellCoord, EvalScalar>,
+        overlay_spills: Option<&'a CoordHashMap<CellCoord, Option<VisualRect>>>,
     ) -> EvalSession<'a> {
         EvalSession {
             wb,
@@ -3650,10 +3776,12 @@ impl CalcGraph {
             active_set: None,
             evaluated_cells: None,
             queued_cells: None,
+            queued_index: None,
             include_evaluated_reads: false,
             track_uneval_reads: false,
             empty_env: Arc::clone(&self.empty_env),
             read_formulas: RefCell::new(ReadFormulaTracker::default()),
+            settled_reads: RefCell::new(Vec::new()),
             external_cache_miss: std::cell::Cell::new(false),
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection: false,
@@ -3670,7 +3798,7 @@ impl CalcGraph {
         wb: &Workbook,
         seed: CellCoord,
         seed_val: EvalScalar,
-    ) -> HashMap<CellCoord, EvalScalar> {
+    ) -> CoordHashMap<CellCoord, EvalScalar> {
         self.eval_overlay_dependents_with_spills(wb, seed, seed_val)
             .0
     }
@@ -3685,15 +3813,15 @@ impl CalcGraph {
         seed: CellCoord,
         seed_val: EvalScalar,
     ) -> (
-        HashMap<CellCoord, EvalScalar>,
-        HashMap<CellCoord, Option<VisualRect>>,
+        CoordHashMap<CellCoord, EvalScalar>,
+        CoordHashMap<CellCoord, Option<VisualRect>>,
     ) {
-        let mut overlay = HashMap::new();
+        let mut overlay = CoordHashMap::default();
         overlay.insert(seed, seed_val);
-        let mut overlay_spills: HashMap<CellCoord, Option<VisualRect>> = HashMap::new();
+        let mut overlay_spills: CoordHashMap<CellCoord, Option<VisualRect>> = CoordHashMap::default();
 
         let mut bfs: VecDeque<CellCoord> = VecDeque::new();
-        let mut seen: HashSet<CellCoord> = HashSet::new();
+        let mut seen: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut order: Vec<CellCoord> = Vec::new();
         seen.insert(seed);
         self.collect_formula_output_dependents(wb, seed, &mut bfs, &mut seen);
@@ -3709,7 +3837,7 @@ impl CalcGraph {
                 bfs.push_back(owner);
             }
         }
-        for (&anchor, sp) in &self.spills {
+        for (&anchor, sp) in self.spills.iter() {
             if sp.blocked_cells.contains(&seed)
                 && self.cell_to_fid.contains_key(&anchor)
                 && seen.insert(anchor)
@@ -3743,7 +3871,7 @@ impl CalcGraph {
         // Track spilled ghost coordinates written by each formula anchor inside `overlay`,
         // seeded with each formula's currently materialized spill ghosts so shrinking or
         // erroring formulas clear their previous ghosts to `Empty` in `overlay`.
-        let mut overlay_ghosts: HashMap<CellCoord, Vec<CellCoord>> = HashMap::new();
+        let mut overlay_ghosts: CoordHashMap<CellCoord, Vec<CellCoord>> = CoordHashMap::default();
         for &dep in &order {
             if let Some(sp) = self.spills.get(&dep) {
                 if !sp.ghost_cells.is_empty() {
@@ -4020,13 +4148,14 @@ impl CalcGraph {
         owner: CellCoord,
         ast: &ExprAst,
         legacy_implicit_intersection: bool,
-        overlay_values: &HashMap<CellCoord, EvalScalar>,
+        overlay_values: &CoordHashMap<CellCoord, EvalScalar>,
         overlay_index: Option<&OverlaySheetIndex>,
         pass_caches: Option<&RefCell<RecalcPassCaches>>,
         active_stack: &[CellCoord],
-        active_set: &HashSet<CellCoord>,
-        evaluated_this_pass: &HashSet<CellCoord>,
-        queued_cells: Option<&HashSet<CellCoord>>,
+        active_set: &CoordHashSet<CellCoord>,
+        evaluated_this_pass: &CoordHashSet<CellCoord>,
+        queued_cells: Option<&CoordHashSet<CellCoord>>,
+        queued_index: &RefCell<QueuedSpatialIndex>,
         include_evaluated_reads: bool,
         track_uneval_reads: bool,
     ) -> SingleEvalResult {
@@ -4051,10 +4180,12 @@ impl CalcGraph {
             active_set: Some(active_set),
             evaluated_cells: Some(evaluated_this_pass),
             queued_cells,
+            queued_index: Some(queued_index),
             include_evaluated_reads,
             track_uneval_reads,
             empty_env: Arc::clone(&self.empty_env),
             read_formulas: RefCell::new(ReadFormulaTracker::default()),
+            settled_reads: RefCell::new(Vec::new()),
             external_cache_miss: std::cell::Cell::new(false),
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection,
@@ -4069,6 +4200,7 @@ impl CalcGraph {
             dyn_deps: session.dynamic_deps,
             sp_deps: session.spill_deps,
             uneval_formula_reads: session.read_formulas.into_inner().vec,
+            settled_reads: session.settled_reads.into_inner(),
             cycle_targets: session.cycle_targets.into_inner(),
             external_cache_miss,
             unparseable_dep_miss,
@@ -4083,16 +4215,16 @@ impl CalcGraph {
         anchor: CellCoord,
         fid: FormulaId,
         outcome: EvaluatedOutcome,
-        seed_set: &HashSet<CellCoord>,
+        seed_set: &CoordHashSet<CellCoord>,
         worklist: &mut VecDeque<CellCoord>,
-        queued: &mut HashSet<CellCoord>,
-        queued_index: &mut QueuedSpatialIndex,
-        evaluated_this_pass: &mut HashSet<CellCoord>,
-        requeue_counts: &mut HashMap<CellCoord, u8>,
-        circular_set: &HashSet<CellCoord>,
-        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        queued: &mut CoordHashSet<CellCoord>,
+        queued_index: &RefCell<QueuedSpatialIndex>,
+        evaluated_this_pass: &mut CoordHashSet<CellCoord>,
+        requeue_counts: &mut CoordHashMap<CellCoord, u8>,
+        circular_set: &CoordHashSet<CellCoord>,
+        overlay_values: &mut CoordHashMap<CellCoord, EvalScalar>,
         overlay_index: &mut OverlaySheetIndex,
-        changed_set: &mut HashSet<CellCoord>,
+        changed_set: &mut CoordHashSet<CellCoord>,
     ) {
         let was_initial = self
             .formulas
@@ -4353,16 +4485,17 @@ impl CalcGraph {
             if !evaluated_this_pass.contains(&dep) {
                 if queued.insert(dep) {
                     worklist.push_back(dep);
-                    queued_index.record_queued(wb_ref, dep);
+                    queued_index.borrow_mut().record_queued(wb_ref, dep);
                 }
             } else {
                 let cnt = requeue_counts.entry(dep).or_insert(0);
                 if *cnt < MAX_REQUEUES_PER_CELL_PER_PASS {
                     *cnt += 1;
                     evaluated_this_pass.remove(&dep);
+                    overlay_index.reopened += 1;
                     queued.insert(dep);
                     worklist.push_back(dep);
-                    queued_index.record_queued(wb_ref, dep);
+                    queued_index.borrow_mut().record_queued(wb_ref, dep);
                 }
             }
         };
@@ -4381,7 +4514,7 @@ impl CalcGraph {
                 self.sync_cached_row_mutation(wb, mc.sheet, mc.row);
                 changed_set.insert(mc);
                 let mut next_deps = VecDeque::new();
-                let mut next_set = HashSet::new();
+                let mut next_set = CoordHashSet::default();
                 self.collect_direct_dependents_of_cell(wb, mc, &mut next_deps, &mut next_set);
                 for dep in next_deps {
                     record_wake(dep, mc);
@@ -4471,7 +4604,7 @@ impl CalcGraph {
 
         if exited_cycle && !modified_coords.contains(&anchor) {
             let mut next_deps = VecDeque::new();
-            let mut next_set = HashSet::new();
+            let mut next_set = CoordHashSet::default();
             self.collect_formula_output_dependents(wb, anchor, &mut next_deps, &mut next_set);
             for dep in next_deps {
                 record_wake(dep, anchor);
@@ -4481,7 +4614,7 @@ impl CalcGraph {
         for rgc in &released_circular_ghosts {
             if !modified_coords.contains(rgc) {
                 let mut next_deps = VecDeque::new();
-                let mut next_set = HashSet::new();
+                let mut next_set = CoordHashSet::default();
                 self.collect_direct_dependents_of_cell(wb, *rgc, &mut next_deps, &mut next_set);
                 for dep in next_deps {
                     record_wake(dep, *rgc);
@@ -4517,7 +4650,7 @@ impl CalcGraph {
         old_anchor_val: &CellValue,
         old_ghosts: &[(CellCoord, CellValue)],
         cleared_ghosts: Vec<(CellCoord, CellValue)>,
-        overlay_values: &mut HashMap<CellCoord, EvalScalar>,
+        overlay_values: &mut CoordHashMap<CellCoord, EvalScalar>,
         overlay_index: &mut OverlaySheetIndex,
         modified_coords: &mut Vec<CellCoord>,
     ) {
@@ -4641,7 +4774,7 @@ impl CalcGraph {
             return;
         }
 
-        let old_ghost_map: HashMap<CellCoord, CellValue> = old_ghosts.iter().cloned().collect();
+        let old_ghost_map: CoordHashMap<CellCoord, CellValue> = old_ghosts.iter().cloned().collect();
         let mut new_ghosts: Vec<(CellCoord, CellValue)> =
             Vec::with_capacity(arr.values.len().saturating_sub(1));
 
@@ -4697,7 +4830,7 @@ impl CalcGraph {
             }
         }
 
-        let new_ghost_coords: HashSet<CellCoord> = new_ghosts.iter().map(|(c, _)| *c).collect();
+        let new_ghost_coords: CoordHashSet<CellCoord> = new_ghosts.iter().map(|(c, _)| *c).collect();
         for (gc, old_gv) in cleared_ghosts {
             if !new_ghost_coords.contains(&gc) {
                 overlay_values.insert(gc, EvalScalar::Empty);
@@ -4725,7 +4858,7 @@ impl CalcGraph {
         &mut self,
         wb: &mut Workbook,
         anchor: CellCoord,
-        seed_set: &HashSet<CellCoord>,
+        seed_set: &CoordHashSet<CellCoord>,
     ) -> Vec<(CellCoord, CellValue)> {
         let Some(sp) = self.spills.get_mut(&anchor) else {
             return Vec::new();
@@ -4756,12 +4889,12 @@ impl CalcGraph {
     fn reconcile_spill_edits(
         &mut self,
         wb: &mut Workbook,
-        seed_set: &HashSet<CellCoord>,
+        seed_set: &CoordHashSet<CellCoord>,
         worklist: &mut VecDeque<CellCoord>,
-        queued: &mut HashSet<CellCoord>,
+        queued: &mut CoordHashSet<CellCoord>,
     ) {
         let mut dirty_anchors = Vec::new();
-        for (&anchor, sp) in &mut self.spills {
+        for (&anchor, sp) in &mut self.spills.entries {
             let Some(sheet) = wb.sheet(anchor.sheet) else {
                 continue;
             };
@@ -4929,7 +5062,7 @@ impl CalcGraph {
         wb: &Workbook,
         cell: CellCoord,
         out_q: &mut VecDeque<CellCoord>,
-        out_set: &mut HashSet<CellCoord>,
+        out_set: &mut CoordHashSet<CellCoord>,
     ) {
         let mut push = |dep: CellCoord| {
             if self.cell_to_fid.contains_key(&dep) && out_set.insert(dep) {
@@ -4989,7 +5122,7 @@ impl CalcGraph {
         wb: &Workbook,
         cell: CellCoord,
         out_q: &mut VecDeque<CellCoord>,
-        out_set: &mut HashSet<CellCoord>,
+        out_set: &mut CoordHashSet<CellCoord>,
     ) {
         self.collect_direct_dependents_of_cell(wb, cell, out_q, out_set);
 
@@ -5131,7 +5264,19 @@ impl CalcGraph {
                 on_coord(CellCoord::new(sheet.id, rid, cid));
             }
         });
-        if !self.needs_initial_eval_coords.is_empty() {
+        let cells = u64::from(rect.row_span()) * u64::from(rect.col_span());
+        if cells < self.needs_initial_eval_coords.len() as u64 {
+            for vr in rect.top_row..=rect.bottom_row {
+                for vc in rect.left_col..=rect.right_col {
+                    if let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) {
+                        let fc = CellCoord::new(sheet.id, rid, cid);
+                        if self.needs_initial_eval_coords.contains(&fc) {
+                            on_coord(fc);
+                        }
+                    }
+                }
+            }
+        } else {
             for &fc in &self.needs_initial_eval_coords {
                 if fc.sheet == sheet.id
                     && sheet
@@ -5144,7 +5289,7 @@ impl CalcGraph {
                 }
             }
         }
-        for &anchor in self.spills.keys() {
+        for &anchor in &self.spills.spread {
             if anchor.sheet == sheet.id && self.active_cell_spills_into_rect(sheet, anchor, rect) {
                 on_coord(anchor);
             }
@@ -5155,21 +5300,17 @@ impl CalcGraph {
         &self,
         wb: &Workbook,
         fid: FormulaId,
-        queued: &HashSet<CellCoord>,
-        queued_index: &mut QueuedSpatialIndex,
-        evaluated: &HashSet<CellCoord>,
+        queued: &CoordHashSet<CellCoord>,
+        queued_index: &RefCell<QueuedSpatialIndex>,
+        evaluated: &CoordHashSet<CellCoord>,
     ) -> Vec<CellCoord> {
         let Some(entry) = self.formulas.get(&fid) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut found = ReadFormulaTracker::default();
         let mut add = |c: CellCoord| {
-            if c != entry.owner
-                && queued.contains(&c)
-                && !evaluated.contains(&c)
-                && !out.contains(&c)
-            {
-                out.push(c);
+            if c != entry.owner && queued.contains(&c) && !evaluated.contains(&c) {
+                found.record(c);
             }
         };
 
@@ -5222,19 +5363,20 @@ impl CalcGraph {
                 }
             } else {
                 for &(sid, rect) in &ranges {
-                    queued_index.for_each_live_in_rect(sid, rect, evaluated, &mut add);
+                    queued_index.borrow_mut().for_each_live_in_rect(sid, rect, evaluated, &mut add);
                 }
                 for d in dyn_deps {
-                    queued_index.for_each_live_in_rect(d.sheet, d.rect, evaluated, &mut add);
+                    queued_index.borrow_mut().for_each_live_in_rect(d.sheet, d.rect, evaluated, &mut add);
                 }
             }
 
             // Also check active or circular spill anchors that could spill into any precedent range
             // from outside the range (O(|spills|) instead of O(|queued|)!).
-            if !self.spills.is_empty() || !self.circular_spill_ghosts.is_empty() {
+            if self.spills.has_spread() || !self.circular_spill_ghosts.is_empty() {
                 for &anchor in self
                     .spills
-                    .keys()
+                    .spread
+                    .iter()
                     .chain(self.circular_spill_ghosts.keys())
                 {
                     if anchor == entry.owner
@@ -5259,13 +5401,14 @@ impl CalcGraph {
             }
         }
 
+        let mut out = found.vec;
         sort_coords_deterministic(wb, &mut out);
         out
     }
 
-    fn upgrade_pending_tail_bindings(&mut self, wb: &mut Workbook, shifted_sheets: &HashSet<SheetId>) {
+    fn upgrade_pending_tail_bindings(&mut self, wb: &mut Workbook, shifted_sheets: &CoordHashSet<SheetId>) {
         if !self.pending_tail_fids.is_empty() {
-            let mut required_sizes: HashMap<SheetId, (u32, u32)> = HashMap::new();
+            let mut required_sizes: CoordHashMap<SheetId, (u32, u32)> = CoordHashMap::default();
             for &fid in &self.pending_tail_fids {
                 if let Some(entry) = self.formulas.get(&fid) {
                     collect_pending_tail_bounds(
@@ -5490,7 +5633,7 @@ fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
 fn mark_active_stack_cycles(
     active_stack: &[CellCoord],
     cycle_targets: &[CellCoord],
-    circular_set: &mut HashSet<CellCoord>,
+    circular_set: &mut CoordHashSet<CellCoord>,
 ) -> bool {
     let mut hit = false;
     for ct in cycle_targets {
@@ -5550,7 +5693,7 @@ fn coord_sort_key(wb: &Workbook, c: CellCoord) -> (u16, u32, u32, u64, u64) {
 #[inline]
 fn sort_coords_deterministic(wb: &Workbook, coords: &mut [CellCoord]) {
     if coords.len() > 1 {
-        coords.sort_unstable_by_key(|&c| coord_sort_key(wb, c));
+        coords.sort_by_cached_key(|&c| coord_sort_key(wb, c));
     }
 }
 
@@ -5929,7 +6072,7 @@ fn collect_pending_tail_bounds(
     wb: &Workbook,
     owner_sheet: SheetId,
     root_ast: &ExprAst,
-    req: &mut HashMap<SheetId, (u32, u32)>,
+    req: &mut CoordHashMap<SheetId, (u32, u32)>,
 ) {
     let mut stack = walk_from(root_ast);
     while let Some(ast) = stack.pop() {

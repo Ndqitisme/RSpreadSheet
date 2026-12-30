@@ -473,7 +473,7 @@ fn search_1d_area(
     needle: &EvalScalar,
     match_mode: i64,
     search_mode: i64,
-    lazy_vec: &mut Option<Vec<EvalScalar>>,
+    lazy_vec: &mut Option<std::sync::Arc<Vec<EvalScalar>>>,
 ) -> Result<Option<usize>, CellError> {
     if let Some(e) = needle.as_error() {
         return Err(e);
@@ -495,17 +495,7 @@ fn search_1d_area(
     }
     let vec = match lazy_vec {
         Some(v) => v,
-        None => {
-            let key_area = ResolvedArea {
-                target: target.clone(),
-                rect: key_rect,
-                whole_row_span: false,
-                whole_col_span: false,
-            };
-            let arr = session.materialize_area(&key_area)?;
-            *lazy_vec = Some(arr.values);
-            lazy_vec.as_ref().unwrap()
-        }
+        None => &*lazy_vec.insert(session.searched_values(target, key_rect)?),
     };
     search_vector_1d(needle, vec, match_mode, search_mode, session.culture)
 }
@@ -547,7 +537,7 @@ fn fn_xmatch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     Err(e) => return EvalValue::error(e),
                 },
             };
-            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+            let mut lazy_vec: Option<std::sync::Arc<Vec<EvalScalar>>> = None;
             if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
                 return EvalValue::Scalar(
                     match search_1d_area(
@@ -686,7 +676,7 @@ fn fn_xlookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     Err(e) => return EvalValue::error(e),
                 },
             };
-            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+            let mut lazy_vec: Option<std::sync::Arc<Vec<EvalScalar>>> = None;
 
             if let Some(needle) = session.try_as_fast_scalar(&args[0]) {
                 return match search_1d_area(
@@ -1194,7 +1184,7 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     Err(e) => return EvalValue::error(e),
                 },
             };
-            let mut lazy_vec: Option<Vec<EvalScalar>> = None;
+            let mut lazy_vec: Option<std::sync::Arc<Vec<EvalScalar>>> = None;
             let mut eval_one = |sess: &mut EvalSession<'_>, raw_needle: &EvalScalar| -> EvalScalar {
                 if let Some(e) = raw_needle.as_error() {
                     return EvalScalar::Error(e);
@@ -1225,21 +1215,10 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 } else {
                     let vec = match &lazy_vec {
                         Some(v) => v,
-                        None => {
-                            let key_area = ResolvedArea {
-                                target: area.target.clone(),
-                                rect,
-                                whole_row_span: false,
-                                whole_col_span: false,
-                            };
-                            match sess.materialize_area(&key_area) {
-                                Ok(arr) => {
-                                    lazy_vec = Some(arr.values);
-                                    lazy_vec.as_ref().unwrap()
-                                }
-                                Err(e) => return EvalScalar::Error(e),
-                            }
-                        }
+                        None => match sess.searched_values(&area.target, rect) {
+                            Ok(values) => &*lazy_vec.insert(values),
+                            Err(e) => return EvalScalar::Error(e),
+                        },
                     };
                     match classic_approx_match(needle, vec, match_type > 0) {
                         Some(idx) => EvalScalar::Number((idx + 1) as f64),
@@ -1466,7 +1445,7 @@ fn fn_vlookup_or_hlookup(
                 }
             };
 
-            let mut lazy_keys: Option<Vec<EvalScalar>> = None;
+            let mut lazy_keys: Option<std::sync::Arc<Vec<EvalScalar>>> = None;
             let mut eval_one = |sess: &mut EvalSession<'_>, raw_needle: &EvalScalar| -> EvalScalar {
                 if let Some(e) = raw_needle.as_error() {
                     return EvalScalar::Error(e);
@@ -1496,21 +1475,10 @@ fn fn_vlookup_or_hlookup(
                 } else {
                     let vec = match &lazy_keys {
                         Some(v) => v,
-                        None => {
-                            let key_area = ResolvedArea {
-                                target: area.target.clone(),
-                                rect: key_rect,
-                                whole_row_span: false,
-                                whole_col_span: false,
-                            };
-                            match sess.materialize_area(&key_area) {
-                                Ok(arr) => {
-                                    lazy_keys = Some(arr.values);
-                                    lazy_keys.as_ref().unwrap()
-                                }
-                                Err(e) => return EvalScalar::Error(e),
-                            }
-                        }
+                        None => match sess.searched_values(&area.target, key_rect) {
+                            Ok(values) => &*lazy_keys.insert(values),
+                            Err(e) => return EvalScalar::Error(e),
+                        },
                     };
                     classic_approx_match(needle, vec, true)
                 };
@@ -1725,17 +1693,11 @@ fn fn_lookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                         right_col: rect.right_col,
                     }
                 };
-                let key_area = ResolvedArea {
-                    target: area.target.clone(),
-                    rect: key_rect,
-                    whole_row_span: false,
-                    whole_col_span: false,
-                };
-                let key_arr = match session.materialize_area(&key_area) {
-                    Ok(a) => a,
+                let keys = match session.searched_values(&area.target, key_rect) {
+                    Ok(values) => values,
                     Err(e) => return EvalValue::error(e),
                 };
-                let Some(idx) = classic_approx_match(&needle, &key_arr.values, true) else {
+                let Some(idx) = classic_approx_match(&needle, &keys, true) else {
                     return EvalValue::error(CellError::NA);
                 };
                 let (r, c) = if is_vert {
