@@ -279,16 +279,13 @@ async function buildViewerJs() {
       platform: 'browser',
     });
   }
-  // The chart painter is the editor's, so `packages/core` is built first.
-  if (fs.existsSync(path.join(REPO_ROOT, 'packages', 'core', 'dist', 'charts', 'index.js'))) {
-    await esbuild.build({
-      ...common,
-      entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'charts-loader.ts')],
-      outfile: path.join(VIEWER_DIST_DIR, 'rspreadsheet-charts.js'),
-      format: 'esm',
-      platform: 'browser',
-    });
-  }
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'charts-loader.ts')],
+    outfile: path.join(VIEWER_DIST_DIR, 'rspreadsheet-charts.js'),
+    format: 'esm',
+    platform: 'browser',
+  });
   const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
   if (fs.existsSync(fullGlue)) {
     await esbuild.build({

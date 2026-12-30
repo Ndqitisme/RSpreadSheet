@@ -102,6 +102,7 @@ export class ChartPictures {
   clear(): void {
     this.pictures.clear();
     this.wanted.clear();
+    this.failed = false;
     clearTimeout(this.timer);
     this.timer = undefined;
   }

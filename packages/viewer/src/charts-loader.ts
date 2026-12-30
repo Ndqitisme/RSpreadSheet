@@ -4,4 +4,5 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-export { drawChart } from '../../core/dist/charts/index.js';
+// From the source: `packages/core` may be built after this package.
+export { drawChart } from '../../core/src/charts/index.js';
