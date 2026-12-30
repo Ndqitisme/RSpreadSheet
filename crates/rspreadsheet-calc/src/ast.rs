@@ -14,6 +14,7 @@ use rspreadsheet_model::{
 pub use rspreadsheet_model::SheetReferenceResolver;
 
 use crate::functions::is_known_builtin;
+use crate::value::split_lambda_param;
 use crate::xlfn::{
     is_dynamic_array_function_name, is_volatile_function_name, openxml_function_prefix,
 };
@@ -2436,12 +2437,13 @@ fn fmt_step<'a>(
                             seq.push(FmtTask::PushChar(sep));
                         }
                         if idx < param_count {
-                            if let Some(param_name) = extract_ident_name(arg) {
-                                let mut decl = String::new();
-                                if openxml {
-                                    decl.push_str("_xlpm.");
-                                }
-                                decl.push_str(param_name);
+                            if let Some(declared) = extract_ident_name(arg) {
+                                let (param_name, optional) = split_lambda_param(declared);
+                                let decl = match (openxml, optional) {
+                                    (true, true) => format!("_xlop.{param_name}"),
+                                    (true, false) => format!("_xlpm.{param_name}"),
+                                    (false, _) => declared.to_string(),
+                                };
                                 seq.push(FmtTask::PushOwned(decl));
                                 seq.push(FmtTask::PushLexicalParam(param_name));
                                 continue;

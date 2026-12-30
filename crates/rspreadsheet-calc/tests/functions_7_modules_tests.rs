@@ -228,7 +228,7 @@ fn module3_let_lambda_map_reduce_scan_and_groupby_pivotby() {
         720.0
     );
     assert_eq!(
-        eval_num("=LAMBDA(a, b, IF(ISOMITTED(b), a*10, a+b))(7)"),
+        eval_num("=LAMBDA(a, [b], IF(ISOMITTED(b), a*10, a+b))(7)"),
         70.0
     );
     assert_eq!(

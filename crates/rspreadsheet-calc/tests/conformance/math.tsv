@@ -3577,7 +3577,7 @@ A2	{10;7;9;27;2;"99";TRUE}
 [cases]
 MAX	=MAX(A2:A8)	27	DEF	text and booleans in a range are ignored
 MAX	=MAX(A2:A6,30)	30	DEF
-MAX	=MAX((D:D<>"")*ROW(D:D))	3	DEF	KNOWN: a whole column is cut to its used rows, so the two arrays differ in size
+MAX	=MAX((D:D<>"")*ROW(D:D))	3	DEF
 MAX	=MAX(,-1)	0	XL:MAX_MIN.xlsx!Sheet1!H51	an omitted argument is zero
 [grid]
 A2	1

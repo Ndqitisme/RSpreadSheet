@@ -40,6 +40,7 @@ Sources:
 | `GS` | an example or rule on the function's page at support.google.com |
 | `XL:<workbook>!<sheet>!<cell>` | computed by Microsoft Excel and stored in a workbook of the [IronCalc](https://github.com/ironcalc/IronCalc) or [Apache POI](https://github.com/apache/poi) test suites |
 | `LO` | computed by LibreOffice 24.2 |
+| `WEB:<site>` | a worked example with its result on that site, for behaviour that Microsoft's page does not show (`GROUPBY`, `PIVOTBY`, references in `MAP`) |
 | `DEF` | the mathematical definition, computed independently (mpmath, SciPy or by hand) |
 
 A note that starts with `KNOWN:` marks a case the engine still gets wrong. The test then requires the mismatch, so the note has to go when the function is fixed.

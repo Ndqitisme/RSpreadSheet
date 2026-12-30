@@ -2433,7 +2433,7 @@ ISREF	=ISREF(FILTER(L1:L2, L1:L2>0))	FALSE	XL:ISREF.xlsx!Sheet1!D20
 L1:M2	{1,FALSE;2,FALSE}
 [cases]
 ISREF	=ISREF(XYZ1)	FALSE	MS	past the last column, so a name
-ISREF	=ISREF(FILTER(L1:L2,M1:M2,L1:L2))	FALSE	XL:ISREF.xlsx!Sheet1!D17	KNOWN: FILTER passes its if_empty reference through
+ISREF	=ISREF(FILTER(L1:L2,M1:M2,L1:L2))	FALSE	XL:ISREF.xlsx!Sheet1!D17
 
 # N
 [grid]

@@ -11,7 +11,8 @@ use rspreadsheet_locale::{
     parse_date_text, parse_number_text, parse_time_text, round_15_significant,
 };
 use rspreadsheet_model::{
-    CellCoord, CellError, CellValue, SheetId, SheetStore, StringInterner, VisualRect, Workbook,
+    CellCoord, CellError, CellValue, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, SheetStore,
+    StringInterner, VisualRect, Workbook,
 };
 
 use crate::ast::ExprAst;
@@ -486,6 +487,20 @@ impl Array2D {
         self.rows == 1 && self.cols == 1
     }
 
+    /// Rows and columns of an operation on `arrays`: the longest of each. A range like `B:B` is read only
+    /// up to the used area, so next to it the numbers of all rows (`(B:B<>"")*ROW(B:B)`) stop there too.
+    pub(crate) fn broadcast_shape(arrays: &[&Array2D]) -> (usize, usize) {
+        let longest = |len: fn(&Array2D) -> usize, whole: u32| {
+            let max = arrays.iter().map(|a| len(a)).max().unwrap_or(0);
+            if max < whole as usize {
+                return max;
+            }
+            let cut = arrays.iter().map(|a| len(a)).filter(|&n| n > 1 && n < max).max();
+            cut.unwrap_or(max)
+        };
+        (longest(|a| a.rows, EXCEL_MAX_ROWS), longest(|a| a.cols, EXCEL_MAX_COLS))
+    }
+
     /// Broadcasts `self` at `(r, c)` following Excel 365 rules (`1`-sized axis repeats;
     /// out-of-range index on `>1`-sized axis yields `#N/A`).
     #[inline]
@@ -513,12 +528,62 @@ pub enum LambdaCallable {
         owner_sheet: SheetId,
     },
     EtaBuiltin(String),
+    /// Several aggregations side by side: `HSTACK(SUM, AVERAGE)` as the function of `GROUPBY` / `PIVOTBY`,
+    /// each with the label of its result column.
+    Row(Vec<(Arc<str>, LambdaCallable)>),
+}
+
+/// Splits a `LAMBDA` parameter as kept in the AST into its name and whether it is optional (`[b]`).
+pub(crate) fn split_lambda_param(declared: &str) -> (&str, bool) {
+    match declared.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+        Some(name) => (name, true),
+        None => (declared, false),
+    }
+}
+
+impl LambdaCallable {
+    /// Whether a call with `count` arguments fits the parameters.
+    pub(crate) fn accepts(&self, count: usize) -> bool {
+        match self {
+            Self::Closure { params, .. } => {
+                count <= params.len()
+                    && params[count..].iter().all(|declared| split_lambda_param(declared).1)
+            }
+            Self::EtaBuiltin(_) => true,
+            Self::Row(_) => false,
+        }
+    }
+
+    /// Scope of a call of this closure's body: every parameter bound to its argument, or to
+    /// [`EvalValue::Omitted`] for an optional one that was left out. `#VALUE!` for a missing required
+    /// argument or one too many.
+    pub(crate) fn bind_args(
+        params: &[String],
+        args: &[EvalValue],
+        env: &LexicalEnv,
+    ) -> Result<LexicalEnv, CellError> {
+        if args.len() > params.len() {
+            return Err(CellError::Value);
+        }
+        let mut scope = (**env).clone();
+        for (idx, declared) in params.iter().enumerate() {
+            let (name, optional) = split_lambda_param(declared);
+            let val = match args.get(idx) {
+                Some(v) => v.clone(),
+                None if optional => EvalValue::Omitted,
+                None => return Err(CellError::Value),
+            };
+            scope.insert(name.to_lowercase(), val);
+        }
+        Ok(Arc::new(scope))
+    }
 }
 
 impl PartialEq for LambdaCallable {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::EtaBuiltin(a), Self::EtaBuiltin(b)) => a == b,
+            (Self::Row(a), Self::Row(b)) => a == b,
             (
                 Self::Closure {
                     params: p1,

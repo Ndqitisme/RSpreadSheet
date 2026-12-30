@@ -72,10 +72,15 @@ fn wasm32_large_i64_arguments_never_wrap_around() {
         eval_single("=SUM(TAKE({1;2;3}, 4294967297))"),
         CellValue::Number(6.0)
     );
-    // `WRAPROWS` pads each row to `wrap_count` columns -> `4294967297` must return `#NUM!`, never wrap to `1`!
+    // A `wrap_count` past the number of values returns the vector as one row (support.microsoft.com,
+    // WRAPROWS, Remarks), so `4294967297` must not wrap to `1` either.
     assert_eq!(
         eval_single("=SUM(WRAPROWS({1,2,3}, 4294967297))"),
-        CellValue::Error(CellError::Num)
+        CellValue::Number(6.0)
+    );
+    assert_eq!(
+        eval_single("=COLUMNS(WRAPROWS({1,2,3}, 4294967297))"),
+        CellValue::Number(3.0)
     );
 
     // Text functions with > u32::MAX indices/counts must not wrap to 1!
