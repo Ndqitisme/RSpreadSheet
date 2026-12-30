@@ -25,7 +25,7 @@ pub mod text_regex;
 use rspreadsheet_model::{CellError, SheetId};
 
 use crate::eval::EvalSession;
-use crate::value::{EvalScalar, EvalValue};
+use crate::value::{EvalScalar, EvalValue, SheetTarget};
 
 /// Coerces an argument to `f64`, allowing Excel boolean coercion (`TRUE` = 1, `FALSE` = 0).
 #[inline]
@@ -579,9 +579,23 @@ pub fn is_known_builtin(upper_name: &str) -> bool {
     SUPPORTED_FUNCTIONS.binary_search(&upper_name).is_ok()
 }
 
+/// `ROW(INDIRECT(…))` looks at where a reference points and not at its cells, so the formula does not
+/// depend on them and may even sit among them.
+fn forget_position_only_reads(session: &mut EvalSession<'_>, args: &[EvalValue]) {
+    if let [EvalValue::Reference(rref)] = args {
+        for area in rref.areas.iter().rev() {
+            if session.dynamic_deps.last().is_some_and(|dep| {
+                dep.rect == area.rect && area.target == SheetTarget::Local(dep.sheet)
+            }) {
+                session.dynamic_deps.pop();
+            }
+        }
+    }
+}
+
 /// A blank that another function returned (`VLOOKUP` landing on an empty cell), not a reference to one.
 fn is_blank_value(arg: &EvalValue) -> bool {
-    matches!(arg, EvalValue::Scalar(crate::value::EvalScalar::Empty))
+    matches!(arg, EvalValue::Scalar(EvalScalar::Empty))
 }
 
 /// Functions that skip the blank cells of a reference but take a blank value as `0` / `FALSE`:
@@ -613,6 +627,9 @@ pub fn eval_eager_builtin(
     upper_name: &str,
     args: &[EvalValue],
 ) -> EvalValue {
+    if matches!(upper_name, "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" | "ISREF") {
+        forget_position_only_reads(session, args);
+    }
     let blank_as_zero;
     let args = if args.iter().any(is_blank_value) && counts_blank_value_as_zero(upper_name) {
         blank_as_zero = args

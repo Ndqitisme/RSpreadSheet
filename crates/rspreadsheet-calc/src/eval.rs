@@ -4133,8 +4133,7 @@ impl<'a> EvalSession<'a> {
             Ok(a) => a,
             Err(e) => Array2D::single(EvalScalar::Error(e)),
         };
-        let rows = cond_arr.rows.max(t_arr.rows).max(f_arr.rows);
-        let cols = cond_arr.cols.max(t_arr.cols).max(f_arr.cols);
+        let (rows, cols) = Array2D::broadcast_shape(&[&cond_arr, &t_arr, &f_arr]);
         let mut out = Vec::with_capacity(rows * cols);
         for r in 0..rows {
             for c in 0..cols {
@@ -4561,8 +4560,7 @@ impl<'a> EvalSession<'a> {
             Ok(b) => b,
             Err(e) => return EvalValue::error(e),
         };
-        let out_rows = arr_a.rows.max(arr_b.rows);
-        let out_cols = arr_a.cols.max(arr_b.cols);
+        let (out_rows, out_cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let date1904 = self.date1904();
         let culture = *self.culture;
         let mut values = Vec::with_capacity(out_rows * out_cols);
@@ -4778,8 +4776,7 @@ impl<'a> EvalSession<'a> {
             Ok(v) => v,
             Err(e) => return EvalValue::error(e),
         };
-        let rows = arr_a.rows.max(arr_b.rows);
-        let cols = arr_a.cols.max(arr_b.cols);
+        let (rows, cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let mut values = Vec::with_capacity(rows * cols);
         for r in 0..rows {
             for c in 0..cols {
