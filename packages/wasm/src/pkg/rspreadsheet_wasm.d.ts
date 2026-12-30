@@ -223,6 +223,13 @@ export class WorkbookEngine {
      * Copies a sheet with everything on it, puts the copy after it and returns its index.
      */
     duplicate_sheet(sheet: number, now_ms: number): number;
+    /**
+     * Changes the groups of the given rows and columns: groups (0) or ungroups (1) them, clears their
+     * levels (2), shows (3) or hides (4) the detail they belong to, opens (5) or shuts (6) the group
+     * of `level` that starts there, or shows everything up to `level` (7). Returns whether anything
+     * changed.
+     */
+    edit_outline(sheet: number, rows: Uint32Array | number[], cols: Uint32Array | number[], action: number, level: number, now_ms: number): boolean;
     end_edit_group(): void;
     /**
      * Makes at least `rows` × `cols` cells available for scrolling and editing. Blank rows and
@@ -435,6 +442,11 @@ export class WorkbookEngine {
      * Applies the conditional formats in the order of `ids`.
      */
     order_conditional_formats(sheet: number, ids: string[], now_ms: number): void;
+    /**
+     * Groups of the rows (`cols` false) or columns: whether summaries come first, then level, first
+     * line, last line, summary line (`u32::MAX` for none) and whether it is shut for each.
+     */
+    outline(sheet: number, cols: boolean): Uint32Array;
     /**
      * Gives `target` the formatting of `source`, repeated as pasting would.
      */
@@ -941,6 +953,7 @@ export interface InitOutput {
     readonly workbookengine_delete_sheet: (a: number, b: number) => number;
     readonly workbookengine_describe_data: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_duplicate_sheet: (a: number, b: number, c: number) => [number, number, number];
+    readonly workbookengine_edit_outline: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_exit_local_filter_view: (a: number, b: number) => number;
@@ -985,6 +998,7 @@ export interface InitOutput {
     readonly workbookengine_move_sheet: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_new: (a: number, b: number) => number;
     readonly workbookengine_order_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_outline: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_paint_format: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly workbookengine_parse_number: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_paste: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];

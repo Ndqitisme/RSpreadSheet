@@ -8,6 +8,7 @@
 
 mod clip;
 mod clip_rules;
+pub(crate) mod outline;
 mod series;
 pub(crate) mod structure;
 
@@ -27,8 +28,8 @@ use rspreadsheet_model::{
     AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra,
     CellView, ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingEdit, DrawingKind, DrawingPlacement, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId,
-    MergedRegion, PageSetup, RuleId, SheetDrawing, SortOrder, StableRange, StyleId, UnderlineStyle,
-    VerticalAlign, resolve_stable_range,
+    MergedRegion, OUTLINE_SUMMARY_ABOVE, PageSetup, RuleId, SheetDrawing, SortOrder, StableRange, StyleId,
+    UnderlineStyle, VerticalAlign, outline_groups, resolve_stable_range,
 };
 use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
@@ -237,19 +238,26 @@ pub(crate) enum SheetEdit {
     Drawing(SheetId, u32, Option<DrawingPlacement>),
 }
 
-#[cfg(feature = "collab")]
 #[inline]
 pub(crate) fn pack_row_vis_nibble(m: AxisMetric) -> u64 {
     u64::from(m.hidden)
         | (u64::from(m.hidden_by_hand) << 1)
         | (u64::from(m.hidden_by_filter) << 2)
+        | (u64::from(m.collapsed) << 3)
 }
 
+/// `metric` with the visibility packed for line `idx`.
 #[inline]
-pub(crate) fn unpack_row_vis_nibble(packed: &[u64], idx: u32) -> (bool, bool, bool) {
+pub(crate) fn with_row_vis_nibble(metric: AxisMetric, packed: &[u64], idx: u32) -> AxisMetric {
     let word = packed.get((idx / 16) as usize).copied().unwrap_or(0);
     let nib = (word >> ((idx % 16) * 4)) & 0xF;
-    ((nib & 1) != 0, (nib & 2) != 0, (nib & 4) != 0)
+    AxisMetric {
+        hidden: (nib & 1) != 0,
+        hidden_by_hand: (nib & 2) != 0,
+        hidden_by_filter: (nib & 4) != 0,
+        collapsed: (nib & 8) != 0,
+        ..metric
+    }
 }
 
 #[cfg(feature = "collab")]
@@ -293,19 +301,12 @@ pub(crate) fn apply_packed_row_visibility(
     }
     let count = row_count.min(max_len - start_row);
     for off in 0..count {
-        let (h, h_hand, h_filt) = unpack_row_vis_nibble(packed, off);
-        if !h && !h_hand && !h_filt && store.rows.custom_metric_count() == 0 {
-            continue;
-        }
         let Some(rid) = store.rows.id_at(start_row + off) else {
             break;
         };
         let cur = store.rows.metric_of(rid);
-        if cur.hidden != h || cur.hidden_by_hand != h_hand || cur.hidden_by_filter != h_filt {
-            let mut next = cur;
-            next.hidden = h;
-            next.hidden_by_hand = h_hand;
-            next.hidden_by_filter = h_filt;
+        let next = with_row_vis_nibble(cur, packed, off);
+        if next != cur {
             store.rows.set_metric(rid, next);
         }
     }
@@ -973,6 +974,22 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
         metric.hidden_by_hand = false;
         metric.hidden_by_filter = true;
         rows.set_metric(rid, metric);
+    }
+    // Rows of a group the file marks as shut stay hidden when the filter lets them through.
+    for i in 0..wb.sheets.len() {
+        let above = wb.unknown_parts.outline_flags(wb.sheets[i].id) & OUTLINE_SUMMARY_ABOVE != 0;
+        let rows = &mut wb.sheets[i].rows;
+        for g in outline_groups(rows, above) {
+            if !g.collapsed {
+                continue;
+            }
+            for row in g.first..=g.last {
+                if let Some(rid) = rows.id_at(row) {
+                    let metric = rows.metric_of(rid);
+                    rows.set_metric(rid, AxisMetric { hidden_by_hand: true, ..metric });
+                }
+            }
+        }
     }
 }
 
@@ -2764,16 +2781,9 @@ impl WorkbookEngine {
                         break;
                     };
                     let cur = store.rows.metric_of(rid);
-                    let (h, h_hand, h_filt) = unpack_row_vis_nibble(&next_packed, off);
-                    if cur.hidden != h
-                        || cur.hidden_by_hand != h_hand
-                        || cur.hidden_by_filter != h_filt
-                    {
-                        let mut m = cur;
-                        m.hidden = h;
-                        m.hidden_by_hand = h_hand;
-                        m.hidden_by_filter = h_filt;
-                        updates.push((rid, m));
+                    let next = with_row_vis_nibble(cur, &next_packed, off);
+                    if next != cur {
+                        updates.push((rid, next));
                     }
                 }
             }
@@ -3879,9 +3889,7 @@ impl WorkbookEngine {
             {
                 any_changed = true;
             }
-            let nib = u64::from(hidden)
-                | (u64::from(hidden_by_hand) << 1)
-                | (u64::from(hidden_by_filter) << 2);
+            let nib = pack_row_vis_nibble(AxisMetric { hidden, hidden_by_hand, hidden_by_filter, ..current });
             if nib != 0 {
                 let idx = off as usize;
                 next_packed[idx / 16] |= nib << ((idx % 16) * 4);

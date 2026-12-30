@@ -516,6 +516,8 @@ export class CanvasViewportRenderer {
     return this.backend.getMediaAsset?.(mediaId) ?? null;
   };
   private disposed = false;
+  /** Called after each painted frame, for what is drawn beside the canvas. */
+  onFrame: (() => void) | null = null;
 
   // Bounded LRU text measurement & wrapping caches
   private readonly textWidthCache = new Map<string, number>();
@@ -950,6 +952,7 @@ export class CanvasViewportRenderer {
       this.rafId = null;
       if (!this.disposed) {
         this.renderFrameInternal(false);
+        this.onFrame?.();
       }
     });
   }
@@ -961,7 +964,9 @@ export class CanvasViewportRenderer {
       this.rafId = null;
     }
     this.pendingOverlayOnly = false;
-    return this.renderFrameInternal(true)!;
+    const frame = this.renderFrameInternal(true)!;
+    this.onFrame?.();
+    return frame;
   }
 
   /** Renders an externally supplied `Rsf1FrameView` directly (useful for replay & unit tests). */

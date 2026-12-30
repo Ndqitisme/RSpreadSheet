@@ -7,10 +7,11 @@ use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 
 use rspreadsheet_model::CompactSort;
-use rspreadsheet_model::{SortOrder, SortSpec};
+use rspreadsheet_model::{SortOrder, SortSpec, MAX_OUTLINE_LEVEL};
 
 use super::filter::ColumnKind;
 use super::rules::CellPos;
+use super::ui::outline::{CLEAR, SHOW_DETAIL};
 use super::ui::{
     CellRecord, JsonFields, SheetEdit, flat_rect, push_css_color, push_json_str, rect_from,
 };
@@ -1015,6 +1016,8 @@ impl WorkbookEngine {
         if groups > MAX_SUBTOTALS && !effective_cols.is_empty() {
             return Err(WasmEngineError::TooManyGroups);
         }
+        // Outer groups first: those inside open once they can be seen.
+        while self.edit_outline_native(sheet, &[rect.top_row, rect.bottom_row], &[], SHOW_DETAIL, 0, now_ms)? {}
         if replace && !existing.is_empty() {
             if existing.len() as u32 == rect.row_span() {
                 return Ok(());
@@ -1022,21 +1025,7 @@ impl WorkbookEngine {
             self.delete_row_set(sheet, &existing, now_ms)?;
             rect.bottom_row -= existing.len() as u32;
             existing.clear();
-            // Clear stale outline levels left behind by removed subtotals.
-            let mut reset_edits = Vec::new();
-            let store = &self.wb.sheets[sheet as usize];
-            for row in rect.top_row..=rect.bottom_row {
-                if let Some(rid) = store.rows.id_at(row) {
-                    let mut m = store.rows.metric_of(rid);
-                    if m.outline_level != 0 {
-                        m.outline_level = 0;
-                        reset_edits.push(SheetEdit::Row(store.id, rid, m));
-                    }
-                }
-            }
-            if !reset_edits.is_empty() {
-                self.apply_edits(reset_edits, now_ms)?;
-            }
+            self.edit_outline_native(sheet, &[rect.top_row, rect.bottom_row], &[], CLEAR, 0, now_ms)?;
         }
 
         if effective_cols.is_empty() {
@@ -1051,6 +1040,8 @@ impl WorkbookEngine {
         }
         let store = &self.wb.sheets[sheet as usize];
         let skip: HashSet<u32> = existing.into_iter().collect();
+        // Subtotals within subtotals go one level deeper than those already there.
+        let nested = !skip.is_empty();
         let mut groups: Vec<Group> = Vec::new();
         for row in (rect.top_row..=rect.bottom_row).filter(|r| !skip.contains(r)) {
             let title = self.display_at(store, row, group_col);
@@ -1130,19 +1121,26 @@ impl WorkbookEngine {
             Ok(touched)
         })?;
 
-        // Set Excel-compatible outline levels so Excel displays 1/2/3 outline collapse buttons:
-        // detail rows = outlineLevel 2 (Excel OutlineLevel 3),
-        // group subtotal rows = outlineLevel 1 (Excel OutlineLevel 2),
-        // grand total row = outlineLevel 0 (Excel OutlineLevel 1).
+        // Detail rows end up two levels below the grand total and one below their own subtotal.
         let mut outline_edits = Vec::new();
         let store = &self.wb.sheets[sheet as usize];
+        let level_at = |row: u32| {
+            store.rows.id_at(row).map_or(0, |id| store.rows.metric_of(id).outline_level)
+        };
         for row in rect.top_row..=grand_row {
             let Some(rid) = store.rows.id_at(row) else {
                 continue;
             };
+            let is_subtotal = group_subtotal_rows.contains(&row);
+            if nested && !is_subtotal && row != grand_row && self.is_subtotal_row(sheet, row, rect) {
+                continue;
+            }
+            let detail_level = level_at(if is_subtotal { row - 1 } else { row });
             let target_level: u8 = if row == grand_row {
                 0
-            } else if group_subtotal_rows.contains(&row) {
+            } else if nested && detail_level > 0 {
+                (detail_level + u8::from(!is_subtotal)).min(MAX_OUTLINE_LEVEL)
+            } else if is_subtotal {
                 1
             } else {
                 2
@@ -1178,7 +1176,7 @@ impl WorkbookEngine {
             return Ok(());
         }
         for row in at.iter().rev() {
-            self.insert_rows(sheet, *row, 1, now_ms);
+            self.insert_rows_plain(sheet, *row, 1, now_ms);
         }
         Ok(())
     }

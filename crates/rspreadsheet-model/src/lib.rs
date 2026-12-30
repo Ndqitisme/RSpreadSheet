@@ -12,6 +12,7 @@ pub mod formula_refs;
 pub mod hash;
 pub mod ids;
 pub mod intern;
+pub mod outline;
 pub mod sheet;
 pub mod style;
 pub mod utf8;
@@ -51,6 +52,10 @@ pub use ids::{
     unquote_sheet_name,
 };
 pub use intern::{StringInterner, StringInternerError};
+pub use outline::{
+    MAX_OUTLINE_LEVEL, OUTLINE_APPLY_STYLES, OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, OutlineGroup,
+    groups_of_lines, outline_groups, outline_lines,
+};
 pub use sheet::{
     CHUNK_ROWS, CellExtra, CellView, CompactCell, DENSE_MIXED_PACKED_ABSENT,
     DENSE_MIXED_PACKED_BOOL, DENSE_MIXED_PACKED_EMPTY, DENSE_MIXED_PACKED_ERROR,

@@ -25,10 +25,11 @@ use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
     ComparisonOperator, ConditionalFormatKind, CoordHashMap, DataValidationKind, Hyperlink, IconSetKind,
-    PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore, SheetVisibility,
+    OUTLINE_APPLY_STYLES, OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, OutlineGroup, PageOrder,
+    PageOrientation, RichTextRun, RowId, SheetId, SheetStore, SheetVisibility,
     SortOrder, StableRange, StringId, StyleId, TextOperator, ValidationErrorStyle, VisualRect,
     Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
-    resolve_stable_range, rule_base_cell,
+    outline_groups, resolve_stable_range, rule_base_cell,
 };
 
 use crate::opc::{OpcWriter, ZipCompression};
@@ -519,10 +520,12 @@ pub fn clear_unsupported_content(wb: &mut Workbook) {
     }
 }
 
-/// Copies any preserved `<sheetProtection>` XML from `from_sheet` to `to_sheet` inside `wb`'s
+/// Copies the outline flags and any preserved `<sheetProtection>` XML from `from_sheet` to `to_sheet` inside `wb`'s
 /// internal round-trip metadata sidecar (used when duplicating a protected worksheet so the
 /// duplicated sheet retains `<sheetProtection>` on `.xlsx` export).
 pub fn copy_preserved_sheet_protection(wb: &mut Workbook, from_sheet: SheetId, to_sheet: SheetId) {
+    let outline_flags = wb.unknown_parts.outline_flags(from_sheet);
+    wb.unknown_parts.set_outline_flags(to_sheet, outline_flags);
     let existing_key = wb
         .unknown_parts
         .raw_zip_entries
@@ -2154,7 +2157,8 @@ fn write_worksheet_xml_to<W: Write>(
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
     // 1. `<sheetPr>` (strict ECMA-376 position #1)
-    if sh.tab_color_argb.is_some() || sh.page_setup.use_fit_to_page {
+    let outline_flags = wb.unknown_parts.outline_flags(sh.id);
+    if sh.tab_color_argb.is_some() || sh.page_setup.use_fit_to_page || outline_flags != 0 {
         writer
             .write_event(Event::Start(BytesStart::new("sheetPr")))
             .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2164,6 +2168,21 @@ fn write_worksheet_xml_to<W: Write>(
             tc.push_attribute(("rgb", hex.as_str()));
             writer
                 .write_event(Event::Empty(tc))
+                .map_err(|e| IoError::Xml(e.to_string()))?;
+        }
+        if outline_flags != 0 {
+            let mut outline = BytesStart::new("outlinePr");
+            for (name, value, bit) in [
+                ("applyStyles", "1", OUTLINE_APPLY_STYLES),
+                ("summaryBelow", "0", OUTLINE_SUMMARY_ABOVE),
+                ("summaryRight", "0", OUTLINE_SUMMARY_LEFT),
+            ] {
+                if outline_flags & bit != 0 {
+                    outline.push_attribute((name, value));
+                }
+            }
+            writer
+                .write_event(Event::Empty(outline))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
         }
         if sh.page_setup.use_fit_to_page {
@@ -2252,12 +2271,20 @@ fn write_worksheet_xml_to<W: Write>(
         ("defaultRowHeight", def_row_pt.as_str()),
         ("defaultColWidth", def_col_w.as_str()),
     ]);
+    let row_groups = outline_groups(&sh.rows, outline_flags & OUTLINE_SUMMARY_ABOVE != 0);
+    let col_groups = outline_groups(&sh.cols, outline_flags & OUTLINE_SUMMARY_LEFT != 0);
+    // Excel reserves the space for its buttons by these two.
+    for (name, groups) in [("outlineLevelRow", &row_groups), ("outlineLevelCol", &col_groups)] {
+        if let Some(deepest) = groups.iter().map(|g| g.level).max() {
+            sfp.push_attribute((name, deepest.to_string().as_str()));
+        }
+    }
     writer
         .write_event(Event::Empty(sfp))
         .map_err(|e| IoError::Xml(e.to_string()))?;
 
     // 5. `<cols>` (ONLY emitted when at least one column has custom width / hidden / outline!)
-    let col_runs = collect_custom_col_runs(sh);
+    let col_runs = collect_custom_col_runs(sh, &shut_summaries(&col_groups));
     if !col_runs.is_empty() {
         writer
             .write_event(Event::Start(BytesStart::new("cols")))
@@ -2282,6 +2309,9 @@ fn write_worksheet_xml_to<W: Write>(
                 let ol_s = m.outline_level.to_string();
                 c_elem.push_attribute(("outlineLevel", ol_s.as_str()));
             }
+            if m.collapsed {
+                c_elem.push_attribute(("collapsed", "1"));
+            }
             writer
                 .write_event(Event::Empty(c_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
@@ -2303,6 +2333,7 @@ fn write_worksheet_xml_to<W: Write>(
         rich_error_vms,
         sh_cell_meta,
         table_header_overrides,
+        &shut_summaries(&row_groups),
         sst_builder,
         &mut hyperlinks_to_write,
     )?;
@@ -2687,14 +2718,27 @@ fn write_worksheet_xml_to<W: Write>(
     Ok(rels_update)
 }
 
-fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model::AxisMetric)> {
+/// Lines that `collapsed="1"` goes on.
+fn shut_summaries(groups: &[OutlineGroup]) -> HashSet<u32> {
+    groups
+        .iter()
+        .filter(|group| group.collapsed)
+        .filter_map(|group| group.summary)
+        .collect()
+}
+
+fn collect_custom_col_runs(
+    sh: &SheetStore,
+    shut: &HashSet<u32>,
+) -> Vec<(u32, u32, rspreadsheet_model::AxisMetric)> {
     if sh.cols.custom_metric_count() == 0 {
         return Vec::new();
     }
     let mut runs: Vec<(u32, u32, rspreadsheet_model::AxisMetric)> = Vec::new();
     for (v_col, cid) in sh.cols.iter() {
-        let m = sh.cols.metric_of(cid);
-        if !m.explicitly_sized && !m.hidden && m.outline_level == 0 {
+        let mut m = sh.cols.metric_of(cid);
+        m.collapsed = shut.contains(&v_col);
+        if !m.explicitly_sized && !m.hidden && m.outline_level == 0 && !m.collapsed {
             continue;
         }
         let col_1b = v_col + 1;
@@ -2823,6 +2867,7 @@ fn write_sheet_data_section<W: Write>(
     rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
     table_header_overrides: Option<&HashMap<(u32, u32), String>>,
+    shut_rows: &HashSet<u32>,
     sst_builder: &mut SharedStringsBuilder,
     hyperlinks_out: &mut Vec<(u32, u32, Hyperlink)>,
 ) -> Result<(), IoError> {
@@ -2872,6 +2917,7 @@ fn write_sheet_data_section<W: Write>(
     let mut rows_to_visit = sh.populated_or_custom_metric_rows();
     if !empty_meta_by_row.is_empty()
         || table_header_overrides.is_some_and(|m| !m.is_empty())
+        || !shut_rows.is_empty()
     {
         let mut seen: HashSet<RowId> = rows_to_visit.iter().map(|&(_, rid)| rid).collect();
         let mut added = false;
@@ -2893,6 +2939,14 @@ fn write_sheet_data_section<W: Write>(
                 }
             }
         }
+        for &vr in shut_rows {
+            if let Some(rid) = sh.rows.id_at(vr) {
+                if seen.insert(rid) {
+                    rows_to_visit.push((vr, rid));
+                    added = true;
+                }
+            }
+        }
         if added {
             rows_to_visit.compact_sort_by_key(|&(vr, _)| vr);
         }
@@ -2907,8 +2961,11 @@ fn write_sheet_data_section<W: Write>(
 
     for (v_row, rid) in rows_to_visit {
         let row_metric = sh.rows.metric_of(rid);
-        let has_custom_metric =
-            row_metric.explicitly_sized || row_metric.hidden || row_metric.outline_level > 0;
+        let collapsed = shut_rows.contains(&v_row);
+        let has_custom_metric = row_metric.explicitly_sized
+            || row_metric.hidden
+            || row_metric.outline_level > 0
+            || collapsed;
 
         row_cells.clear();
         sh.for_each_stored_cell_in_row(rid, |vc, cid, view| {
@@ -2973,6 +3030,9 @@ fn write_sheet_data_section<W: Write>(
         }
         if row_metric.outline_level > 0 {
             push_uint_attribute(&mut line, "outlineLevel", u32::from(row_metric.outline_level));
+        }
+        if collapsed {
+            line.push_str(" collapsed=\"1\"");
         }
         if row_cells.is_empty() {
             line.push_str("/>");
