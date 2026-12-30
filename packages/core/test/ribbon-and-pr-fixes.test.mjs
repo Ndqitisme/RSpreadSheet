@@ -385,13 +385,13 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
     }
     assert.equal(el.shadowRoot.querySelectorAll('.rs-ribbon-card').length, 1, 'only 1 active Ribbon card panel in DOM');
 
-    // 2. Enabling `host-actions` (Desktop mode) mounts QAT File/Save/Print & single LAN CTA while keeping Theme hidden
+    // 2. Enabling `host-actions` (Desktop mode) mounts QAT File/Save/Print while keeping Theme hidden
     el.hostActions = true;
     assert.ok(toolbar.querySelector('[data-cmd="file-menu"]'));
     assert.ok(toolbar.querySelector('[data-cmd="save-file"]'));
     assert.ok(toolbar.querySelector('[data-cmd="save-as"]'));
     assert.ok(toolbar.querySelector('[data-cmd="print"]'));
-    assert.ok(toolbar.querySelector('[data-cmd="share-lan"]'));
+    assert.equal(toolbar.querySelector('[data-cmd="share-lan"]'), null, 'LAN Share lives in the File menu only');
     assert.equal(toolbar.querySelector('[data-cmd="toggle-theme"]'), null);
 
     // Cancelable `rs-host-action` dispatches cleanly for Save, Save As, Print, and LAN Share
@@ -403,15 +403,16 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
     toolbar.querySelector('[data-cmd="save-file"]').click();
     toolbar.querySelector('[data-cmd="save-as"]').click();
     toolbar.querySelector('[data-cmd="print"]').click();
-    toolbar.querySelector('[data-cmd="share-lan"]').click();
+    const lanItem = (label) => {
+      toolbar.querySelector('[data-cmd="file-menu"]').click();
+      return el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.innerHTML.includes(label));
+    };
+    lanItem('Chia sẻ mạng LAN').click();
     assert.deepEqual(receivedActions, ['save-file', 'save-as', 'print', 'share-lan']);
 
-    // `setHostLanState` updates the LAN CTA pill state & peer count in-place across locales
+    // `setHostLanState` shows in the File menu
     el.setHostLanState({ active: true, peers: 3 });
-    const lanBtn = toolbar.querySelector('[data-cmd="share-lan"]');
-    assert.equal(lanBtn.dataset['lanActive'], 'true');
-    assert.equal(lanBtn.children[0].hidden, false, 'green live dot must unhide when LAN active');
-    assert.equal(lanBtn.children[2].textContent, 'Đang chia sẻ (3)');
+    assert.ok(lanItem('Đang chia sẻ mạng LAN (3)'));
 
     // 3. Live formatting, Freeze Panes icon on Home tab, Vietnamese glossary labels & tab switching across all 6 Ribbon tabs
     const homeFreezeBtn = toolbar.querySelector('[data-cmd="freeze"]');
@@ -439,13 +440,12 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
       }
     }
 
-    // WPS/Excel Ribbon Collapse (`^` hides ONLY Tier 3 `.rs-ribbon-card`, preserving Tier 2 `.rs-ribbon-bar`, `≡ Tệp`, `Chia sẻ LAN` & `⌄`)
+    // WPS/Excel Ribbon Collapse (`^` hides ONLY Tier 3 `.rs-ribbon-card`, preserving Tier 2 `.rs-ribbon-bar`, `≡ Tệp` & `⌄`)
     toolbar.querySelector('[data-cmd="toggle-ribbon-collapse"]').click();
     assert.equal(el.ribbonCollapsed, true);
     assert.equal(el.hasAttribute('compact-toolbar'), false, 'Ribbon collapse must NOT force embedded compact-toolbar attribute');
     assert.ok(toolbar.querySelector('.rs-ribbon-bar'), 'Tier 2 .rs-ribbon-bar MUST remain visible when Ribbon is collapsed');
     assert.ok(toolbar.querySelector('[data-cmd="file-menu"]'), '≡ Tệp menu stays accessible while collapsed');
-    assert.ok(toolbar.querySelector('[data-cmd="share-lan"]'), 'Chia sẻ LAN CTA stays accessible while collapsed');
     assert.equal(toolbar.querySelector('.rs-ribbon-card'), null, 'Tier 3 .rs-ribbon-card is unmounted while collapsed');
     assert.equal(
       toolbar.querySelector('[data-cmd="toggle-ribbon-collapse"]').getAttribute('aria-expanded'),

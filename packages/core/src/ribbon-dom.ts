@@ -81,7 +81,6 @@ export interface RibbonRenderContext {
   readonly themeMode: ThemeMode;
   readonly fillSwatchColor: string;
   readonly textSwatchColor: string;
-  readonly hostLanState: HostLanState;
   readonly printSetup: PrintPageSetup;
   readonly showPageBreaks: boolean;
   readonly zoomPercent: number;

@@ -35,37 +35,6 @@ export type {
   ScrollableStripBinding,
 };
 
-export function syncLanCtaButtonDom(
-  lanBtn: HTMLButtonElement,
-  state: HostLanState,
-  msg: ChromeMessages,
-): void {
-  const active = Boolean(state.active);
-  lanBtn.dataset['lanActive'] = active ? 'true' : 'false';
-  lanBtn.title = msg.shareLan;
-  lanBtn.setAttribute('aria-label', msg.shareLan);
-  lanBtn.innerHTML = '';
-
-  const dot = document.createElement('span');
-  dot.className = 'rs-lan-cta-dot';
-  dot.hidden = !active;
-  dot.setAttribute('aria-hidden', 'true');
-
-  const ic = document.createElement('span');
-  ic.setAttribute('aria-hidden', 'true');
-  ic.innerHTML = renderIconSvg('share-lan', { size: 15, strokeWidth: 1.5 });
-
-  const lbl = document.createElement('span');
-  lbl.className = 'rs-lan-cta-label';
-  const peers = state.peers ?? 0;
-  lbl.textContent = active
-    ? peers > 0
-      ? msg.lanSharingPeers.replace('{0}', String(peers))
-      : msg.lanSharingActive
-    : msg.lanShareCta;
-  lanBtn.append(dot, ic, lbl);
-}
-
 function appendPluginItemsGroup(
   container: HTMLElement,
   pluginItems: readonly PluginToolbarButtonSpec[],
@@ -267,17 +236,6 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
   const right = document.createElement('div');
   right.className = 'rs-ribbon-right';
   right.appendChild(h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(false), 'find'));
-
-  if (!ctx.hideAppActions || ctx.hostActions) {
-    const lanBtn = document.createElement('button');
-    lanBtn.type = 'button';
-    lanBtn.className = 'rs-lan-cta-btn';
-    lanBtn.dataset['cmd'] = 'share-lan';
-    ctx.toolbarCmdButtons.set('share-lan', lanBtn);
-    syncLanCtaButtonDom(lanBtn, ctx.hostLanState, msg);
-    lanBtn.addEventListener('click', () => ctx.onHostOrFallbackAction('share-lan', lanBtn));
-    right.appendChild(ctx.hostActions ? lanBtn : h.edits(lanBtn));
-  }
 
   if (!ctx.hideAppActions) {
     const isDark = ctx.themeMode === 'dark';

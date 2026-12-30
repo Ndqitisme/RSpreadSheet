@@ -120,7 +120,6 @@ import {
 } from './formula-refs.js';
 import {
   renderSpreadsheetRibbon,
-  syncLanCtaButtonDom,
   type HostActionId,
   type HostLanState,
   type PluginToolbarButtonSpec,
@@ -1745,16 +1744,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.customHostFileMenuItems = Array.isArray(items) ? [...items] : [];
   }
 
-  /** Synchronizes external host LAN collaboration state onto Tier 2's primary LAN Share CTA without rebuilding the Ribbon. */
+  /** Host LAN collaboration state, shown by the LAN entry of the File menu. */
   setHostLanState(state: HostLanState): void {
     this.hostLanState = {
       active: Boolean(state.active),
       peers: typeof state.peers === 'number' && Number.isFinite(state.peers) ? state.peers : 0,
     };
-    const lanBtn = this.toolbarCmdButtons.get('share-lan');
-    if (lanBtn && lanBtn.classList.contains('rs-lan-cta-btn')) {
-      syncLanCtaButtonDom(lanBtn, this.hostLanState, this.controller.messages);
-    }
   }
 
   connectedCallback(): void {
@@ -4499,6 +4494,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private showRibbonFileMenu(anchorBtn: HTMLButtonElement): void {
     const msg = this.controller.messages;
     if (this.hostActions) {
+      const { active, peers } = this.hostLanState;
       const hostEntries: MenuEntry[] = [
         {
           icon: 'file-spreadsheet',
@@ -4539,7 +4535,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         },
         {
           icon: 'share-lan',
-          label: msg.shareLan,
+          label: !active
+            ? msg.shareLan
+            : peers
+              ? msg.lanSharingPeers.replace('{0}', String(peers))
+              : msg.lanSharingActive,
           run: () => this.handleHostOrFallbackAction('share-lan', anchorBtn),
         },
       ];
@@ -4847,7 +4847,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       themeMode: this.controller.effectiveThemeMode,
       fillSwatchColor: this.fillSwatchColor,
       textSwatchColor: this.textSwatchColor,
-      hostLanState: this.hostLanState,
       printSetup: this.controller.printSetup,
       showPageBreaks: this.isActiveSheetShowingPageBreaks(),
       zoomPercent: Math.round((this.renderer?.viewport.zoom ?? 1) * 100),

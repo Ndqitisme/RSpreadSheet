@@ -231,7 +231,6 @@ export interface ChromeMessages {
   readonly openFile: string;
   readonly saveFile: string;
   readonly saveAsFile: string;
-  readonly lanShareCta: string;
   readonly lanSharingActive: string;
   readonly lanSharingPeers: string;
   readonly collapseRibbon: string;
@@ -612,9 +611,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   openFile: 'Mở tệp…',
   saveFile: 'Lưu (Ctrl+S)',
   saveAsFile: 'Lưu thành… (Ctrl+Shift+S)',
-  lanShareCta: 'Chia sẻ LAN',
-  lanSharingActive: 'Đang chia sẻ',
-  lanSharingPeers: 'Đang chia sẻ ({0})',
+  lanSharingActive: 'Đang chia sẻ mạng LAN',
+  lanSharingPeers: 'Đang chia sẻ mạng LAN ({0})',
   collapseRibbon: 'Thu gọn thanh công cụ',
   expandRibbon: 'Mở rộng thanh công cụ',
   ribbonScrollLeft: 'Cuộn thanh công cụ sang trái',
@@ -995,9 +993,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   openFile: 'Open File…',
   saveFile: 'Save (Ctrl+S)',
   saveAsFile: 'Save As… (Ctrl+Shift+S)',
-  lanShareCta: 'LAN Share',
-  lanSharingActive: 'Sharing',
-  lanSharingPeers: 'Sharing ({0})',
+  lanSharingActive: 'LAN Collaboration: Sharing',
+  lanSharingPeers: 'LAN Collaboration: Sharing ({0})',
   collapseRibbon: 'Collapse Ribbon',
   expandRibbon: 'Expand Ribbon',
   ribbonScrollLeft: 'Scroll Ribbon Left',
@@ -1379,9 +1376,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   openFile: '打开文件…',
   saveFile: '保存 (Ctrl+S)',
   saveAsFile: '另存为… (Ctrl+Shift+S)',
-  lanShareCta: '局域网协作',
-  lanSharingActive: '协作中',
-  lanSharingPeers: '协作中 ({0})',
+  lanSharingActive: '局域网协作中',
+  lanSharingPeers: '局域网协作中 ({0})',
   collapseRibbon: '折叠功能区',
   expandRibbon: '展开功能区',
   ribbonScrollLeft: '向左滚动功能区',
@@ -2079,53 +2075,6 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-lan-cta-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 12px;
-  border: 1px solid var(--rs-accent-strong);
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-accent-strong);
-  color: var(--rs-on-accent);
-  font-family: var(--rs-font-ui);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 18px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
-              border-color var(--rs-duration-hover) var(--rs-ease-out),
-              transform var(--rs-duration-press) var(--rs-ease-out);
-}
-
-.rs-lan-cta-btn:hover:not(:disabled) {
-  background: var(--rs-accent-strong-hover);
-  border-color: var(--rs-accent-strong-hover);
-  color: var(--rs-on-accent);
-}
-
-.rs-lan-cta-btn:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.rs-lan-cta-btn[data-lan-active="true"],
-.rs-lan-cta-btn[data-lan-active="true"]:hover:not(:disabled) {
-  background: var(--rs-success-soft);
-  border-color: var(--rs-success);
-  color: var(--rs-success);
-}
-
-.rs-lan-cta-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--rs-success);
-  flex: 0 0 auto;
-}
-
 .rs-btn.rs-ribbon-collapse-btn {
   width: 28px;
   min-width: 28px;
@@ -2134,7 +2083,6 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-ribbon-bar .rs-btn.rs-ribbon-collapse-btn,
 .rs-root[data-compact="true"] .rs-btn.rs-ribbon-collapse-btn {
   position: sticky;
   right: 0;
@@ -2437,12 +2385,8 @@ export function buildSpreadsheetShadowCss(): string {
   width: 124px;
 }
 
-.rs-toolbar[data-ribbon-density="compact"] :is(.rs-qat-secondary, .rs-lan-cta-label) {
+.rs-toolbar[data-ribbon-density="compact"] .rs-qat-secondary {
   display: none;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-lan-cta-btn {
-  padding: 0 8px;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-tab {

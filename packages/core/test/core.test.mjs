@@ -9581,10 +9581,11 @@ test('readOnly view toggles keep local preview without mutating persisted .xlsx 
       });
     });
 
-    // 1. share-lan toolbar button must be disabled in readOnly mode
+    // 1. the File menu's share-lan entry must be disabled in readOnly mode
+    el.shadowRoot.querySelectorAll('button').find((b) => b.dataset?.['cmd'] === 'file-menu').click();
     const shareLanBtn = el.shadowRoot
       .querySelectorAll('button')
-      .find((b) => b.getAttribute?.('aria-label') === el.controller.messages.shareLan);
+      .find((b) => b.className === 'rs-menu-item' && b.textContent.includes(el.controller.messages.shareLan));
     assert.ok(shareLanBtn, 'share-lan button must exist when app actions are visible');
     assert.equal(shareLanBtn.disabled, true, 'share-lan button must be disabled in readOnly mode');
 
