@@ -1,0 +1,18 @@
+# Compares the speed of this engine with IronCalc. Kept out of the workspace, so that nothing else needs
+# IronCalc. How to run it: docs/IRONCALC_COMPARISON.md.
+[package]
+name = "ironcalc-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rspreadsheet = { path = "../../../crates/rspreadsheet" }
+ironcalc = { git = "https://github.com/ironcalc/IronCalc", rev = "1795219c8c1dd0a7c2b6a1c9e7760898b22843ba" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[workspace]

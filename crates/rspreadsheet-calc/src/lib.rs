@@ -15,6 +15,7 @@ pub mod formula_codec;
 pub mod functions;
 pub mod graph;
 pub mod parser;
+pub mod typed_format;
 pub mod value;
 mod watchers;
 pub mod xlfn;
@@ -33,6 +34,7 @@ pub use eval::{DynamicDep, EvalSession, MAX_ARRAY_CELLS, MAX_EVAL_DEPTH};
 pub use functions::{SUPPORTED_FUNCTIONS, builtin_function_count, is_known_builtin};
 pub use graph::{CalcGraph, RecalcReport};
 pub use parser::{MAX_PARSE_DEPTH, ParseError, parse_formula, parse_formula_with_culture};
+pub use typed_format::{NumberFormat, typed_date_format, typed_formula_format};
 pub use value::{
     Array2D, CustomEvalContext, CustomFunction, EvalScalar, EvalValue, LambdaCallable, LexicalEnv,
     MAX_EXCEL_TEXT_CHARS, ResolvedArea, ResolvedRef, SheetTarget, excel_scalar_cmp,

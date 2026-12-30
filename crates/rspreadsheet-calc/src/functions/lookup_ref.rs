@@ -117,16 +117,10 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         let mut max_c = idx_arr.cols;
         let mut cached: Vec<Option<Array2D>> = vec![None; args.len()];
         for sc in &idx_arr.values {
-            let idx = match sc.to_i64_trunc(date1904) {
-                Ok(i) => i,
-                Err(e) => return EvalValue::error(e),
+            let slot = sc.to_i64_trunc(date1904).ok().and_then(|i| usize::try_from(i).ok());
+            let Some(slot) = slot.filter(|&u| u >= 1 && u < args.len()) else {
+                continue;
             };
-            let Ok(slot) = usize::try_from(idx) else {
-                return EvalValue::error(CellError::Value);
-            };
-            if slot < 1 || slot >= args.len() {
-                return EvalValue::error(CellError::Value);
-            }
             if cached[slot].is_none() {
                 let raw = if args[slot].is_omitted() {
                     EvalValue::number(0.0)
@@ -493,8 +487,9 @@ impl LookupKeys {
             let mode = if has_wildcard_chars(needle) { 2 } else { 0 };
             return self.find(session, needle, mode, 1);
         }
+        let len = self.len;
         let keys = self.values(session)?;
-        Ok(classic_approx_match(needle, keys, match_type > 0))
+        Ok(classic_approx_match(needle, keys, len, match_type > 0))
     }
 }
 
@@ -823,8 +818,9 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 /// Reproduces Excel's probe order, because its answer on unsorted data (`LOOKUP(2, 1/(...), ...)`)
 /// depends on it: the middle rounds down, and a middle cell that is blank or of another type than the
 /// needle is passed over to the right. Of a run of equal keys the last
-/// (`ascending`) or the first (descending) is the answer.
-fn classic_approx_match(needle: &EvalScalar, vec: &[EvalScalar], ascending: bool) -> Option<usize> {
+/// (`ascending`) or the first (descending) is the answer. `len` counts the blank keys of a whole
+/// column after `vec` too: they are where its search starts to halve from.
+fn classic_approx_match(needle: &EvalScalar, vec: &[EvalScalar], len: usize, ascending: bool) -> Option<usize> {
     let filled_len = vec.iter().rposition(|x| !x.is_empty()).map_or(0, |p| p + 1);
     let too_small = if ascending { Ordering::Less } else { Ordering::Greater };
     let probe = |idx: usize| -> Option<Ordering> {
@@ -837,19 +833,19 @@ fn classic_approx_match(needle: &EvalScalar, vec: &[EvalScalar], ascending: bool
 
     // Everything before `lo` belongs left of the needle; everything from `hi` on right of it.
     let mut best: Option<usize> = None;
-    let (mut lo, mut hi) = (0usize, vec.len());
+    let (mut lo, mut hi) = (0usize, len.max(vec.len()));
     while lo < hi {
         let mid = lo + (hi - lo - 1) / 2;
         if mid >= filled_len {
             hi = mid;
             continue;
         }
-        let Some((at, ord)) = (mid..hi).find_map(|i| probe(i).map(|ord| (i, ord))) else {
+        let Some((at, ord)) = (mid..hi.min(filled_len)).find_map(|i| probe(i).map(|ord| (i, ord))) else {
             hi = mid;
             continue;
         };
         if ord == Ordering::Equal {
-            return Some(end_of_equal_run(at, lo, hi, ascending, probe));
+            return Some(end_of_equal_run(at, lo, hi.min(filled_len), ascending, probe));
         }
         if ord == too_small {
             best = Some(at);
@@ -1478,8 +1474,8 @@ fn fn_address(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Some(v) => session.to_scalar(v).to_bool()?,
         };
         let sheet = match args.get(4) {
-            None | Some(EvalValue::Omitted) => String::new(),
-            Some(v) => session.to_scalar(v).to_text(session.culture)?,
+            None | Some(EvalValue::Omitted) => None,
+            Some(v) => Some(session.to_scalar(v).to_text(session.culture)?),
         };
         Ok((abs_num, a1_style, sheet))
     });
@@ -1488,7 +1484,7 @@ fn fn_address(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         let text = row.to_i64_trunc(date1904).and_then(|row| {
             let col = col.to_i64_trunc(date1904)?;
             let (abs_num, a1_style, sheet) = options.as_ref().map_err(|e| *e)?;
-            address_text(row, col, *abs_num, *a1_style, sheet)
+            address_text(row, col, *abs_num, *a1_style, sheet.as_deref())
         });
         text.map_or_else(EvalScalar::Error, EvalScalar::text)
     })
@@ -1499,7 +1495,7 @@ fn address_text(
     col: i64,
     abs_num: i64,
     a1_style: bool,
-    sheet: &str,
+    sheet: Option<&str>,
 ) -> Result<String, CellError> {
     let in_sheet =
         (1..=i64::from(EXCEL_MAX_ROWS)).contains(&row) && (1..=i64::from(EXCEL_MAX_COLS)).contains(&col);
@@ -1521,8 +1517,9 @@ fn address_text(
         format!("{}{}", axis('R', row, abs_row), axis('C', col, abs_col))
     };
     Ok(match sheet {
-        "" => coord,
-        name => format!("{}!{coord}", quote_book_and_sheet(name)),
+        None => coord,
+        Some("") => format!("!{coord}"),
+        Some(name) => format!("{}!{coord}", quote_book_and_sheet(name)),
     })
 }
 
@@ -1685,11 +1682,7 @@ fn fn_single(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         EvalValue::Callable(_) => EvalValue::error(CellError::Calc),
         EvalValue::Array(arr) => EvalValue::Scalar(arr.get(0, 0).clone()),
         EvalValue::Reference(rref) => {
-            if rref.areas.len() != 1 {
-                EvalValue::error(CellError::Value)
-            } else {
-                EvalValue::Scalar(session.implicit_intersect_area(&rref.areas[0]))
-            }
+            session.implicit_intersection(rref)
         }
     }
 }
