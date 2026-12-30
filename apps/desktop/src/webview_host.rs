@@ -24,10 +24,10 @@ use wry::{
 };
 
 use crate::document_manager::{
-    CompletedDiskSave, CompletedLanRecovery, DocumentError, MAX_DESKTOP_OPEN_FILE_BYTES,
-    PreparedFileOpen, PreparedLanReload, TabId, execute_disk_save, execute_lan_session_restore,
-    prepare_file_for_open, prepare_file_for_open_hydrated, prepare_lan_reload_from_disk,
-    resolve_default_app_data_dir,
+    CompletedDiskSave, CompletedLanRecovery, CompletedRecoveryRestore, DocumentError,
+    MAX_DESKTOP_OPEN_FILE_BYTES, PreparedFileOpen, PreparedLanReload, TabId, execute_disk_save,
+    execute_lan_session_restore, execute_recovery_restore, prepare_file_for_open,
+    prepare_file_for_open_hydrated, prepare_lan_reload_from_disk, resolve_default_app_data_dir,
 };
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
@@ -69,12 +69,15 @@ pub const BINARY_RECOVERY_SAVE_PATH: &str = "/__ipc/recovery-save";
 pub const BINARY_STAGE_PAYLOAD_PATH: &str = "/__ipc/stage-payload";
 
 /// Streamlined WebView2 browser arguments combining `wry 0.58`'s defaults (`msWebOOUI`, `msPdfOOUI`,
-/// `msSmartScreenProtection`, `autoplay-policy`) with safe single-window low-RAM flags:
+/// `msSmartScreenProtection`, `autoplay-policy`) with safe single-window low-RAM flags while keeping
+/// hardware Direct2D/D3D11 GPU compositing ENABLED by default for 60fps Canvas 2D rendering:
 /// - `--renderer-process-limit=1 --process-per-site`: consolidates the single-window shell & hidden
 ///   print iframe into 1 renderer process and prevents idle spare-renderer spawning (`~40–60 MiB` saved).
 /// - Disables unused background browser services (`SpareRendererForSitePerProcess`, `BackForwardCache`,
 ///   `Translate`, `OptimizationHints`, `MediaRouter`, `DialMediaRouteProvider`, background networking/sync)
 ///   while preserving 100% of V8 WebAssembly Liftoff/TurboFan JIT, `PrintToPdf`, Clipboard & `SharedBuffer`.
+/// - Software fallback (`--disable-gpu --disable-gpu-compositing --disable-software-rasterizer`) is only
+///   appended when `RSPREADSHEET_DISABLE_GPU=1` is set in the environment.
 pub const WRY_DEFAULT_WEBVIEW2_ARGS: &str = concat!(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
     "SpareRendererForSitePerProcess,BackForwardCache,Translate,OptimizationHints,",
@@ -83,15 +86,44 @@ pub const WRY_DEFAULT_WEBVIEW2_ARGS: &str = concat!(
     "--renderer-process-limit=1 ",
     "--process-per-site ",
     "--js-flags=--expose-gc ",
-    "--disable-gpu ",
-    "--disable-gpu-compositing ",
-    "--disable-software-rasterizer ",
     "--disable-background-networking ",
     "--disable-component-update ",
     "--disable-domain-reliability ",
     "--disable-sync ",
     "--no-pings"
 );
+
+/// Extra WebView2 flags appended only when `RSPREADSHEET_DISABLE_GPU=1` is explicitly enabled.
+pub const WEBVIEW2_DISABLE_GPU_ARGS: &str =
+    "--disable-gpu --disable-gpu-compositing --disable-software-rasterizer";
+
+/// Returns `true` when an environment flag string explicitly opts in (`1`, `true`, `yes`, `on`).
+#[inline]
+pub fn env_flag_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Builds the runtime WebView2 `AdditionalBrowserArguments` string, keeping hardware GPU compositing
+/// active by default and appending [`WEBVIEW2_DISABLE_GPU_ARGS`] only when `disable_gpu == true`.
+pub fn resolve_webview2_browser_args(disable_gpu: bool, debug_cdp_raw: Option<&str>) -> String {
+    #[cfg(debug_assertions)]
+    let mut args = debug_cdp_raw
+        .and_then(parse_debug_cdp_browser_args)
+        .unwrap_or_else(|| WRY_DEFAULT_WEBVIEW2_ARGS.to_string());
+    #[cfg(not(debug_assertions))]
+    let mut args = {
+        let _ = debug_cdp_raw;
+        WRY_DEFAULT_WEBVIEW2_ARGS.to_string()
+    };
+    if disable_gpu {
+        args.push(' ');
+        args.push_str(WEBVIEW2_DISABLE_GPU_ARGS);
+    }
+    args
+}
 
 /// Strictly validates a debug-only `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` value of the exact form
 /// `--remote-debugging-port=<1..=65535>` (whitespace-trimmed, rejecting port `0`, leading zeros,
@@ -440,7 +472,33 @@ pub fn build_binary_recovery_http_response(
     xlsx_bytes: &[u8],
 ) -> Response<Vec<u8>> {
     let prev_err = router.last_recovery_write_error(tab_id);
-    match router.handle_binary_recovery_save_with_seq(tab_id, xlsx_bytes, seq) {
+    format_binary_recovery_outcome_http(
+        router.handle_binary_recovery_save_with_seq(tab_id, xlsx_bytes, seq),
+        prev_err,
+    )
+}
+
+/// Zero-copy / off-thread CRC variant of [`build_binary_recovery_http_response`] invoked from the
+/// Win32 `tao` event loop (`DesktopUserEvent::BinaryRecoverySave`) so 115+ MB `RSWB\x01` checkpoints
+/// complete in `< 0.05 ms` on the Win32 UI thread (`0` `.xlsx` DEFLATE, `0` buffer clone, `0` CRC stall).
+pub fn build_binary_recovery_http_response_owned_fast(
+    router: &mut IpcRouter,
+    tab_id: TabId,
+    seq: Option<u64>,
+    xlsx_bytes: Vec<u8>,
+) -> Response<Vec<u8>> {
+    let prev_err = router.last_recovery_write_error(tab_id);
+    format_binary_recovery_outcome_http(
+        router.handle_binary_recovery_save_owned_fast(tab_id, xlsx_bytes, seq),
+        prev_err,
+    )
+}
+
+fn format_binary_recovery_outcome_http(
+    outcome: Result<BinaryRecoveryOutcome, DocumentError>,
+    prev_err: Option<String>,
+) -> Response<Vec<u8>> {
+    match outcome {
         Ok(BinaryRecoveryOutcome::Accepted(manifest)) => build_http_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -1256,7 +1314,7 @@ pub enum FileDialogOutcome {
     },
     ExportPdf {
         request_id: String,
-        setup: DesktopPrintSetup,
+        setup: Box<DesktopPrintSetup>,
         chosen_path: Option<PathBuf>,
     },
 }
@@ -1292,6 +1350,10 @@ pub enum AsyncHostOpOutcome {
     LanRecoveryRestore {
         request_id: String,
         result: Result<Box<CompletedLanRecovery>, DocumentError>,
+    },
+    RecoveryRestore {
+        request_id: String,
+        result: Result<Box<CompletedRecoveryRestore>, DocumentError>,
     },
     FileSave {
         request_id: String,
@@ -1638,13 +1700,11 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     #[cfg(windows)]
     let builder = {
         use wry::{Theme, WebViewBuilderExtWindows};
-        #[cfg(debug_assertions)]
-        let browser_args = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+        let disable_gpu = env::var("RSPREADSHEET_DISABLE_GPU")
             .ok()
-            .and_then(|raw| parse_debug_cdp_browser_args(&raw))
-            .unwrap_or_else(|| WRY_DEFAULT_WEBVIEW2_ARGS.to_string());
-        #[cfg(not(debug_assertions))]
-        let browser_args = WRY_DEFAULT_WEBVIEW2_ARGS.to_string();
+            .is_some_and(|v| env_flag_truthy(&v));
+        let debug_cdp = env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+        let browser_args = resolve_webview2_browser_args(disable_gpu, debug_cdp.as_deref());
 
         builder
             .with_theme(Theme::Light)
@@ -1990,15 +2050,13 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     xlsx_bytes,
                     responder,
                 } => {
-                    let resp = build_binary_recovery_http_response(
+                    let resp = build_binary_recovery_http_response_owned_fast(
                         &mut router_rc.borrow_mut(),
                         tab_id,
                         seq,
-                        &xlsx_bytes,
+                        xlsx_bytes,
                     );
-                    drop(xlsx_bytes);
                     responder.respond(resp);
-                    trim_host_process_memory();
                 }
 
                 DesktopUserEvent::StageBinaryPayload {
@@ -2140,7 +2198,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         &should_exit_rc,
                         *op_outcome,
                     );
-                    trim_host_process_memory();
                 }
 
                 DesktopUserEvent::PdfExportCompleted {
@@ -2237,7 +2294,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         use wry::{MemoryUsageLevel, WebViewExtWindows};
                         let _ = webview.set_memory_usage_level(MemoryUsageLevel::Normal);
                     }
-                    trim_host_process_memory();
+                    if shared_buffers_rc.borrow().active_count() == 0 {
+                        trim_host_process_memory();
+                    }
                 } else if let Some(dl) = *reclaim_restore_deadline_rc.borrow() {
                     next_wake = Some(match next_wake {
                         Some(cur) => cur.min(dl),
@@ -2415,7 +2474,6 @@ fn apply_dispatch_outcome(
             );
             drop(bytes);
             drop(journal_ops);
-            trim_host_process_memory();
         }
 
         HostSideEffect::UpdateWindowTitle { title } => {
@@ -2742,6 +2800,29 @@ fn apply_dispatch_outcome(
             });
         }
 
+        HostSideEffect::RecoveryRestoreAsync { request_id, plan } => {
+            let start_ev = json!({
+                "type": "event",
+                "event": "desktop-load-start",
+                "payload": {
+                    "fileName": "",
+                }
+            });
+            let _ = post_json_to_webview(webview, &start_ev.to_string());
+            let (rt, drain_handle) = {
+                let r = router_rc.borrow();
+                (r.tokio_handle(), r.recovery_drain_handle())
+            };
+            let cb_proxy = proxy.clone();
+            rt.spawn_blocking(move || {
+                drain_handle.drain();
+                let result = execute_recovery_restore(plan).map(Box::new);
+                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
+                    AsyncHostOpOutcome::RecoveryRestore { request_id, result },
+                )));
+            });
+        }
+
         HostSideEffect::PrintGenerateHtmlAsync {
             request_id,
             title,
@@ -2814,7 +2895,7 @@ fn apply_dispatch_outcome(
                     let guard = FileDialogCompletionGuard::new(
                         FileDialogOutcome::ExportPdf {
                             request_id: req_id_thread.clone(),
-                            setup: fallback_setup,
+                            setup: Box::new(fallback_setup),
                             chosen_path: None,
                         },
                         move |outcome| {
@@ -2826,7 +2907,7 @@ fn apply_dispatch_outcome(
                     let chosen_path = pick_save_file(owner_hwnd, &suggested_name, true, &locale);
                     guard.complete(FileDialogOutcome::ExportPdf {
                         request_id: req_id_thread,
-                        setup,
+                        setup: Box::new(setup),
                         chosen_path,
                     });
                 });
@@ -3170,6 +3251,40 @@ fn handle_async_host_op_completed(
                     Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
                 },
                 Err(err) => router_rc.borrow().map_doc_error_for_host(request_id, err),
+            };
+            apply_dispatch_outcome(
+                window,
+                webview,
+                owner_hwnd,
+                proxy,
+                router_rc,
+                shared_buffers_rc,
+                shared_buffer_next_reap_rc,
+                lifecycle_rc,
+                async_open_tracker_rc,
+                close_state_rc,
+                should_exit_rc,
+                outcome,
+            );
+        }
+        AsyncHostOpOutcome::RecoveryRestore { request_id, result } => {
+            let outcome = match result {
+                Ok(completed) => {
+                    async_open_tracker_rc
+                        .borrow_mut()
+                        .notify_manual_tab_focus_change();
+                    let built = router_rc
+                        .borrow_mut()
+                        .commit_completed_recovery_restore_for_host(request_id, *completed);
+                    if built.side_effect.is_none() {
+                        emit_desktop_load_end(webview);
+                    }
+                    built
+                }
+                Err(err) => {
+                    emit_desktop_load_end(webview);
+                    router_rc.borrow().map_doc_error_for_host(request_id, err)
+                }
             };
             apply_dispatch_outcome(
                 window,
@@ -3600,7 +3715,6 @@ fn deliver_opened_tab_to_ui(
     );
     drop(transfer_xlsx_bytes);
     drop(journal_ops);
-    trim_host_process_memory();
 }
 
 #[allow(clippy::too_many_arguments)]

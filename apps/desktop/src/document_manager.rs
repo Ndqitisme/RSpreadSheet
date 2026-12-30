@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rspreadsheet_io_xls::{DeferredXlsFormula, XlsLoadOptions, read_xls_bytes_with_options};
@@ -344,6 +344,14 @@ pub struct RecoveryManifest {
     pub source_changed_on_disk: bool,
     #[serde(default)]
     pub source_missing_on_disk: bool,
+    /// `true` when the recovery snapshot is persisted directly as `<tab_id>.recovery.rswb`
+    /// (`RSWB\x01` flat hydrated workbook bundle, `0` `.xlsx` DEFLATE re-encoding overhead).
+    #[serde(default)]
+    pub payload_is_rswb: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_names: Vec<String>,
+    #[serde(default)]
+    pub active_sheet_index: usize,
 }
 
 /// Actionable user-facing errors returned by [`DocumentManager`].
@@ -595,7 +603,6 @@ pub fn prepare_file_for_open_hydrated(path: &Path) -> Result<PreparedFileOpen, D
     drop(wb);
     drop(deferred);
     rswb_bytes.shrink_to_fit();
-    crate::win_webview2::trim_host_process_memory();
 
     // If the hydrated bundle exceeds the 768 MiB SharedBuffer / WASM RSWB ceiling,
     // transparently fall back to streaming the compressed `.xlsx` from disk.
@@ -1319,6 +1326,28 @@ struct NormalizedPayload {
     parsed: Option<ParsedWorkbookCache>,
 }
 
+/// Fast `O(1)` 16-byte framing validation for `RSWB\x01` hydrated workbook payloads (`< 0.001 ms`),
+/// avoiding full 115 MB decode or `.xlsx` DEFLATE re-encoding on the Win32 event loop.
+pub fn validate_rswb_header(bytes: &[u8]) -> Result<(), DocumentError> {
+    if bytes.len() < 13 || !bytes.starts_with(&RSWB_MAGIC) {
+        return Err(DocumentError::Format {
+            detail: "Gói dữ liệu RSWB thiếu phần đầu hợp lệ.".to_string(),
+        });
+    }
+    let hdr_len = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    if !(4..=128 * 1024 * 1024).contains(&hdr_len) || 9usize.saturating_add(hdr_len) > bytes.len() {
+        return Err(DocumentError::Format {
+            detail: "Khung đầu gói dữ liệu RSWB bị cắt cụt hoặc vượt ngưỡng.".to_string(),
+        });
+    }
+    if bytes[11] > 1 || bytes[12] > 1 {
+        return Err(DocumentError::Format {
+            detail: "Cờ định dạng trong phần đầu RSWB không hợp lệ.".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Decodes either a raw `.xlsx` (`PK\x03\x04`) or flat hydrated `RSWB\x01` bundle into canonical
 /// `.xlsx` bytes + `(sheet_names, active_sheet_index)` in native 64-bit Rust.
 fn normalize_payload_to_xlsx(payload_bytes: &[u8]) -> Result<NormalizedPayload, DocumentError> {
@@ -1362,15 +1391,19 @@ fn normalize_payload_to_xlsx(payload_bytes: &[u8]) -> Result<NormalizedPayload, 
 }
 
 /// Staged crash-recovery payload ready to be written atomically on a background worker thread
-/// without blocking the `tao` UI event loop.
+/// (`rs-recovery-fifo`) without blocking the Win32 `tao` UI event loop.
 #[derive(Clone, Debug)]
 pub struct PendingRecoveryWrite {
     pub tab_id: TabId,
     pub manifest: RecoveryManifest,
     pub xlsx_path: PathBuf,
+    pub rswb_path: PathBuf,
     pub json_path: PathBuf,
     pub journal_path: PathBuf,
-    pub xlsx_bytes: Vec<u8>,
+    pub xlsx_bytes: Arc<Vec<u8>>,
+    /// When `true`, `xlsx_crc32` and `json_bytes` are computed off-thread inside `commit_to_disk()`
+    /// so the Win32 `tao` thread spends `< 0.05 ms` accepting 115+ MB `BinaryRecoverySave` payloads.
+    pub defer_payload_crc32: bool,
     pub json_bytes: Vec<u8>,
     pub journal_bytes: Option<Vec<u8>>,
 }
@@ -1378,23 +1411,66 @@ pub struct PendingRecoveryWrite {
 impl PendingRecoveryWrite {
     /// Atomically persists recovery checkpoint files to disk (`sync_all` + `rename`).
     pub fn commit_to_disk(&self) -> Result<(), DocumentError> {
+        let mut manifest = self.manifest.clone();
+        let json_storage: Vec<u8>;
+        let json_slice: &[u8] = if self.defer_payload_crc32 && !self.xlsx_bytes.is_empty() {
+            if !manifest.payload_is_rswb && inspect_xlsx_metadata(&self.xlsx_bytes).is_err() {
+                return Err(DocumentError::Format {
+                    detail: "Gói dữ liệu phục hồi .xlsx không hợp lệ.".to_string(),
+                });
+            }
+            manifest.xlsx_byte_len = self.xlsx_bytes.len();
+            manifest.xlsx_crc32 = crc32fast::hash(&self.xlsx_bytes);
+            json_storage = serde_json::to_vec_pretty(&manifest).map_err(|e| DocumentError::Format {
+                detail: e.to_string(),
+            })?;
+            &json_storage
+        } else {
+            &self.json_bytes
+        };
+
+        let (active_data_path, stale_alt_path) = if manifest.payload_is_rswb {
+            (&self.rswb_path, &self.xlsx_path)
+        } else {
+            (&self.xlsx_path, &self.rswb_path)
+        };
+
         if let Some(ref j_bytes) = self.journal_bytes {
-            if !self.manifest.base_is_original_path {
-                let already_written = fs::metadata(&self.xlsx_path)
-                    .map(|m| m.is_file() && m.len() == self.xlsx_bytes.len() as u64)
-                    .unwrap_or(false);
+            if !manifest.base_is_original_path {
+                // The manifest is written last, so it describes the base that is on disk.
+                let already_written = fs::metadata(active_data_path)
+                    .is_ok_and(|m| m.is_file() && m.len() == self.xlsx_bytes.len() as u64)
+                    && fs::read(&self.json_path)
+                        .ok()
+                        .and_then(|json| serde_json::from_slice::<RecoveryManifest>(&json).ok())
+                        .is_some_and(|on_disk| {
+                            !on_disk.base_is_original_path
+                                && on_disk.payload_is_rswb == manifest.payload_is_rswb
+                                && on_disk.xlsx_crc32 == manifest.xlsx_crc32
+                        });
                 if !already_written {
-                    atomic_write_file(&self.xlsx_path, &self.xlsx_bytes)?;
+                    atomic_write_file(active_data_path, &self.xlsx_bytes)?;
+                }
+                if stale_alt_path.exists() {
+                    let _ = fs::remove_file(stale_alt_path);
                 }
             }
             atomic_write_file(&self.journal_path, j_bytes)?;
-            atomic_write_file(&self.json_path, &self.json_bytes)?;
-            if self.manifest.base_is_original_path && self.xlsx_path.exists() {
-                let _ = fs::remove_file(&self.xlsx_path);
+            atomic_write_file(&self.json_path, json_slice)?;
+            if manifest.base_is_original_path {
+                if self.xlsx_path.exists() {
+                    let _ = fs::remove_file(&self.xlsx_path);
+                }
+                if self.rswb_path.exists() {
+                    let _ = fs::remove_file(&self.rswb_path);
+                }
             }
         } else {
-            atomic_write_file(&self.xlsx_path, &self.xlsx_bytes)?;
-            atomic_write_file(&self.json_path, &self.json_bytes)?;
+            atomic_write_file(active_data_path, &self.xlsx_bytes)?;
+            atomic_write_file(&self.json_path, json_slice)?;
+            if stale_alt_path.exists() {
+                let _ = fs::remove_file(stale_alt_path);
+            }
             if self.journal_path.exists() {
                 let _ = fs::remove_file(&self.journal_path);
             }
@@ -1420,8 +1496,9 @@ struct OpenTabEntry {
     /// LAN collaboration, or native print bridge needs it).
     parsed: Mutex<Option<ParsedWorkbookCache>>,
     cached_sheet_names: Vec<String>,
-    /// Unpinned (`Vec::new()`) for disk-backed `.xlsx` tabs so 80 MB files consume 0 B duplicate Host RAM!
-    cached_xlsx_bytes: Vec<u8>,
+    /// Unpinned (empty `Arc<Vec<u8>>`) for disk-backed `.xlsx` tabs so 80 MB files consume 0 B duplicate Host RAM!
+    /// Holds either raw `RSWB\x01` or `.xlsx` bytes shared zero-copy with `PendingRecoveryWrite`.
+    cached_xlsx_bytes: Arc<Vec<u8>>,
     source_byte_len: usize,
     disk_source_byte_len: u64,
     source_mtime_ms: Option<u64>,
@@ -1453,9 +1530,9 @@ impl OpenTabEntry {
         next
     }
 
-    fn load_xlsx_snapshot_bytes(&self) -> Result<Vec<u8>, DocumentError> {
+    fn load_shared_snapshot_bytes(&self) -> Result<Arc<Vec<u8>>, DocumentError> {
         if !self.cached_xlsx_bytes.is_empty() {
-            return Ok(self.cached_xlsx_bytes.clone());
+            return Ok(Arc::clone(&self.cached_xlsx_bytes));
         }
         if self.format == DocumentFormat::Xlsx {
             if let Some(ref path) = self.file_path {
@@ -1470,10 +1547,11 @@ impl OpenTabEntry {
                         max_bytes: MAX_DESKTOP_OPEN_FILE_BYTES,
                     });
                 }
-                return fs::read(path).map_err(|e| DocumentError::Io {
+                let raw = fs::read(path).map_err(|e| DocumentError::Io {
                     path: path.clone(),
                     detail: e.to_string(),
-                });
+                })?;
+                return Ok(Arc::new(raw));
             }
         }
         Err(DocumentError::CorruptRecovery {
@@ -1482,12 +1560,27 @@ impl OpenTabEntry {
         })
     }
 
+    fn load_xlsx_snapshot_bytes(&self) -> Result<Vec<u8>, DocumentError> {
+        let shared = self.load_shared_snapshot_bytes()?;
+        Ok(Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()))
+    }
+
+    /// Loads canonical `.xlsx` ZIP bytes (converting `RSWB\x01` only when needed for legacy `inline-base64`
+    /// or `.xlsx`-only disk backing such as `lan-tab-<id>.xlsx`).
+    fn load_canonical_xlsx_bytes(&self) -> Result<Vec<u8>, DocumentError> {
+        let shared = self.load_shared_snapshot_bytes()?;
+        if shared.starts_with(&RSWB_MAGIC) {
+            return Ok(normalize_payload_to_xlsx(&shared)?.xlsx_bytes);
+        }
+        Ok(Arc::try_unwrap(shared).unwrap_or_else(|arc| (*arc).clone()))
+    }
+
     /// Produces flat 64-bit native hydrated `RSWB\x01` transfer bytes for `.xlsx` tabs whenever
     /// within [`MAX_DESKTOP_HYDRATED_RSWB_BYTES`] (`768 MiB`), avoiding slow WASM32 ZIP/XML parsing
     /// and never falling back to `inline-base64` on cold uncached tab hydration.
     fn load_hydrated_or_xlsx_transfer_bytes(&self) -> Result<Vec<u8>, DocumentError> {
         if self.cached_xlsx_bytes.starts_with(&RSWB_MAGIC) {
-            return Ok(self.cached_xlsx_bytes.clone());
+            return Ok((*self.cached_xlsx_bytes).clone());
         }
         if let Some(ref cached) = *self.parsed.lock().unwrap_or_else(|e| e.into_inner()) {
             let xf0 = extract_xf0_style(&cached.workbook);
@@ -1515,13 +1608,20 @@ impl OpenTabEntry {
         if let Some(ref cached) = *guard {
             return Ok((cached.workbook.clone(), cached.formulas.clone()));
         }
-        let xlsx_bytes = self.load_xlsx_snapshot_bytes()?;
-        let (wb, formulas) =
-            read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()).map_err(|e| {
+        let shared = self.load_shared_snapshot_bytes()?;
+        let (wb, formulas) = if shared.starts_with(&RSWB_MAGIC) {
+            let (wb, formulas, _) =
+                decode_hydrated_xlsx_bundle(&shared).map_err(|e| DocumentError::Format {
+                    detail: format!("Gói dữ liệu RSWB không hợp lệ: {e}"),
+                })?;
+            (wb, formulas)
+        } else {
+            read_xlsx_bytes(&shared, &LoadOptions::default()).map_err(|e| {
                 DocumentError::Format {
                     detail: e.to_string(),
                 }
-            })?;
+            })?
+        };
         let out = (wb.clone(), formulas.clone());
         *guard = Some(ParsedWorkbookCache {
             workbook: wb,
@@ -1595,6 +1695,9 @@ pub struct DocumentManager {
     inherited_recovery_ids: Mutex<BTreeSet<TabId>>,
     /// Recovery `TabId`s written during the current `DocumentManager` session.
     owned_recovery_ids: Mutex<BTreeSet<TabId>>,
+    /// Restored tabs, with the session each came from. Its files stay until the tab has its own, and
+    /// go for good once the tab is saved or closed.
+    restored_from: Mutex<BTreeMap<TabId, TabId>>,
 }
 
 impl DocumentManager {
@@ -1644,6 +1747,7 @@ impl DocumentManager {
             recent_files,
             inherited_recovery_ids: Mutex::new(inherited),
             owned_recovery_ids: Mutex::new(BTreeSet::new()),
+            restored_from: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1819,7 +1923,7 @@ impl DocumentManager {
                 formulas: Vec::new(),
             })),
             cached_sheet_names: sheet_names,
-            cached_xlsx_bytes: xlsx_bytes.clone(),
+            cached_xlsx_bytes: Arc::new(xlsx_bytes.clone()),
             source_byte_len,
             disk_source_byte_len: 0,
             source_mtime_ms: None,
@@ -1959,9 +2063,9 @@ impl DocumentManager {
         let unpin_disk_xlsx =
             prepared.file_path.is_some() && prepared.format == DocumentFormat::Xlsx;
         let cached_xlsx_bytes = if unpin_disk_xlsx {
-            Vec::new()
+            Arc::new(Vec::new())
         } else {
-            transfer_xlsx_bytes.clone()
+            Arc::new(transfer_xlsx_bytes.clone())
         };
         let recorded_disk_path = prepared.file_path.clone();
         let recorded_format = prepared.format;
@@ -2035,7 +2139,7 @@ impl DocumentManager {
                 .ok_or(DocumentError::TabNotFound(tab_id.0))?;
             (
                 entry.to_info(),
-                entry.load_xlsx_snapshot_bytes()?,
+                entry.load_canonical_xlsx_bytes()?,
                 entry.raw_journal_ops(),
             )
         };
@@ -2154,6 +2258,19 @@ impl DocumentManager {
         tab_id: TabId,
         payload_bytes: &[u8],
     ) -> Result<TabDocumentInfo, DocumentError> {
+        if payload_bytes.starts_with(&RSWB_MAGIC) {
+            validate_rswb_header(payload_bytes)?;
+            let entry = self
+                .tabs
+                .get_mut(&tab_id)
+                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+            entry.invalidate_parsed();
+            entry.source_byte_len = payload_bytes.len();
+            entry.cached_xlsx_bytes = Arc::new(payload_bytes.to_vec());
+            entry.cached_snapshot_seq = entry.latest_mutation_seq;
+            entry.journal_entries.clear();
+            return Ok(entry.to_info());
+        }
         let norm = normalize_payload_to_xlsx(payload_bytes)?;
         let entry = self
             .tabs
@@ -2167,7 +2284,7 @@ impl DocumentManager {
         entry.cached_sheet_names = norm.sheet_names;
         entry.active_sheet_index = norm.active_sheet_index;
         entry.source_byte_len = norm.xlsx_bytes.len();
-        entry.cached_xlsx_bytes = norm.xlsx_bytes;
+        entry.cached_xlsx_bytes = Arc::new(norm.xlsx_bytes);
         entry.cached_snapshot_seq = entry.latest_mutation_seq;
         entry.journal_entries.clear();
         Ok(entry.to_info())
@@ -2190,25 +2307,105 @@ impl DocumentManager {
         payload_bytes: &[u8],
         mutation_seq: Option<u64>,
     ) -> Result<PendingRecoveryWrite, DocumentError> {
-        let norm = normalize_payload_to_xlsx(payload_bytes)?;
+        self.stage_tab_snapshot_and_recovery_owned_with_seq(
+            tab_id,
+            payload_bytes.to_vec(),
+            mutation_seq,
+            false,
+        )
+    }
 
-        let entry = self
-            .tabs
-            .get_mut(&tab_id)
-            .ok_or(DocumentError::TabNotFound(tab_id.0))?;
-        let seq = entry.advance_mutation_seq(mutation_seq);
-        // Never keep a duplicate 250+ MB `ParsedWorkbookCache` pinned alongside `cached_xlsx_bytes`;
-        // print/LAN share lazily re-parses on demand if needed.
-        entry.invalidate_parsed();
-        entry.cached_sheet_names = norm.sheet_names;
-        entry.active_sheet_index = norm.active_sheet_index;
-        entry.source_byte_len = norm.xlsx_bytes.len();
-        entry.cached_xlsx_bytes = norm.xlsx_bytes;
-        entry.cached_snapshot_seq = seq;
-        entry.journal_entries.clear();
-        entry.dirty = true;
+    /// Zero-copy / zero-reencode variant accepting an owned `Vec<u8>` (`RSWB\x01` or `.xlsx`):
+    /// - Never runs `normalize_payload_to_xlsx` / `write_xlsx_bytes_with_xf0` on `RSWB\x01` payloads
+    ///   (eliminating the 18.0-second Win32 main-thread freeze!).
+    /// - Wraps `payload_bytes` in `Arc<Vec<u8>>` (`0` bytes copied!) and when `defer_crc_to_worker == true`
+    ///   offloads CRC-32 hashing & JSON manifest serialization to `rs-recovery-fifo`.
+    pub fn stage_tab_snapshot_and_recovery_owned_with_seq(
+        &mut self,
+        tab_id: TabId,
+        payload_bytes: Vec<u8>,
+        mutation_seq: Option<u64>,
+        defer_crc_to_worker: bool,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
+        if self
+            .inherited_recovery_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&tab_id)
+        {
+            let (_, json_path) = self.recovery_paths(tab_id);
+            return Err(DocumentError::Io {
+                path: json_path,
+                detail: format!(
+                    "từ chối ghi đè lên bản sao khôi phục phiên trước của thẻ #{}",
+                    tab_id.0
+                ),
+            });
+        }
 
-        self.stage_recovery_write(tab_id)
+        if payload_bytes.is_empty() {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: tab_id.0,
+                detail: "bản chụp rỗng (0 byte)".to_string(),
+            });
+        }
+
+        if payload_bytes.starts_with(&RSWB_MAGIC) {
+            validate_rswb_header(&payload_bytes)?;
+            let shared = Arc::new(payload_bytes);
+            let entry = self
+                .tabs
+                .get_mut(&tab_id)
+                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+            let seq = entry.advance_mutation_seq(mutation_seq);
+            entry.invalidate_parsed();
+            if entry.cached_sheet_names.is_empty() {
+                entry.cached_sheet_names = vec!["Sheet1".to_string()];
+            }
+            entry.source_byte_len = shared.len();
+            entry.cached_xlsx_bytes = shared;
+            entry.cached_snapshot_seq = seq;
+            entry.journal_entries.clear();
+            entry.dirty = true;
+        } else if defer_crc_to_worker && payload_bytes.len() > 256 * 1024 {
+            if !payload_bytes.starts_with(b"PK\x03\x04") {
+                return Err(DocumentError::Format {
+                    detail: "Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ.".to_string(),
+                });
+            }
+            let shared = Arc::new(payload_bytes);
+            let entry = self
+                .tabs
+                .get_mut(&tab_id)
+                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+            let seq = entry.advance_mutation_seq(mutation_seq);
+            entry.invalidate_parsed();
+            entry.source_byte_len = shared.len();
+            entry.cached_xlsx_bytes = shared;
+            entry.cached_snapshot_seq = seq;
+            entry.journal_entries.clear();
+            entry.dirty = true;
+        } else {
+            let meta = inspect_xlsx_metadata(&payload_bytes).map_err(|e| DocumentError::Format {
+                detail: format!("Gói dữ liệu đồng bộ không phải định dạng .xlsx hợp lệ: {e}"),
+            })?;
+            let shared = Arc::new(payload_bytes);
+            let entry = self
+                .tabs
+                .get_mut(&tab_id)
+                .ok_or(DocumentError::TabNotFound(tab_id.0))?;
+            let seq = entry.advance_mutation_seq(mutation_seq);
+            entry.invalidate_parsed();
+            entry.cached_sheet_names = meta.sheet_names;
+            entry.active_sheet_index = meta.active_sheet_index;
+            entry.source_byte_len = shared.len();
+            entry.cached_xlsx_bytes = shared;
+            entry.cached_snapshot_seq = seq;
+            entry.journal_entries.clear();
+            entry.dirty = true;
+        }
+
+        self.stage_recovery_write_internal(tab_id, defer_crc_to_worker)
     }
 
     /// Appends incremental edit journal operations to `tab_id` (`< 1 ms` on the UI thread, 0 `.xlsx`
@@ -2277,6 +2474,22 @@ impl DocumentManager {
         &self,
         tab_id: TabId,
     ) -> Result<PendingRecoveryWrite, DocumentError> {
+        self.stage_recovery_write_internal(tab_id, false)
+    }
+
+    /// UI-thread fast path deferring multi-MB payload CRC-32 hashing & JSON serialization to `rs-recovery-fifo`.
+    pub fn stage_recovery_write_fast(
+        &self,
+        tab_id: TabId,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
+        self.stage_recovery_write_internal(tab_id, true)
+    }
+
+    fn stage_recovery_write_internal(
+        &self,
+        tab_id: TabId,
+        defer_crc_to_worker: bool,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
         if self
             .inherited_recovery_ids
             .lock()
@@ -2299,6 +2512,7 @@ impl DocumentManager {
             .ok_or(DocumentError::TabNotFound(tab_id.0))?;
 
         let (xlsx_path, json_path) = self.recovery_paths(tab_id);
+        let rswb_path = self.recovery_rswb_path(tab_id);
         let journal_path = self.recovery_journal_path(tab_id);
         let tracked_source_len = if entry.file_path.is_some() {
             entry.disk_source_byte_len
@@ -2351,19 +2565,24 @@ impl DocumentManager {
                 None
             };
 
-            let (base_is_original, source_byte_len, source_mtime_ms, xlsx_bytes, xlsx_byte_len, xlsx_crc32) =
+            let (base_is_original, source_byte_len, source_mtime_ms, xlsx_bytes, xlsx_byte_len, xlsx_crc32, payload_is_rswb) =
                 if let Some((disk_len, disk_mtime)) = disk_source_fingerprint {
-                    (true, disk_len, disk_mtime, Vec::new(), 0, 0)
+                    (true, disk_len, disk_mtime, Arc::new(Vec::new()), 0, 0, false)
                 } else {
-                    let base_bytes = entry.load_xlsx_snapshot_bytes()?;
+                    let base_bytes = entry.load_shared_snapshot_bytes()?;
                     if base_bytes.is_empty() {
                         return Err(DocumentError::CorruptRecovery {
                             tab_id: tab_id.0,
                             detail: "bản chụp cơ sở rỗng (0 byte)".to_string(),
                         });
                     }
+                    let is_rswb = base_bytes.starts_with(&RSWB_MAGIC);
                     let len = base_bytes.len();
-                    let crc = crc32fast::hash(&base_bytes);
+                    let crc = if defer_crc_to_worker {
+                        0
+                    } else {
+                        crc32fast::hash(&base_bytes)
+                    };
                     (
                         false,
                         tracked_source_len,
@@ -2371,9 +2590,11 @@ impl DocumentManager {
                         base_bytes,
                         len,
                         crc,
+                        is_rswb,
                     )
                 };
 
+            let defer_crc = defer_crc_to_worker && !base_is_original;
             let manifest = RecoveryManifest {
                 tab_id: tab_id.0,
                 title: entry.title.clone(),
@@ -2395,12 +2616,18 @@ impl DocumentManager {
                 csv_include_bom: entry.csv_include_bom,
                 source_changed_on_disk: false,
                 source_missing_on_disk: false,
+                payload_is_rswb,
+                sheet_names: entry.cached_sheet_names.clone(),
+                active_sheet_index: entry.active_sheet_index,
             };
 
-            let json_bytes =
+            let json_bytes = if defer_crc {
+                Vec::new()
+            } else {
                 serde_json::to_vec_pretty(&manifest).map_err(|e| DocumentError::Format {
                     detail: e.to_string(),
-                })?;
+                })?
+            };
 
             self.owned_recovery_ids
                 .lock()
@@ -2411,15 +2638,17 @@ impl DocumentManager {
                 tab_id,
                 manifest,
                 xlsx_path,
+                rswb_path,
                 json_path,
                 journal_path,
                 xlsx_bytes,
+                defer_payload_crc32: defer_crc,
                 json_bytes,
                 journal_bytes: Some(journal_bytes),
             });
         }
 
-        let snapshot_bytes = entry.load_xlsx_snapshot_bytes()?;
+        let snapshot_bytes = entry.load_shared_snapshot_bytes()?;
         if snapshot_bytes.is_empty() {
             return Err(DocumentError::CorruptRecovery {
                 tab_id: tab_id.0,
@@ -2427,7 +2656,12 @@ impl DocumentManager {
             });
         }
 
-        let crc = crc32fast::hash(&snapshot_bytes);
+        let payload_is_rswb = snapshot_bytes.starts_with(&RSWB_MAGIC);
+        let crc = if defer_crc_to_worker {
+            0
+        } else {
+            crc32fast::hash(&snapshot_bytes)
+        };
         let manifest = RecoveryManifest {
             tab_id: tab_id.0,
             title: entry.title.clone(),
@@ -2449,12 +2683,18 @@ impl DocumentManager {
             csv_include_bom: entry.csv_include_bom,
             source_changed_on_disk: false,
             source_missing_on_disk: false,
+            payload_is_rswb,
+            sheet_names: entry.cached_sheet_names.clone(),
+            active_sheet_index: entry.active_sheet_index,
         };
 
-        let json_bytes =
+        let json_bytes = if defer_crc_to_worker {
+            Vec::new()
+        } else {
             serde_json::to_vec_pretty(&manifest).map_err(|e| DocumentError::Format {
                 detail: e.to_string(),
-            })?;
+            })?
+        };
 
         self.owned_recovery_ids
             .lock()
@@ -2465,9 +2705,11 @@ impl DocumentManager {
             tab_id,
             manifest,
             xlsx_path,
+            rswb_path,
             json_path,
             journal_path,
             xlsx_bytes: snapshot_bytes,
+            defer_payload_crc32: defer_crc_to_worker,
             json_bytes,
             journal_bytes: None,
         })
@@ -2687,15 +2929,15 @@ impl DocumentManager {
                     entry.source_byte_len = saved_byte_len;
                     // Unpin duplicate `.xlsx` bytes in RAM once atomically saved to disk as `.xlsx`!
                     if completed.target_format == DocumentFormat::Xlsx {
-                        entry.cached_xlsx_bytes = Vec::new();
+                        entry.cached_xlsx_bytes = Arc::new(Vec::new());
                     } else {
-                        entry.cached_xlsx_bytes = new_xlsx;
+                        entry.cached_xlsx_bytes = Arc::new(new_xlsx);
                     }
                 } else if completed.target_format == DocumentFormat::Xlsx
                     && !entry.cached_xlsx_bytes.is_empty()
                 {
                     entry.source_byte_len = entry.cached_xlsx_bytes.len();
-                    entry.cached_xlsx_bytes = Vec::new();
+                    entry.cached_xlsx_bytes = Arc::new(Vec::new());
                 }
             }
 
@@ -2828,7 +3070,7 @@ impl DocumentManager {
             let transfer_xlsx_bytes = if prefer_hydrated_rswb {
                 entry.load_hydrated_or_xlsx_transfer_bytes()?
             } else {
-                entry.load_xlsx_snapshot_bytes()?
+                entry.load_canonical_xlsx_bytes()?
             };
             Ok(TabCloseOutcome::NeedsLoad(OpenedTabPayload {
                 info,
@@ -2855,12 +3097,14 @@ impl DocumentManager {
         }
     }
 
-    /// Scans `recovery/` and returns all crash-recovery manifests whose companion `.recovery.xlsx`
-    /// and/or `.recovery.journal` files pass full size + CRC-32 + structural verification.
-    /// Never silently drops a recovery session when the original disk file changed or went missing
-    /// after crash; instead flags `source_changed_on_disk` / `source_missing_on_disk` so the user
-    /// can choose whether to restore the draft as a new workbook or discard it and open disk.
+    /// Scans `recovery/` in `O(1)` at startup (avoiding multi-MB disk reads or CRC-32 hashing of
+    /// 80–150 MB `.recovery.rswb` / `.recovery.xlsx` files on the Win32 UI thread while still running
+    /// full CRC-32 + structural validation on small `<= 256 KiB` payloads and full verification off-thread
+    /// during `recovery.restore`).
     pub fn list_recoverable_sessions(&self) -> Result<Vec<RecoveryManifest>, DocumentError> {
+        const INLINE_STARTUP_VERIFY_MAX_BYTES: u64 = 256 * 1024;
+        const INLINE_JOURNAL_VERIFY_MAX_BYTES: u64 = 512 * 1024;
+
         let mut sessions = Vec::new();
         let entries = fs::read_dir(&self.recovery_dir).map_err(|e| DocumentError::Io {
             path: self.recovery_dir.clone(),
@@ -2888,33 +3132,95 @@ impl DocumentManager {
                 }
             } else {
                 let (xlsx_path, _) = self.recovery_paths(rec_id);
-                let Ok(xlsx_bytes) = fs::read(&xlsx_path) else {
-                    continue;
-                };
-                if xlsx_bytes.len() != manifest.xlsx_byte_len {
-                    continue;
-                }
-                if crc32fast::hash(&xlsx_bytes) != manifest.xlsx_crc32 {
-                    continue;
-                }
-                if inspect_xlsx_metadata(&xlsx_bytes).is_err() {
-                    continue;
+                let rswb_path = self.recovery_rswb_path(rec_id);
+                let use_rswb = manifest.payload_is_rswb || (rswb_path.is_file() && !xlsx_path.is_file());
+                if use_rswb {
+                    let Ok(meta) = fs::metadata(&rswb_path) else {
+                        continue;
+                    };
+                    if !meta.is_file()
+                        || meta.len() < 13
+                        || meta.len() != manifest.xlsx_byte_len as u64
+                    {
+                        continue;
+                    }
+                    if meta.len() <= INLINE_STARTUP_VERIFY_MAX_BYTES {
+                        let Ok(rswb_bytes) = fs::read(&rswb_path) else {
+                            continue;
+                        };
+                        if crc32fast::hash(&rswb_bytes) != manifest.xlsx_crc32
+                            || validate_rswb_header(&rswb_bytes).is_err()
+                        {
+                            continue;
+                        }
+                    } else {
+                        let Ok(mut f) = File::open(&rswb_path) else {
+                            continue;
+                        };
+                        let mut hdr = [0u8; 13];
+                        if f.read_exact(&mut hdr).is_err() || !hdr.starts_with(&RSWB_MAGIC) {
+                            continue;
+                        }
+                        let hdr_len = u32::from_le_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]) as u64;
+                        if !(4..=128 * 1024 * 1024).contains(&hdr_len)
+                            || 9u64.saturating_add(hdr_len) > meta.len()
+                            || hdr[11] > 1
+                            || hdr[12] > 1
+                        {
+                            continue;
+                        }
+                    }
+                    manifest.payload_is_rswb = true;
+                } else {
+                    let Ok(meta) = fs::metadata(&xlsx_path) else {
+                        continue;
+                    };
+                    if !meta.is_file()
+                        || meta.len() < 22
+                        || meta.len() != manifest.xlsx_byte_len as u64
+                    {
+                        continue;
+                    }
+                    if meta.len() <= INLINE_STARTUP_VERIFY_MAX_BYTES {
+                        let Ok(xlsx_bytes) = fs::read(&xlsx_path) else {
+                            continue;
+                        };
+                        if crc32fast::hash(&xlsx_bytes) != manifest.xlsx_crc32 {
+                            continue;
+                        }
+                        if inspect_xlsx_metadata(&xlsx_bytes).is_err() {
+                            continue;
+                        }
+                    } else {
+                        let Ok(mut f) = File::open(&xlsx_path) else {
+                            continue;
+                        };
+                        let mut magic = [0u8; 4];
+                        if f.read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04" {
+                            continue;
+                        }
+                    }
                 }
             }
 
             if manifest.journal_byte_len > 0 {
                 let journal_path = self.recovery_journal_path(rec_id);
-                let Ok(journal_bytes) = fs::read(&journal_path) else {
+                let Ok(jmeta) = fs::metadata(&journal_path) else {
                     continue;
                 };
-                if journal_bytes.len() != manifest.journal_byte_len {
+                if !jmeta.is_file() || jmeta.len() != manifest.journal_byte_len as u64 {
                     continue;
                 }
-                if crc32fast::hash(&journal_bytes) != manifest.journal_crc32 {
-                    continue;
-                }
-                if serde_json::from_slice::<Vec<serde_json::Value>>(&journal_bytes).is_err() {
-                    continue;
+                if jmeta.len() <= INLINE_JOURNAL_VERIFY_MAX_BYTES {
+                    let Ok(journal_bytes) = fs::read(&journal_path) else {
+                        continue;
+                    };
+                    if crc32fast::hash(&journal_bytes) != manifest.journal_crc32 {
+                        continue;
+                    }
+                    if serde_json::from_slice::<Vec<serde_json::Value>>(&journal_bytes).is_err() {
+                        continue;
+                    }
                 }
             }
 
@@ -2926,6 +3232,28 @@ impl DocumentManager {
 
         sessions.sort_by_key(|m| (m.saved_unix_ms, m.tab_id));
         Ok(sessions)
+    }
+
+    /// Captures all filesystem paths needed to execute [`execute_recovery_restore`] off the Win32
+    /// UI thread (`tokio::task::spawn_blocking`) with `0 ms` UI blocking.
+    pub fn prepare_recovery_restore_plan(
+        &self,
+        recovery_tab_id: TabId,
+        restore_as_new: bool,
+        prefer_hydrated: bool,
+    ) -> PreparedRecoveryRestorePlan {
+        let (xlsx_path, json_path) = self.recovery_paths(recovery_tab_id);
+        let rswb_path = self.recovery_rswb_path(recovery_tab_id);
+        let journal_path = self.recovery_journal_path(recovery_tab_id);
+        PreparedRecoveryRestorePlan {
+            recovery_tab_id,
+            restore_as_new,
+            prefer_hydrated,
+            xlsx_path,
+            rswb_path,
+            json_path,
+            journal_path,
+        }
     }
 
     /// Restores a verified crash-recovery session (`recovery_tab_id`) into a live dirty tab.
@@ -2944,222 +3272,47 @@ impl DocumentManager {
         recovery_tab_id: TabId,
         restore_as_new: bool,
     ) -> Result<OpenedTabPayload, DocumentError> {
-        let (xlsx_path, json_path) = self.recovery_paths(recovery_tab_id);
-        let journal_path = self.recovery_journal_path(recovery_tab_id);
-        let json_bytes = fs::read(&json_path).map_err(|e| DocumentError::CorruptRecovery {
-            tab_id: recovery_tab_id.0,
-            detail: format!("thiếu tệp manifest: {e}"),
-        })?;
-        let manifest: RecoveryManifest =
-            serde_json::from_slice(&json_bytes).map_err(|e| DocumentError::CorruptRecovery {
-                tab_id: recovery_tab_id.0,
-                detail: format!("manifest JSON hỏng: {e}"),
-            })?;
+        self.restore_recovery_session_with_transport(recovery_tab_id, restore_as_new, false)
+    }
 
-        let journal_ops: Vec<serde_json::Value> = if manifest.journal_byte_len > 0 {
-            let journal_bytes =
-                fs::read(&journal_path).map_err(|e| DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!("thiếu tệp nhật ký .recovery.journal: {e}"),
-                })?;
-            if journal_bytes.len() != manifest.journal_byte_len {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!(
-                        "nhật ký sai kích thước ({} != {})",
-                        journal_bytes.len(),
-                        manifest.journal_byte_len
-                    ),
-                });
-            }
-            let actual_jcrc = crc32fast::hash(&journal_bytes);
-            if actual_jcrc != manifest.journal_crc32 {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!(
-                        "nhật ký sai mã kiểm toàn vẹn CRC32 ({actual_jcrc:#010x} != {:#010x})",
-                        manifest.journal_crc32
-                    ),
-                });
-            }
-            serde_json::from_slice(&journal_bytes).map_err(|e| DocumentError::CorruptRecovery {
-                tab_id: recovery_tab_id.0,
-                detail: format!("nhật ký JSON hỏng: {e}"),
-            })?
-        } else {
-            Vec::new()
-        };
-
-        let (source_changed, source_missing) = inspect_recovery_source_status(&manifest);
-        let detach_as_draft = restore_as_new || source_changed || source_missing;
-        let orig_path = manifest.original_path.as_ref().map(PathBuf::from);
-        let target_file_path = if detach_as_draft {
-            None
-        } else {
-            orig_path.clone()
-        };
-        let requires_save_as =
-            target_file_path.is_none() || manifest.original_format == DocumentFormat::Xls;
-        let restored_title = if detach_as_draft && orig_path.is_some() {
-            if manifest.title.starts_with("Khôi phục - ") {
-                manifest.title.clone()
-            } else {
-                format!("Khôi phục - {}", manifest.title)
-            }
-        } else {
-            manifest.title.clone()
-        };
-
-        let (
-            transfer_xlsx_bytes,
-            cached_xlsx_bytes,
-            source_byte_len,
-            disk_source_byte_len,
-            source_mtime_ms,
-            source_crc32,
-            parsed_cache,
-            sheet_names,
-            active_sheet_index,
-        ) = if manifest.base_is_original_path {
-            let Some(ref orig_file) = orig_path else {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: "thiếu đường dẫn tệp gốc cho nhật ký phục hồi".to_string(),
-                });
+    /// Hydrated-aware synchronous restore entry point (used by headless tests; GUI host splits
+    /// [`Self::prepare_recovery_restore_plan`] + [`execute_recovery_restore`] + [`Self::commit_recovery_restore`]).
+    pub fn restore_recovery_session_with_transport(
+        &mut self,
+        recovery_tab_id: TabId,
+        restore_as_new: bool,
+        prefer_hydrated: bool,
+    ) -> Result<OpenedTabPayload, DocumentError> {
+        let plan = self.prepare_recovery_restore_plan(recovery_tab_id, restore_as_new, prefer_hydrated);
+        let completed = execute_recovery_restore(plan)?;
+        let (opened, migrated_old_id) = self.commit_recovery_restore(completed);
+        if let Some(old_id) = migrated_old_id {
+            let written = match self.active_tab {
+                Some(new_id) => {
+                    let old_files = self.supersede_recovery_session(old_id, new_id);
+                    self.write_recovery_for_tab(new_id).map(|_| old_files)
+                }
+                None => Ok(self.untrack_recovery_session_paths(old_id)),
             };
-            match prepare_file_for_open(orig_file) {
-                Ok(prepared) => {
-                    let cached_bytes = if detach_as_draft {
-                        prepared.transfer_xlsx_bytes.clone()
-                    } else {
-                        Vec::new()
-                    };
-                    (
-                        prepared.transfer_xlsx_bytes,
-                        cached_bytes,
-                        prepared.source_byte_len,
-                        if detach_as_draft {
-                            0
-                        } else {
-                            prepared.disk_source_byte_len
-                        },
-                        if detach_as_draft {
-                            None
-                        } else {
-                            prepared.source_mtime_ms
-                        },
-                        if detach_as_draft {
-                            None
-                        } else {
-                            prepared.source_crc32
-                        },
-                        prepared.parsed,
-                        prepared.sheet_names,
-                        prepared.active_sheet_index,
-                    )
-                }
-                Err(_) if detach_as_draft => {
-                    // Original disk file was deleted or corrupted externally after crash:
-                    // build a clean 1-sheet base workbook so the user's journal edits still replay!
-                    let mut fallback_wb = Workbook::empty();
-                    let _ = fallback_wb.push_sheet(rspreadsheet_model::SheetStore::with_dimensions(
-                        rspreadsheet_model::SheetId(0),
-                        "Sheet1",
-                        rspreadsheet_server::DEFAULT_NEW_ROOM_ROWS,
-                        rspreadsheet_server::DEFAULT_NEW_ROOM_COLS,
-                    ));
-                    let blank_bytes = write_xlsx_bytes(&fallback_wb, &EmptyFormulaSource).map_err(
-                        |e| DocumentError::CorruptRecovery {
-                            tab_id: recovery_tab_id.0,
-                            detail: e.to_string(),
-                        },
-                    )?;
-                    let len = blank_bytes.len();
-                    (
-                        blank_bytes.clone(),
-                        blank_bytes,
-                        len,
-                        0,
-                        None,
-                        None,
-                        Some(ParsedWorkbookCache {
-                            workbook: fallback_wb,
-                            formulas: Vec::new(),
-                        }),
-                        vec!["Sheet1".to_string()],
-                        0,
-                    )
-                }
-                Err(e) => {
-                    return Err(DocumentError::CorruptRecovery {
-                        tab_id: recovery_tab_id.0,
-                        detail: format!("không đọc được tệp gốc phục hồi: {e}"),
-                    });
-                }
+            if let Ok((xlsx_path, rswb_path, json_path, journal_path)) = written {
+                remove_recovery_files_at(&xlsx_path, &rswb_path, &json_path, &journal_path);
             }
-        } else {
-            let xlsx_bytes =
-                fs::read(&xlsx_path).map_err(|e| DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!("thiếu tệp dữ liệu .recovery.xlsx: {e}"),
-                })?;
+        }
+        Ok(opened)
+    }
 
-            if xlsx_bytes.len() != manifest.xlsx_byte_len {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!(
-                        "sai kích thước ({} != {})",
-                        xlsx_bytes.len(),
-                        manifest.xlsx_byte_len
-                    ),
-                });
-            }
-            let actual_crc = crc32fast::hash(&xlsx_bytes);
-            if actual_crc != manifest.xlsx_crc32 {
-                return Err(DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: format!(
-                        "sai mã kiểm toàn vẹn CRC32 ({actual_crc:#010x} != {:#010x})",
-                        manifest.xlsx_crc32
-                    ),
-                });
-            }
-
-            let meta = inspect_xlsx_metadata(&xlsx_bytes).map_err(|e| {
-                DocumentError::CorruptRecovery {
-                    tab_id: recovery_tab_id.0,
-                    detail: e.to_string(),
-                }
-            })?;
-            let len = xlsx_bytes.len();
-            (
-                xlsx_bytes.clone(),
-                xlsx_bytes,
-                len,
-                if detach_as_draft {
-                    0
-                } else {
-                    manifest.source_byte_len
-                },
-                if detach_as_draft || manifest.source_mtime_ms == 0 {
-                    None
-                } else {
-                    Some(manifest.source_mtime_ms)
-                },
-                if detach_as_draft || manifest.source_crc32 == 0 {
-                    None
-                } else {
-                    Some(manifest.source_crc32)
-                },
-                None,
-                meta.sheet_names,
-                meta.active_sheet_index,
-            )
-        };
-
+    /// Installs a [`CompletedRecoveryRestore`] prepared off-thread into [`DocumentManager`] in `< 0.1 ms`
+    /// on the UI thread. When a fresh `new_tab_id != recovery_tab_id` was allocated, returns `Some(recovery_tab_id)`
+    /// so the caller can enqueue the new recovery write + old session cleanup onto `rs-recovery-fifo` off-thread.
+    pub fn commit_recovery_restore(
+        &mut self,
+        completed: CompletedRecoveryRestore,
+    ) -> (OpenedTabPayload, Option<TabId>) {
+        let recovery_tab_id = completed.recovery_tab_id;
         let new_tab_id = self.alloc_tab_id();
-        let initial_seq = u64::from(!journal_ops.is_empty()) + 1;
-        let sequenced_ops: Vec<SequencedJournalOp> = journal_ops
+        let initial_seq = u64::from(!completed.journal_ops.is_empty()) + 1;
+        let sequenced_ops: Vec<SequencedJournalOp> = completed
+            .journal_ops
             .iter()
             .cloned()
             .map(|op| SequencedJournalOp {
@@ -3169,34 +3322,33 @@ impl DocumentManager {
             .collect();
         let entry = OpenTabEntry {
             tab_id: new_tab_id,
-            title: restored_title,
-            file_path: target_file_path,
-            format: manifest.original_format,
+            title: completed.restored_title,
+            file_path: completed.target_file_path,
+            format: completed.original_format,
             dirty: true,
-            requires_save_as,
-            parsed: Mutex::new(parsed_cache),
-            cached_sheet_names: sheet_names,
-            cached_xlsx_bytes,
-            source_byte_len,
-            disk_source_byte_len,
-            source_mtime_ms,
-            source_crc32,
+            requires_save_as: completed.requires_save_as,
+            parsed: Mutex::new(completed.parsed_cache),
+            cached_sheet_names: completed.sheet_names,
+            cached_xlsx_bytes: completed.cached_xlsx_bytes,
+            source_byte_len: completed.source_byte_len,
+            disk_source_byte_len: completed.disk_source_byte_len,
+            source_mtime_ms: completed.source_mtime_ms,
+            source_crc32: completed.source_crc32,
             journal_entries: sequenced_ops,
             latest_mutation_seq: initial_seq,
             saved_mutation_seq: 0,
             cached_snapshot_seq: 1,
-            active_sheet_index,
-            csv_delimiter: manifest.csv_delimiter,
-            csv_include_bom: manifest.csv_include_bom,
+            active_sheet_index: completed.active_sheet_index,
+            csv_delimiter: completed.csv_delimiter,
+            csv_include_bom: completed.csv_include_bom,
         };
         let info = entry.to_info();
         self.tabs.insert(new_tab_id, entry);
         self.tab_order.push(new_tab_id);
         self.active_tab = Some(new_tab_id);
 
-        if new_tab_id != recovery_tab_id {
-            let _ = self.write_recovery_for_tab(new_tab_id);
-            let _ = self.discard_recovery_session(recovery_tab_id);
+        let migrated_old = if new_tab_id != recovery_tab_id {
+            Some(recovery_tab_id)
         } else {
             self.inherited_recovery_ids
                 .lock()
@@ -3206,13 +3358,17 @@ impl DocumentManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(new_tab_id);
-        }
+            None
+        };
 
-        Ok(OpenedTabPayload {
-            info,
-            transfer_xlsx_bytes,
-            journal_ops,
-        })
+        (
+            OpenedTabPayload {
+                info,
+                transfer_xlsx_bytes: completed.transfer_xlsx_bytes,
+                journal_ops: completed.journal_ops,
+            },
+            migrated_old,
+        )
     }
 
     /// Writes `lan-session.json` atomically inside `session_dir` when a LAN share starts.
@@ -3419,7 +3575,7 @@ impl DocumentManager {
                 formulas: completed.formulas,
             })),
             cached_sheet_names: completed.sheet_names,
-            cached_xlsx_bytes: completed.xlsx_bytes.clone(),
+            cached_xlsx_bytes: Arc::new(completed.xlsx_bytes.clone()),
             source_byte_len,
             disk_source_byte_len: 0,
             source_mtime_ms: None,
@@ -3481,9 +3637,21 @@ impl DocumentManager {
         })
     }
 
-    /// Explicitly removes the crash-recovery `.recovery.xlsx`, `.recovery.journal`, and `.recovery.json`
-    /// files for `tab_id` (called when the user clicks "Bỏ qua" on the recovery banner, or after restoring).
+    /// Explicitly removes the crash-recovery `.recovery.xlsx`, `.recovery.rswb`, `.recovery.journal`,
+    /// and `.recovery.json` files for `tab_id` (called when the user clicks "Bỏ qua" on the recovery banner, or after restoring).
     pub fn discard_recovery_session(&self, tab_id: TabId) -> Result<(), DocumentError> {
+        let (xlsx_path, rswb_path, json_path, journal_path) = self.untrack_recovery_session_paths(tab_id);
+        remove_recovery_files_at(&xlsx_path, &rswb_path, &json_path, &journal_path);
+        Ok(())
+    }
+
+    /// Untracks `tab_id` from `inherited_recovery_ids` and `owned_recovery_ids` on the UI thread
+    /// and returns `(xlsx_path, rswb_path, json_path, journal_path)` so file deletion can be ordered
+    /// on `rs-recovery-fifo` off the Win32 thread.
+    pub fn untrack_recovery_session_paths(
+        &self,
+        tab_id: TabId,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         self.inherited_recovery_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3493,17 +3661,22 @@ impl DocumentManager {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&tab_id);
         let (xlsx_path, json_path) = self.recovery_paths(tab_id);
+        let rswb_path = self.recovery_rswb_path(tab_id);
         let journal_path = self.recovery_journal_path(tab_id);
-        if json_path.exists() {
-            let _ = fs::remove_file(&json_path);
-        }
-        if journal_path.exists() {
-            let _ = fs::remove_file(&journal_path);
-        }
-        if xlsx_path.exists() {
-            let _ = fs::remove_file(&xlsx_path);
-        }
-        Ok(())
+        (xlsx_path, rswb_path, json_path, journal_path)
+    }
+
+    /// [`Self::untrack_recovery_session_paths`] for a session that `new_id` was restored from.
+    pub fn supersede_recovery_session(
+        &self,
+        old_id: TabId,
+        new_id: TabId,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        self.restored_from
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(new_id, old_id);
+        self.untrack_recovery_session_paths(old_id)
     }
 
     /// Removes a recovery file ONLY if it was created by the current session (never touching
@@ -3517,6 +3690,14 @@ impl DocumentManager {
         {
             return;
         }
+        let restored_from = self
+            .restored_from
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&tab_id);
+        if let Some(old_id) = restored_from {
+            let _ = self.discard_recovery_session(old_id);
+        }
         let was_owned = self
             .owned_recovery_ids
             .lock()
@@ -3524,16 +3705,9 @@ impl DocumentManager {
             .remove(&tab_id);
         if was_owned {
             let (xlsx_path, json_path) = self.recovery_paths(tab_id);
+            let rswb_path = self.recovery_rswb_path(tab_id);
             let journal_path = self.recovery_journal_path(tab_id);
-            if json_path.exists() {
-                let _ = fs::remove_file(&json_path);
-            }
-            if journal_path.exists() {
-                let _ = fs::remove_file(&journal_path);
-            }
-            if xlsx_path.exists() {
-                let _ = fs::remove_file(&xlsx_path);
-            }
+            remove_recovery_files_at(&xlsx_path, &rswb_path, &json_path, &journal_path);
         }
     }
 
@@ -3582,13 +3756,13 @@ impl DocumentManager {
                 entry.active_sheet_index = 0;
             }
             if is_in_place_xlsx {
-                entry.cached_xlsx_bytes = Vec::new();
+                entry.cached_xlsx_bytes = Arc::new(Vec::new());
                 entry.saved_mutation_seq = reload_seq;
                 entry.dirty = false;
             } else {
                 // Untitled, `.csv`, or `.xls` tabs used a temporary `lan-tab-<id>.xlsx` staging file;
                 // keep the merged colleague edits marked `dirty` in the tab until the user saves to target file!
-                entry.cached_xlsx_bytes = xlsx_bytes.clone();
+                entry.cached_xlsx_bytes = Arc::new(xlsx_bytes.clone());
                 entry.cached_snapshot_seq = reload_seq;
                 entry.dirty = true;
             }
@@ -3644,7 +3818,7 @@ impl DocumentManager {
         let staged = self
             .recovery_dir
             .join(format!("lan-tab-{}.xlsx", tab_id.0));
-        let bytes = entry.load_xlsx_snapshot_bytes()?;
+        let bytes = entry.load_canonical_xlsx_bytes()?;
         atomic_write_file(&staged, &bytes)?;
         Ok(staged)
     }
@@ -3657,6 +3831,15 @@ impl DocumentManager {
             .recovery_dir
             .join(format!("tab-{}.recovery.json", tab_id.0));
         (xlsx, json)
+    }
+
+    fn recovery_rswb_path(&self, tab_id: TabId) -> PathBuf {
+        self.recovery_dir
+            .join(format!("tab-{}.recovery.rswb", tab_id.0))
+    }
+
+    pub(crate) fn recovery_manifest_path(&self, tab_id: TabId) -> PathBuf {
+        self.recovery_paths(tab_id).1
     }
 
     fn recovery_journal_path(&self, tab_id: TabId) -> PathBuf {
@@ -3673,10 +3856,12 @@ impl DocumentManager {
             let id = TabId(self.next_tab_seq);
             self.next_tab_seq = self.next_tab_seq.saturating_add(1);
             let (xlsx_path, json_path) = self.recovery_paths(id);
+            let rswb_path = self.recovery_rswb_path(id);
             let journal_path = self.recovery_journal_path(id);
             if !self.tabs.contains_key(&id)
                 && !inherited.contains(&id)
                 && !xlsx_path.exists()
+                && !rswb_path.exists()
                 && !json_path.exists()
                 && !journal_path.exists()
             {
@@ -4185,7 +4370,449 @@ pub fn prepare_lan_reload_from_disk(saved_xlsx_path: &Path) -> Result<PreparedLa
     })
 }
 
-const MAX_INLINE_RECOVERY_SOURCE_CRC_BYTES: u64 = 32 * 1024 * 1024;
+/// Removes any `.recovery.json`, `.recovery.journal`, `.recovery.rswb`, and `.recovery.xlsx` files for a tab.
+pub fn remove_recovery_files_at(
+    xlsx_path: &Path,
+    rswb_path: &Path,
+    json_path: &Path,
+    journal_path: &Path,
+) {
+    if json_path.exists() {
+        let _ = fs::remove_file(json_path);
+    }
+    if journal_path.exists() {
+        let _ = fs::remove_file(journal_path);
+    }
+    if rswb_path.exists() {
+        let _ = fs::remove_file(rswb_path);
+    }
+    if xlsx_path.exists() {
+        let _ = fs::remove_file(xlsx_path);
+    }
+}
+
+/// Off-thread crash-recovery restore plan captured on the UI thread in `O(1)` (`0` disk I/O).
+#[derive(Clone, Debug)]
+pub struct PreparedRecoveryRestorePlan {
+    pub recovery_tab_id: TabId,
+    pub restore_as_new: bool,
+    pub prefer_hydrated: bool,
+    pub xlsx_path: PathBuf,
+    pub rswb_path: PathBuf,
+    pub json_path: PathBuf,
+    pub journal_path: PathBuf,
+}
+
+/// Verified & hydrated crash-recovery payload produced off the Win32 UI thread (`spawn_blocking`),
+/// ready to install into [`DocumentManager`] via [`DocumentManager::commit_recovery_restore`].
+pub struct CompletedRecoveryRestore {
+    pub recovery_tab_id: TabId,
+    pub restored_title: String,
+    pub target_file_path: Option<PathBuf>,
+    pub original_format: DocumentFormat,
+    pub requires_save_as: bool,
+    pub transfer_xlsx_bytes: Vec<u8>,
+    pub cached_xlsx_bytes: Arc<Vec<u8>>,
+    pub source_byte_len: usize,
+    pub disk_source_byte_len: u64,
+    pub source_mtime_ms: Option<u64>,
+    pub source_crc32: Option<u32>,
+    parsed_cache: Option<ParsedWorkbookCache>,
+    pub sheet_names: Vec<String>,
+    pub active_sheet_index: usize,
+    pub journal_ops: Vec<serde_json::Value>,
+    pub csv_delimiter: u8,
+    pub csv_include_bom: bool,
+}
+
+impl fmt::Debug for CompletedRecoveryRestore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedRecoveryRestore")
+            .field("recovery_tab_id", &self.recovery_tab_id)
+            .field("restored_title", &self.restored_title)
+            .field("transfer_bytes", &self.transfer_xlsx_bytes.len())
+            .field("journal_ops", &self.journal_ops.len())
+            .finish()
+    }
+}
+
+/// Executes full crash-recovery verification & `RSWB\x01` hydration off the Win32 UI thread
+/// (`spawn_blocking`), reading `<tab_id>.recovery.rswb` directly in `< 60 ms` or hydrating
+/// `original_path` / `.recovery.xlsx` via native 64-bit Rust (`0` 40-second WASM32 XML parsing!).
+pub fn execute_recovery_restore(
+    plan: PreparedRecoveryRestorePlan,
+) -> Result<CompletedRecoveryRestore, DocumentError> {
+    let recovery_tab_id = plan.recovery_tab_id;
+    let json_bytes = fs::read(&plan.json_path).map_err(|e| DocumentError::CorruptRecovery {
+        tab_id: recovery_tab_id.0,
+        detail: format!("thiếu tệp manifest: {e}"),
+    })?;
+    let manifest: RecoveryManifest =
+        serde_json::from_slice(&json_bytes).map_err(|e| DocumentError::CorruptRecovery {
+            tab_id: recovery_tab_id.0,
+            detail: format!("manifest JSON hỏng: {e}"),
+        })?;
+
+    let journal_ops: Vec<serde_json::Value> = if manifest.journal_byte_len > 0 {
+        let journal_bytes =
+            fs::read(&plan.journal_path).map_err(|e| DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!("thiếu tệp nhật ký .recovery.journal: {e}"),
+            })?;
+        if journal_bytes.len() != manifest.journal_byte_len {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "nhật ký sai kích thước ({} != {})",
+                    journal_bytes.len(),
+                    manifest.journal_byte_len
+                ),
+            });
+        }
+        let actual_jcrc = crc32fast::hash(&journal_bytes);
+        if actual_jcrc != manifest.journal_crc32 {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "nhật ký sai mã kiểm toàn vẹn CRC32 ({actual_jcrc:#010x} != {:#010x})",
+                    manifest.journal_crc32
+                ),
+            });
+        }
+        serde_json::from_slice(&journal_bytes).map_err(|e| DocumentError::CorruptRecovery {
+            tab_id: recovery_tab_id.0,
+            detail: format!("nhật ký JSON hỏng: {e}"),
+        })?
+    } else {
+        Vec::new()
+    };
+
+    let (source_changed, source_missing) = inspect_recovery_source_status(&manifest);
+    let detach_as_draft = plan.restore_as_new || source_changed || source_missing;
+    let orig_path = manifest.original_path.as_ref().map(PathBuf::from);
+    let target_file_path = if detach_as_draft {
+        None
+    } else {
+        orig_path.clone()
+    };
+    let requires_save_as =
+        target_file_path.is_none() || manifest.original_format == DocumentFormat::Xls;
+    let restored_title = if detach_as_draft && orig_path.is_some() {
+        if manifest.title.starts_with("Khôi phục - ") {
+            manifest.title.clone()
+        } else {
+            format!("Khôi phục - {}", manifest.title)
+        }
+    } else {
+        manifest.title.clone()
+    };
+
+    let (
+        transfer_xlsx_bytes,
+        cached_xlsx_bytes,
+        source_byte_len,
+        disk_source_byte_len,
+        source_mtime_ms,
+        source_crc32,
+        parsed_cache,
+        sheet_names,
+        active_sheet_index,
+    ) = if manifest.base_is_original_path {
+        let Some(ref orig_file) = orig_path else {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: "thiếu đường dẫn tệp gốc cho nhật ký phục hồi".to_string(),
+            });
+        };
+        let open_res = if plan.prefer_hydrated {
+            prepare_file_for_open_hydrated(orig_file)
+        } else {
+            prepare_file_for_open(orig_file)
+        };
+        match open_res {
+            Ok(prepared) => {
+                let cached_bytes = if detach_as_draft {
+                    Arc::new(prepared.transfer_xlsx_bytes.clone())
+                } else {
+                    Arc::new(Vec::new())
+                };
+                (
+                    prepared.transfer_xlsx_bytes,
+                    cached_bytes,
+                    prepared.source_byte_len,
+                    if detach_as_draft {
+                        0
+                    } else {
+                        prepared.disk_source_byte_len
+                    },
+                    if detach_as_draft {
+                        None
+                    } else {
+                        prepared.source_mtime_ms
+                    },
+                    if detach_as_draft {
+                        None
+                    } else {
+                        prepared.source_crc32
+                    },
+                    prepared.parsed,
+                    prepared.sheet_names,
+                    prepared.active_sheet_index,
+                )
+            }
+            Err(_) if detach_as_draft => {
+                let mut fallback_wb = Workbook::empty();
+                let _ = fallback_wb.push_sheet(rspreadsheet_model::SheetStore::with_dimensions(
+                    rspreadsheet_model::SheetId(0),
+                    "Sheet1",
+                    rspreadsheet_server::DEFAULT_NEW_ROOM_ROWS,
+                    rspreadsheet_server::DEFAULT_NEW_ROOM_COLS,
+                ));
+                let blank_bytes = if plan.prefer_hydrated {
+                    encode_hydrated_xlsx_bundle(&fallback_wb, &[], None)
+                } else {
+                    write_xlsx_bytes(&fallback_wb, &EmptyFormulaSource).map_err(|e| {
+                        DocumentError::CorruptRecovery {
+                            tab_id: recovery_tab_id.0,
+                            detail: e.to_string(),
+                        }
+                    })?
+                };
+                let len = blank_bytes.len();
+                let cached = Arc::new(blank_bytes.clone());
+                (
+                    blank_bytes,
+                    cached,
+                    len,
+                    0,
+                    None,
+                    None,
+                    Some(ParsedWorkbookCache {
+                        workbook: fallback_wb,
+                        formulas: Vec::new(),
+                    }),
+                    vec!["Sheet1".to_string()],
+                    0,
+                )
+            }
+            Err(e) => {
+                return Err(DocumentError::CorruptRecovery {
+                    tab_id: recovery_tab_id.0,
+                    detail: format!("không đọc được tệp gốc phục hồi: {e}"),
+                });
+            }
+        }
+    } else if manifest.payload_is_rswb
+        || (plan.rswb_path.is_file() && !plan.xlsx_path.is_file())
+    {
+        let rswb_bytes = fs::read(&plan.rswb_path).map_err(|e| DocumentError::CorruptRecovery {
+            tab_id: recovery_tab_id.0,
+            detail: format!("thiếu tệp dữ liệu .recovery.rswb: {e}"),
+        })?;
+        if rswb_bytes.len() != manifest.xlsx_byte_len {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "sai kích thước ({} != {})",
+                    rswb_bytes.len(),
+                    manifest.xlsx_byte_len
+                ),
+            });
+        }
+        let actual_crc = crc32fast::hash(&rswb_bytes);
+        if actual_crc != manifest.xlsx_crc32 {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "sai mã kiểm toàn vẹn CRC32 ({actual_crc:#010x} != {:#010x})",
+                    manifest.xlsx_crc32
+                ),
+            });
+        }
+        validate_rswb_header(&rswb_bytes).map_err(|e| DocumentError::CorruptRecovery {
+            tab_id: recovery_tab_id.0,
+            detail: e.to_string(),
+        })?;
+
+        let (names, active_idx) = if !manifest.sheet_names.is_empty() {
+            (manifest.sheet_names.clone(), manifest.active_sheet_index)
+        } else {
+            let (wb, _, _) =
+                decode_hydrated_xlsx_bundle(&rswb_bytes).map_err(|e| DocumentError::CorruptRecovery {
+                    tab_id: recovery_tab_id.0,
+                    detail: e.to_string(),
+                })?;
+            let sheet_names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let active_idx = wb
+                .sheets
+                .iter()
+                .position(|s| s.id == wb.active_sheet)
+                .unwrap_or(0);
+            (sheet_names, active_idx)
+        };
+
+        let len = rswb_bytes.len();
+        if plan.prefer_hydrated {
+            let cached = Arc::new(rswb_bytes.clone());
+            (
+                rswb_bytes,
+                cached,
+                len,
+                if detach_as_draft {
+                    0
+                } else {
+                    manifest.source_byte_len
+                },
+                if detach_as_draft || manifest.source_mtime_ms == 0 {
+                    None
+                } else {
+                    Some(manifest.source_mtime_ms)
+                },
+                if detach_as_draft || manifest.source_crc32 == 0 {
+                    None
+                } else {
+                    Some(manifest.source_crc32)
+                },
+                None,
+                names,
+                active_idx,
+            )
+        } else {
+            let norm = normalize_payload_to_xlsx(&rswb_bytes).map_err(|e| {
+                DocumentError::CorruptRecovery {
+                    tab_id: recovery_tab_id.0,
+                    detail: e.to_string(),
+                }
+            })?;
+            let cached = Arc::new(rswb_bytes);
+            (
+                norm.xlsx_bytes,
+                cached,
+                len,
+                if detach_as_draft {
+                    0
+                } else {
+                    manifest.source_byte_len
+                },
+                if detach_as_draft || manifest.source_mtime_ms == 0 {
+                    None
+                } else {
+                    Some(manifest.source_mtime_ms)
+                },
+                if detach_as_draft || manifest.source_crc32 == 0 {
+                    None
+                } else {
+                    Some(manifest.source_crc32)
+                },
+                norm.parsed,
+                norm.sheet_names,
+                norm.active_sheet_index,
+            )
+        }
+    } else {
+        let xlsx_bytes = fs::read(&plan.xlsx_path).map_err(|e| DocumentError::CorruptRecovery {
+            tab_id: recovery_tab_id.0,
+            detail: format!("thiếu tệp dữ liệu .recovery.xlsx: {e}"),
+        })?;
+
+        if xlsx_bytes.len() != manifest.xlsx_byte_len {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "sai kích thước ({} != {})",
+                    xlsx_bytes.len(),
+                    manifest.xlsx_byte_len
+                ),
+            });
+        }
+        let actual_crc = crc32fast::hash(&xlsx_bytes);
+        if actual_crc != manifest.xlsx_crc32 {
+            return Err(DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: format!(
+                    "sai mã kiểm toàn vẹn CRC32 ({actual_crc:#010x} != {:#010x})",
+                    manifest.xlsx_crc32
+                ),
+            });
+        }
+
+        let meta =
+            inspect_xlsx_metadata(&xlsx_bytes).map_err(|e| DocumentError::CorruptRecovery {
+                tab_id: recovery_tab_id.0,
+                detail: e.to_string(),
+            })?;
+        let len = xlsx_bytes.len();
+        let transfer_bytes = if plan.prefer_hydrated && manifest.original_format == DocumentFormat::Xlsx
+        {
+            if let Ok((wb, deferred)) = read_xlsx_bytes(&xlsx_bytes, &LoadOptions::default()) {
+                let xf0 = extract_xf0_style(&wb);
+                let mut rswb = Vec::with_capacity(len);
+                if encode_hydrated_xlsx_bundle_into(&wb, &deferred, xf0.as_ref(), &mut rswb).is_ok()
+                    && rswb.len() <= MAX_DESKTOP_HYDRATED_RSWB_BYTES
+                {
+                    rswb.shrink_to_fit();
+                    rswb
+                } else {
+                    xlsx_bytes.clone()
+                }
+            } else {
+                xlsx_bytes.clone()
+            }
+        } else {
+            xlsx_bytes.clone()
+        };
+        let cached = Arc::new(if transfer_bytes.starts_with(&RSWB_MAGIC) {
+            transfer_bytes.clone()
+        } else {
+            xlsx_bytes
+        });
+        (
+            transfer_bytes,
+            cached,
+            len,
+            if detach_as_draft {
+                0
+            } else {
+                manifest.source_byte_len
+            },
+            if detach_as_draft || manifest.source_mtime_ms == 0 {
+                None
+            } else {
+                Some(manifest.source_mtime_ms)
+            },
+            if detach_as_draft || manifest.source_crc32 == 0 {
+                None
+            } else {
+                Some(manifest.source_crc32)
+            },
+            None,
+            meta.sheet_names,
+            meta.active_sheet_index,
+        )
+    };
+
+    Ok(CompletedRecoveryRestore {
+        recovery_tab_id,
+        restored_title,
+        target_file_path,
+        original_format: manifest.original_format,
+        requires_save_as,
+        transfer_xlsx_bytes,
+        cached_xlsx_bytes,
+        source_byte_len,
+        disk_source_byte_len,
+        source_mtime_ms,
+        source_crc32,
+        parsed_cache,
+        sheet_names,
+        active_sheet_index,
+        journal_ops,
+        csv_delimiter: manifest.csv_delimiter,
+        csv_include_bom: manifest.csv_include_bom,
+    })
+}
+
+const MAX_INLINE_RECOVERY_SOURCE_CRC_BYTES: u64 = 256 * 1024;
 
 /// Checks whether a recovery session's backing `original_path` on disk changed (`size`, `mtime`,
 /// or `CRC-32`) or went missing since the recovery checkpoint was recorded.

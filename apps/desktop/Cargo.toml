@@ -21,6 +21,8 @@ path = "src/main.rs"
 # NOTE: `rspreadsheet-calc` is intentionally NOT linked here because the embedded `@rspreadsheet/wasm`
 # UI bundle already includes all 506 Excel 365 functions + 60 FPS RSF1 rendering without binary duplication.
 rspreadsheet-model = { path = "../../crates/rspreadsheet-model" }
+rspreadsheet-locale = { path = "../../crates/rspreadsheet-locale" }
+rspreadsheet-layout = { path = "../../crates/rspreadsheet-layout" }
 rspreadsheet-xlsx = { path = "../../crates/rspreadsheet-xlsx" }
 rspreadsheet-io-xls = { path = "../../crates/rspreadsheet-io-xls" }
 rspreadsheet-server = { path = "../../crates/rspreadsheet-server" }

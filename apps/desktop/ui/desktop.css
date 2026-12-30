@@ -1467,19 +1467,74 @@ html[data-rs-theme="dark"] .rs-save-warning-list {
 
 /* --- Print Setup & Preview Layout --- */
 
+.rs-dialog-print-xl {
+  width: min(1040px, 95vw);
+  max-width: 1040px;
+}
+
 .rs-print-layout {
   display: grid;
-  grid-template-columns: 268px 1fr;
-  gap: 16px;
-  max-height: min(68vh, 560px);
-  overflow-y: auto;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 14px;
+  height: min(72vh, 620px);
+  max-height: min(72vh, 620px);
+  overflow: hidden;
 }
 
 .rs-print-controls {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
+  padding-right: 6px;
   overflow-y: auto;
+}
+
+.rs-print-controls .rs-field-group {
+  gap: 3px;
+}
+
+.rs-print-controls .rs-select,
+.rs-print-controls .rs-input {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.rs-print-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--rs-border);
+}
+
+.rs-print-section:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+.rs-print-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.rs-print-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.rs-print-warn {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--rs-radius-sm, 6px);
+  border: 1px solid var(--rs-warning, #B45309);
+  background-color: rgba(180, 83, 9, 0.09);
+  color: var(--rs-text-primary);
+  font-size: 11.5px;
+  line-height: 17px;
 }
 
 .rs-checkbox-row {
@@ -1492,6 +1547,14 @@ html[data-rs-theme="dark"] .rs-save-warning-list {
   cursor: pointer;
 }
 
+.rs-checkbox-row[hidden],
+.rs-print-grid-2[hidden],
+.rs-print-grid-4[hidden],
+.rs-field-group[hidden],
+.rs-print-warn[hidden] {
+  display: none !important;
+}
+
 .rs-checkbox-row input[type="checkbox"] {
   width: 16px;
   height: 16px;
@@ -1499,32 +1562,87 @@ html[data-rs-theme="dark"] .rs-save-warning-list {
 }
 
 .rs-print-note {
-  margin: 4px 0 0;
+  margin: 2px 0 0;
   padding: 8px 10px;
   border-radius: var(--rs-radius-sm, 6px);
   background-color: var(--rs-bg-subtle);
   border: 1px solid var(--rs-border);
   color: var(--rs-text-secondary);
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 11.5px;
+  line-height: 17px;
 }
 
 .rs-print-preview-pane {
   border: 1px solid var(--rs-border-strong);
   border-radius: var(--rs-radius-md, 8px);
   background-color: #E8E4DE;
-  padding: 12px;
+  padding: 10px 14px;
   overflow: hidden;
   display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-height: 360px;
+}
+
+html[data-rs-theme="dark"] .rs-print-preview-pane {
+  background-color: #23211E;
+}
+
+.rs-print-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.rs-print-pager-btn {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rs-print-page-indicator {
+  min-width: 120px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rs-text-primary);
+}
+
+.rs-print-paper-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 4px;
+}
+
+.rs-print-paper-card {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  background-color: #FFFFFF;
+  border: 1px solid #CFC9BF;
+  border-radius: 3px;
+  box-shadow: 0 6px 20px rgba(24, 22, 19, 0.16), 0 1px 3px rgba(24, 22, 19, 0.08);
+  overflow: hidden;
 }
 
 #rs-print-preview-frame {
   width: 100%;
   height: 100%;
-  border: 1px solid #D8D2C9;
-  border-radius: 4px;
+  border: 0;
   background-color: #FFFFFF;
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .rs-error-msg {
@@ -1641,40 +1759,35 @@ html.rs-print-mode #rs-print-host {
   }
 }
 
-/* --- Mobile / Narrow Viewport Adaptation (input >= 16px on <= 768px) --- */
+/* --- Mobile / Narrow Viewport Adaptation (2-col Start & Print preserved down to 720px; input >= 16px on coarse <= 768px) --- */
+
+@media (max-width: 980px) {
+  .rs-start-screen {
+    grid-template-columns: 244px minmax(0, 1fr);
+  }
+
+  .rs-start-recent-header {
+    padding: 18px 16px 10px;
+  }
+
+  .rs-template-grid {
+    grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+    gap: 16px 14px;
+  }
+
+  .rs-print-layout {
+    grid-template-columns: 276px minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .rs-print-preview-pane {
+    min-height: 280px;
+  }
+}
 
 @media (max-width: 900px) {
   #rs-desktop-actions .rs-action-btn span {
     display: none;
-  }
-
-  .rs-start-screen {
-    display: flex;
-    flex-direction: column;
-    overflow-y: auto;
-  }
-
-  .rs-start-main {
-    order: 1;
-    flex: 0 0 auto;
-    overflow: visible;
-    padding: 20px 20px 24px;
-  }
-
-  .rs-start-recent {
-    order: 2;
-    flex: 0 0 auto;
-    border-right: none;
-    border-top: 1px solid var(--rs-border);
-  }
-
-  .rs-recent-list {
-    max-height: 220px;
-  }
-
-  .rs-template-grid {
-    grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
-    gap: 16px 14px;
   }
 
   .rs-lan-btn .rs-lan-dot:not([hidden]) {
@@ -1685,7 +1798,6 @@ html.rs-print-mode #rs-print-host {
     display: inline;
   }
 
-  .rs-print-layout,
   .rs-lan-grid,
   .rs-donate-grid {
     grid-template-columns: 1fr;
@@ -1700,16 +1812,49 @@ html.rs-print-mode #rs-print-host {
     margin-top: 4px;
   }
 
+  .rs-lan-qr {
+    margin: 0 auto;
+  }
+}
+
+@media (max-width: 719px) {
+  .rs-start-screen {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+
+  .rs-start-main {
+    order: 1;
+    flex: 0 0 auto;
+    overflow: visible;
+    padding: 18px 18px 22px;
+  }
+
+  .rs-start-recent {
+    order: 2;
+    flex: 0 0 auto;
+    border-right: none;
+    border-top: 1px solid var(--rs-border);
+  }
+
+  .rs-recent-list {
+    max-height: 220px;
+  }
+
+  .rs-print-layout {
+    grid-template-columns: 1fr;
+    height: auto;
+    max-height: min(74vh, 620px);
+    overflow-y: auto;
+  }
+
   .rs-print-controls {
     overflow-y: visible;
   }
 
   .rs-print-preview-pane {
     min-height: 220px;
-  }
-
-  .rs-lan-qr {
-    margin: 0 auto;
   }
 }
 

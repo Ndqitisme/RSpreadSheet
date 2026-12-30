@@ -205,3 +205,130 @@ fn print_bridge_default_date_uses_real_current_local_date_not_hardcoded() {
         );
     }
 }
+
+#[test]
+fn print_bridge_honors_legal_landscape_narrow_margins_autofilter_print_area_and_page_range() {
+    use rspreadsheet_desktop::print_bridge::DesktopPrintMarginsMm;
+
+    let mut wb = Workbook::empty();
+    let sid = wb.add_sheet("销售订单明细").unwrap();
+    let visible_tid = wb.strings.intern("已审核_VISIBLE");
+    let hidden_tid = wb.strings.intern("草稿_FILTERED_OUT");
+
+    {
+        let sh = wb.sheet_mut(sid).unwrap();
+        sh.ensure_grid_size(140, 8).unwrap();
+        for r in 0..140u32 {
+            let is_filtered_out = r > 0 && r % 2 == 1;
+            let tid = if is_filtered_out { hidden_tid } else { visible_tid };
+            let (rid, c0) = sh.cell_ids_at(r, 0).unwrap();
+            sh.set_cell(rid, c0, CellValue::Text(tid), None, StyleId::DEFAULT);
+            if is_filtered_out {
+                let mut m = sh.rows.metric_of(rid);
+                m.hidden = true;
+                m.hidden_by_filter = true;
+                sh.rows.set_metric(rid, m);
+            }
+        }
+    }
+
+    let setup = DesktopPrintSetup {
+        paper_size: DesktopPrintPaperSize::Legal,
+        orientation: DesktopPrintOrientation::Landscape,
+        fit_mode: DesktopPrintFitMode::Actual,
+        scale_percent: 100.0,
+        margins_mm: DesktopPrintMarginsMm {
+            top: 19.05,
+            right: 6.35,
+            bottom: 19.05,
+            left: 6.35,
+            header: 7.62,
+            footer: 7.62,
+        },
+        center_horizontally: true,
+        black_and_white: true,
+        repeat_header_rows: 1,
+        print_area: Some([0, 0, 139, 5]),
+        start_page: Some(2),
+        end_page: Some(2),
+        ..DesktopPrintSetup::default()
+    };
+
+    let doc_default_no_hf =
+        generate_vector_print_document(&wb, "销售订单明细信息.xlsx", &setup, ActiveUiTheme::Dark)
+            .expect("Legal Landscape filtered print range must render with default None header/footer");
+    assert_eq!(doc_default_no_hf.page_count, 1, "start_page=2..=2 must report 1 emitted page");
+    assert!(doc_default_no_hf.html.contains("@page{size:355.6mm 215.9mm;margin:0;}"));
+    assert!(
+        !doc_default_no_hf.html.contains("Trang 2 / ")
+            && !doc_default_no_hf.html.contains("rs-print-hf rs-print-header")
+            && !doc_default_no_hf.html.contains("rs-print-hf rs-print-footer"),
+        "Excel-default setup MUST NOT render header or footer elements when no template is selected"
+    );
+
+    let setup_with_footer = DesktopPrintSetup {
+        footer_template: Some("Trang &P / &N".to_string()),
+        ..setup
+    };
+    let doc = generate_vector_print_document(
+        &wb,
+        "销售订单明细信息.xlsx",
+        &setup_with_footer,
+        ActiveUiTheme::Dark,
+    )
+    .expect("Legal Landscape filtered print range with explicit footer must render");
+
+    assert_eq!(doc.page_count, 1, "start_page=2..=2 must report 1 emitted page");
+    assert!(doc.html.contains("@page{size:355.6mm 215.9mm;margin:0;}"));
+    assert_eq!(doc.html.matches("class=\"rs-print-page\"").count(), 1, "start_page=2..=2 must emit strictly 1 page section");
+    assert!(doc.html.contains("data-page=\"2\""));
+    assert!(doc.html.contains("Trang 2 / "), "Explicit footer template must display page 2 of multi-page plan");
+    assert!(doc.html.contains("已审核_VISIBLE"));
+    assert!(!doc.html.contains("草稿_FILTERED_OUT"), "AutoFilter hidden rows must never appear in Desktop print HTML");
+}
+
+#[test]
+fn print_bridge_preserves_custom_mm_b5_paper_and_even_first_headers_footers() {
+    use rspreadsheet_model::PaperSize;
+
+    let mut wb = Workbook::empty();
+    let sid = wb.add_sheet("B5_Custom").unwrap();
+    let text_id = wb.strings.intern("B5 Content");
+    {
+        let sh = wb.sheet_mut(sid).unwrap();
+        sh.ensure_grid_size(80, 4).unwrap();
+        for r in 0..80u32 {
+            let (rid, c0) = sh.cell_ids_at(r, 0).unwrap();
+            sh.set_cell(rid, c0, CellValue::Text(text_id), None, StyleId::DEFAULT);
+        }
+        sh.page_setup.paper_size = PaperSize::CustomMm {
+            width_mm: 182.0,
+            height_mm: 257.0,
+        };
+        sh.page_setup.header_footer.different_first = true;
+        sh.page_setup.header_footer.different_odd_even = true;
+        sh.page_setup.header_footer.first_header = Some("FIRST_PAGE_HDR".to_string());
+        sh.page_setup.header_footer.even_footer = Some("EVEN_PAGE_FTR".to_string());
+    }
+
+    let setup = DesktopPrintSetup {
+        paper_size: DesktopPrintPaperSize::Custom,
+        orientation: DesktopPrintOrientation::Landscape,
+        fit_mode: DesktopPrintFitMode::Actual,
+        ..DesktopPrintSetup::default()
+    };
+
+    let doc = generate_vector_print_document(&wb, "B5.xlsx", &setup, ActiveUiTheme::Light)
+        .expect("CustomMm B5 Landscape must render");
+    assert_eq!((doc.paper_width_mm, doc.paper_height_mm), (257.0, 182.0));
+    assert!(
+        doc.html.contains("@page{size:257mm 182mm;margin:0;}"),
+        "CustomMm B5 Landscape @page size must be preserved: {}",
+        &doc.html[..doc.html.len().min(600)]
+    );
+    assert!(
+        doc.html.contains("FIRST_PAGE_HDR") && doc.html.contains("EVEN_PAGE_FTR"),
+        "sheet.page_setup.header_footer first_header & even_footer must be preserved!"
+    );
+}
+

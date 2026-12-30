@@ -458,7 +458,7 @@ where
         let _ = s.SetOrientation(orient);
         let _ = s.SetScaleFactor(1.0);
         // Set PageWidth/PageHeight in Portrait inches (WebView2 rotates automatically when Orientation == Landscape).
-        let (base_w_mm, base_h_mm) = setup.paper_size.dimensions_mm();
+        let (base_w_mm, base_h_mm) = setup.base_paper_mm();
         let _ = s.SetPageWidth(base_w_mm / 25.4);
         let _ = s.SetPageHeight(base_h_mm / 25.4);
         let _ = s.SetMarginTop(0.0);

@@ -114,6 +114,7 @@ const DESKTOP_MESSAGES = {
     paperLetter: 'Letter (215,9 × 279,4 mm)',
     paperA3: 'A3 (297 × 420 mm)',
     paperLegal: 'Legal (215,9 × 355,6 mm)',
+    paperCustom: (w, h) => `Tùy chỉnh (${w} × ${h} mm)`,
     printFooterTemplate: 'Trang &P / &N',
     lanStart: 'Bật chia sẻ LAN',
     lanUrlLabel: 'Địa chỉ mở trên trình duyệt người tham gia',
@@ -123,17 +124,62 @@ const DESKTOP_MESSAGES = {
     lanPeerSummary: (peers) => `Đang mở trên mạng nội bộ · ${peers} kết nối đang hoạt động`,
     lanStop: 'Dừng chia sẻ & Lưu .xlsx',
     printDialogTitle: 'Thiết lập trang in & Xuất PDF Vector',
+    printScope: 'Phạm vi in',
+    scopeActiveSheet: 'Trang tính hiện tại',
+    scopeSelection: (a1) => (a1 ? `Chỉ vùng đang chọn (${a1})` : 'Chỉ vùng đang chọn'),
+    scopeWorkbook: 'Toàn bộ sổ tính',
+    ignorePrintArea: 'Bỏ qua vùng in đã đặt',
+    printPagesMode: 'Trang xuất',
+    printPagesAll: (n) => `Tất cả các trang (${n})`,
+    printPagesRange: 'Từ trang … đến trang …',
+    printPageFrom: 'Từ',
+    printPageTo: 'Đến',
+    printLargeDocWarn: (n) =>
+      `Tài liệu gồm ${n} trang. Giới hạn dải trang hoặc bật co giãn cột trước khi xuất.`,
     paperSize: 'Khổ giấy',
     orientation: 'Hướng giấy',
-    portrait: 'Dọc (Portrait)',
-    landscape: 'Ngang (Landscape)',
+    portrait: 'Dọc',
+    landscape: 'Ngang',
     fitMode: 'Co giãn vừa trang',
     fitColumns: 'Vừa tất cả cột trên 1 trang',
+    fitRows: 'Vừa tất cả dòng trên 1 trang',
     fitSheet: 'Vừa toàn bộ trang tính trên 1 trang',
     fitActual: 'Kích thước gốc (100%)',
-    repeatRows: 'Lặp dòng tiêu đề ở đầu mỗi trang',
+    fitCustom: 'Tùy chỉnh số trang ngang × dọc',
+    scalePercent: 'Tỉ lệ (%)',
+    fitWide: 'Trang ngang (0 = tự động)',
+    fitTall: 'Trang dọc (0 = tự động)',
+    marginsPreset: 'Lề trang',
+    marginNormal: 'Bình thường (19,1 / 17,8 mm)',
+    marginNarrow: 'Hẹp (19,1 / 6,4 mm)',
+    marginWide: 'Rộng (25,4 / 25,4 mm)',
+    marginCustom: 'Tùy chỉnh (mm)',
+    marginTop: 'Trên',
+    marginRight: 'Phải',
+    marginBottom: 'Dưới',
+    marginLeft: 'Trái',
+    centerHoriz: 'Căn giữa trang theo chiều ngang',
+    centerVert: 'Căn giữa trang theo chiều dọc',
+    repeatRows: 'Lặp dòng tiêu đề',
+    repeatCols: 'Lặp cột bên trái',
+    pageOrder: 'Thứ tự đánh trang',
+    orderDownOver: 'Dọc xuống trước, sang ngang sau',
+    orderOverDown: 'Sang ngang trước, dọc xuống sau',
     printGridlines: 'In đường kẻ lưới ô',
     printHeadings: 'In tiêu đề dòng/cột (A, B, C / 1, 2, 3)',
+    printBlackWhite: 'In đen trắng',
+    headerLabel: 'Đầu trang',
+    footerLabel: 'Chân trang',
+    hfNone: 'Không in',
+    hfFileSheet: 'Tên tệp — Trang tính (&F — &A)',
+    hfSheetDate: 'Trang tính & Ngày (&A · &D)',
+    hfPageTotal: 'Số trang (Trang &P / &N)',
+    hfCustom: 'Mẫu tùy chỉnh',
+    firstPageAria: 'Trang đầu',
+    prevPageAria: 'Trang trước',
+    nextPageAria: 'Trang sau',
+    lastPageAria: 'Trang cuối',
+    pageIndicator: (cur, tot) => `Trang ${cur} / ${tot}`,
     printNote:
       'Bản in và tệp PDF luôn xuất nền giấy trắng chữ đen sắc nét dạng vector, tách biệt hoàn toàn với chế độ Tối trên màn hình.',
     systemPrint: 'In hệ thống...',
@@ -257,6 +303,15 @@ const DESKTOP_MESSAGES = {
     donateDialogTitle: 'Giới thiệu & Ủng hộ tác giả',
     aboutDesc:
       'Ứng dụng bảng tính độc lập mã nguồn mở chạy bằng nhân Rust & WebAssembly, tương thích công thức Excel và chia sẻ mạng nội bộ.',
+    donateSectionHeading: 'Ủng hộ qua chuyển khoản ngân hàng / Wise / Remitly',
+    donateLblCurrency: 'Loại tiền nhận:',
+    donateCurrencyNote: '(Đồng Việt Nam)',
+    donateLblHolder: 'Chủ tài khoản:',
+    donateLblBank: 'Ngân hàng:',
+    donateBankNote: '(Ngân hàng TMCP Công Thương Việt Nam)',
+    donateLblAccount: 'Số tài khoản:',
+    donateLblRef: 'Nội dung chuyển:',
+    donateValRef: 'Tên hoặc lời nhắn của bạn',
     vietQrCaption: 'Quét VietQR · NAPAS 247',
     copiedAccountHolder: 'Đã sao chép tên chủ tài khoản.',
     copiedAccountNumber: 'Đã sao chép số tài khoản.',
@@ -331,6 +386,7 @@ const DESKTOP_MESSAGES = {
     paperLetter: 'Letter (215.9 × 279.4 mm)',
     paperA3: 'A3 (297 × 420 mm)',
     paperLegal: 'Legal (215.9 × 355.6 mm)',
+    paperCustom: (w, h) => `Custom (${w} × ${h} mm)`,
     printFooterTemplate: 'Page &P / &N',
     lanStart: 'Start LAN Share',
     lanUrlLabel: 'Browser URL for teammates',
@@ -340,17 +396,62 @@ const DESKTOP_MESSAGES = {
     lanPeerSummary: (peers) => `Live on local network · ${peers} active connection(s)`,
     lanStop: 'Stop Sharing & Save .xlsx',
     printDialogTitle: 'Print Setup & Vector PDF Export',
+    printScope: 'Print scope',
+    scopeActiveSheet: 'Active sheet',
+    scopeSelection: (a1) => (a1 ? `Current selection (${a1})` : 'Current selection'),
+    scopeWorkbook: 'Entire workbook',
+    ignorePrintArea: 'Ignore set print area',
+    printPagesMode: 'Pages',
+    printPagesAll: (n) => `All pages (${n})`,
+    printPagesRange: 'Page range',
+    printPageFrom: 'From',
+    printPageTo: 'To',
+    printLargeDocWarn: (n) =>
+      `Document spans ${n} pages. Restrict the page range or fit columns before exporting.`,
     paperSize: 'Paper size',
     orientation: 'Orientation',
     portrait: 'Portrait',
     landscape: 'Landscape',
     fitMode: 'Page scaling',
     fitColumns: 'Fit all columns on 1 page',
+    fitRows: 'Fit all rows on 1 page',
     fitSheet: 'Fit entire sheet on 1 page',
     fitActual: 'Actual size (100%)',
-    repeatRows: 'Repeat header rows on each page',
+    fitCustom: 'Fit to M wide × N tall',
+    scalePercent: 'Scale (%)',
+    fitWide: 'Pages wide (0 = auto)',
+    fitTall: 'Pages tall (0 = auto)',
+    marginsPreset: 'Margins',
+    marginNormal: 'Normal (19.1 / 17.8 mm)',
+    marginNarrow: 'Narrow (19.1 / 6.4 mm)',
+    marginWide: 'Wide (25.4 / 25.4 mm)',
+    marginCustom: 'Custom (mm)',
+    marginTop: 'Top',
+    marginRight: 'Right',
+    marginBottom: 'Bottom',
+    marginLeft: 'Left',
+    centerHoriz: 'Center on page horizontally',
+    centerVert: 'Center on page vertically',
+    repeatRows: 'Repeat header rows',
+    repeatCols: 'Repeat left columns',
+    pageOrder: 'Page order',
+    orderDownOver: 'Down, then over',
+    orderOverDown: 'Over, then down',
     printGridlines: 'Print gridlines',
     printHeadings: 'Print row/column headings (A, B, C / 1, 2, 3)',
+    printBlackWhite: 'Black and white',
+    headerLabel: 'Header',
+    footerLabel: 'Footer',
+    hfNone: 'None',
+    hfFileSheet: 'Workbook — Sheet (&F — &A)',
+    hfSheetDate: 'Sheet & Date (&A · &D)',
+    hfPageTotal: 'Page number (Page &P / &N)',
+    hfCustom: 'Custom template',
+    firstPageAria: 'First page',
+    prevPageAria: 'Previous page',
+    nextPageAria: 'Next page',
+    lastPageAria: 'Last page',
+    pageIndicator: (cur, tot) => `Page ${cur} of ${tot}`,
     printNote:
       'Printed pages and PDF files always render crisp vector dark ink on white paper, independent of screen Dark Mode.',
     systemPrint: 'System Print...',
@@ -474,6 +575,15 @@ const DESKTOP_MESSAGES = {
     donateDialogTitle: 'About & Support Author',
     aboutDesc:
       'Open-source standalone spreadsheet powered by a Rust & WebAssembly engine, with Excel formula compatibility and local network collaboration.',
+    donateSectionHeading: 'Donate via Wise / Remitly (Vietnam Bank Transfer)',
+    donateLblCurrency: "Recipient's Currency:",
+    donateCurrencyNote: '(Vietnamese Dong)',
+    donateLblHolder: 'Account Holder Name:',
+    donateLblBank: 'Bank Name:',
+    donateBankNote: '(Vietnam Joint Stock Commercial Bank for Industry and Trade)',
+    donateLblAccount: 'Account Number:',
+    donateLblRef: 'Reference / Message:',
+    donateValRef: 'Your name or message',
     vietQrCaption: 'Scan VietQR · NAPAS 247',
     copiedAccountHolder: 'Copied account holder name.',
     copiedAccountNumber: 'Copied account number.',
@@ -548,6 +658,7 @@ const DESKTOP_MESSAGES = {
     paperLetter: 'Letter (215.9 × 279.4 mm)',
     paperA3: 'A3 (297 × 420 mm)',
     paperLegal: 'Legal (215.9 × 355.6 mm)',
+    paperCustom: (w, h) => `自定义 (${w} × ${h} mm)`,
     printFooterTemplate: '第 &P / &N 页',
     lanStart: '开启局域网共享',
     lanUrlLabel: '同事浏览器访问地址',
@@ -557,17 +668,61 @@ const DESKTOP_MESSAGES = {
     lanPeerSummary: (peers) => `局域网运行中 · ${peers} 个在线连接`,
     lanStop: '停止共享并保存 .xlsx',
     printDialogTitle: '页面设置与导出矢量 PDF',
+    printScope: '打印范围',
+    scopeActiveSheet: '当前工作表',
+    scopeSelection: (a1) => (a1 ? `仅当前选区 (${a1})` : '仅当前选区'),
+    scopeWorkbook: '整个工作簿',
+    ignorePrintArea: '忽略已设打印区域',
+    printPagesMode: '打印页码',
+    printPagesAll: (n) => `全部页 (${n})`,
+    printPagesRange: '指定页码范围',
+    printPageFrom: '从',
+    printPageTo: '至',
+    printLargeDocWarn: (n) => `文档共 ${n} 页。导出前请限定页码范围或启用列缩放。`,
     paperSize: '纸张大小',
     orientation: '纸张方向',
-    portrait: '纵向 (Portrait)',
-    landscape: '横向 (Landscape)',
+    portrait: '纵向',
+    landscape: '横向',
     fitMode: '页面缩放',
     fitColumns: '所有列缩为一页宽',
+    fitRows: '所有行缩为一页高',
     fitSheet: '整个工作表缩为一页',
     fitActual: '原始大小 (100%)',
-    repeatRows: '每页顶部重复标题行',
+    fitCustom: '自定义页宽 × 页高',
+    scalePercent: '缩放比例 (%)',
+    fitWide: '页宽 (0 = 自动)',
+    fitTall: '页高 (0 = 自动)',
+    marginsPreset: '页边距',
+    marginNormal: '常规 (19.1 / 17.8 mm)',
+    marginNarrow: '窄 (19.1 / 6.4 mm)',
+    marginWide: '宽 (25.4 / 25.4 mm)',
+    marginCustom: '自定义 (mm)',
+    marginTop: '上',
+    marginRight: '右',
+    marginBottom: '下',
+    marginLeft: '左',
+    centerHoriz: '水平居中于页面',
+    centerVert: '垂直居中于页面',
+    repeatRows: '重复标题行',
+    repeatCols: '左侧重复标题列',
+    pageOrder: '分页顺序',
+    orderDownOver: '先列后行',
+    orderOverDown: '先行后列',
     printGridlines: '打印单元格网格线',
     printHeadings: '打印行号与列标 (A, B, C / 1, 2, 3)',
+    printBlackWhite: '单色打印（黑白）',
+    headerLabel: '页眉',
+    footerLabel: '页脚',
+    hfNone: '无',
+    hfFileSheet: '文件名 — 工作表 (&F — &A)',
+    hfSheetDate: '工作表与日期 (&A · &D)',
+    hfPageTotal: '页码 (第 &P / &N 页)',
+    hfCustom: '自定义模板',
+    firstPageAria: '第一页',
+    prevPageAria: '上一页',
+    nextPageAria: '下一页',
+    lastPageAria: '最后一页',
+    pageIndicator: (cur, tot) => `第 ${cur} / ${tot} 页`,
     printNote:
       '打印件与导出的 PDF 始终采用白纸黑字矢量排版，不受屏幕深色模式影响。',
     systemPrint: '系统打印...',
@@ -684,6 +839,15 @@ const DESKTOP_MESSAGES = {
     donateDialogTitle: '关于与支持作者',
     aboutDesc:
       '基于 Rust 与 WebAssembly 引擎的开源独立电子表格软件，兼容 Excel 公式并支持局域网实时协作。',
+    donateSectionHeading: '通过银行转账 / Wise / Remitly 支持作者',
+    donateLblCurrency: '收款币种：',
+    donateCurrencyNote: '（越南盾）',
+    donateLblHolder: '收款人姓名：',
+    donateLblBank: '收款银行：',
+    donateBankNote: '（越南工商股份商业银行）',
+    donateLblAccount: '收款账号：',
+    donateLblRef: '转账附言：',
+    donateValRef: '您的姓名或留言',
     vietQrCaption: '扫描 VietQR · NAPAS 247',
     copiedAccountHolder: '已复制收款人姓名。',
     copiedAccountNumber: '已复制收款账号。',
@@ -940,6 +1104,7 @@ async function bootstrap() {
   const l10n = () => DESKTOP_MESSAGES[currentLocale] || DESKTOP_MESSAGES['vi-VN'];
 
   let currentTheme = 'light';
+  let activeCustomPaperMm = null;
   let lastLanStatus = null;
   let tabs = [];
   /** Tab currently selected in the top tab bar (`DocumentManager.active_tab`). */
@@ -960,6 +1125,8 @@ async function bootstrap() {
   let suppressDirtyDepth = 0;
   let tabTransitionChain = Promise.resolve();
   let tabLoadGeneration = 0;
+  const TAB_ANNOUNCEMENT_TIMEOUT_MS = 10_000;
+  const tabAnnouncementChecks = new Set();
   let consecutiveAutosaveFailures = 0;
   let autosaveTimer = null;
   let autosaveIdleId = null;
@@ -988,6 +1155,10 @@ async function bootstrap() {
   const tabSavedEditSeq = new Map();
   const tabFlushedRecoveryEditSeq = new Map();
   const tabNeedsFullRecoverySnapshot = new Set();
+  // Positions in the undo history (`undoDepth`) that replaying the journal over its base can reach:
+  // `low` where the base was taken, `high` after the last edit; `at` is the current one.
+  const tabJournalHistory = new Map();
+  const tabPendingJournaledUndoRedo = new Set();
   const tabSnapshotSeq = new Map();
   const tabUnsupportedReports = new Map();
   const tabViewFlagsSnapshot = new Map();
@@ -998,6 +1169,27 @@ async function bootstrap() {
   let activeSaveWarningReport = null;
   let activeSaveWarningCancel = null;
   let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, editSeqAtExport, controller, promise }
+
+  /**
+   * `PostSharedBufferToScript` and `PostWebMessageAsJson` have no order between them: the bytes of a
+   * newly opened tab can arrive before the message that lists it. Resolves once the tab is listed, or
+   * after `TAB_ANNOUNCEMENT_TIMEOUT_MS` for a tab that no longer exists.
+   */
+  function waitForTabAnnouncement(tabId) {
+    if (tabs.some((t) => t?.tabId === tabId)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        tabAnnouncementChecks.delete(check);
+        resolve();
+      };
+      const check = () => {
+        if (tabs.some((t) => t?.tabId === tabId)) done();
+      };
+      const timer = setTimeout(done, TAB_ANNOUNCEMENT_TIMEOUT_MS);
+      tabAnnouncementChecks.add(check);
+    });
+  }
 
   function isStaleHostTabDelivery(incomingTabId) {
     if (typeof incomingTabId !== 'number') return true;
@@ -1281,6 +1473,8 @@ async function bootstrap() {
     tabSavedEditSeq.delete(targetTabId);
     tabFlushedRecoveryEditSeq.delete(targetTabId);
     tabNeedsFullRecoverySnapshot.delete(targetTabId);
+    tabJournalHistory.delete(targetTabId);
+    tabPendingJournaledUndoRedo.delete(targetTabId);
     tabSnapshotSeq.delete(targetTabId);
     tabUnsupportedReports.delete(targetTabId);
     tabViewFlagsSnapshot.delete(targetTabId);
@@ -1330,7 +1524,7 @@ async function bootstrap() {
     }
     for (const id of ['btn-save-file', 'btn-save-as', 'btn-print-pdf', 'btn-share-lan']) {
       const btn = document.getElementById(id);
-      if (btn) btn.disabled = !hasOpenTabs;
+      if (btn) btn.disabled = showStart;
     }
     if (startScreenEl) {
       startScreenEl.hidden = !showStart;
@@ -1784,6 +1978,15 @@ async function bootstrap() {
     if (startDonateBtn) startDonateBtn.title = m.startDonateTitle;
     setElementText('donate-dialog-title', m.donateDialogTitle);
     setElementText('rs-about-desc', m.aboutDesc);
+    setElementText('donate-section-heading', m.donateSectionHeading);
+    setElementText('donate-lbl-currency', m.donateLblCurrency);
+    setElementText('donate-currency-note', m.donateCurrencyNote);
+    setElementText('donate-lbl-holder', m.donateLblHolder);
+    setElementText('donate-lbl-bank', m.donateLblBank);
+    setElementText('donate-bank-note', m.donateBankNote);
+    setElementText('donate-lbl-account', m.donateLblAccount);
+    setElementText('donate-lbl-ref', m.donateLblRef);
+    setElementText('donate-val-ref', m.donateValRef);
     setElementText('btn-copy-donate-holder', m.copy);
     setElementText('btn-copy-donate-account', m.copy);
     setElementText('donate-vietqr-caption', m.vietQrCaption);
@@ -1844,23 +2047,76 @@ async function bootstrap() {
       const label = document.querySelector?.(`label[for="${forId}"]`);
       if (label) label.textContent = text;
     };
+    const setCbText = (id, text) => {
+      const sp = document.getElementById(id)?.parentElement?.querySelector?.('span');
+      if (sp) sp.textContent = text;
+    };
+    setForLabel('print-scope', m.printScope);
+    setSelectOptionText('print-scope', 'active-sheet', m.scopeActiveSheet);
+    setSelectOptionText('print-scope', 'selection', m.scopeSelection(''));
+    setSelectOptionText('print-scope', 'workbook', m.scopeWorkbook);
+    setCbText('print-ignore-area', m.ignorePrintArea);
+    setForLabel('print-pages-mode', m.printPagesMode);
+    setSelectOptionText('print-pages-mode', 'all', m.printPagesAll(1));
+    setSelectOptionText('print-pages-mode', 'range', m.printPagesRange);
+    setForLabel('print-page-from', m.printPageFrom);
+    setForLabel('print-page-to', m.printPageTo);
     setForLabel('print-paper-size', m.paperSize);
     setSelectOptionText('print-paper-size', 'A4', m.paperA4);
     setSelectOptionText('print-paper-size', 'Letter', m.paperLetter);
     setSelectOptionText('print-paper-size', 'A3', m.paperA3);
     setSelectOptionText('print-paper-size', 'Legal', m.paperLegal);
+    if (Array.isArray(activeCustomPaperMm)) {
+      setSelectOptionText(
+        'print-paper-size',
+        'Custom',
+        m.paperCustom(activeCustomPaperMm[0], activeCustomPaperMm[1]),
+      );
+    }
     setForLabel('print-orientation', m.orientation);
     setSelectOptionText('print-orientation', 'portrait', m.portrait);
     setSelectOptionText('print-orientation', 'landscape', m.landscape);
     setForLabel('print-fit-mode', m.fitMode);
     setSelectOptionText('print-fit-mode', 'fit-columns', m.fitColumns);
+    setSelectOptionText('print-fit-mode', 'fit-rows', m.fitRows);
     setSelectOptionText('print-fit-mode', 'fit-sheet', m.fitSheet);
     setSelectOptionText('print-fit-mode', 'actual', m.fitActual);
+    setSelectOptionText('print-fit-mode', 'fit-custom', m.fitCustom);
+    setForLabel('print-scale-percent', m.scalePercent);
+    setForLabel('print-fit-wide', m.fitWide);
+    setForLabel('print-fit-tall', m.fitTall);
+    setForLabel('print-margins-preset', m.marginsPreset);
+    setSelectOptionText('print-margins-preset', 'normal', m.marginNormal);
+    setSelectOptionText('print-margins-preset', 'narrow', m.marginNarrow);
+    setSelectOptionText('print-margins-preset', 'wide', m.marginWide);
+    setSelectOptionText('print-margins-preset', 'custom', m.marginCustom);
+    setForLabel('print-margin-top', m.marginTop);
+    setForLabel('print-margin-right', m.marginRight);
+    setForLabel('print-margin-bottom', m.marginBottom);
+    setForLabel('print-margin-left', m.marginLeft);
+    setCbText('print-center-horiz', m.centerHoriz);
+    setCbText('print-center-vert', m.centerVert);
     setForLabel('print-repeat-rows', m.repeatRows);
-    const gridlinesSpan = document.getElementById('print-gridlines')?.parentElement?.querySelector?.('span');
-    if (gridlinesSpan) gridlinesSpan.textContent = m.printGridlines;
-    const headingsSpan = document.getElementById('print-headings')?.parentElement?.querySelector?.('span');
-    if (headingsSpan) headingsSpan.textContent = m.printHeadings;
+    setForLabel('print-repeat-cols', m.repeatCols);
+    setForLabel('print-page-order', m.pageOrder);
+    setSelectOptionText('print-page-order', 'down-then-over', m.orderDownOver);
+    setSelectOptionText('print-page-order', 'over-then-down', m.orderOverDown);
+    setCbText('print-gridlines', m.printGridlines);
+    setCbText('print-headings', m.printHeadings);
+    setCbText('print-black-white', m.printBlackWhite);
+    for (const prefix of ['print-header-preset', 'print-footer-preset']) {
+      setSelectOptionText(prefix, 'none', m.hfNone);
+      setSelectOptionText(prefix, 'file-sheet', m.hfFileSheet);
+      setSelectOptionText(prefix, 'sheet-date', m.hfSheetDate);
+      setSelectOptionText(prefix, 'page-total', m.hfPageTotal);
+      setSelectOptionText(prefix, 'custom', m.hfCustom);
+    }
+    setForLabel('print-header-preset', m.headerLabel);
+    setForLabel('print-footer-preset', m.footerLabel);
+    document.getElementById('btn-print-first')?.setAttribute?.('aria-label', m.firstPageAria);
+    document.getElementById('btn-print-prev')?.setAttribute?.('aria-label', m.prevPageAria);
+    document.getElementById('btn-print-next')?.setAttribute?.('aria-label', m.nextPageAria);
+    document.getElementById('btn-print-last')?.setAttribute?.('aria-label', m.lastPageAria);
     const printNoteEl = printDialog?.querySelector?.('.rs-print-note');
     if (printNoteEl) printNoteEl.textContent = m.printNote;
     document.getElementById('rs-print-preview-pane')?.setAttribute?.('aria-label', m.printPreviewAria);
@@ -2429,8 +2685,13 @@ async function bootstrap() {
     return { xlsxBase64: await exportCurrentXlsxBase64(tabId) };
   }
 
-  function opsIncludeUndoOrRedo(ops) {
-    return Array.isArray(ops) && ops.some((op) => op?.m === 'undo' || op?.m === 'redo');
+  function resetTabJournalHistory(tabId, replayedOps = null) {
+    if (typeof tabId !== 'number') return;
+    const at = getBackendForTab(tabId)?.undoDepth?.();
+    // After a replay everything the engine can undo or redo came from the journal itself.
+    const replayed = Array.isArray(replayedOps) && replayedOps.length > 0;
+    tabJournalHistory.set(tabId, replayed ? { low: 0, high: Infinity, at } : { low: at, high: at, at });
+    tabPendingJournaledUndoRedo.delete(tabId);
   }
 
   async function flushIncrementalOrSnapshotRecovery(tabId, seq, versionAtExport = null) {
@@ -2449,15 +2710,20 @@ async function bootstrap() {
     if (drained.ops?.length > 0) {
       stagedOps.push(...drained.ops);
     }
-    // Undo/Redo cannot replay onto a cold post-crash WorkbookEngine (whose in-memory undo stack is empty);
-    // always persist a self-contained full RSWB/XLSX snapshot whenever Undo/Redo occurred!
+    // In-journal Undo/Redo (`{ m: 'undo' }`, `{ m: 'redo' }`) replays deterministically in < 0.05 ms
+    // via `recovery.appendJournal` without dumping 115 MB RSWB! Full snapshot is only needed when the
+    // journal ring buffer overflowed (`!drained.complete`), when undoing/redoing across a prior save/snapshot
+    // boundary (`tabNeedsFullRecoverySnapshot`), or if a mock backend omitted journal ops for undo/redo.
+    const missingUndoRedoJournalOp =
+      tabPendingJournaledUndoRedo.has(tabId) && stagedOps.length === 0;
     const forceFullSnapshot =
       !drained.complete ||
       tabNeedsFullRecoverySnapshot.has(tabId) ||
-      opsIncludeUndoOrRedo(stagedOps);
+      missingUndoRedoJournalOp;
 
     if (forceFullSnapshot) {
       clearTabStagedOps(tabId);
+      tabPendingJournaledUndoRedo.delete(tabId);
       const bytes = await exportCurrentRswbOrXlsxBytes(tabId);
       if (seq < (tabSnapshotSeq.get(tabId) || 0)) {
         tabNeedsFullRecoverySnapshot.add(tabId);
@@ -2468,6 +2734,7 @@ async function bootstrap() {
         if ((tabEditSeq.get(tabId) || 0) === editSeqAtExport) {
           tabNeedsFullRecoverySnapshot.delete(tabId);
           targetBackend.resetRecoveryJournal?.();
+          resetTabJournalHistory(tabId);
         }
       } else {
         tabNeedsFullRecoverySnapshot.add(tabId);
@@ -2475,6 +2742,7 @@ async function bootstrap() {
       return res;
     }
 
+    tabPendingJournaledUndoRedo.delete(tabId);
     if (stagedOps.length === 0) {
       return { ok: true, staleIgnored: false, emptyIgnored: true };
     }
@@ -2639,6 +2907,7 @@ async function bootstrap() {
     } else {
       el.backend?.resetRecoveryJournal?.();
     }
+    resetTabJournalHistory(tabId, journalOps);
     lastPersistentErrorPayload = null;
     if (typeof tabId === 'number') {
       selectedTabId = tabId;
@@ -2725,6 +2994,7 @@ async function bootstrap() {
         advanceTabFlushedRecoverySeq(tabId, editSeqAtSeed);
         if ((tabEditSeq.get(tabId) || 1) === editSeqAtSeed) {
           getBackendForTab(tabId)?.resetRecoveryJournal?.();
+          resetTabJournalHistory(tabId);
         }
       }
     } catch (err) {
@@ -3323,6 +3593,7 @@ async function bootstrap() {
     syncGridHydrationLock();
     renderTabBar();
     syncWorkspaceChromeState();
+    for (const check of [...tabAnnouncementChecks]) check();
   }
 
   function scheduleCrashRecoveryAutosave(targetTabId = mountedTabId) {
@@ -3432,11 +3703,14 @@ async function bootstrap() {
 
     const drained = closingBackend.drainRecoveryJournal();
     const opsToClose = getTabStagedOps(closingTabId).concat(drained.ops || []);
+    const missingUndoRedoOp =
+      tabPendingJournaledUndoRedo.has(closingTabId) && opsToClose.length === 0;
     const forceFull =
       !drained.complete ||
       tabNeedsFullRecoverySnapshot.has(closingTabId) ||
-      opsIncludeUndoOrRedo(opsToClose);
+      missingUndoRedoOp;
     clearTabStagedOps(closingTabId);
+    tabPendingJournaledUndoRedo.delete(closingTabId);
 
     if (!forceFull) {
       if (opsToClose.length > 0) {
@@ -3455,6 +3729,7 @@ async function bootstrap() {
         await exportRpcWorkbookPayloadParams(closingTabId, snapshotSeq || 1),
       );
       tabNeedsFullRecoverySnapshot.delete(closingTabId);
+      resetTabJournalHistory(closingTabId);
     } catch {
       prepParams.xlsxBase64 = null;
     }
@@ -3465,7 +3740,13 @@ async function bootstrap() {
     if (!isNativeDesktopHost || closeInFlight) return;
     closeInFlight = true;
     try {
-      tryCommitMountedGridEdit();
+      if (!tryCommitMountedGridEdit()) {
+        await tryAsyncBestEffort(() =>
+          callHostRpc('app.confirmClose', { confirm: false, discardRecovery: false }),
+        );
+        focusMountedSpreadsheetGrid();
+        return;
+      }
       const hadPendingUpload = inFlightRecoveryUpload !== null;
       const closingTabId = mountedTabId !== null ? mountedTabId : selectedTabId;
       const activeStagedLen =
@@ -3559,8 +3840,19 @@ async function bootstrap() {
   function handleTabBackendEdit(ownerTabId, ownerBackend, detail) {
     if (isSuppressingDirty() || !isNativeDesktopHost || typeof ownerTabId !== 'number') return;
     if (detail?.kind === 'load') return;
-    if (detail?.kind === 'undo' || detail?.kind === 'redo') {
-      tabNeedsFullRecoverySnapshot.add(ownerTabId);
+    if (detail?.kind !== 'remote-delta') {
+      const history = tabJournalHistory.get(ownerTabId) ?? { low: 0, high: 0, at: 0 };
+      const at = ownerBackend?.undoDepth?.();
+      if (detail?.kind === 'undo' || detail?.kind === 'redo') {
+        if (at >= history.low && at <= history.high) {
+          tabPendingJournaledUndoRedo.add(ownerTabId);
+        } else {
+          tabNeedsFullRecoverySnapshot.add(ownerTabId);
+        }
+      } else if (at !== history.at) {
+        history.high = at;
+      }
+      tabJournalHistory.set(ownerTabId, { ...history, at });
     }
     if (
       detail?.kind === 'sheet' ||
@@ -3801,7 +4093,8 @@ async function bootstrap() {
     const concurrentEditsOccurred = currentEditSeq !== savingEditSeq;
     if (!concurrentEditsOccurred) {
       clearTabStagedOps(savingTabId);
-      savingBackend?.resetRecoveryJournal?.();
+      savingBackend?.resetRecoveryJournal?.('file');
+      resetTabJournalHistory(savingTabId);
       if (hadUndoSnapshotFlag) {
         tabNeedsFullRecoverySnapshot.delete(savingTabId);
       }
@@ -3997,51 +4290,492 @@ async function bootstrap() {
 
   /* --- Vector Print Preview & Light-Paper PDF Export --- */
 
+  const DESKTOP_MARGIN_PRESETS_MM = {
+    normal: { top: 19.05, right: 17.78, bottom: 19.05, left: 17.78, header: 7.62, footer: 7.62 },
+    narrow: { top: 19.05, right: 6.35, bottom: 19.05, left: 6.35, header: 7.62, footer: 7.62 },
+    wide: { top: 25.4, right: 25.4, bottom: 25.4, left: 25.4, header: 12.7, footer: 12.7 },
+  };
+  let printCurrentPage = 1;
+  let printTotalPages = 1;
+
+  function colIdxToA1(col) {
+    let n = Math.max(0, Math.trunc(col)) + 1;
+    let out = '';
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.trunc((n - 1) / 26);
+    }
+    return out || 'A';
+  }
+
+  function formatRectA1(r) {
+    if (!r) return '';
+    const r1 = Math.min(r.startRow, r.endRow);
+    const c1 = Math.min(r.startCol, r.endCol);
+    const r2 = Math.max(r.startRow, r.endRow);
+    const c2 = Math.max(r.startCol, r.endCol);
+    const s = `${colIdxToA1(c1)}${r1 + 1}`;
+    const e = `${colIdxToA1(c2)}${r2 + 1}`;
+    return s === e ? s : `${s}:${e}`;
+  }
+
+  function currentDesktopSelectionRange() {
+    const ov = el?.backend?.getOverlayState?.();
+    const sel = ov?.selection;
+    if (sel?.ranges && sel.ranges.length > 0) return sel.ranges[0];
+    if (sel?.activeCell) {
+      return {
+        startRow: sel.activeCell.row,
+        startCol: sel.activeCell.col,
+        endRow: sel.activeCell.row,
+        endCol: sel.activeCell.col,
+      };
+    }
+    return null;
+  }
+
+  function detectDesktopMarginPreset(m) {
+    if (!m) return 'normal';
+    const near = (a, b) => Math.abs(Number(a) - Number(b)) <= 0.2;
+    for (const k of ['normal', 'narrow', 'wide']) {
+      const p = DESKTOP_MARGIN_PRESETS_MM[k];
+      if (near(m.top, p.top) && near(m.right, p.right) && near(m.bottom, p.bottom) && near(m.left, p.left)) {
+        return k;
+      }
+    }
+    return 'custom';
+  }
+
+  function classifyDesktopHfPreset(tpl) {
+    if (tpl === undefined || tpl === null || tpl === '') {
+      return 'none';
+    }
+    if (tpl === '&F — &A') return 'file-sheet';
+    if (tpl === '&A · &D') return 'sheet-date';
+    if (
+      tpl === l10n().printFooterTemplate ||
+      tpl === 'Trang &P / &N' ||
+      tpl === 'Page &P / &N' ||
+      tpl === '第 &P / &N 页'
+    ) {
+      return 'page-total';
+    }
+    return 'custom';
+  }
+
+  function resolveDesktopHfTemplate(presetId, customId) {
+    const preset = document.getElementById(presetId)?.value || 'none';
+    if (preset === 'none') return '';
+    if (preset === 'file-sheet') return '&F — &A';
+    if (preset === 'sheet-date') return '&A · &D';
+    if (preset === 'page-total') return l10n().printFooterTemplate;
+    return document.getElementById(customId)?.value ?? '';
+  }
+
+  function syncDesktopConditionalPrintFields() {
+    const fitMode = document.getElementById('print-fit-mode')?.value || 'fit-columns';
+    const scaleRow = document.getElementById('print-scale-row');
+    if (scaleRow) scaleRow.hidden = fitMode !== 'actual';
+    const fitCustomRow = document.getElementById('print-fit-custom-row');
+    if (fitCustomRow) fitCustomRow.hidden = fitMode !== 'fit-custom';
+
+    const mPreset = document.getElementById('print-margins-preset')?.value || 'normal';
+    const mCustomRow = document.getElementById('print-margins-custom-row');
+    if (mCustomRow) mCustomRow.hidden = mPreset !== 'custom';
+
+    const pagesMode = document.getElementById('print-pages-mode')?.value || 'all';
+    const pageRangeRow = document.getElementById('print-page-range-row');
+    if (pageRangeRow) pageRangeRow.hidden = pagesMode !== 'range';
+
+    const hdrPreset = document.getElementById('print-header-preset')?.value || 'none';
+    const hdrCustom = document.getElementById('print-header-custom');
+    if (hdrCustom) hdrCustom.hidden = hdrPreset !== 'custom';
+
+    const ftrPreset = document.getElementById('print-footer-preset')?.value || 'none';
+    const ftrCustom = document.getElementById('print-footer-custom');
+    if (ftrCustom) ftrCustom.hidden = ftrPreset !== 'custom';
+
+    const scope = document.getElementById('print-scope')?.value || 'active-sheet';
+    const ignoreRow = document.getElementById('print-ignore-area-row');
+    if (ignoreRow) {
+      const hasPa = Boolean(el?.controller?.printSetup?.printArea);
+      ignoreRow.hidden = !hasPa || scope === 'selection';
+    }
+  }
+
+  function syncCustomPaperOptionInSelect(ps) {
+    const paperSel = document.getElementById('print-paper-size');
+    const rawPaper = ps?.paperSize || 'A4';
+    const isCustom =
+      rawPaper === 'Custom' || !['A4', 'Letter', 'A3', 'Legal'].includes(String(rawPaper));
+    let customOpt = paperSel?.querySelector?.('option[value="Custom"]') || null;
+    if (isCustom) {
+      const cw = Number(
+        ps?.customPaperWidthMm ?? ps?.customWidthMm ?? ps?.customPaperMm?.[0] ?? 210,
+      );
+      const ch = Number(
+        ps?.customPaperHeightMm ?? ps?.customHeightMm ?? ps?.customPaperMm?.[1] ?? 297,
+      );
+      const safeW = Number.isFinite(cw) && cw >= 25 ? Number(cw.toFixed(1)) : 210;
+      const safeH = Number.isFinite(ch) && ch >= 25 ? Number(ch.toFixed(1)) : 297;
+      activeCustomPaperMm = [safeW, safeH];
+      if (paperSel && !customOpt && typeof document.createElement === 'function') {
+        customOpt = document.createElement('option');
+        customOpt.value = 'Custom';
+        paperSel.appendChild(customOpt);
+      }
+      if (customOpt) {
+        customOpt.hidden = false;
+        customOpt.textContent = l10n().paperCustom(safeW, safeH);
+      }
+      return 'Custom';
+    }
+    activeCustomPaperMm = null;
+    if (customOpt) {
+      customOpt.hidden = true;
+    }
+    return rawPaper;
+  }
+
+  function populatePrintControlsFromSheetSetup() {
+    const ps = el?.controller?.printSetup;
+    const setVal = (id, v) => {
+      const node = document.getElementById(id);
+      if (node && v !== undefined && v !== null) node.value = String(v);
+    };
+    const setChk = (id, v) => {
+      const node = document.getElementById(id);
+      if (node) node.checked = Boolean(v);
+    };
+
+    const selA1 = formatRectA1(currentDesktopSelectionRange());
+    setSelectOptionText('print-scope', 'selection', l10n().scopeSelection(selA1));
+    setVal('print-scope', 'active-sheet');
+    setChk('print-ignore-area', false);
+    setVal('print-pages-mode', 'all');
+    setVal('print-page-from', 1);
+
+    if (ps) {
+      const effectivePaperVal = syncCustomPaperOptionInSelect(ps);
+      setVal('print-paper-size', effectivePaperVal);
+      setVal('print-orientation', ps.orientation || 'portrait');
+      setVal('print-fit-mode', ps.fitMode || 'fit-columns');
+      setVal('print-scale-percent', ps.scalePercent ?? 100);
+      setVal('print-fit-wide', ps.fitToWidth ?? 1);
+      setVal('print-fit-tall', ps.fitToHeight ?? 0);
+
+      const m = ps.marginsMm || DESKTOP_MARGIN_PRESETS_MM.normal;
+      const preset = detectDesktopMarginPreset(m);
+      setVal('print-margins-preset', preset);
+      setVal('print-margin-top', Number(m.top.toFixed(1)));
+      setVal('print-margin-right', Number(m.right.toFixed(1)));
+      setVal('print-margin-bottom', Number(m.bottom.toFixed(1)));
+      setVal('print-margin-left', Number(m.left.toFixed(1)));
+      setChk('print-center-horiz', ps.centerHorizontally);
+      setChk('print-center-vert', ps.centerVertically);
+
+      setVal('print-repeat-rows', ps.repeatHeaderRows ?? 0);
+      setVal('print-repeat-cols', ps.repeatHeaderCols ?? 0);
+      setVal('print-page-order', ps.pageOrder || 'down-then-over');
+      setChk('print-gridlines', ps.showGridlines);
+      setChk('print-headings', ps.showHeadings);
+      setChk('print-black-white', ps.blackAndWhite);
+
+      const hPreset = classifyDesktopHfPreset(ps.headerTemplate);
+      setVal('print-header-preset', hPreset);
+      setVal('print-header-custom', ps.headerTemplate || '');
+
+      const fPreset = classifyDesktopHfPreset(ps.footerTemplate);
+      setVal('print-footer-preset', fPreset);
+      setVal('print-footer-custom', ps.footerTemplate || '');
+    } else {
+      activeCustomPaperMm = null;
+      setVal('print-header-preset', 'none');
+      setVal('print-header-custom', '');
+      setVal('print-footer-preset', 'none');
+      setVal('print-footer-custom', '');
+    }
+    syncDesktopConditionalPrintFields();
+  }
+
+  function readDesktopMarginsMm() {
+    const mPreset = document.getElementById('print-margins-preset')?.value || 'normal';
+    if (mPreset === 'narrow' || mPreset === 'wide' || mPreset === 'normal') {
+      return DESKTOP_MARGIN_PRESETS_MM[mPreset];
+    }
+    const readMm = (id, fb) => {
+      const v = Number(document.getElementById(id)?.value);
+      return Number.isFinite(v) ? Math.max(0, Math.min(120, v)) : fb;
+    };
+    const prevMargins = el?.controller?.printSetup?.marginsMm;
+    const prevHeader = Number(prevMargins?.header);
+    const prevFooter = Number(prevMargins?.footer);
+    return {
+      top: readMm('print-margin-top', 19.05),
+      right: readMm('print-margin-right', 17.78),
+      bottom: readMm('print-margin-bottom', 19.05),
+      left: readMm('print-margin-left', 17.78),
+      header: Number.isFinite(prevHeader) && prevHeader >= 0 ? prevHeader : 7.62,
+      footer: Number.isFinite(prevFooter) && prevFooter >= 0 ? prevFooter : 7.62,
+    };
+  }
+
   function readPrintSetupControls() {
     const paperSize = document.getElementById('print-paper-size')?.value || 'A4';
     const orientation = document.getElementById('print-orientation')?.value || 'portrait';
     const fitMode = document.getElementById('print-fit-mode')?.value || 'fit-columns';
+    const scaleRaw = Number(document.getElementById('print-scale-percent')?.value || 100);
+    const scalePercent = Number.isFinite(scaleRaw) ? Math.max(10, Math.min(400, Math.round(scaleRaw))) : 100;
+    const fitWideRaw = Number(document.getElementById('print-fit-wide')?.value ?? 1);
+    const fitToWidth = Number.isFinite(fitWideRaw) ? Math.max(0, Math.min(999, Math.trunc(fitWideRaw))) : 1;
+    const fitTallRaw = Number(document.getElementById('print-fit-tall')?.value ?? 0);
+    const fitToHeight = Number.isFinite(fitTallRaw) ? Math.max(0, Math.min(999, Math.trunc(fitTallRaw))) : 0;
+    const marginsMm = readDesktopMarginsMm();
+
+    const centerHorizontally = Boolean(document.getElementById('print-center-horiz')?.checked);
+    const centerVertically = Boolean(document.getElementById('print-center-vert')?.checked);
     const repeatRowsRaw = Number(document.getElementById('print-repeat-rows')?.value || 0);
-    const repeatHeaderRows = Number.isFinite(repeatRowsRaw) ? Math.max(0, Math.min(20, Math.trunc(repeatRowsRaw))) : 0;
+    const repeatHeaderRows = Number.isFinite(repeatRowsRaw) ? Math.max(0, Math.min(50, Math.trunc(repeatRowsRaw))) : 0;
+    const repeatColsRaw = Number(document.getElementById('print-repeat-cols')?.value || 0);
+    const repeatHeaderCols = Number.isFinite(repeatColsRaw) ? Math.max(0, Math.min(26, Math.trunc(repeatColsRaw))) : 0;
+    const pageOrder = document.getElementById('print-page-order')?.value || 'down-then-over';
     const showGridlines = Boolean(document.getElementById('print-gridlines')?.checked);
     const showHeadings = Boolean(document.getElementById('print-headings')?.checked);
+    const blackAndWhite = Boolean(document.getElementById('print-black-white')?.checked);
+    const headerTemplate = resolveDesktopHfTemplate('print-header-preset', 'print-header-custom');
+    const footerTemplate = resolveDesktopHfTemplate('print-footer-preset', 'print-footer-custom');
+    const customDims =
+      paperSize === 'Custom' && Array.isArray(activeCustomPaperMm)
+        ? {
+            customPaperMm: activeCustomPaperMm,
+            customPaperWidthMm: activeCustomPaperMm[0],
+            customPaperHeightMm: activeCustomPaperMm[1],
+            customWidthMm: activeCustomPaperMm[0],
+            customHeightMm: activeCustomPaperMm[1],
+          }
+        : {};
 
     return {
       paperSize,
+      ...customDims,
       orientation,
       fitMode,
-      scalePercent: 100,
-      marginsMm: {
-        top: 19.05,
-        right: 17.78,
-        bottom: 19.05,
-        left: 17.78,
-        header: 7.62,
-        footer: 7.62,
-      },
+      scalePercent,
+      fitToWidth,
+      fitToHeight,
+      marginsMm,
+      centerHorizontally,
+      centerVertically,
+      pageOrder,
       repeatHeaderRows,
-      repeatHeaderCols: 0,
+      repeatHeaderCols,
       showGridlines,
       showHeadings,
+      blackAndWhite,
       locale: currentLocale,
-      footerTemplate: l10n().printFooterTemplate,
+      headerTemplate,
+      footerTemplate,
     };
+  }
+
+  function readDesktopPrintOverride() {
+    const scope = document.getElementById('print-scope')?.value || 'active-sheet';
+    const ignorePrintArea = Boolean(document.getElementById('print-ignore-area')?.checked);
+    const selRange = scope === 'selection' ? currentDesktopSelectionRange() : null;
+    return {
+      scope,
+      ...(selRange ? { selectionRange: selRange } : {}),
+      ignorePrintArea,
+      locale: currentLocale,
+    };
+  }
+
+  function marginsDifferMm(a, b) {
+    if (!a || !b) return true;
+    const diff = (x, y) => Math.abs(Number(x) - Number(y)) > 0.06;
+    return (
+      diff(a.top, b.top) ||
+      diff(a.right, b.right) ||
+      diff(a.bottom, b.bottom) ||
+      diff(a.left, b.left)
+    );
+  }
+
+  function persistPrintControlsToSheetSetup(setup) {
+    if (typeof el?.controller?.updatePrintSetup !== 'function') return;
+    const prev = el.controller.printSetup;
+    const patch = {};
+    if (setup.paperSize !== prev?.paperSize) {
+      patch.paperSize = setup.paperSize;
+      if (setup.paperSize === 'Custom' && Array.isArray(setup.customPaperMm)) {
+        patch.customPaperWidthMm = setup.customPaperMm[0];
+        patch.customPaperHeightMm = setup.customPaperMm[1];
+        patch.customWidthMm = setup.customPaperMm[0];
+        patch.customHeightMm = setup.customPaperMm[1];
+      }
+    }
+    if (setup.orientation !== prev?.orientation) patch.orientation = setup.orientation;
+    if (setup.fitMode !== prev?.fitMode) patch.fitMode = setup.fitMode;
+    if (setup.scalePercent !== prev?.scalePercent) patch.scalePercent = setup.scalePercent;
+    if (setup.fitToWidth !== prev?.fitToWidth) patch.fitToWidth = setup.fitToWidth;
+    if (setup.fitToHeight !== prev?.fitToHeight) patch.fitToHeight = setup.fitToHeight;
+    if (marginsDifferMm(setup.marginsMm, prev?.marginsMm)) {
+      patch.marginsMm = setup.marginsMm;
+    }
+    if (setup.centerHorizontally !== Boolean(prev?.centerHorizontally)) {
+      patch.centerHorizontally = setup.centerHorizontally;
+    }
+    if (setup.centerVertically !== Boolean(prev?.centerVertically)) {
+      patch.centerVertically = setup.centerVertically;
+    }
+    if (setup.pageOrder !== prev?.pageOrder) patch.pageOrder = setup.pageOrder;
+    if (setup.repeatHeaderRows !== (prev?.repeatHeaderRows ?? 0)) {
+      patch.repeatHeaderRows = setup.repeatHeaderRows;
+    }
+    if (setup.repeatHeaderCols !== (prev?.repeatHeaderCols ?? 0)) {
+      patch.repeatHeaderCols = setup.repeatHeaderCols;
+    }
+    if (setup.showGridlines !== Boolean(prev?.showGridlines)) {
+      patch.showGridlines = setup.showGridlines;
+    }
+    if (setup.showHeadings !== Boolean(prev?.showHeadings)) {
+      patch.showHeadings = setup.showHeadings;
+    }
+    if (setup.blackAndWhite !== Boolean(prev?.blackAndWhite)) {
+      patch.blackAndWhite = setup.blackAndWhite;
+    }
+    if (setup.headerTemplate !== (prev?.headerTemplate ?? '')) {
+      patch.headerTemplate = setup.headerTemplate;
+    }
+    if (setup.footerTemplate !== (prev?.footerTemplate ?? '')) {
+      patch.footerTemplate = setup.footerTemplate;
+    }
+    if (Object.keys(patch).length > 0) {
+      el.controller.updatePrintSetup(patch);
+    }
+  }
+
+  function updateDesktopPaperCardAspect(paperWidthMm, paperHeightMm) {
+    const stage = document.getElementById('rs-print-paper-stage');
+    const card = document.getElementById('rs-print-paper-card');
+    if (!stage || !card || typeof stage.getBoundingClientRect !== 'function') return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect || !rect.width || !rect.height) return;
+    const pw = Math.max(40, Number(paperWidthMm) || 210);
+    const ph = Math.max(40, Number(paperHeightMm) || 297);
+    const availW = Math.max(220, rect.width - 12);
+    const availH = Math.max(220, rect.height - 12);
+    const ratio = pw / ph;
+    let w = availW;
+    let h = w / ratio;
+    if (h > availH) {
+      h = availH;
+      w = h * ratio;
+    }
+    if (card.style) {
+      card.style.width = `${Math.round(w)}px`;
+      card.style.height = `${Math.round(h)}px`;
+    }
+    if (printPreviewFrame?.style) {
+      const pagePxW = pw * (96 / 25.4);
+      const pagePxH = ph * (96 / 25.4);
+      printPreviewFrame.style.width = `${pagePxW.toFixed(1)}px`;
+      printPreviewFrame.style.height = `${pagePxH.toFixed(1)}px`;
+      printPreviewFrame.style.transformOrigin = '0 0';
+      printPreviewFrame.style.transform = `scale(${(w / pagePxW).toFixed(4)})`;
+    }
   }
 
   function renderCurrentPrintHtml() {
     const setup = readPrintSetupControls();
+    const override = readDesktopPrintOverride();
     const activeTab = tabs.find((t) => t.tabId === selectedTabId);
     const title = activeTab?.title || 'RSpreadsheet';
+
+    const pagesMode = document.getElementById('print-pages-mode')?.value || 'all';
+    let startPage = 1;
+    let endPage = 0;
+    if (pagesMode === 'range') {
+      const f = Number(document.getElementById('print-page-from')?.value || 1);
+      const t = Number(document.getElementById('print-page-to')?.value || printTotalPages);
+      startPage = Math.max(1, Math.min(printTotalPages, Number.isFinite(f) ? Math.trunc(f) : 1));
+      endPage = Math.max(
+        startPage,
+        Math.min(printTotalPages, Number.isFinite(t) ? Math.trunc(t) : printTotalPages),
+      );
+    }
+
+    const html =
+      typeof el?.controller?.renderPrintPagesHtml === 'function'
+        ? el.controller.renderPrintPagesHtml(startPage, endPage, title, override)
+        : el.controller.generatePrintHtml(title, { ...setup, ...override });
+
     return {
       setup,
-      html: el.controller.generatePrintHtml(title, setup),
+      html,
     };
   }
 
-  function refreshPrintPreviewIframe() {
+  function refreshPrintPreviewIframe(options = {}) {
     if (!printPreviewFrame) return;
-    const { html } = renderCurrentPrintHtml();
-    printPreviewFrame.srcdoc = html;
+    syncDesktopConditionalPrintFields();
+    const setup = readPrintSetupControls();
+    if (options.persistToSheet) {
+      persistPrintControlsToSheetSetup(setup);
+    }
+    const override = readDesktopPrintOverride();
+    const activeTab = tabs.find((t) => t.tabId === selectedTabId);
+    const title = activeTab?.title || 'RSpreadsheet';
+
+    if (typeof el?.controller?.computePrintPlan === 'function') {
+      const plan = el.controller.computePrintPlan(override);
+      printTotalPages = Math.max(1, Math.trunc(plan.totalPages || 1));
+      updateDesktopPaperCardAspect(plan.paperWidthMm, plan.paperHeightMm);
+    } else {
+      printTotalPages = 1;
+    }
+
+    if (printCurrentPage > printTotalPages) printCurrentPage = printTotalPages;
+    if (printCurrentPage < 1) printCurrentPage = 1;
+
+    setSelectOptionText('print-pages-mode', 'all', l10n().printPagesAll(printTotalPages));
+    const toInput = document.getElementById('print-page-to');
+    const fromInput = document.getElementById('print-page-from');
+    if (fromInput) fromInput.max = String(printTotalPages);
+    if (toInput) {
+      toInput.max = String(printTotalPages);
+      if (options.resetRangeEnd || (document.getElementById('print-pages-mode')?.value || 'all') === 'all') {
+        toInput.value = String(printTotalPages);
+      } else if (Number(toInput.value) > printTotalPages) {
+        toInput.value = String(printTotalPages);
+      }
+    }
+
+    const warnEl = document.getElementById('print-large-doc-warn');
+    if (warnEl) {
+      if (printTotalPages > 100) {
+        warnEl.hidden = false;
+        warnEl.textContent = l10n().printLargeDocWarn(printTotalPages);
+      } else {
+        warnEl.hidden = true;
+      }
+    }
+
+    setElementText('print-page-indicator', l10n().pageIndicator(printCurrentPage, printTotalPages));
+    const setDis = (id, dis) => {
+      const btn = document.getElementById(id);
+      if (btn) btn.disabled = dis;
+    };
+    setDis('btn-print-first', printCurrentPage <= 1);
+    setDis('btn-print-prev', printCurrentPage <= 1);
+    setDis('btn-print-next', printCurrentPage >= printTotalPages);
+    setDis('btn-print-last', printCurrentPage >= printTotalPages);
+
+    printPreviewFrame.srcdoc =
+      typeof el?.controller?.renderPrintPagesHtml === 'function'
+        ? el.controller.renderPrintPagesHtml(printCurrentPage, printCurrentPage, title, override)
+        : el.controller.generatePrintHtml(title, { ...setup, ...override });
   }
 
   function enterLightPaperPrintDom(html, options = {}) {
@@ -4143,10 +4877,29 @@ async function bootstrap() {
   });
 
   function openPrintDialog() {
-    if (!printDialog) return;
-    refreshPrintPreviewIframe();
+    if (!printDialog || selectedTabId === null || mountedTabId !== selectedTabId || isTabHydrating()) {
+      return;
+    }
+    if (!tryCommitMountedGridEdit()) {
+      return;
+    }
+    if (startScreenOverlayOpen) {
+      startScreenOverlayOpen = false;
+      syncWorkspaceChromeState();
+    }
+    printCurrentPage = 1;
+    populatePrintControlsFromSheetSetup();
     if (!printDialog.open) {
       printDialog.showModal();
+    }
+    refreshPrintPreviewIframe({ resetRangeEnd: true });
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (typeof el?.controller?.computePrintPlan === 'function') {
+          const plan = el.controller.computePrintPlan(readDesktopPrintOverride());
+          updateDesktopPaperCardAspect(plan.paperWidthMm, plan.paperHeightMm);
+        }
+      });
     }
   }
 
@@ -4381,6 +5134,7 @@ async function bootstrap() {
       const status = await callHostRpc('lan.start', lanParams);
       clearTabStagedOps(sharedTabId);
       getBackendForTab(sharedTabId)?.resetRecoveryJournal?.();
+      resetTabJournalHistory(sharedTabId);
       lanSharedSession = status?.active
         ? {
             tabId: status.tabId ?? sharedTabId,
@@ -4567,6 +5321,7 @@ async function bootstrap() {
         }
       };
 
+      if (len > 0 && typeof tabId === 'number') await waitForTabAnnouncement(tabId);
       if (len <= 0 || isStaleHostTabDelivery(tabId)) {
         releaseOnce();
         if (fromAsyncOpen) releaseHostLoadingIndicator(false);
@@ -4772,12 +5527,89 @@ async function bootstrap() {
     'print-paper-size',
     'print-orientation',
     'print-fit-mode',
+    'print-scale-percent',
+    'print-fit-wide',
+    'print-fit-tall',
+    'print-margins-preset',
+    'print-margin-top',
+    'print-margin-right',
+    'print-margin-bottom',
+    'print-margin-left',
+    'print-center-horiz',
+    'print-center-vert',
     'print-repeat-rows',
+    'print-repeat-cols',
+    'print-page-order',
     'print-gridlines',
     'print-headings',
+    'print-black-white',
+    'print-header-preset',
+    'print-header-custom',
+    'print-footer-preset',
+    'print-footer-custom',
   ]) {
-    document.getElementById(id)?.addEventListener('change', () => refreshPrintPreviewIframe());
+    document.getElementById(id)?.addEventListener('change', () => {
+      if (id === 'print-margins-preset') {
+        const p = document.getElementById('print-margins-preset')?.value;
+        if (p === 'normal' || p === 'narrow' || p === 'wide') {
+          const m = DESKTOP_MARGIN_PRESETS_MM[p];
+          const setV = (mid, val) => {
+            const inp = document.getElementById(mid);
+            if (inp) inp.value = String(Number(val.toFixed(1)));
+          };
+          setV('print-margin-top', m.top);
+          setV('print-margin-right', m.right);
+          setV('print-margin-bottom', m.bottom);
+          setV('print-margin-left', m.left);
+        }
+      }
+      refreshPrintPreviewIframe({ persistToSheet: true });
+    });
   }
+  for (const id of ['print-scope', 'print-ignore-area']) {
+    document.getElementById(id)?.addEventListener('change', () => {
+      printCurrentPage = 1;
+      refreshPrintPreviewIframe({ resetRangeEnd: true });
+    });
+  }
+  document.getElementById('print-pages-mode')?.addEventListener('change', () => {
+    syncDesktopConditionalPrintFields();
+    if (document.getElementById('print-pages-mode')?.value === 'range') {
+      printCurrentPage = Math.max(1, Number(document.getElementById('print-page-from')?.value || 1));
+      refreshPrintPreviewIframe();
+    }
+  });
+  document.getElementById('print-page-from')?.addEventListener('change', () => {
+    const fEl = document.getElementById('print-page-from');
+    const tEl = document.getElementById('print-page-to');
+    const f = Math.max(1, Math.min(printTotalPages, Math.trunc(Number(fEl?.value || 1))));
+    if (fEl) fEl.value = String(f);
+    if (tEl && Number(tEl.value) < f) tEl.value = String(f);
+    printCurrentPage = f;
+    refreshPrintPreviewIframe();
+  });
+  document.getElementById('print-page-to')?.addEventListener('change', () => {
+    const f = Math.max(1, Number(document.getElementById('print-page-from')?.value || 1));
+    const tEl = document.getElementById('print-page-to');
+    const t = Math.max(f, Math.min(printTotalPages, Math.trunc(Number(tEl?.value || printTotalPages))));
+    if (tEl) tEl.value = String(t);
+  });
+  document.getElementById('btn-print-first')?.addEventListener('click', () => {
+    printCurrentPage = 1;
+    refreshPrintPreviewIframe();
+  });
+  document.getElementById('btn-print-prev')?.addEventListener('click', () => {
+    printCurrentPage = Math.max(1, printCurrentPage - 1);
+    refreshPrintPreviewIframe();
+  });
+  document.getElementById('btn-print-next')?.addEventListener('click', () => {
+    printCurrentPage = Math.min(printTotalPages, printCurrentPage + 1);
+    refreshPrintPreviewIframe();
+  });
+  document.getElementById('btn-print-last')?.addEventListener('click', () => {
+    printCurrentPage = printTotalPages;
+    refreshPrintPreviewIframe();
+  });
   document.getElementById('btn-export-pdf')?.addEventListener('click', () => void handleExportPdf());
   document.getElementById('btn-system-print')?.addEventListener('click', () => void handleSystemPrint());
 
@@ -5027,13 +5859,13 @@ async function bootstrap() {
     if (key === 'o' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleOpenDialog();
-    } else if (key === 's' && isNativeDesktopHost && selectedTabId !== null) {
+    } else if (key === 's' && isNativeDesktopHost && selectedTabId !== null && !startScreenOverlayOpen) {
       ev.preventDefault();
       void handleSave(ev.shiftKey);
     } else if (key === 'n' && isNativeDesktopHost) {
       ev.preventDefault();
       void handleNewTab();
-    } else if (key === 'p' && selectedTabId !== null) {
+    } else if (key === 'p' && selectedTabId !== null && !startScreenOverlayOpen) {
       ev.preventDefault();
       if (!printDialog?.open) {
         openPrintDialog();

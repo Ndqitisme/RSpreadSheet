@@ -2150,6 +2150,8 @@ dependencies = [
  "http",
  "rspreadsheet-collab",
  "rspreadsheet-io-xls",
+ "rspreadsheet-layout",
+ "rspreadsheet-locale",
  "rspreadsheet-model",
  "rspreadsheet-server",
  "rspreadsheet-xlsx",

@@ -593,7 +593,7 @@ fn r3_44_9a_pdf_export_gating_refcount_and_dialog_thread_unwind_guard() {
         let guard = FileDialogCompletionGuard::new(
             FileDialogOutcome::ExportPdf {
                 request_id: "normal-pdf".to_string(),
-                setup: DesktopPrintSetup::default(),
+                setup: Box::new(DesktopPrintSetup::default()),
                 chosen_path: None,
             },
             move |out| {
@@ -603,7 +603,7 @@ fn r3_44_9a_pdf_export_gating_refcount_and_dialog_thread_unwind_guard() {
         // Normal path sends chosen path ONCE (drop fallback is disarmed!)
         guard.complete(FileDialogOutcome::ExportPdf {
             request_id: "normal-pdf".to_string(),
-            setup: DesktopPrintSetup::default(),
+            setup: Box::new(DesktopPrintSetup::default()),
             chosen_path: Some(PathBuf::from("out.pdf")),
         });
     });

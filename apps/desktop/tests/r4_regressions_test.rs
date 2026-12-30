@@ -478,13 +478,38 @@ fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
         ("en-US", "Page 1 / 1", "<html lang=\"en\" data-rs-print=\"light-only\">"),
         ("zh-CN", "第 1 / 1 页", "<html lang=\"zh-CN\" data-rs-print=\"light-only\">"),
     ] {
-        let res = rpc_call(
+        // 1. Default setup (no headerTemplate/footerTemplate) MUST default to "Không in" (no header/footer rendered)
+        let res_default = rpc_call(
             &mut router,
             locale,
             "print.generateHtml",
             json!({
                 "tabId": tab_id,
                 "setup": { "locale": locale },
+            }),
+        );
+        assert!(res_default.ok, "default print.generateHtml failed for {locale}: {res_default:?}");
+        let default_html = res_default.result.as_ref().unwrap()["html"].as_str().unwrap();
+        assert!(
+            !default_html.contains(expected_footer),
+            "default setup for {locale} must NOT emit footer {expected_footer:?}"
+        );
+        assert!(
+            default_html.contains(expected_lang),
+            "expected {expected_lang} for {locale}"
+        );
+
+        // 2. Selecting the built-in page-number footer preset localizes cleanly across vi-VN / en-US / zh-CN
+        let res = rpc_call(
+            &mut router,
+            locale,
+            "print.generateHtml",
+            json!({
+                "tabId": tab_id,
+                "setup": {
+                    "locale": locale,
+                    "footerTemplate": "Trang &P / &N",
+                },
             }),
         );
         assert!(res.ok, "print.generateHtml failed for {locale}: {res:?}");
@@ -510,7 +535,7 @@ fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
         custom_setup.resolved_footer_template(),
         Some("Confidential &P/&N")
     );
-    // And explicit `footer_template: None` or `Some("")` suppresses the default localized footer
+    // And both `None` (default) and `Some("")` ("Không in") normalize to `None` so 0 mm is reserved
     let none_setup = DesktopPrintSetup {
         locale: Some("en-US".to_string()),
         footer_template: None,
@@ -522,7 +547,7 @@ fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
         footer_template: Some(String::new()),
         ..DesktopPrintSetup::default()
     };
-    assert_eq!(empty_setup.resolved_footer_template(), Some(""));
+    assert_eq!(empty_setup.resolved_footer_template(), None);
 }
 
 // ============================================================================

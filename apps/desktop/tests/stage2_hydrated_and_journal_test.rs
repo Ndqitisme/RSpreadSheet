@@ -1051,19 +1051,28 @@ console.log('MULTITAB_ZERO_RELOAD_AND_FREE_OK');
 
 #[test]
 fn t2_d1_d2_win32_working_set_trim_shared_buffer_close_and_webview2_args() {
-    use rspreadsheet_desktop::webview_host::WRY_DEFAULT_WEBVIEW2_ARGS;
+    use rspreadsheet_desktop::webview_host::{
+        WRY_DEFAULT_WEBVIEW2_ARGS, resolve_webview2_browser_args,
+    };
     use rspreadsheet_desktop::win_webview2::{SharedBufferRegistry, trim_host_process_memory};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
-    // 1. Verify Edge WebView2 low-RAM process flags preserve WASM JIT while capping renderers to 1
-    //    and disabling the dedicated ~80 MiB 3D/WebGL GPU process (Skia CPU 2D + DirectWrite ClearType).
+    // 1. Verify Edge WebView2 process flags preserve WASM JIT AND keep hardware GPU compositing
+    //    ENABLED by default for 60fps Canvas 2D, while honoring `RSPREADSHEET_DISABLE_GPU=1` opt-in.
     assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("--renderer-process-limit=1"));
     assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("--process-per-site"));
-    assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-gpu"));
-    assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-gpu-compositing"));
-    assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-software-rasterizer"));
+    assert!(
+        !WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-gpu"),
+        "Hardware GPU compositing MUST remain enabled by default!"
+    );
+    assert!(!WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-gpu-compositing"));
+    assert!(!WRY_DEFAULT_WEBVIEW2_ARGS.contains("--disable-software-rasterizer"));
+    let software_fallback_args = resolve_webview2_browser_args(true, None);
+    assert!(software_fallback_args.contains("--disable-gpu"));
+    assert!(software_fallback_args.contains("--disable-gpu-compositing"));
+    assert!(software_fallback_args.contains("--disable-software-rasterizer"));
     assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("SpareRendererForSitePerProcess"));
     assert!(WRY_DEFAULT_WEBVIEW2_ARGS.contains("BackForwardCache"));
     assert!(
@@ -1158,4 +1167,525 @@ fn t2_d1_d2_win32_working_set_trim_shared_buffer_close_and_webview2_args() {
     {
         trim_host_process_memory();
     }
+}
+
+#[test]
+fn rswb_binary_recovery_save_off_thread_and_hydrated_recovery_restore() {
+    use rspreadsheet_desktop::webview_host::build_binary_recovery_http_response_owned_fast;
+    use std::time::Instant;
+
+    let root = make_scoped_test_dir("rswb-recovery-fast");
+    let app_data = root.join("AppData").join("RSpreadsheet");
+    let work_dir = root.join("workbooks");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // Build a realistic multi-thousand-row workbook (~40,000 cells) to verify zero `.xlsx` DEFLATE on BinaryRecoverySave
+    let mut wb = Workbook::empty();
+    let sid = wb.add_sheet("Đơn hàng lớn").unwrap();
+    let s1 = wb.strings.intern("KH-2026-VN-0001");
+    {
+        let sh = wb.sheet_mut(sid).unwrap();
+        sh.ensure_grid_size(4000, 10).unwrap();
+        for r in 0..4000u32 {
+            let rid = sh.rows.id_at(r).unwrap();
+            for c in 0..10u32 {
+                let cid = sh.cols.id_at(c).unwrap();
+                let val = if c == 0 {
+                    CellValue::Text(s1)
+                } else {
+                    CellValue::Number(f64::from(r * 10 + c) * 1.25)
+                };
+                sh.set_cell(rid, cid, val, None, StyleId::DEFAULT);
+            }
+        }
+    }
+    let disk_xlsx = write_xlsx_bytes(&wb, &EmptyFormulaSource).unwrap();
+    let disk_path = work_dir.join("large-orders.xlsx");
+    fs::write(&disk_path, &disk_xlsx).unwrap();
+
+    let rswb_payload = encode_hydrated_xlsx_bundle(&wb, &[], None);
+    assert!(rswb_payload.starts_with(&RSWB_MAGIC));
+
+    let rswb_tab_id: u64;
+    let journal_tab_id: u64;
+    {
+        let mut router = IpcRouter::new(&app_data, None, true).expect("init router");
+        let blank = router.docs.create_blank_tab(None).unwrap();
+        rswb_tab_id = blank.info.tab_id;
+
+        // 1. Measure Win32 caller-thread cost of `build_binary_recovery_http_response_owned_fast` with raw `RSWB\x01`:
+        let t0 = Instant::now();
+        let resp = build_binary_recovery_http_response_owned_fast(
+            &mut router,
+            TabId(rswb_tab_id),
+            Some(1),
+            rswb_payload.clone(),
+        );
+        let ui_thread_elapsed = t0.elapsed();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            ui_thread_elapsed.as_millis() < 25,
+            "Win32 caller thread MUST return immediately without DEFLATE/CRC stall, took {:?}",
+            ui_thread_elapsed
+        );
+
+        // 2. Also open disk `.xlsx` + append journal (including `undo` & `redo`) to verify `recovery.restore` hydrates `RSWB\x01`!
+        let prepared_disk = prepare_file_for_open_hydrated(&disk_path).unwrap();
+        let opened_disk = router.docs.commit_prepared_file(prepared_disk, false);
+        journal_tab_id = opened_disk.info.tab_id;
+        let j_out = router.dispatch(IpcRequest {
+            request_id: "j-undo".to_string(),
+            method: "recovery.appendJournal".to_string(),
+            params: json!({
+                "tabId": journal_tab_id,
+                "snapshotSeq": 1,
+                "activeSheetIndex": 0,
+                "ops": [
+                    { "m": "set_cell_input", "a": [0, 0, 1, "9999", 1700000010u64] },
+                    { "m": "undo", "a": [1700000011u64] },
+                    { "m": "redo", "a": [1700000012u64] }
+                ]
+            }),
+        });
+        assert!(j_out.immediate_response.unwrap().ok);
+
+        router.drain_pending_recovery_writes();
+        let rec_dir = router.docs.recovery_dir();
+        assert!(
+            rec_dir
+                .join(format!("tab-{rswb_tab_id}.recovery.rswb"))
+                .is_file(),
+            "RSWB recovery MUST be written directly as .recovery.rswb!"
+        );
+        assert!(
+            !rec_dir
+                .join(format!("tab-{rswb_tab_id}.recovery.xlsx"))
+                .exists(),
+            "RSWB recovery MUST NOT waste 18s re-compressing a .recovery.xlsx file!"
+        );
+    }
+
+    // Relaunch fresh `IpcRouter` with `use_shared_buffer_transport = true`:
+    // Both `.recovery.rswb` AND `base_is_original_path` `.xlsx` MUST list in O(1) and restore as `RSWB\x01`!
+    {
+        let mut router2 = IpcRouter::new(&app_data, None, true).expect("relaunch router");
+        let t_list = Instant::now();
+        let sessions = router2.docs.list_recoverable_sessions().unwrap();
+        let list_elapsed = t_list.elapsed();
+        assert_eq!(sessions.len(), 2);
+        assert!(
+            list_elapsed.as_millis() < 50,
+            "O(1) list_recoverable_sessions took too long: {:?}",
+            list_elapsed
+        );
+
+        // Restore `.recovery.rswb` -> direct `RSWB\x01` SharedBuffer!
+        let rest_rswb = router2.dispatch(IpcRequest {
+            request_id: "rest-rswb".to_string(),
+            method: "recovery.restore".to_string(),
+            params: json!({ "tabId": rswb_tab_id }),
+        });
+        assert!(rest_rswb.immediate_response.unwrap().ok);
+        match rest_rswb.side_effect {
+            Some(HostSideEffect::SendSharedBuffer { bytes, .. }) => {
+                assert!(
+                    bytes.starts_with(&RSWB_MAGIC),
+                    "Restoring .recovery.rswb must deliver RSWB\\x01 via SharedBuffer!"
+                );
+                assert_eq!(bytes.len(), rswb_payload.len());
+            }
+            other => panic!("expected SendSharedBuffer for .recovery.rswb, got {other:?}"),
+        }
+
+        // Restore `base_is_original_path` `.xlsx` + journal -> hydrated `RSWB\x01` SharedBuffer (NOT raw .xlsx ZIP)!
+        let rest_disk = router2.dispatch(IpcRequest {
+            request_id: "rest-disk".to_string(),
+            method: "recovery.restore".to_string(),
+            params: json!({ "tabId": journal_tab_id }),
+        });
+        assert!(rest_disk.immediate_response.unwrap().ok);
+        match rest_disk.side_effect {
+            Some(HostSideEffect::SendSharedBuffer {
+                bytes, journal_ops, ..
+            }) => {
+                assert!(
+                    bytes.starts_with(&RSWB_MAGIC),
+                    "Restoring base_is_original_path .xlsx MUST hydrate RSWB\\x01 instead of sending slow ZIP to WASM32!"
+                );
+                assert_eq!(journal_ops.len(), 3);
+                assert_eq!(journal_ops[1]["m"], "undo");
+                assert_eq!(journal_ops[2]["m"], "redo");
+            }
+            other => panic!("expected SendSharedBuffer for hydrated disk restore, got {other:?}"),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn desktop_bridge_undo_redo_wal_journal_zero_snapshot_and_bug1_bug4c_guards() {
+    use std::process::Command;
+
+    let roots = UiAssetRoots::discover().expect("discover UI assets");
+    let js_path = roots.ui_dir.join("desktop-bridge.js");
+
+    let harness = r#"
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const bridgePath = process.argv[1];
+let src = fs.readFileSync(bridgePath, 'utf8');
+
+let exportRswbCalls = 0;
+let saveXlsxCalls = 0;
+
+src = src
+  .replace(/import\s*\{[^}]*\}\s*from\s*['"]@rspreadsheet\/core['"];?/, `
+    const EmptyPlaceholderBackend = class { constructor() { this.kind = 'placeholder'; } };
+    const WORKBOOK_TEMPLATES = [];
+    const applyWorkbookTemplate = () => {};
+    const pickLocalizedTemplateText = (v) => (typeof v === 'string' ? v : v?.vi || '');
+    const WasmBackendAdapter = class {
+      constructor(opts = {}) {
+        this.kind = 'wasm';
+        this.locale = opts.localeId || 'vi-VN';
+        this.isDisposed = false;
+        this.contentVer = 1;
+        this.journal = [];
+        this.editSubs = new Set();
+      }
+      async init() {}
+      setLocale(loc) { this.locale = loc; }
+      getContentVersion() { return this.contentVer; }
+      getActiveSheetIndex() { return 0; }
+      listSheets() { return [{ id: 0, index: 0, name: 'Sheet1', hidden: false }]; }
+      getSheetViewFlags() { return { showGridlines: true, showFormulas: false }; }
+      subscribeEdits(fn) { this.editSubs.add(fn); return () => this.editSubs.delete(fn); }
+      undoDepth() { return this.depth ?? 0; }
+      emitEdit(kind, op) {
+        this.contentVer += 1;
+        this.depth = this.undoDepth() + (kind === 'undo' ? -1 : 1);
+        if (op) this.journal.push(op);
+        for (const fn of this.editSubs) fn({ kind, sheetIndex: 0 });
+      }
+      drainRecoveryJournal() { return { complete: true, ops: this.journal.splice(0) }; }
+      resetRecoveryJournal() { this.journal.length = 0; }
+      replayRecoveryJournal() {}
+      async loadSharedBufferChunks(_buf, _len, release) { release(); }
+      async exportRswb() { exportRswbCalls += 1; return new Uint8Array([0x52, 0x53, 0x57, 0x42, 0x01, 1]); }
+      async saveXlsx() { saveXlsxCalls += 1; return new Uint8Array([0x50, 0x4B, 0x03, 0x04, 1]); }
+      dispose() { this.isDisposed = true; }
+    };
+    const defineSpreadsheetElement = () => {};
+    const formatCollabProtocolMismatchError = () => null;
+    const getChromeMessages = () => ({});
+  `)
+  .replace(/import\s*\{[^}]*\}\s*from\s*['"]@rspreadsheet\/collab['"];?/,
+    `const LanCollabClient = class { async connect() {} async disconnect() {} };`)
+  .replace(/await\s+import\(['"]@rspreadsheet\/wasm['"]\)/, `({
+    default: async () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
+    WorkbookEngine: class {},
+  })`);
+
+const elements = new Map();
+const winListeners = new Map();
+const webviewListeners = new Map();
+
+function makeEl(id, tag = 'div') {
+  const elListeners = new Map();
+  const attrs = new Map();
+  const children = [];
+  const node = {
+    id,
+    tagName: tag.toUpperCase(),
+    hidden: false,
+    disabled: false,
+    open: false,
+    value: '',
+    checked: false,
+    dataset: {},
+    style: {},
+    innerHTML: '',
+    textContent: '',
+    className: '',
+    children,
+    classList: { add() {}, remove() {}, contains() { return false; } },
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    removeAttribute: (k) => attrs.delete(k),
+    appendChild: (ch) => { children.push(ch); return ch; },
+    append: (...chs) => { children.push(...chs); },
+    querySelector: (sel) => {
+      if (sel === 'option[value="Custom"]') {
+        return children.find((c) => c.value === 'Custom') ?? null;
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+    scrollIntoView: () => {},
+    focus: () => {},
+    showModal: () => { node.open = true; },
+    close: () => { node.open = false; },
+    addEventListener: (ev, fn) => {
+      if (!elListeners.has(ev)) elListeners.set(ev, []);
+      elListeners.get(ev).push(fn);
+    },
+    dispatchEvent: (evObj) => {
+      for (const fn of (elListeners.get(evObj.type) || [])) fn(evObj);
+    },
+    click: () => {
+      for (const fn of (elListeners.get('click') || [])) fn({ preventDefault(){}, stopPropagation(){} });
+    },
+  };
+  if (id) elements.set(id, node);
+  return node;
+}
+
+for (const id of [
+  'rs-host', 'rs-print-host', 'rs-doc-tabs', 'rs-toast',
+  'rs-recovery-banner', 'rs-recovery-summary', 'rs-lan-recovery-banner', 'rs-lan-recovery-summary',
+  'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
+  'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
+  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
+  'rs-print-dialog', 'rs-print-preview-frame', 'rs-save-warning-dialog', 'save-warning-list',
+  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
+  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
+  'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
+  'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings',
+  'print-paper-size', 'print-orientation', 'print-fit-mode', 'print-scale-percent',
+  'print-fit-wide', 'print-fit-tall', 'print-margins-preset',
+  'print-margin-top', 'print-margin-right', 'print-margin-bottom', 'print-margin-left',
+  'print-center-horiz', 'print-center-vert', 'print-repeat-rows', 'print-repeat-cols',
+  'print-page-order', 'print-black-white', 'print-header-preset', 'print-header-custom',
+  'print-footer-preset', 'print-footer-custom', 'print-scope', 'print-pages-mode',
+  'print-page-from', 'print-page-to', 'print-ignore-area', 'print-ignore-area-row'
+]) makeEl(id);
+
+const rsHost = elements.get('rs-host');
+rsHost.setAttribute('locale', 'vi-VN');
+rsHost.showPageBreaks = false;
+let commitActiveEditReturn = true;
+rsHost.commitActiveEdit = () => commitActiveEditReturn;
+
+const sheetPageSetup = {
+  paperSize: 'Custom',
+  customPaperWidthMm: 182,
+  customPaperHeightMm: 257,
+  orientation: 'portrait',
+  fitMode: 'fit-columns',
+  scalePercent: 100,
+  fitToWidth: 1,
+  fitToHeight: 0,
+  marginsMm: { top: 19.05, right: 17.78, bottom: 19.05, left: 17.78, header: 7.62, footer: 7.62 },
+  centerHorizontally: false,
+  centerVertically: false,
+  pageOrder: 'down-then-over',
+  repeatHeaderRows: 2,
+  repeatHeaderCols: 0,
+  showGridlines: true,
+  showHeadings: false,
+  blackAndWhite: false,
+  headerTemplate: '',
+  footerTemplate: '',
+};
+const pageSetupPatches = [];
+rsHost.controller = {
+  get printSetup() { return sheetPageSetup; },
+  updatePrintSetup: (patch) => {
+    pageSetupPatches.push(structuredClone(patch));
+    Object.assign(sheetPageSetup, patch);
+  },
+  computePrintPlan: () => ({ totalPages: 1, paperWidthMm: 182, paperHeightMm: 257 }),
+  renderPrintPagesHtml: () => '<html><body>B5</body></html>',
+};
+rsHost.setAnimationsPaused = () => {};
+rsHost.captureViewState = () => ({ activeSheetIndex: 0 });
+rsHost.attachBackend = (b) => { rsHost.backend = b; };
+
+const rpcCalls = [];
+const hostTabs = [{ tabId: 1, title: 'Orders.xlsx', formatBadge: 'XLSX', dirty: false }];
+
+const win = {
+  location: { pathname: '/index.html', protocol: 'rspreadsheet:', host: 'localhost' },
+  chrome: {
+    webview: {
+      addEventListener: (ev, fn) => {
+        if (!webviewListeners.has(ev)) webviewListeners.set(ev, []);
+        webviewListeners.get(ev).push(fn);
+      },
+      releaseBuffer: () => {},
+    },
+  },
+  ipc: {
+    postMessage: (raw) => {
+      const req = JSON.parse(raw);
+      rpcCalls.push(req);
+      queueMicrotask(() => {
+        let result = { ok: true };
+        if (req.method === 'app.getEnv') {
+          result = {
+            theme: 'light',
+            ipcToken: 'tok-wal',
+            tabs: structuredClone(hostTabs),
+            activeTabId: 1,
+            recoverableSessions: [],
+            recoverableLanSessions: [],
+            lanStatus: { active: false },
+          };
+        }
+        win.__RS_DESKTOP_ON_HOST_MESSAGE__({
+          type: 'response',
+          requestId: req.requestId,
+          ok: true,
+          result,
+        });
+      });
+    },
+  },
+  addEventListener: (ev, fn) => {
+    if (!winListeners.has(ev)) winListeners.set(ev, []);
+    winListeners.get(ev).push(fn);
+  },
+  confirm: () => true,
+  requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
+  setTimeout,
+  clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+};
+
+let recoveryFetchCount = 0;
+const ctx = vm.createContext({
+  window: win,
+  document: {
+    documentElement: makeEl('html-root', 'html'),
+    getElementById: (id) => elements.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl('', tag),
+  },
+  WebAssembly,
+  structuredClone,
+  fetch: async (url) => {
+    if (String(url).includes('/__ipc/recovery-save')) recoveryFetchCount += 1;
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  },
+  performance: { now: () => 10 },
+  navigator: { clipboard: { writeText: async () => {} } },
+  requestAnimationFrame: win.requestAnimationFrame,
+  setTimeout,
+  clearTimeout,
+  setInterval: win.setInterval,
+  clearInterval: win.clearInterval,
+  btoa: win.btoa,
+  atob: win.atob,
+  encodeURIComponent,
+  Uint8Array,
+  ArrayBuffer,
+  Map,
+  Set,
+  Promise,
+  Error,
+  Number,
+  Boolean,
+  String,
+  Array,
+  Object,
+  JSON,
+  Math,
+  Date,
+  console,
+  queueMicrotask,
+});
+
+vm.runInContext(src, ctx);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+await sleep(30);
+
+// Hydrate Tab 1 via SharedBuffer
+const sb = new Uint8Array([1, 2, 3, 4]).buffer;
+for (const fn of (webviewListeners.get('sharedbufferreceived') || [])) {
+  await fn({
+    additionalData: JSON.stringify({ transferId: 'tr-1', tabId: 1, byteLength: 4 }),
+    getBuffer: () => sb,
+  });
+}
+await sleep(25);
+
+// 1. Mắt xích A: Drag/edit cell -> Ctrl+Z (undo) -> Ctrl+Y (redo) MUST use recovery.appendJournal (0 full snapshots!)
+const backend = rsHost.backend;
+backend.emitEdit('cell', { m: 'set_cell_input', a: [0, 2, 1, '42', 100] });
+backend.emitEdit('undo', { m: 'undo', a: [101] });
+backend.emitEdit('redo', { m: 'redo', a: [102] });
+await sleep(750);
+
+if (exportRswbCalls !== 0 || saveXlsxCalls !== 0 || recoveryFetchCount !== 0) {
+  throw new Error(`Undo/Redo MUST NOT dump full RSWB/XLSX snapshot! exportRswb=${exportRswbCalls}, saveXlsx=${saveXlsxCalls}, fetch=${recoveryFetchCount}`);
+}
+const journalRpcs = rpcCalls.filter((r) => r.method === 'recovery.appendJournal');
+if (journalRpcs.length !== 1 || journalRpcs[0].params.ops.length !== 3) {
+  throw new Error(`Expected 1 recovery.appendJournal RPC with 3 ops (edit, undo, redo), got ${JSON.stringify(journalRpcs)}`);
+}
+
+// 2. BUG-1: Invalid active cell edit blocks BOTH openPrintDialog AND handleHostCloseRequested!
+commitActiveEditReturn = false;
+elements.get('btn-print-pdf').click();
+if (elements.get('rs-print-dialog').open) {
+  throw new Error('BUG-1: openPrintDialog must abort when commitActiveEdit() === false!');
+}
+win.__RS_DESKTOP_ON_HOST_MESSAGE__({ type: 'event', event: 'desktop-window-close-requested', payload: {} });
+await sleep(20);
+const confirmCloseAbort = rpcCalls.find((r) => r.method === 'app.confirmClose');
+if (!confirmCloseAbort || confirmCloseAbort.params.confirm !== false) {
+  throw new Error(`BUG-1: desktop-window-close-requested must send confirmClose(false) when active edit is invalid! Got ${JSON.stringify(confirmCloseAbort)}`);
+}
+
+// 3. Valid edit opens Print Dialog WITHOUT forcing el.showPageBreaks = true, defaults header/footer to 'none',
+//    and preserves CustomMm B5 (182x257) when changing Orientation (BUG-4c)!
+commitActiveEditReturn = true;
+elements.get('btn-print-pdf').click();
+if (!elements.get('rs-print-dialog').open) {
+  throw new Error('Expected print dialog to open after valid commitActiveEdit()');
+}
+if (rsHost.showPageBreaks !== false) {
+  throw new Error('Opening Print Dialog MUST NOT force el.showPageBreaks = true!');
+}
+if (elements.get('print-header-preset').value !== 'none' || elements.get('print-footer-preset').value !== 'none') {
+  throw new Error(`Expected header/footer preset 'none', got ${elements.get('print-header-preset').value} / ${elements.get('print-footer-preset').value}`);
+}
+if (elements.get('print-paper-size').value !== 'Custom') {
+  throw new Error(`BUG-4c: CustomMm B5 paperSize must stay 'Custom', got ${elements.get('print-paper-size').value}`);
+}
+elements.get('print-orientation').value = 'landscape';
+elements.get('print-orientation').dispatchEvent({ type: 'change' });
+if (pageSetupPatches.length !== 1 || 'paperSize' in pageSetupPatches[0] || pageSetupPatches[0].orientation !== 'landscape') {
+  throw new Error(`BUG-4c: Changing orientation must send sparse patch { orientation: 'landscape' } without overwriting paperSize! Got ${JSON.stringify(pageSetupPatches)}`);
+}
+
+console.log('WAL_UNDO_REDO_BUG1_BUG4C_OK');
+"#;
+
+    let out = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(harness)
+        .arg(&js_path)
+        .output()
+        .expect("run Node WAL undo/redo & BUG-1/BUG-4c harness");
+
+    assert!(
+        out.status.success(),
+        "Node WAL/BUG-1/BUG-4c harness failed:\nSTDOUT: {}\nSTDERR: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("WAL_UNDO_REDO_BUG1_BUG4C_OK"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }

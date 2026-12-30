@@ -246,7 +246,7 @@
   </dialog>
 
   <!-- Vector Print Preview & PDF Export Modal -->
-  <dialog id="rs-print-dialog" class="rs-dialog rs-dialog-wide" aria-labelledby="print-dialog-title">
+  <dialog id="rs-print-dialog" class="rs-dialog rs-dialog-wide rs-dialog-print-xl" aria-labelledby="print-dialog-title">
     <div class="rs-dialog-header">
       <h2 id="print-dialog-title">Thiết lập trang in &amp; Xuất PDF Vector</h2>
       <button type="button" class="rs-icon-btn" data-close-dialog="rs-print-dialog" aria-label="Đóng hộp thoại">
@@ -258,55 +258,211 @@
 
     <div class="rs-dialog-body rs-print-layout">
       <aside class="rs-print-controls">
-        <div class="rs-field-group">
-          <label for="print-paper-size">Khổ giấy</label>
-          <select id="print-paper-size" class="rs-select">
-            <option value="A4" selected>A4 (210 × 297 mm)</option>
-            <option value="Letter">Letter (215,9 × 279,4 mm)</option>
-            <option value="A3">A3 (297 × 420 mm)</option>
-            <option value="Legal">Legal (215,9 × 355,6 mm)</option>
-          </select>
+        <div class="rs-print-section">
+          <div class="rs-print-grid-2">
+            <div class="rs-field-group">
+              <label for="print-scope">Phạm vi in</label>
+              <select id="print-scope" class="rs-select">
+                <option value="active-sheet" selected>Trang tính hiện tại</option>
+                <option value="selection">Chỉ vùng đang chọn</option>
+                <option value="workbook">Toàn bộ sổ tính</option>
+              </select>
+            </div>
+
+            <div class="rs-field-group">
+              <label for="print-pages-mode">Trang xuất</label>
+              <select id="print-pages-mode" class="rs-select">
+                <option value="all" selected>Tất cả các trang (1)</option>
+                <option value="range">Từ trang … đến trang …</option>
+              </select>
+            </div>
+          </div>
+
+          <label id="print-ignore-area-row" class="rs-checkbox-row" hidden>
+            <input id="print-ignore-area" type="checkbox" />
+            <span>Bỏ qua vùng in đã đặt</span>
+          </label>
+
+          <div id="print-page-range-row" class="rs-print-grid-2" hidden>
+            <div class="rs-field-group">
+              <label for="print-page-from">Từ</label>
+              <input id="print-page-from" type="number" min="1" max="999999" value="1" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-page-to">Đến</label>
+              <input id="print-page-to" type="number" min="1" max="999999" value="1" class="rs-input rs-tabular" />
+            </div>
+          </div>
+
+          <p id="print-large-doc-warn" class="rs-print-warn rs-tabular" hidden></p>
         </div>
 
-        <div class="rs-field-group">
-          <label for="print-orientation">Hướng giấy</label>
-          <select id="print-orientation" class="rs-select">
-            <option value="portrait" selected>Dọc (Portrait)</option>
-            <option value="landscape">Ngang (Landscape)</option>
-          </select>
+        <div class="rs-print-section">
+          <div class="rs-print-grid-2">
+            <div class="rs-field-group">
+              <label for="print-paper-size">Khổ giấy</label>
+              <select id="print-paper-size" class="rs-select">
+                <option value="A4" selected>A4 (210 × 297 mm)</option>
+                <option value="Letter">Letter (215,9 × 279,4 mm)</option>
+                <option value="A3">A3 (297 × 420 mm)</option>
+                <option value="Legal">Legal (215,9 × 355,6 mm)</option>
+              </select>
+            </div>
+
+            <div class="rs-field-group">
+              <label for="print-orientation">Hướng giấy</label>
+              <select id="print-orientation" class="rs-select">
+                <option value="portrait" selected>Dọc</option>
+                <option value="landscape">Ngang</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rs-field-group">
+            <label for="print-fit-mode">Co giãn vừa trang</label>
+            <select id="print-fit-mode" class="rs-select">
+              <option value="fit-columns" selected>Vừa tất cả cột trên 1 trang</option>
+              <option value="fit-rows">Vừa tất cả dòng trên 1 trang</option>
+              <option value="fit-sheet">Vừa toàn bộ trang tính trên 1 trang</option>
+              <option value="actual">Kích thước gốc (100%)</option>
+              <option value="fit-custom">Tùy chỉnh số trang ngang × dọc</option>
+            </select>
+          </div>
+
+          <div id="print-scale-row" class="rs-field-group" hidden>
+            <label for="print-scale-percent">Tỉ lệ (%)</label>
+            <input id="print-scale-percent" type="number" min="10" max="400" step="5" value="100" class="rs-input rs-tabular" />
+          </div>
+
+          <div id="print-fit-custom-row" class="rs-print-grid-2" hidden>
+            <div class="rs-field-group">
+              <label for="print-fit-wide">Trang ngang (0 = tự động)</label>
+              <input id="print-fit-wide" type="number" min="0" max="999" value="1" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-fit-tall">Trang dọc (0 = tự động)</label>
+              <input id="print-fit-tall" type="number" min="0" max="999" value="1" class="rs-input rs-tabular" />
+            </div>
+          </div>
         </div>
 
-        <div class="rs-field-group">
-          <label for="print-fit-mode">Co giãn vừa trang</label>
-          <select id="print-fit-mode" class="rs-select">
-            <option value="fit-columns" selected>Vừa tất cả cột trên 1 trang</option>
-            <option value="fit-sheet">Vừa toàn bộ trang tính trên 1 trang</option>
-            <option value="actual">Kích thước gốc (100%)</option>
-          </select>
+        <div class="rs-print-section">
+          <div class="rs-field-group">
+            <label for="print-margins-preset">Lề trang</label>
+            <select id="print-margins-preset" class="rs-select">
+              <option value="normal" selected>Bình thường (19,1 / 17,8 mm)</option>
+              <option value="narrow">Hẹp (19,1 / 6,4 mm)</option>
+              <option value="wide">Rộng (25,4 / 25,4 mm)</option>
+              <option value="custom">Tùy chỉnh (mm)</option>
+            </select>
+          </div>
+
+          <div id="print-margins-custom-row" class="rs-print-grid-2" hidden>
+            <div class="rs-field-group">
+              <label for="print-margin-top">Trên</label>
+              <input id="print-margin-top" type="number" min="0" max="120" step="1" value="19.1" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-margin-right">Phải</label>
+              <input id="print-margin-right" type="number" min="0" max="120" step="1" value="17.8" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-margin-bottom">Dưới</label>
+              <input id="print-margin-bottom" type="number" min="0" max="120" step="1" value="19.1" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-margin-left">Trái</label>
+              <input id="print-margin-left" type="number" min="0" max="120" step="1" value="17.8" class="rs-input rs-tabular" />
+            </div>
+          </div>
+
+          <label class="rs-checkbox-row">
+            <input id="print-center-horiz" type="checkbox" />
+            <span>Căn giữa trang theo chiều ngang</span>
+          </label>
+
+          <label class="rs-checkbox-row">
+            <input id="print-center-vert" type="checkbox" />
+            <span>Căn giữa trang theo chiều dọc</span>
+          </label>
         </div>
 
-        <div class="rs-field-group">
-          <label for="print-repeat-rows">Lặp dòng tiêu đề ở đầu mỗi trang</label>
-          <input id="print-repeat-rows" type="number" min="0" max="20" value="0" class="rs-input rs-tabular" />
+        <div class="rs-print-section">
+          <div class="rs-print-grid-2">
+            <div class="rs-field-group">
+              <label for="print-repeat-rows">Lặp dòng tiêu đề</label>
+              <input id="print-repeat-rows" type="number" min="0" max="50" value="0" class="rs-input rs-tabular" />
+            </div>
+            <div class="rs-field-group">
+              <label for="print-repeat-cols">Lặp cột bên trái</label>
+              <input id="print-repeat-cols" type="number" min="0" max="26" value="0" class="rs-input rs-tabular" />
+            </div>
+          </div>
+
+          <div class="rs-field-group">
+            <label for="print-page-order">Thứ tự đánh trang</label>
+            <select id="print-page-order" class="rs-select">
+              <option value="down-then-over" selected>Dọc xuống trước, sang ngang sau</option>
+              <option value="over-then-down">Sang ngang trước, dọc xuống sau</option>
+            </select>
+          </div>
+
+          <label class="rs-checkbox-row">
+            <input id="print-gridlines" type="checkbox" checked />
+            <span>In đường kẻ lưới ô</span>
+          </label>
+
+          <label class="rs-checkbox-row">
+            <input id="print-headings" type="checkbox" />
+            <span>In tiêu đề dòng/cột (A, B, C / 1, 2, 3)</span>
+          </label>
+
+          <label class="rs-checkbox-row">
+            <input id="print-black-white" type="checkbox" />
+            <span>In đen trắng</span>
+          </label>
         </div>
 
-        <label class="rs-checkbox-row">
-          <input id="print-gridlines" type="checkbox" checked />
-          <span>In đường kẻ lưới ô</span>
-        </label>
+        <div class="rs-print-section">
+          <div class="rs-field-group">
+            <label for="print-header-preset">Đầu trang</label>
+            <select id="print-header-preset" class="rs-select">
+              <option value="none" selected>Không in</option>
+              <option value="file-sheet">Tên tệp — Trang tính (&amp;F — &amp;A)</option>
+              <option value="sheet-date">Trang tính &amp; Ngày (&amp;A · &amp;D)</option>
+              <option value="page-total">Số trang (Trang &amp;P / &amp;N)</option>
+              <option value="custom">Mẫu tùy chỉnh</option>
+            </select>
+            <input id="print-header-custom" type="text" class="rs-input" placeholder="&amp;F — &amp;A" hidden />
+          </div>
 
-        <label class="rs-checkbox-row">
-          <input id="print-headings" type="checkbox" />
-          <span>In tiêu đề dòng/cột (A, B, C / 1, 2, 3)</span>
-        </label>
-
-        <p class="rs-print-note">
-          Bản in và tệp PDF luôn xuất nền giấy trắng chữ đen sắc nét dạng vector, tách biệt hoàn toàn với chế độ Tối trên màn hình.
-        </p>
+          <div class="rs-field-group">
+            <label for="print-footer-preset">Chân trang</label>
+            <select id="print-footer-preset" class="rs-select">
+              <option value="none" selected>Không in</option>
+              <option value="file-sheet">Tên tệp — Trang tính (&amp;F — &amp;A)</option>
+              <option value="sheet-date">Trang tính &amp; Ngày (&amp;A · &amp;D)</option>
+              <option value="page-total">Số trang (Trang &amp;P / &amp;N)</option>
+              <option value="custom">Mẫu tùy chỉnh</option>
+            </select>
+            <input id="print-footer-custom" type="text" class="rs-input" placeholder="Trang &amp;P / &amp;N" hidden />
+          </div>
+        </div>
       </aside>
 
       <section id="rs-print-preview-pane" class="rs-print-preview-pane" aria-label="Xem trước trang in">
-        <iframe id="rs-print-preview-frame" title="Xem trước bản in Vector"></iframe>
+        <div class="rs-print-pager">
+          <button id="btn-print-first" type="button" class="rs-action-btn rs-print-pager-btn" aria-label="Trang đầu">|‹</button>
+          <button id="btn-print-prev" type="button" class="rs-action-btn rs-print-pager-btn" aria-label="Trang trước">‹</button>
+          <span id="print-page-indicator" class="rs-print-page-indicator rs-tabular">Trang 1 / 1</span>
+          <button id="btn-print-next" type="button" class="rs-action-btn rs-print-pager-btn" aria-label="Trang sau">›</button>
+          <button id="btn-print-last" type="button" class="rs-action-btn rs-print-pager-btn" aria-label="Trang cuối">›|</button>
+        </div>
+        <div id="rs-print-paper-stage" class="rs-print-paper-stage">
+          <div id="rs-print-paper-card" class="rs-print-paper-card">
+            <iframe id="rs-print-preview-frame" scrolling="no" title="Xem trước bản in Vector"></iframe>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -409,30 +565,30 @@
         <div class="rs-donate-grid">
           <dl class="rs-donate-dl">
             <div class="rs-donate-row">
-              <dt>Recipient's Currency:</dt>
-              <dd><code class="rs-mono">VND</code> (Vietnamese Dong)</dd>
+              <dt id="donate-lbl-currency">Recipient's Currency:</dt>
+              <dd><code class="rs-mono">VND</code> <span id="donate-currency-note">(Vietnamese Dong)</span></dd>
             </div>
             <div class="rs-donate-row">
-              <dt>Account Holder Name:</dt>
+              <dt id="donate-lbl-holder">Account Holder Name:</dt>
               <dd class="rs-donate-copy-dd">
                 <code id="donate-holder-val" class="rs-mono">NGUYEN DUC QUI</code>
                 <button id="btn-copy-donate-holder" type="button" class="rs-action-btn rs-btn-xs">Sao chép</button>
               </dd>
             </div>
             <div class="rs-donate-row">
-              <dt>Bank Name:</dt>
-              <dd><code class="rs-mono">VietinBank</code> (Vietnam Joint Stock Commercial Bank for Industry and Trade)</dd>
+              <dt id="donate-lbl-bank">Bank Name:</dt>
+              <dd><code class="rs-mono">VietinBank</code> <span id="donate-bank-note">(Vietnam Joint Stock Commercial Bank for Industry and Trade)</span></dd>
             </div>
             <div class="rs-donate-row">
-              <dt>Account Number:</dt>
+              <dt id="donate-lbl-account">Account Number:</dt>
               <dd class="rs-donate-copy-dd">
                 <code id="donate-account-val" class="rs-mono rs-tabular">106875866606</code>
                 <button id="btn-copy-donate-account" type="button" class="rs-action-btn rs-btn-xs">Sao chép</button>
               </dd>
             </div>
             <div class="rs-donate-row">
-              <dt>Reference / Message:</dt>
-              <dd>Your name or message</dd>
+              <dt id="donate-lbl-ref">Reference / Message:</dt>
+              <dd id="donate-val-ref">Your name or message</dd>
             </div>
           </dl>
 

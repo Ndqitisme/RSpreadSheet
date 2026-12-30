@@ -38,6 +38,41 @@ test('an edit marks the workbook as unsaved and survives a crash', async (t) => 
   assert.equal(await again.show(1, 0), '42');
 });
 
+test('moving cells, Undo and Redo journal without a full snapshot, and a crash restores them', async (t) => {
+  const data = dataDir('desktop-move-undo');
+  const s = await startApp(t, `"${exe}"`, data);
+  const snapshots = [];
+  s.page.on('request', (r) => r.url().includes('/__ipc/recovery-save') && snapshots.push(r.url()));
+  await s.click(0, 0);
+  await s.type('một', 'hai', '=4*5');
+  await s.page.waitForTimeout(1500);
+  snapshots.length = 0;
+
+  await s.select(0, 0, 2, 0);
+  const [from, to] = [await s.box(0, 0), await s.box(4, 3)];
+  const x = from.x + 30;
+  await s.drag({ x, y: from.y }, { x: to.x + 30, y: to.y + 4 });
+  assert.equal(await s.show(4, 3), 'một');
+  await s.keys.press('Control+z');
+  await s.settle();
+  assert.equal(await s.show(0, 0), 'một');
+  await s.keys.press('Control+y');
+  await s.settle();
+  await s.click(8, 1);
+  await s.page.waitForTimeout(2000);
+  assert.equal(await s.show(6, 3), '20');
+  assert.deepEqual(snapshots, [], 'Undo and Redo must not export the whole workbook');
+  await s.stop();
+
+  const again = await startApp(t, `"${exe}"`, data);
+  await again.page.locator('#btn-recovery-restore').click();
+  await again.page.waitForFunction(
+    () => document.querySelector('r-spreadsheet').backend?.getCellSnapshot(0, 4, 3).displayText === 'một',
+  );
+  assert.equal(await again.show(0, 0), '');
+  assert.equal(await again.show(6, 3), '20');
+});
+
 test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Tab, Bug 3 14px Google Sheets Scrollbars, and Bug 4 ClearType Studio UI in real WebView2', async (t) => {
   const targetExe = existsSync(portableExe) ? portableExe : exe;
   assert.ok(existsSync(targetExe), `expected desktop executable at ${targetExe}`);
@@ -107,6 +142,9 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   assert.equal(simSunSnap.style.fontFamily, '宋体', 'model must preserve original SimSun fontFamily for lossless .xlsx save');
 
   // --- Bug 3: 14px Docked Vertical Scrollbar Thumb Drag (drifting 500px off-track) + Track Click without changing selection ---
+  // The scrollbar spans the used range, as in Excel, so the sheet needs data near row 1000.
+  await s.host.evaluate((el) => el.backend.setCellInput(0, 998, 0, 'cuối'));
+  await s.settle();
   await s.click(0, 0);
   const canvasBox = await s.host.evaluate((el) => {
     const r = el.canvasElement.getBoundingClientRect();
