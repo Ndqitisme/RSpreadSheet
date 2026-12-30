@@ -270,6 +270,7 @@ fn item_1_6_and_1_9_print_defaults_to_none_preserves_even_first_and_tracks_geome
     assert!(ep4 > ep3);
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn item_4_1_offline_600k_cell_edits_and_structural_sheet_ops_never_bootstrap_collab() {
     let mut wb = Workbook::new();

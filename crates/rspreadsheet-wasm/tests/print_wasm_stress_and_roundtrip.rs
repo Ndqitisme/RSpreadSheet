@@ -235,6 +235,7 @@ fn stress_50000x26_autofilter_lazy_print_preview_print_area_and_xlsx_rswb_roundt
     }
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn page_setup_undo_redo_works_in_both_collab_and_local_delta_modes_and_cleans_defined_names() {
     // Part A: Collab-bootstrapped engine (`WorkbookEngine::new`)

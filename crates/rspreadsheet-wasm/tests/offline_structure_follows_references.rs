@@ -32,6 +32,7 @@ fn shown(eng: &WorkbookEngine) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn defined_names_follow_inserted_deleted_and_renamed_cells() {
     let mut eng = opened(&[
@@ -124,6 +125,7 @@ fn separate_row_spans_go_in_one_step() {
     let cells: Vec<_> = cells.iter().map(|(r, c, t)| (*r, *c, t.as_str())).collect();
     let mut eng = opened(&cells);
     let before = shown(&eng);
+    #[cfg(feature = "collab")]
     let depth = eng.undo_depth();
 
     eng.delete_row_spans(0, &[2, 3, 5, 5, 8, 10], NOW);
@@ -131,11 +133,13 @@ fn separate_row_spans_go_in_one_step() {
     assert_eq!(left, ["1", "2", "5", "7", "8", "12", ""]);
     assert_eq!(eng.get_cell_display(0, 0, 3), "35");
     assert_eq!(eng.get_cell_formula(0, 1, 3).as_deref(), Some("=A5"));
+    #[cfg(feature = "collab")]
     assert_eq!(eng.undo_depth(), depth + 1);
     let after = shown(&eng);
 
     assert!(eng.undo(NOW));
     assert_eq!(shown(&eng), before);
+    #[cfg(feature = "collab")]
     assert_eq!(eng.undo_depth(), depth);
     assert!(eng.redo(NOW));
     assert_eq!(shown(&eng), after);
@@ -164,6 +168,7 @@ fn subtotals_are_redone_in_order() {
     assert_eq!(shown(&eng), after);
 }
 
+#[cfg(feature = "collab")]
 #[test]
 fn arrays_from_a_file_keep_their_place_when_sheets_change() {
     let ops: [fn(&mut WorkbookEngine); 4] = [

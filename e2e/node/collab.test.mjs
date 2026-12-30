@@ -331,13 +331,14 @@ test('a change larger than one network frame does not hold up the next ones', as
   const [a, b, c] = await Promise.all([user(t, 'An'), user(t, 'Bình'), user(t, 'Chi')]);
   await r.join(a);
   await r.join(b);
-  await a.type(...Array.from({ length: 600 }, (_, row) => [row, 0, `${row} `.padEnd(30_000, 'x')]));
+  const long = (row) => `${row} `.padEnd(30_000, 'x');
+  await a.type(...Array.from({ length: 600 }, (_, row) => [row, 0, long(row)]));
   await a.type([0, 1, 'sau đó']);
   await b.waitFor(0, 1, 'sau đó');
-  assert.match((await b.call('getCellSnapshot', 0, 599, 0)).displayText, /^599 x/);
+  await b.waitFor(599, 0, long(599));
   await r.join(c);
   await c.waitFor(0, 1, 'sau đó');
-  assert.match((await c.call('getCellSnapshot', 0, 599, 0)).displayText, /^599 x/);
+  await c.waitFor(599, 0, long(599));
 });
 
 const rg = (startRow, startCol, endRow, endCol) => ({ startRow, startCol, endRow, endCol });
