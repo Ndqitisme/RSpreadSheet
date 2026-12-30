@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{
-    NumberCulture, excel_float_cmp, excel_float_eq, format_general, parse_date_input,
+    NumberCulture, excel_float_cmp, excel_float_eq, format_number_as_text, parse_date_input,
     round_15_significant,
 };
 use rspreadsheet_model::{
@@ -200,10 +200,9 @@ impl EvalScalar {
             Self::Bool(b) => Ok(*b),
             Self::Number(n) => Ok(!excel_float_eq(*n, 0.0)),
             Self::Text(s) => {
-                let t = s.trim();
-                if t.eq_ignore_ascii_case("TRUE") {
+                if s.eq_ignore_ascii_case("TRUE") {
                     Ok(true)
-                } else if t.eq_ignore_ascii_case("FALSE") {
+                } else if s.eq_ignore_ascii_case("FALSE") {
                     Ok(false)
                 } else {
                     Err(CellError::Value)
@@ -223,7 +222,7 @@ impl EvalScalar {
             } else {
                 "FALSE".to_string()
             }),
-            Self::Number(n) => Ok(format_general(*n, culture)),
+            Self::Number(n) => Ok(format_number_as_text(*n, culture)),
         }
     }
 }

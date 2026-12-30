@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 
 use regex_lite::RegexBuilder;
 use rspreadsheet_locale::{
-    NumberCulture, format_excel_value, round_15_significant, try_format_excel_text,
-    try_format_excel_value,
+    LocaleId, NumberCulture, format_excel_value, format_number_as_text, parse_number_text,
+    round_15_significant, try_format_excel_text, try_format_excel_value,
 };
 use rspreadsheet_model::CellError;
 use rspreadsheet_model::utf8::starts_with_ascii_ignore_case;
@@ -73,6 +73,50 @@ pub fn try_eval_eager(
     }
 }
 
+/// Calls `f` once for scalar arguments and once per element, with broadcasting, for arrays and ranges.
+fn lift_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    f: &mut dyn FnMut(&[EvalScalar]) -> EvalScalar,
+) -> EvalValue {
+    let mut scalars: Vec<EvalScalar> = Vec::with_capacity(args.len());
+    for arg in args {
+        match session.try_as_legacy_or_fast_scalar(arg) {
+            Some(sc) => scalars.push(sc),
+            None => break,
+        }
+    }
+    if scalars.len() == args.len() {
+        return EvalValue::Scalar(f(&scalars));
+    }
+    let mut arrays = Vec::with_capacity(args.len());
+    let (mut rows, mut cols) = (1usize, 1usize);
+    for arg in args {
+        let arr = match session.try_as_legacy_or_fast_scalar(arg) {
+            Some(sc) => Array2D::single(sc),
+            None => match session.to_array(arg) {
+                Ok(arr) => arr,
+                Err(e) => return EvalValue::error(e),
+            },
+        };
+        rows = rows.max(arr.rows);
+        cols = cols.max(arr.cols);
+        arrays.push(arr);
+    }
+    let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            scalars.clear();
+            scalars.extend(arrays.iter().map(|a| a.get_broadcast(r, c)));
+            values.push(f(&scalars));
+        }
+    }
+    EvalValue::Array(Array2D::new(rows, cols, values))
+}
+
 fn collect_delimiter_list(
     session: &mut EvalSession<'_>,
     arg: Option<&EvalValue>,
@@ -93,9 +137,6 @@ fn collect_delimiter_list(
 }
 
 fn split_by_delimiters(text: &str, delims: &[String], case_insensitive: bool) -> Vec<String> {
-    if delims.is_empty() || delims.iter().all(|d| d.is_empty()) {
-        return vec![text.to_string()];
-    }
     let mut parts = Vec::new();
     let mut cur_byte = 0usize;
     let mut seg_start = 0usize;
@@ -184,7 +225,9 @@ fn fn_textsplit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         Ok(d) => d,
         Err(e) => return EvalValue::error(e),
     };
-    if col_delims.is_none() && row_delims.is_none() {
+    // At least one kind of delimiter is needed, and none may be an empty text.
+    let given = || col_delims.iter().chain(&row_delims).flatten();
+    if given().next().is_none() || given().any(String::is_empty) {
         return EvalValue::error(CellError::Value);
     }
 
@@ -309,10 +352,15 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         }
     }
-    let ignore_empty = match session.to_scalar(&args[1]).to_bool() {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
+    let ignore_empty = match &args[1] {
+        EvalValue::Omitted => true,
+        v => match session.to_scalar(v).to_bool() {
+            Ok(b) => b,
+            Err(e) => return EvalValue::error(e),
+        },
     };
+    // Unlike `CONCAT`, Excel returns `#CALC!` when the joined text gets too long.
+    let too_long = || EvalValue::error(CellError::Calc);
 
     let mut out = String::new();
     let mut out_chars = 0usize;
@@ -332,10 +380,8 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     for arg in &args[2..] {
         if arg.is_omitted() {
-            if !ignore_empty {
-                if let Err(e) = append_piece("") {
-                    return EvalValue::error(e);
-                }
+            if !ignore_empty && append_piece("").is_err() {
+                return too_long();
             }
             continue;
         }
@@ -351,8 +397,8 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             if ignore_empty && s.is_empty() {
                 continue;
             }
-            if let Err(e) = append_piece(&s) {
-                return EvalValue::error(e);
+            if append_piece(&s).is_err() {
+                return too_long();
             }
         }
     }
@@ -394,16 +440,22 @@ fn fn_split(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         },
     };
 
+    // Google Sheets reads a part as if it were typed into a cell, so `"007"` becomes 7.
+    let culture = *session.culture;
+    let cell_value = |part: &str| match parse_number_text(part, &culture) {
+        Some(n) => EvalScalar::from_f64(n),
+        None => EvalScalar::text(part),
+    };
     let parts: Vec<EvalScalar> = if split_by_each {
         let delim_chars: Vec<char> = delim.chars().collect();
         text.split(|c| delim_chars.contains(&c))
             .filter(|s| !remove_empty || !s.is_empty())
-            .map(EvalScalar::text)
+            .map(cell_value)
             .collect()
     } else {
         text.split(&delim)
             .filter(|s| !remove_empty || !s.is_empty())
-            .map(EvalScalar::text)
+            .map(cell_value)
             .collect()
     };
 
@@ -496,7 +548,7 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 fn eval_text_before_or_after_scalar(
     sc_text: &EvalScalar,
     delims: &[String],
-    instance_num: i64,
+    instance: Option<i64>,
     match_mode: i64,
     match_end: i64,
     fallback: Option<&EvalScalar>,
@@ -507,12 +559,22 @@ fn eval_text_before_or_after_scalar(
         Ok(s) => s,
         Err(e) => return EvalScalar::Error(e),
     };
+    let instance_num = instance.unwrap_or(1);
     if delims.iter().any(|d| d.is_empty()) {
         return if (is_before && instance_num > 0) || (!is_before && instance_num < 0) {
             EvalScalar::text("")
         } else {
             EvalScalar::text(text)
         };
+    }
+
+    // With an instance number given, Excel rejects a text that has no room for it.
+    if let Some(n) = instance {
+        let text_len = text.chars().count();
+        let shortest = delims.iter().map(|d| d.chars().count()).min().unwrap_or(0);
+        if shortest > text_len || n.unsigned_abs() > text_len as u64 {
+            return EvalScalar::Error(CellError::Value);
+        }
     }
 
     let ci = match_mode == 1;
@@ -565,6 +627,7 @@ fn eval_text_before_or_after_scalar(
         }
         None => match fallback {
             None => EvalScalar::Error(CellError::NA),
+            Some(EvalScalar::Empty) => EvalScalar::text(""),
             Some(fb) => fb.clone(),
         },
     }
@@ -587,11 +650,12 @@ fn fn_text_before_or_after(
         return EvalValue::error(CellError::Value);
     };
 
-    let instance_num = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 1i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(0) => return EvalValue::error(CellError::Value),
-            Ok(i) => i,
+    let instance = match args.get(2) {
+        None | Some(EvalValue::Omitted) => None,
+        // `-1.2` is the second instance from the end.
+        Some(v) => match session.to_scalar(v).to_number(date1904).map(f64::floor) {
+            Ok(n) if n != 0.0 && n.abs() < i64::MAX as f64 => Some(n as i64),
+            Ok(_) => return EvalValue::error(CellError::Value),
             Err(e) => return EvalValue::error(e),
         },
     };
@@ -621,7 +685,7 @@ fn fn_text_before_or_after(
         eval_text_before_or_after_scalar(
             sc_text,
             &delims,
-            instance_num,
+            instance,
             match_mode,
             match_end,
             fallback_scalar.as_ref(),
@@ -635,34 +699,30 @@ fn fn_concat(session: &mut EvalSession<'_>, args: &[EvalValue], flatten_ranges: 
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let mut out = String::new();
-    let mut out_chars = 0usize;
+    let culture = *session.culture;
+    let join = |out: &mut String, out_chars: &mut usize, scalars: &[EvalScalar]| {
+        scalars.iter().try_for_each(|sc| {
+            sc.to_text(&culture)
+                .and_then(|s| push_bounded_text(out, out_chars, &s))
+        })
+    };
+    if !flatten_ranges {
+        // `CONCATENATE` joins the arguments cell by cell instead of the cells of a range.
+        return lift_args(session, args, &mut |scalars| {
+            let (mut out, mut out_chars) = (String::new(), 0usize);
+            match join(&mut out, &mut out_chars, scalars) {
+                Ok(()) => EvalScalar::text(out),
+                Err(e) => EvalScalar::Error(e),
+            }
+        });
+    }
+    let (mut out, mut out_chars) = (String::new(), 0usize);
     for arg in args {
-        if flatten_ranges {
-            let arr = match session.to_array(arg) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
-            for sc in &arr.values {
-                match sc.to_text(session.culture) {
-                    Ok(s) => {
-                        if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &s) {
-                            return EvalValue::error(e);
-                        }
-                    }
-                    Err(e) => return EvalValue::error(e),
-                }
-            }
-        } else {
-            let sc = session.to_scalar(arg);
-            match sc.to_text(session.culture) {
-                Ok(s) => {
-                    if let Err(e) = push_bounded_text(&mut out, &mut out_chars, &s) {
-                        return EvalValue::error(e);
-                    }
-                }
-                Err(e) => return EvalValue::error(e),
-            }
+        let joined = session
+            .to_array(arg)
+            .and_then(|arr| join(&mut out, &mut out_chars, &arr.values));
+        if let Err(e) = joined {
+            return EvalValue::error(e);
         }
     }
     EvalValue::text(out)
@@ -784,12 +844,8 @@ fn fn_left_or_right(
     let date1904 = session.date1904();
     let culture = *session.culture;
     let dbcs_mode = byte_mode && is_dbcs_culture(&culture);
-    let count_arg = args.get(1).cloned().unwrap_or(EvalValue::number(1.0));
-    let count_val = if count_arg.is_omitted() {
-        EvalValue::number(1.0)
-    } else {
-        count_arg
-    };
+    // `LEFT(text,)` takes no characters: only leaving out the comma too means 1.
+    let count_val = args.get(1).cloned().unwrap_or(EvalValue::number(1.0));
 
     session.lift_binary(&args[0], &count_val, |sc_text, sc_n| {
         let s = match sc_text.to_text(&culture) {
@@ -991,6 +1047,7 @@ fn eval_substitute_scalar(
     };
     let inst_opt = match sc_inst {
         None => None,
+        Some(EvalScalar::Bool(_)) => return EvalScalar::Error(CellError::Value),
         Some(v) => match v.to_i64_trunc(date1904) {
             Ok(i) if i >= 1 => Some(usize::try_from(i).unwrap_or(usize::MAX)),
             Ok(_) => return EvalScalar::Error(CellError::Value),
@@ -1066,7 +1123,7 @@ fn fn_substitute(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     }
     let date1904 = session.date1904();
     let culture = *session.culture;
-    let inst_arg = args.get(3).filter(|v| !v.is_omitted());
+    let inst_arg = args.get(3);
     if let (Some(s0), Some(s1), Some(s2)) = (
         session.try_as_fast_scalar(&args[0]),
         session.try_as_fast_scalar(&args[1]),
@@ -1289,6 +1346,13 @@ fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool
     }
 }
 
+/// A `~` that escapes nothing, at the very end of a `SEARCH` pattern, matches the empty text.
+fn compile_search_pattern(pattern: &str) -> WildcardMatcher {
+    let trailing_tildes = pattern.bytes().rev().take_while(|&b| b == b'~').count();
+    let end = pattern.len() - trailing_tildes % 2;
+    WildcardMatcher::compile(&pattern[..end], false)
+}
+
 #[derive(Clone, Copy)]
 struct FindSearchOpts<'a> {
     case_sensitive_no_wildcards: bool,
@@ -1334,7 +1398,9 @@ fn eval_find_or_search_scalar(
 
     if byte_mode && is_dbcs_culture(culture) {
         let total_dbcs = dbcs_byte_len(&haystack);
-        if start_0 > total_dbcs || (start_0 == total_dbcs && !needle.is_empty()) {
+        if start_0 > total_dbcs
+            || (start_0 == total_dbcs && !(needle.is_empty() && case_sensitive_no_wildcards))
+        {
             return EvalScalar::Error(CellError::Value);
         }
         if needle.is_empty() {
@@ -1362,7 +1428,7 @@ fn eval_find_or_search_scalar(
         }
         let found_char = match precompiled_search {
             Some(matcher) => matcher.find_substring_char_pos(&haystack, start_char_idx, false),
-            None => WildcardMatcher::compile(&needle, false)
+            None => compile_search_pattern(&needle)
                 .find_substring_char_pos(&haystack, start_char_idx, false),
         };
         return match found_char {
@@ -1372,7 +1438,10 @@ fn eval_find_or_search_scalar(
     }
 
     let hay_chars: Vec<char> = haystack.chars().collect();
-    if start_0 > hay_chars.len() || (start_0 == hay_chars.len() && !needle.is_empty()) {
+    // Only `FIND` finds an empty text after the last character.
+    if start_0 > hay_chars.len()
+        || (start_0 == hay_chars.len() && !(needle.is_empty() && case_sensitive_no_wildcards))
+    {
         return EvalScalar::Error(CellError::Value);
     }
 
@@ -1397,7 +1466,7 @@ fn eval_find_or_search_scalar(
         }
     } else {
         // `SEARCH`: case-insensitive WITH Excel wildcards (`*`, `?`, `~*`, `~?`, `~~`)!
-        let matcher = WildcardMatcher::compile(&needle, false);
+        let matcher = compile_search_pattern(&needle);
         match matcher.find_substring_char_pos(&haystack, start_0, false) {
             Some(pos) => EvalScalar::Number((pos + 1) as f64),
             None => EvalScalar::Error(CellError::Value),
@@ -1464,7 +1533,7 @@ fn fn_find_or_search(
         a0.values[0]
             .to_text(&culture)
             .ok()
-            .map(|pat| WildcardMatcher::compile(&pat, false))
+            .map(|pat| compile_search_pattern(&pat))
     } else {
         None
     };
@@ -1505,8 +1574,54 @@ fn fn_find_or_search(
     }
 }
 
-/// Excel `ASC(text)`: converts full-width ASCII (`U+FF01..=U+FF5E`) and ideographic space (`U+3000`)
-/// to standard half-width ASCII characters.
+/// Full-width characters in the order of their half-width forms `U+FF61..=U+FF9F`.
+const HALF_WIDTH_ORDER: &str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜";
+
+fn half_width_kana(ch: char) -> Option<char> {
+    let index = HALF_WIDTH_ORDER.chars().position(|c| c == ch)?;
+    char::from_u32(0xFF61 + index as u32)
+}
+
+/// Full-width punctuation outside the `U+FF01..=U+FF5E` block.
+fn half_width_symbol(ch: char) -> Option<char> {
+    Some(match ch {
+        '”' => '"',
+        '’' => '\'',
+        '‘' => '`',
+        '￥' => '\\',
+        '―' => 'ｰ',
+        _ => return None,
+    })
+}
+
+fn push_half_width(out: &mut String, ch: char) {
+    const VOICED: char = '\u{FF9E}';
+    const SEMI_VOICED: char = '\u{FF9F}';
+    let cp = ch as u32;
+    if cp == 0x3000 {
+        out.push(' ');
+    } else if (0xFF01..=0xFF5E).contains(&cp) {
+        out.push(char::from_u32(cp - 0xFEE0).unwrap_or(ch));
+    } else if let Some(half) = half_width_kana(ch) {
+        out.push(half);
+    } else if let Some(half) = half_width_symbol(ch) {
+        out.push(half);
+    } else if let Some(at) = "ヴヷヺ".chars().position(|c| c == ch) {
+        out.extend([['ｳ', 'ﾜ', 'ｦ'][at], VOICED]);
+    } else if (0x30AB..=0x30DD).contains(&cp) {
+        // A voiced kana follows its plain one, and a semi-voiced one follows that.
+        let plain = |back: u32| char::from_u32(cp - back).and_then(half_width_kana);
+        match (plain(1), plain(2)) {
+            (Some(half), _) => out.extend([half, VOICED]),
+            (None, Some(half)) => out.extend([half, SEMI_VOICED]),
+            (None, None) => out.push(ch),
+        }
+    } else {
+        out.push(ch);
+    }
+}
+
+/// Excel `ASC(text)`: changes full-width ASCII, the ideographic space and katakana to half-width forms.
 fn fn_asc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
@@ -1514,20 +1629,11 @@ fn fn_asc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let culture = *session.culture;
     session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
         Ok(s) => {
-            let converted: String = s
-                .chars()
-                .map(|c| {
-                    let cp = c as u32;
-                    if cp == 0x3000 {
-                        ' '
-                    } else if (0xFF01..=0xFF5E).contains(&cp) {
-                        char::from_u32(cp - 0xFF01 + 0x0021).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            EvalScalar::text(converted)
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                push_half_width(&mut out, ch);
+            }
+            EvalScalar::text(out)
         }
         Err(e) => EvalScalar::Error(e),
     })
@@ -1569,6 +1675,33 @@ enum CaseMode {
     Proper,
 }
 
+/// One-to-one case mapping, as Excel does it: `ß` and `ﬁ` have no single capital and stay as they are.
+fn upper_char(ch: char) -> char {
+    let mut mapped = ch.to_uppercase();
+    match (mapped.next(), mapped.next()) {
+        (Some(upper), None) => upper,
+        _ => ch,
+    }
+}
+
+fn lower_char(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+/// Lowercases `chars[at]`, with `ς` for a capital sigma at the end of a word.
+fn lower_char_at(chars: &[char], at: usize) -> char {
+    let is_letter = |i: usize| chars.get(i).is_some_and(|c| c.is_alphabetic());
+    if chars[at] == 'Σ' && at > 0 && is_letter(at - 1) && !is_letter(at + 1) {
+        'ς'
+    } else {
+        lower_char(chars[at])
+    }
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(ch, '\u{0300}'..='\u{036F}')
+}
+
 fn fn_case(session: &mut EvalSession<'_>, args: &[EvalValue], mode: CaseMode) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
@@ -1576,62 +1709,24 @@ fn fn_case(session: &mut EvalSession<'_>, args: &[EvalValue], mode: CaseMode) ->
     let culture = *session.culture;
     session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
         Ok(s) => {
-            let mut out = String::with_capacity(s.len().min(MAX_EXCEL_TEXT_CHARS));
-            let mut char_count = 0usize;
-            let mut cap_next = true;
-            for ch in s.chars() {
-                match mode {
-                    CaseMode::Upper => {
-                        for uc in ch.to_uppercase() {
-                            char_count += 1;
-                            if char_count > MAX_EXCEL_TEXT_CHARS {
-                                return EvalScalar::Error(CellError::Value);
-                            }
-                            out.push(uc);
+            let mapped: String = match mode {
+                CaseMode::Upper => s.chars().map(upper_char).collect(),
+                CaseMode::Lower | CaseMode::Proper => {
+                    let chars: Vec<char> = s.chars().collect();
+                    // `PROPER` capitalizes a letter after anything that is not a letter. The marks of a
+                    // decomposed letter (`ê` written as `e` and a circumflex) belong to the letter.
+                    let mut starts_word = matches!(mode, CaseMode::Proper);
+                    let mut out = String::with_capacity(s.len());
+                    for (at, &ch) in chars.iter().enumerate() {
+                        out.push(if starts_word { upper_char(ch) } else { lower_char_at(&chars, at) });
+                        if matches!(mode, CaseMode::Proper) && !is_combining_mark(ch) {
+                            starts_word = !ch.is_alphabetic();
                         }
                     }
-                    CaseMode::Lower => {
-                        for lc in ch.to_lowercase() {
-                            char_count += 1;
-                            if char_count > MAX_EXCEL_TEXT_CHARS {
-                                return EvalScalar::Error(CellError::Value);
-                            }
-                            out.push(lc);
-                        }
-                    }
-                    CaseMode::Proper => {
-                        // Excel `PROPER`: capitalizes first letter after any non-alphabetic character!
-                        if ch.is_alphabetic() {
-                            if cap_next {
-                                for uc in ch.to_uppercase() {
-                                    char_count += 1;
-                                    if char_count > MAX_EXCEL_TEXT_CHARS {
-                                        return EvalScalar::Error(CellError::Value);
-                                    }
-                                    out.push(uc);
-                                }
-                                cap_next = false;
-                            } else {
-                                for lc in ch.to_lowercase() {
-                                    char_count += 1;
-                                    if char_count > MAX_EXCEL_TEXT_CHARS {
-                                        return EvalScalar::Error(CellError::Value);
-                                    }
-                                    out.push(lc);
-                                }
-                            }
-                        } else {
-                            char_count += 1;
-                            if char_count > MAX_EXCEL_TEXT_CHARS {
-                                return EvalScalar::Error(CellError::Value);
-                            }
-                            out.push(ch);
-                            cap_next = true;
-                        }
-                    }
+                    out
                 }
-            }
-            EvalScalar::text(out)
+            };
+            EvalScalar::text(mapped)
         }
         Err(e) => EvalScalar::Error(e),
     })
@@ -1695,42 +1790,40 @@ fn fn_text(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Ok(f) => f,
             Err(e) => return EvalScalar::Error(e),
         };
-        match val_sc {
-            EvalScalar::Number(n) => {
-                match try_format_excel_value(*n, &fmt_code, &culture, date1904, MAX_EXCEL_TEXT_CHARS) {
-                    Some(formatted) => EvalScalar::text(formatted.text),
-                    None => EvalScalar::Error(CellError::Value),
-                }
-            }
-            EvalScalar::Empty => {
-                match try_format_excel_value(0.0, &fmt_code, &culture, date1904, MAX_EXCEL_TEXT_CHARS) {
-                    Some(formatted) => EvalScalar::text(formatted.text),
-                    None => EvalScalar::Error(CellError::Value),
-                }
-            }
-            EvalScalar::Bool(b) => EvalScalar::text(if *b { "TRUE" } else { "FALSE" }),
-            EvalScalar::Text(s) => {
-                if let Some(parsed) = parse_scalar_text_to_number(s, date1904) {
-                    match try_format_excel_value(
-                        parsed,
-                        &fmt_code,
-                        &culture,
-                        date1904,
-                        MAX_EXCEL_TEXT_CHARS,
-                    ) {
-                        Some(formatted) => EvalScalar::text(formatted.text),
-                        None => EvalScalar::Error(CellError::Value),
-                    }
-                } else {
-                    match try_format_excel_text(s, &fmt_code, MAX_EXCEL_TEXT_CHARS) {
-                        Some(formatted) => EvalScalar::text(formatted.text),
-                        None => EvalScalar::Error(CellError::Value),
-                    }
-                }
-            }
-            EvalScalar::Error(e) => EvalScalar::Error(*e),
+        if fmt_code.is_empty() {
+            return EvalScalar::text("");
+        }
+        let number = |n| {
+            try_format_excel_value(n, &fmt_code, &culture, date1904, MAX_EXCEL_TEXT_CHARS)
+        };
+        let text = |s: &str| try_format_excel_text(s, &fmt_code, MAX_EXCEL_TEXT_CHARS);
+        let formatted = match val_sc {
+            EvalScalar::Number(n) => number(*n),
+            EvalScalar::Empty => number(0.0),
+            EvalScalar::Bool(b) => text(if *b { "TRUE" } else { "FALSE" }),
+            EvalScalar::Text(s) => match text_to_number(s, &culture, date1904) {
+                Some(n) => number(n),
+                None => text(s),
+            },
+            EvalScalar::Error(e) => return EvalScalar::Error(*e),
+        };
+        match formatted {
+            Some(formatted) => EvalScalar::text(formatted.text),
+            None => EvalScalar::Error(CellError::Value),
         }
     })
+}
+
+/// Reads `text` as a number, a time or a date, with the separators of `culture` for numbers.
+fn text_to_number(text: &str, culture: &NumberCulture, date1904: bool) -> Option<f64> {
+    if let Some(n) = parse_number_text(text, culture) {
+        return Some(n);
+    }
+    // What is left is a time or a date, unless it is a number of another culture.
+    if text.contains(['/', '-', ':', ' ', '年']) || text.contains(char::is_alphabetic) {
+        return parse_scalar_text_to_number(text, date1904);
+    }
+    None
 }
 
 fn fn_value(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -1738,94 +1831,85 @@ fn fn_value(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
+    let culture = *session.culture;
     session.lift_unary(&args[0], |sc| match sc {
         EvalScalar::Error(e) => EvalScalar::Error(*e),
         EvalScalar::Empty => EvalScalar::Number(0.0),
         EvalScalar::Number(n) => EvalScalar::from_f64(*n),
         EvalScalar::Bool(_) => EvalScalar::Error(CellError::Value),
-        EvalScalar::Text(s) => match parse_scalar_text_to_number(s, date1904) {
+        EvalScalar::Text(s) => match text_to_number(s, &culture, date1904) {
             Some(n) => EvalScalar::from_f64(n),
             None => EvalScalar::Error(CellError::Value),
         },
     })
 }
 
+fn eval_numbervalue(
+    text: &EvalScalar,
+    decimal_arg: Option<&EvalScalar>,
+    group_arg: Option<&EvalScalar>,
+    culture: &NumberCulture,
+) -> Result<f64, CellError> {
+    if let EvalScalar::Number(n) = text {
+        return Ok(*n);
+    }
+    let text = text.to_text(culture)?;
+    // Excel uses the first character of a separator and rejects an empty one.
+    let separator = |arg: Option<&EvalScalar>, default: char| match arg {
+        None => Ok(default),
+        Some(sc) => sc.to_text(culture)?.chars().next().ok_or(CellError::Value),
+    };
+    let decimal_sep = separator(decimal_arg, culture.decimal_sep)?;
+    let default_group = if decimal_sep == ',' { '.' } else { ',' };
+    let group_sep = separator(group_arg, default_group)?;
+    if decimal_sep == group_sep {
+        return Err(CellError::Value);
+    }
+
+    let mut rest: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let percent_signs = rest.len() - rest.trim_end_matches('%').len();
+    rest.truncate(rest.len() - percent_signs);
+    if rest.is_empty() {
+        return Ok(0.0);
+    }
+    if let Some((_, decimals)) = rest.split_once(decimal_sep) {
+        if decimals.contains([decimal_sep, group_sep]) {
+            return Err(CellError::Value);
+        }
+    }
+    let mut normalized = String::with_capacity(rest.len());
+    for ch in rest.chars() {
+        if ch == decimal_sep {
+            normalized.push('.');
+        } else if ch != group_sep {
+            if !matches!(ch, '0'..='9' | '+' | '-' | 'e' | 'E') {
+                return Err(CellError::Value);
+            }
+            normalized.push(ch);
+        }
+    }
+    let mut value: f64 = normalized.parse().map_err(|_| CellError::Value)?;
+    for _ in 0..percent_signs {
+        value /= 100.0;
+    }
+    Ok(round_15_significant(value))
+}
+
 fn fn_numbervalue(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() || args.len() > 3 {
         return EvalValue::error(CellError::Value);
     }
-    let raw_sc = session.to_scalar(&args[0]);
-    if let EvalScalar::Number(n) = raw_sc {
-        return EvalValue::Scalar(EvalScalar::from_f64(n));
-    }
-    let text = match raw_sc.to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let dec_sep = match args.get(1) {
-        None | Some(EvalValue::Omitted) => session.culture.decimal_sep,
-        Some(v) => match session.to_scalar(v).to_text(session.culture) {
-            Ok(s) => match s.chars().next() {
-                Some(c) => c,
-                None => return EvalValue::error(CellError::Value),
-            },
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let grp_sep = match args.get(2) {
-        None | Some(EvalValue::Omitted) => {
-            if dec_sep == ',' {
-                '.'
-            } else {
-                ','
-            }
+    let culture = *session.culture;
+    let given = |i: usize| args.get(i).is_some_and(|a| !a.is_omitted());
+    let (has_decimal, has_group) = (given(1), given(2));
+    lift_args(session, args, &mut |a| {
+        let decimal = a.get(1).filter(|_| has_decimal);
+        let group = a.get(2).filter(|_| has_group);
+        match eval_numbervalue(&a[0], decimal, group, &culture) {
+            Ok(n) => EvalScalar::from_f64(n),
+            Err(e) => EvalScalar::Error(e),
         }
-        Some(v) => match session.to_scalar(v).to_text(session.culture) {
-            Ok(s) => s.chars().next().unwrap_or('\0'),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    if dec_sep == grp_sep {
-        return EvalValue::error(CellError::Value);
-    }
-
-    // Strip all ASCII spaces and count trailing `'%'` signs (`NUMBERVALUE("12,5%", ",") == 0.125`)
-    let mut compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
-        return EvalValue::number(0.0);
-    }
-    let mut pct_count = 0u32;
-    while compact.ends_with('%') {
-        compact.pop();
-        pct_count += 1;
-    }
-
-    // Validate group separators don't appear AFTER decimal separator!
-    if let Some(dec_pos) = compact.find(dec_sep) {
-        let after = &compact[dec_pos + dec_sep.len_utf8()..];
-        if after.contains(dec_sep) || (grp_sep != '\0' && after.contains(grp_sep)) {
-            return EvalValue::error(CellError::Value);
-        }
-    }
-
-    let mut normalized = String::with_capacity(compact.len());
-    for ch in compact.chars() {
-        if ch == dec_sep {
-            normalized.push('.');
-        } else if grp_sep != '\0' && ch == grp_sep {
-            continue;
-        } else {
-            normalized.push(ch);
-        }
-    }
-
-    let Ok(mut val) = normalized.parse::<f64>() else {
-        return EvalValue::error(CellError::Value);
-    };
-    for _ in 0..pct_count {
-        val /= 100.0;
-    }
-    EvalValue::Scalar(EvalScalar::from_f64(round_15_significant(val)))
+    })
 }
 
 /// Windows-1252 codepoints for `0x80..=0x9F` (`128..=159`), matching Excel on Windows.
@@ -1892,8 +1976,9 @@ fn fn_char(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool
     }
     let date1904 = session.date1904();
     session.lift_unary(&args[0], |sc| {
-        let code = match sc.to_i64_trunc(date1904) {
-            Ok(c) => c,
+        let code = match sc.to_number(date1904) {
+            // Every code out of range is the same error, however large it is.
+            Ok(n) => n.trunc().clamp(-1.0, f64::from(u32::MAX)) as i64,
             Err(e) => return EvalScalar::Error(e),
         };
         if !full_unicode {
@@ -1928,7 +2013,8 @@ fn fn_code(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool
             Some(ch) if full_unicode => EvalScalar::Number((ch as u32) as f64),
             Some(ch) => match char_to_win1252(ch) {
                 Some(code) => EvalScalar::Number(code as f64),
-                None => EvalScalar::Error(CellError::Value),
+                // Excel sees a character outside the Windows character set as `?`.
+                None => EvalScalar::Number(63.0),
             },
             None => EvalScalar::Error(CellError::Value),
         },
@@ -1936,46 +2022,48 @@ fn fn_code(session: &mut EvalSession<'_>, args: &[EvalValue], full_unicode: bool
     })
 }
 
+/// `FIXED` and `DOLLAR` share everything but the format around the rounded number.
+fn fixed_decimals(sc: Option<&EvalScalar>, date1904: bool) -> Result<i32, CellError> {
+    match sc {
+        None => Ok(2),
+        Some(sc) => {
+            let decimals = sc.to_number(date1904)?.trunc();
+            if decimals > 127.0 {
+                return Err(CellError::Value);
+            }
+            Ok(decimals.max(-300.0) as i32)
+        }
+    }
+}
+
+fn decimal_pattern(integer: &str, decimals: i32) -> String {
+    match usize::try_from(decimals) {
+        Ok(places) if places > 0 => format!("{integer}.{}", "0".repeat(places)),
+        _ => integer.to_string(),
+    }
+}
+
 fn fn_fixed(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() || args.len() > 3 {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let num = match session.to_scalar(&args[0]).to_number(date1904) {
-        Ok(n) => n,
-        Err(e) => return EvalValue::error(e),
-    };
-    let decimals = match args.get(1) {
-        None | Some(EvalValue::Omitted) => 2i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(d) => d.clamp(-127, 127),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let no_commas = match args.get(2) {
-        None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-
-    let rounded = round_half_away_from_zero(num, decimals as i32);
-    let fmt = if decimals <= 0 {
-        if no_commas {
-            "0".to_string()
-        } else {
-            "#,##0".to_string()
+    let culture = *session.culture;
+    let has_decimals = args.get(1).is_some_and(|a| !a.is_omitted());
+    lift_args(session, args, &mut |a| {
+        let fixed = || -> Result<String, CellError> {
+            let number = a[0].to_number(date1904)?;
+            let decimals = fixed_decimals(a.get(1).filter(|_| has_decimals), date1904)?;
+            let no_commas = a.get(2).map_or(Ok(false), EvalScalar::to_bool)?;
+            let format = decimal_pattern(if no_commas { "0" } else { "#,##0" }, decimals);
+            let rounded = round_half_away_from_zero(number, decimals);
+            Ok(format_excel_value(rounded, &format, &culture, date1904).text)
+        };
+        match fixed() {
+            Ok(text) => EvalScalar::text(text),
+            Err(e) => EvalScalar::Error(e),
         }
-    } else {
-        let zeros = "0".repeat(decimals as usize);
-        if no_commas {
-            format!("0.{zeros}")
-        } else {
-            format!("#,##0.{zeros}")
-        }
-    };
-    EvalValue::text(format_excel_value(rounded, &fmt, session.culture, date1904).text)
+    })
 }
 
 fn fn_dollar(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -1983,25 +2071,25 @@ fn fn_dollar(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let num = match session.to_scalar(&args[0]).to_number(date1904) {
-        Ok(n) => n,
-        Err(e) => return EvalValue::error(e),
-    };
-    let decimals = match args.get(1) {
-        None | Some(EvalValue::Omitted) => 2i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(d) => d.clamp(-127, 127),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let rounded = round_half_away_from_zero(num, decimals as i32);
-    let fmt = if decimals <= 0 {
-        "$#,##0;($#,##0)".to_string()
-    } else {
-        let zeros = "0".repeat(decimals as usize);
-        format!("$#,##0.{zeros};($#,##0.{zeros})")
-    };
-    EvalValue::text(format_excel_value(rounded, &fmt, session.culture, date1904).text)
+    let culture = *session.culture;
+    lift_args(session, args, &mut |a| {
+        let dollar = || -> Result<String, CellError> {
+            let number = a[0].to_number(date1904)?;
+            let decimals = fixed_decimals(a.get(1), date1904)?;
+            let amount = decimal_pattern("#,##0", decimals);
+            let format = match culture.locale {
+                LocaleId::EnUs => format!("${amount};(${amount})"),
+                LocaleId::ViVn => format!("{amount} \"₫\";-{amount} \"₫\""),
+                LocaleId::ZhCn => format!("¥{amount};¥-{amount}"),
+            };
+            let rounded = round_half_away_from_zero(number, decimals);
+            Ok(format_excel_value(rounded, &format, &culture, date1904).text)
+        };
+        match dollar() {
+            Ok(text) => EvalScalar::text(text),
+            Err(e) => EvalScalar::Error(e),
+        }
+    })
 }
 
 fn round_half_away_from_zero(val: f64, digits: i32) -> f64 {
@@ -2021,11 +2109,21 @@ fn round_half_away_from_zero(val: f64, digits: i32) -> f64 {
     r / factor
 }
 
+/// The value `T` and `N` look at: the top left cell of a range, unlike most functions.
+fn first_value(session: &mut EvalSession<'_>, arg: &EvalValue) -> EvalScalar {
+    if let EvalValue::Reference(rref) = arg {
+        if let Some(area) = rref.first_area() {
+            return session.read_cell_at(&area.target, area.rect.top_row, area.rect.left_col);
+        }
+    }
+    session.to_scalar(arg)
+}
+
 fn fn_t(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    match session.to_scalar(&args[0]) {
+    match first_value(session, &args[0]) {
         EvalScalar::Error(e) => EvalValue::error(e),
         EvalScalar::Text(s) => EvalValue::Scalar(EvalScalar::Text(s)),
         _ => EvalValue::text(""),
@@ -2036,7 +2134,7 @@ fn fn_n(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    match session.to_scalar(&args[0]) {
+    match first_value(session, &args[0]) {
         EvalScalar::Error(e) => EvalValue::error(e),
         EvalScalar::Number(n) => EvalValue::Scalar(EvalScalar::from_f64(n)),
         EvalScalar::Bool(b) => EvalValue::number(if b { 1.0 } else { 0.0 }),
@@ -2162,14 +2260,8 @@ fn try_scalar_to_repr(
     max_chars: usize,
 ) -> Option<String> {
     let repr = match sc {
-        EvalScalar::Empty => {
-            if strict {
-                "0".to_string()
-            } else {
-                String::new()
-            }
-        }
-        EvalScalar::Number(n) => rspreadsheet_locale::format_general(*n, culture),
+        EvalScalar::Empty => String::new(),
+        EvalScalar::Number(n) => format_number_as_text(*n, culture),
         EvalScalar::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         EvalScalar::Error(e) => e.as_str().to_string(),
         EvalScalar::Text(s) => {
@@ -2322,26 +2414,27 @@ fn fn_regextest(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let pat = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cs = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) => c,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let re = match build_excel_regex(&pat, cs) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
     let culture = *session.culture;
-    session.lift_unary(&args[0], |sc| match sc.to_text(&culture) {
-        Ok(s) => EvalScalar::Bool(re.is_match(&s)),
-        Err(e) => EvalScalar::Error(e),
+    lift_args(session, args, &mut |a| {
+        let run = || -> Result<bool, CellError> {
+            let text = a[0].to_text(&culture)?;
+            let re = regex_from_args(a, 2, &culture, date1904)?;
+            Ok(re.is_match(&text))
+        };
+        run().map_or_else(EvalScalar::Error, EvalScalar::Bool)
     })
+}
+
+/// Compiles the pattern in `args[1]` with the optional case switch in `args[case_at]`.
+fn regex_from_args(
+    args: &[EvalScalar],
+    case_at: usize,
+    culture: &NumberCulture,
+    date1904: bool,
+) -> Result<std::sync::Arc<regex_lite::Regex>, CellError> {
+    let pattern = args[1].to_text(culture)?;
+    let case_sensitivity = args.get(case_at).map_or(Ok(0), |v| v.to_i64_trunc(date1904))?;
+    build_excel_regex(&pattern, case_sensitivity)
 }
 
 /// Excel 365 `REGEXEXTRACT(text, pattern, [return_mode], [case_sensitivity])`:
@@ -2354,14 +2447,6 @@ fn fn_regexextract(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(t) => t,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pat = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
     let return_mode = match args.get(2) {
         None | Some(EvalValue::Omitted) => 0i64,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -2369,6 +2454,27 @@ fn fn_regexextract(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
             Ok(_) => return EvalValue::error(CellError::Value),
             Err(e) => return EvalValue::error(e),
         },
+    };
+    if return_mode == 0 {
+        let culture = *session.culture;
+        return lift_args(session, args, &mut |a| {
+            let run = || -> Result<EvalScalar, CellError> {
+                let text = a[0].to_text(&culture)?;
+                let re = regex_from_args(a, 3, &culture, date1904)?;
+                re.find(&text)
+                    .map(|m| EvalScalar::text(m.as_str()))
+                    .ok_or(CellError::NA)
+            };
+            run().unwrap_or_else(EvalScalar::Error)
+        });
+    }
+    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
+        Ok(t) => t,
+        Err(e) => return EvalValue::error(e),
+    };
+    let pat = match session.to_scalar(&args[1]).to_text(session.culture) {
+        Ok(p) => p,
+        Err(e) => return EvalValue::error(e),
     };
     let cs = match args.get(3) {
         None | Some(EvalValue::Omitted) => 0i64,
@@ -2383,45 +2489,34 @@ fn fn_regexextract(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         Err(e) => return EvalValue::error(e),
     };
 
-    match return_mode {
-        0 => match re.find(&text) {
-            Some(m) => EvalValue::text(m.as_str()),
-            None => EvalValue::error(CellError::NA),
-        },
-        1 => {
-            let hits: Vec<EvalScalar> = re
-                .find_iter(&text)
-                .map(|m| EvalScalar::text(m.as_str()))
-                .collect();
-            if hits.is_empty() {
-                EvalValue::error(CellError::NA)
-            } else if hits.len() == 1 {
-                EvalValue::Array(Array2D::new(1, 1, hits))
-            } else {
-                let len = hits.len();
-                EvalValue::Array(Array2D::new(1, len, hits))
-            }
+    if return_mode == 1 {
+        let hits: Vec<EvalScalar> = re
+            .find_iter(&text)
+            .map(|m| EvalScalar::text(m.as_str()))
+            .collect();
+        if hits.is_empty() {
+            return EvalValue::error(CellError::NA);
         }
-        2 => {
-            let Some(caps) = re.captures(&text) else {
-                return EvalValue::error(CellError::NA);
-            };
-            if caps.len() <= 1 {
-                // Pattern has zero capturing groups -> Excel returns `#VALUE!` for return_mode = 2!
-                return EvalValue::error(CellError::Value);
-            }
-            let mut groups = Vec::with_capacity(caps.len() - 1);
-            for gi in 1..caps.len() {
-                match caps.get(gi) {
-                    Some(m) => groups.push(EvalScalar::text(m.as_str())),
-                    None => groups.push(EvalScalar::Error(CellError::NA)),
-                }
-            }
-            let len = groups.len();
-            EvalValue::Array(Array2D::new(1, len, groups))
-        }
-        _ => unreachable!(),
+        let len = hits.len();
+        return EvalValue::Array(Array2D::new(1, len, hits));
     }
+
+    let Some(caps) = re.captures(&text) else {
+        return EvalValue::error(CellError::NA);
+    };
+    if caps.len() <= 1 {
+        // Pattern has zero capturing groups -> Excel returns `#VALUE!` for return_mode = 2!
+        return EvalValue::error(CellError::Value);
+    }
+    let groups: Vec<EvalScalar> = (1..caps.len())
+        .map(|gi| {
+            caps.get(gi).map_or(EvalScalar::Error(CellError::NA), |m| {
+                EvalScalar::text(m.as_str())
+            })
+        })
+        .collect();
+    let len = groups.len();
+    EvalValue::Array(Array2D::new(1, len, groups))
 }
 
 /// Excel 365 `REGEXREPLACE(text, pattern, replacement, [occurrence], [case_sensitivity])`:
@@ -2436,49 +2531,20 @@ fn fn_regexreplace(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let pat = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    let repl = match session.to_scalar(&args[2]).to_text(session.culture) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
-    let occurrence = match args.get(3) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(o) => o,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let cs = match args.get(4) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) => c,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-
-    let re = match build_excel_regex(&pat, cs) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
-
     let culture = *session.culture;
-    session.lift_unary(&args[0], |sc| {
-        let text = match sc.to_text(&culture) {
-            Ok(t) => t,
-            Err(e) => return EvalScalar::Error(e),
+    lift_args(session, args, &mut |a| {
+        let run = || -> Result<String, CellError> {
+            let text = a[0].to_text(&culture)?;
+            let re = regex_from_args(a, 4, &culture, date1904)?;
+            let repl = a[2].to_text(&culture)?;
+            let occurrence = a.get(3).map_or(Ok(0), |v| v.to_i64_trunc(date1904))?;
+            if occurrence == 0 {
+                replace_all_pcre2(&re, &text, &repl)
+            } else {
+                replace_nth_pcre2(&re, &text, &repl, occurrence)
+            }
         };
-        let res = if occurrence == 0 {
-            replace_all_pcre2(&re, &text, &repl)
-        } else {
-            replace_nth_pcre2(&re, &text, &repl, occurrence)
-        };
-        match res {
-            Ok(s) => EvalScalar::text(s),
-            Err(e) => EvalScalar::Error(e),
-        }
+        run().map_or_else(EvalScalar::Error, EvalScalar::text)
     })
 }
 
