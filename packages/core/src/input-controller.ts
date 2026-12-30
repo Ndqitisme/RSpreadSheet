@@ -1813,49 +1813,49 @@ export class SpreadsheetInputController {
       const cellPt = this.backend.getCellSnapshot(sheetIdx, editCell.row, editCell.col).style.fontSizePt ?? 11;
       const baseFontPx = Math.max(13.5, Math.min(48, Math.round(((cellPt * 4) / 3) * 2) / 2));
       const fontPx = Math.round(baseFontPx * zoom * 10) / 10;
-      const lineHeightPx = Math.max(Math.round(18 * small), Math.ceil(fontPx * 1.36));
-      const padV = Math.max(2, Math.round(2.5 * zoom));
-      const padH = Math.max(4, Math.round(6 * zoom));
+      const boxW = Math.round(cellW);
+      const lineHeightPx = clamp(
+        Math.round(cellH) - 2,
+        Math.ceil(fontPx * 1.15),
+        Math.max(Math.round(18 * small), Math.ceil(fontPx * 1.36)),
+      );
+      const boxH = Math.max(Math.round(cellH), lineHeightPx);
+      const padV = Math.min(Math.round(5 * zoom), (boxH - lineHeightPx) / 2);
+      const padH = Math.max(6, Math.round(8 * zoom));
       st['opacity'] = '1';
       st['pointerEvents'] = 'auto';
       st['zIndex'] = '20';
       st['background'] = tokens ? tokens.cellBg : 'var(--rs-bg-surface, #FFFFFF)';
       st['color'] = tokens ? tokens.cellText : 'var(--rs-text-primary, #1F1F1F)';
       st['caretColor'] = tokens ? tokens.cellText : 'auto';
-      st['border'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #1A73E8)'}`;
-      st['outline'] = 'none';
+      // Centred on the edge of the cell: takes no room from the text and leaves the marks of `Ễ` visible.
+      st['border'] = '0';
+      st['outline'] = `2px solid ${tokens ? tokens.accent : 'var(--rs-accent, #1A73E8)'}`;
+      st['outlineOffset'] = '-1px';
       st['fontSize'] = `${fontPx}px`;
       st['lineHeight'] = `${lineHeightPx}px`;
-      st['padding'] = `${padV}px ${padH}px`;
+      // The grid centres letters by their height, a text box by its line: one pixel up brings them together.
+      st['padding'] = `${Math.max(0, padV - 1)}px ${padH}px ${padV + Math.min(1, padV)}px`;
       st['resize'] = 'none';
 
-      const textLines = this.textarea.value.split('\n');
-      let maxLineChars = 0;
-      for (const ln of textLines) {
-        if (ln.length > maxLineChars) maxLineChars = ln.length;
-      }
+      // Grows to the right while the text is longer than the cell, then breaks it at the edge of the grid.
       const maxAvailableW = Math.max(48, Math.floor(gridVwCss - clampedX - 4));
-      const estCharW = fontPx * 0.62;
-      const desiredW = Math.max(
-        48,
-        Math.round(cellW),
-        Math.ceil((maxLineChars + 2) * estCharW + padH * 2 + 12),
-      );
+      const area = this.textarea as { readonly scrollWidth?: number; readonly scrollHeight?: number };
+      st['whiteSpace'] = 'pre';
+      st['width'] = `${boxW}px`;
+      st['height'] = `${boxH}px`;
+      const textW = area.scrollWidth ?? 0;
+      const desiredW = textW > boxW ? textW + padH + 2 : boxW;
+      if (desiredW > maxAvailableW) st['whiteSpace'] = 'pre-wrap';
       st['width'] = `${Math.min(maxAvailableW, desiredW)}px`;
 
-      const minSingleLineH = lineHeightPx + padV * 2 + 4;
-      const lineCount = textLines.length;
-      const minLinesH =
-        lineCount > 1
-          ? lineCount * lineHeightPx + padV * 2 + 4
-          : Math.max(baseHeight, minSingleLineH);
-      const scrollH = (this.textarea as { readonly scrollHeight?: number }).scrollHeight;
+      const lineCount = this.textarea.value.split('\n').length;
       const desiredH = Math.max(
-        baseHeight,
-        minLinesH,
-        typeof scrollH === 'number' && scrollH > 0 ? scrollH + 4 : 0,
+        boxH,
+        lineCount > 1 ? lineCount * lineHeightPx + padV * 2 : 0,
+        area.scrollHeight ?? 0,
       );
-      const maxAvailableH = Math.max(minSingleLineH, Math.floor(gridVhCss - clampedY - 4));
+      const maxAvailableH = Math.max(boxH, Math.floor(gridVhCss - clampedY - 4));
       if (desiredH > maxAvailableH) {
         st['height'] = `${maxAvailableH}px`;
         st['overflow'] = 'auto';

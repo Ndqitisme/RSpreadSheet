@@ -1065,3 +1065,42 @@ test('the Find bar opened again counts what it looked for', async (t) => {
   await s.settle();
   assert.match(await s.host.locator('.rs-find-bar').innerText(), /1 \/ 2|2 \/ 2/);
 });
+
+test('the cell editor covers its cell exactly, on short rows and narrow columns too, and grows only for longer text', async (t) => {
+  const s = await open(t);
+  await s.fill([['DX6180A', '', '']]);
+  const sizes = [[20, 120], [18, 120], [30, 40], [48, 90]];
+  await s.host.evaluate((el, list) => {
+    list.forEach(([height, width], i) => {
+      el.backend.setRowHeight(0, i + 1, height);
+      el.backend.setColWidth(0, i + 1, width);
+    });
+    el.renderer.invalidate();
+  }, sizes);
+  await s.settle();
+  const editor = s.host.locator('.rs-cell-mirror');
+  const off = async (row, col) => {
+    const [cell, box] = [await s.box(row, col), await editor.boundingBox()];
+    return Object.fromEntries(['x', 'y', 'width', 'height'].map((k) => [k, Math.round(box[k] - cell[k])]));
+  };
+  const exact = { x: 0, y: 0, width: 0, height: 0 };
+  for (const zoom of ['100', '150']) {
+    await s.host.getByLabel('Thu phóng').selectOption(zoom);
+    await s.settle();
+    for (let i = 1; i <= sizes.length; i++) {
+      await s.click(i, i);
+      await s.keys.press('F2');
+      assert.deepEqual(await off(i, i), exact, `row ${sizes[i - 1][0]}px, column ${sizes[i - 1][1]}px at ${zoom}%`);
+      await s.keys.press('Escape');
+    }
+  }
+  await s.host.getByLabel('Thu phóng').selectOption('100');
+  await s.settle();
+  await s.click(1, 1);
+  await s.keys.type('DX6180A 客户');
+  assert.deepEqual(await off(1, 1), exact, 'text that fits leaves the size alone');
+  await s.keys.type(' CONG TY TNHH VMC HOANG GIA');
+  const long = await off(1, 1);
+  assert.ok(long.width > 60 && long.height === 0, `long text widens one line: ${JSON.stringify(long)}`);
+  assert.equal(await editor.evaluate((el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight), false);
+});
