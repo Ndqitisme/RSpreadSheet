@@ -12,6 +12,12 @@ import {
 } from '../dist/index.js';
 import { openSpreadsheetFile, saveSpreadsheetFile } from '../dist/node.js';
 
+/** Same as `using`, which Node.js 20 and 22 cannot parse. */
+function disposeAfter(t, spreadsheet) {
+  t.after(() => spreadsheet[Symbol.dispose]());
+  return spreadsheet;
+}
+
 test('1. A1 address parsing handles Vietnamese sheet names and reversed ranges', () => {
   const c = parseCellAddress("'Kho hàng'!$B$12"); // hygiene-ignore: HYG-COPY-EXCLAMATION -- Excel A1 sheet separator syntax in test input
   assert.equal(c.sheet, 'Kho hàng');
@@ -59,12 +65,12 @@ test('2. Typed values, vi-VN decimal safety, formulas, styles, borders, and Symb
   assert.throws(() => sheet.sheetCount, /disposed/);
 });
 
-test('3. batch(), fromRows(), toObjects(), and Node.js openFile/saveFile round-trip', async () => {
+test('3. batch(), fromRows(), toObjects(), and Node.js openFile/saveFile round-trip', async (t) => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rspreadsheet-sdk-'));
   const filePath = path.join(tmpDir, 'report.xlsx');
   try {
     {
-      using sheet = await Spreadsheet.create({ locale: 'en-US', sheetName: 'Sales' });
+      const sheet = disposeAfter(t, await Spreadsheet.create({ locale: 'en-US', sheetName: 'Sales' }));
       sheet.batch(() => {
         sheet.fromRows('Sales', [
           ['SKU', 'Qty', 'Price', 'Total'],
@@ -84,7 +90,7 @@ test('3. batch(), fromRows(), toObjects(), and Node.js openFile/saveFile round-t
     }
 
     {
-      using reloaded = await openSpreadsheetFile(filePath, { locale: 'en-US', recalculate: true });
+      const reloaded = disposeAfter(t, await openSpreadsheetFile(filePath, { locale: 'en-US', recalculate: true }));
       assert.deepEqual(reloaded.sheetNames, ['Sales']);
       assert.equal(reloaded.getValue('Sales!D2'), 125);
       assert.equal(reloaded.saveWarnings().hasWarnings, false);
@@ -98,10 +104,10 @@ test('3. batch(), fromRows(), toObjects(), and Node.js openFile/saveFile round-t
   }
 });
 
-test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', async () => {
+test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', async (t) => {
   let bytes;
   {
-    using wb = await Spreadsheet.create({ locale: 'en-US' });
+    const wb = disposeAfter(t, await Spreadsheet.create({ locale: 'en-US' }));
     wb.addSheet('Summary');
     wb.set('Summary!A1', 42);
     wb.setFormula('Summary!A2', '=A1*2');
@@ -109,7 +115,7 @@ test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', asy
   }
 
   {
-    using wb2 = await Spreadsheet.fromXlsx(bytes, { locale: 'en-US' });
+    const wb2 = disposeAfter(t, await Spreadsheet.fromXlsx(bytes, { locale: 'en-US' }));
     assert.equal(wb2.getValue('Summary!A2'), 84);
   }
 
@@ -118,21 +124,21 @@ test('4. Spreadsheet.fromXlsx works directly on in-memory Uint8Array bytes', asy
 
   const csvBytes = new TextEncoder().encode('ColA,ColB\nhello,99\n');
   {
-    using csvWb = await Spreadsheet.fromBytes(csvBytes, { locale: 'en-US' });
+    const csvWb = disposeAfter(t, await Spreadsheet.fromBytes(csvBytes, { locale: 'en-US' }));
     assert.equal(csvWb.getValue('B2'), 99);
   }
 });
 
-test('5. B10: saveFile writes atomically via fsynced sibling temp file, supports hidden/long names, and cleans temp on failure', async () => {
+test('5. B10: saveFile writes atomically via fsynced sibling temp file, supports hidden/long names, and cleans temp on failure', async (t) => {
   const { execFileSync } = await import('node:child_process');
   const rawFs = await import('node:fs');
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rspreadsheet-sdk-atomic-'));
   try {
-    using wb1 = await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' });
+    const wb1 = disposeAfter(t, await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' }));
     wb1.set('A1', 'ORIGINAL-SAFE');
     const originalBytes = wb1.toXlsxBytes();
 
-    using wb2 = await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' });
+    const wb2 = disposeAfter(t, await Spreadsheet.create({ locale: 'en-US', sheetName: 'Data' }));
     wb2.set('A1', 'UPDATED-ATOMIC');
 
     // 1. Nested directory auto-creation + long filename near 255-char NTFS limit
@@ -140,7 +146,7 @@ test('5. B10: saveFile writes atomically via fsynced sibling temp file, supports
     await saveSpreadsheetFile(wb1, longTarget);
     await saveSpreadsheetFile(wb2, longTarget);
     {
-      using reloaded = await openSpreadsheetFile(longTarget, { locale: 'en-US' });
+      const reloaded = disposeAfter(t, await openSpreadsheetFile(longTarget, { locale: 'en-US' }));
       assert.equal(reloaded.getValue('Data!A1'), 'UPDATED-ATOMIC');
     }
 
@@ -154,7 +160,7 @@ test('5. B10: saveFile writes atomically via fsynced sibling temp file, supports
     }
     await saveSpreadsheetFile(wb2, hiddenTarget);
     {
-      using reloadedHidden = await openSpreadsheetFile(hiddenTarget, { locale: 'en-US' });
+      const reloadedHidden = disposeAfter(t, await openSpreadsheetFile(hiddenTarget, { locale: 'en-US' }));
       assert.equal(reloadedHidden.getValue('Data!A1'), 'UPDATED-ATOMIC');
       const observerBytes = new Uint8Array(await fs.readFile(inodeObserver));
       assert.deepEqual(
