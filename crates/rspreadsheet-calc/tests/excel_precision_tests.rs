@@ -154,8 +154,9 @@ fn char_and_code_use_windows_1252_while_unichar_and_unicode_remain_utf() {
     }
 
     // Outside Windows-1252 or out of range -> #VALUE!.
-    assert_eq!(eval_err(r#"=CODE("😀")"#), CellError::Value);
-    assert_eq!(eval_err(r#"=CODE("ệ")"#), CellError::Value);
+    // Excel substitutes "?" (63) for a character the code page lacks.
+    assert_eq!(eval_num(r#"=CODE("😀")"#), 63.0);
+    assert_eq!(eval_num(r#"=CODE("ệ")"#), 63.0);
     assert_eq!(eval_err(r#"=CODE("")"#), CellError::Value);
     assert_eq!(eval_err("=CHAR(0)"), CellError::Value);
     assert_eq!(eval_err("=CHAR(256)"), CellError::Value);

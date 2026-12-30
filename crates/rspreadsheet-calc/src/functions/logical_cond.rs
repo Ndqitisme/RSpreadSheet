@@ -384,20 +384,22 @@ fn fn_and_or_xor(session: &mut EvalSession<'_>, args: &[EvalValue], mode: LogicF
 
     for arg in args {
         match arg {
-            EvalValue::Omitted => {}
-            EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
-            EvalValue::Scalar(sc) => {
-                if sc.is_empty() {
-                    continue;
-                }
-                match sc.to_bool() {
-                    Ok(b) => {
-                        saw_any = true;
-                        apply_logic_step(&mut acc, b, mode);
-                    }
-                    Err(e) => return EvalValue::error(e),
-                }
+            // `AND(,TRUE)` is FALSE: an argument left out counts as FALSE.
+            EvalValue::Omitted => {
+                saw_any = true;
+                apply_logic_step(&mut acc, false, mode);
             }
+            EvalValue::Callable(_) => return EvalValue::error(CellError::Calc),
+            EvalValue::Scalar(sc) => match (sc, sc.to_bool()) {
+                (EvalScalar::Empty, _) => {}
+                (_, Ok(b)) => {
+                    saw_any = true;
+                    apply_logic_step(&mut acc, b, mode);
+                }
+                // Text that is not TRUE or FALSE is ignored, as in a range.
+                (EvalScalar::Text(_), Err(_)) => {}
+                (_, Err(e)) => return EvalValue::error(e),
+            },
             EvalValue::Array(arr) => {
                 for sc in &arr.values {
                     if let Some(e) = sc.as_error() {
@@ -777,26 +779,27 @@ fn fn_cell(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         }
         "PARENTHESES" => {
             let code = effective_num_fmt_code(session, &target, vr, vc);
-            EvalValue::number(if code.contains('(') { 1.0 } else { 0.0 })
+            EvalValue::number(if shows_parentheses(code) { 1.0 } else { 0.0 })
         }
         "FORMAT" => {
-            let style = cell_style_at(session, &target, vr, vc);
             let code = effective_num_fmt_code(session, &target, vr, vc);
-            let fmt_id = style.map_or(0, |s| s.num_fmt_id);
-            EvalValue::text(classify_cell_format_code(fmt_id, code))
+            EvalValue::text(classify_cell_format_code(code))
         }
         "WIDTH" => {
-            let px = match &target {
-                SheetTarget::Local(sid) => session.wb.sheet(*sid).map_or(120u16, |sheet| {
-                    sheet.cols.id_at(vc).map_or(sheet.cols.default_size_px(), |cid| {
-                        sheet.cols.metric_of(cid).effective_size_px()
-                    })
+            // The width in characters, and whether the column has the default width.
+            let (px, is_default) = match &target {
+                SheetTarget::Local(sid) => session.wb.sheet(*sid).map_or((64, true), |sheet| {
+                    match sheet.cols.id_at(vc).map(|cid| sheet.cols.metric_of(cid)) {
+                        Some(m) => (m.effective_size_px(), !m.explicitly_sized && !m.hidden),
+                        None => (sheet.cols.default_size_px(), true),
+                    }
                 }),
-                SheetTarget::External(_) => 120u16,
+                SheetTarget::External(_) => (64, true),
             };
-            // Convert 96-DPI pixel width to approximate Excel character-width integer.
-            let char_width = ((px as f64) / 7.5).round();
-            EvalValue::number(char_width)
+            // A column has 5 pixels of padding around digits that are 7 pixels wide.
+            let chars = ((f64::from(px) - 5.0) / 7.0).max(0.0).round();
+            let values = vec![EvalScalar::Number(chars), EvalScalar::Bool(is_default)];
+            EvalValue::Array(Array2D::new(1, 2, values))
         }
         "FILENAME" => EvalValue::text(""),
         _ => EvalValue::error(CellError::Value),
@@ -850,72 +853,106 @@ fn has_negative_color_code(fmt: &str) -> bool {
         || lower.contains("[color")
 }
 
-fn classify_cell_format_code(num_fmt_id: u16, code: &str) -> String {
-    match num_fmt_id {
-        0 => return "G".to_string(),
-        1 => return "F0".to_string(),
-        2 => return "F2".to_string(),
-        3 => return ",0".to_string(),
-        4 => return ",2".to_string(),
-        9 => return "P0".to_string(),
-        10 => return "P2".to_string(),
-        11 => return "S2".to_string(),
-        14 => return "D4".to_string(),
-        15 => return "D1".to_string(),
-        16 => return "D2".to_string(),
-        17 => return "D3".to_string(),
-        18 => return "D7".to_string(),
-        19 => return "D6".to_string(),
-        20 => return "D9".to_string(),
-        21 => return "D8".to_string(),
-        22 => return "D4".to_string(),
-        _ => {}
-    }
-    let first = code.split(';').next().unwrap_or(code).trim();
-    if first.is_empty() || first.eq_ignore_ascii_case("General") || first == "@" {
-        return "G".to_string();
-    }
-    let lower = first.to_ascii_lowercase();
-    if lower.contains('y') || lower.contains('d') || lower.contains('m') && !lower.contains("mm") {
-        if lower.contains('h') || lower.contains('s') {
-            return "D4".to_string();
+/// The section for positive numbers without what only decorates it: quoted and escaped text, `_x`
+/// spacing, `*x` fill and brackets, except that `[$...]` leaves its currency symbol.
+fn bare_positive_section(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ';' => break,
+            '"' => {
+                let quoted: String = chars.by_ref().take_while(|&c| c != '"').collect();
+                out.extend(quoted.chars().filter(|&c| is_currency(c)));
+            }
+            '\\' | '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let inner: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                if inner.starts_with('$') && !inner.starts_with("$-") {
+                    out.push('$');
+                } else if !inner.starts_with('$')
+                    && inner.starts_with(['h', 'H', 'm', 'M', 's', 'S'])
+                    && !inner.eq_ignore_ascii_case("magenta")
+                {
+                    out.push_str(&inner);
+                }
+            }
+            _ => out.push(ch),
         }
-        return "D1".to_string();
     }
-    if lower.contains('h') || lower.contains('s') {
-        return if lower.contains("am/pm") {
-            "D6".to_string()
-        } else {
-            "D8".to_string()
-        };
-    }
-    let decimals = count_format_decimals(first);
-    if first.contains('%') {
-        return format!("P{decimals}");
-    }
-    if lower.contains("e+") || lower.contains("e-") {
-        return format!("S{decimals}");
-    }
-    if first.contains('$') || first.contains('€') || first.contains('£') || first.contains('¥') {
-        return format!("C{decimals}");
-    }
-    if first.contains(',') {
-        return format!(",{decimals}");
-    }
-    if first.contains('0') || first.contains('#') {
-        return format!("F{decimals}");
-    }
-    "G".to_string()
+    out
 }
 
-fn count_format_decimals(section: &str) -> usize {
-    let Some((_, after_dot)) = section.split_once('.') else {
-        return 0;
+fn is_currency(ch: char) -> bool {
+    matches!(ch, '$' | '€' | '£' | '¥' | '₫')
+}
+
+/// Whether positive numbers show in parentheses. The `(` of an escaped `\(` counts too.
+fn shows_parentheses(code: &str) -> bool {
+    let positive = code.split(';').next().unwrap_or(code);
+    positive.replace("_(", "").contains('(')
+}
+
+/// The code of `CELL("format")`, from the table on Microsoft's page for `CELL`.
+fn classify_cell_format_code(code: &str) -> String {
+    let section = bare_positive_section(code).to_ascii_lowercase();
+    let mut out = if section.trim() == "general" || section.contains('@') {
+        "G".to_string()
+    } else if let Some(date) = classify_date_format(&section) {
+        return date.to_string();
+    } else {
+        let decimals = section.split_once('.').map_or(0, |(_, after)| {
+            after.chars().take_while(|c| matches!(c, '0' | '#' | '?')).count()
+        });
+        let kind = if !section.contains(['0', '#', '?']) || section.contains('/') {
+            None
+        } else if section.contains('%') {
+            Some('P')
+        } else if section.contains("e+") || section.contains("e-") {
+            Some('S')
+        } else if section.contains(is_currency) {
+            Some('C')
+        } else if section.contains(',') {
+            Some(',')
+        } else {
+            Some('F')
+        };
+        kind.map_or_else(|| "G".to_string(), |k| format!("{k}{decimals}"))
     };
-    after_dot
-        .chars()
-        .take_while(|&c| matches!(c, '0' | '#' | '?'))
-        .count()
+    if has_negative_color_code(code) {
+        out.push('-');
+    }
+    if shows_parentheses(code) {
+        out.push_str("()");
+    }
+    out
+}
+
+fn classify_date_format(section: &str) -> Option<&'static str> {
+    if section.contains(['0', '#', '?']) && !section.contains("s.0") {
+        return None;
+    }
+    let half_day = section.contains("am/pm") || section.contains("a/p");
+    let parts = section.replace("am/pm", "").replace("a/p", "");
+    let has = |ch: char| parts.contains(ch);
+    let clock = match (has('h') || has('s'), has('s'), half_day) {
+        (false, ..) => None,
+        (_, true, true) => Some("D6"),
+        (_, false, true) => Some("D7"),
+        (_, true, false) => Some("D8"),
+        (_, false, false) => Some("D9"),
+    };
+    let named_month = parts.contains("mmm");
+    match (has('d'), has('y')) {
+        (true, true) if named_month => Some("D1"),
+        (true, false) if named_month => Some("D2"),
+        (false, true) if named_month => Some("D3"),
+        (_, true) => Some("D4"),
+        (true, false) => Some("D5"),
+        (false, false) => clock,
+    }
 }
 
 fn fn_info(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
@@ -938,7 +975,9 @@ fn fn_info(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
         "OSVERSION" => EvalValue::text(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
-        "ORIGIN" => EvalValue::text("$A$1"),
+        "ORIGIN" => EvalValue::text("$A:$A$1"),
+        // Lotus 1-2-3 memory figures that Excel no longer reports.
+        "MEMAVAIL" | "MEMUSED" | "TOTMEM" => EvalValue::error(CellError::NA),
         "DIRECTORY" => EvalValue::text(""),
         _ => EvalValue::error(CellError::Value),
     }

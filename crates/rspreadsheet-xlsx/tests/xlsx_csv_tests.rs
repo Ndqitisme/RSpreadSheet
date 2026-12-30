@@ -2732,6 +2732,17 @@ fn regression_r1_excel_compat_and_streaming_security() {
             "_xlfn.PIVOTBY(A2:A5,B2:B5,C2:C5,_xleta.PERCENTOF)"
         );
         assert_eq!(
+            ensure_openxml_formula_prefixes("GROUPBY(A2:A5,B2:B5,HSTACK(SUM,LAMBDA(x,ROWS(x))))"),
+            "_xlfn.GROUPBY(A2:A5,B2:B5,_xlfn.HSTACK(_xleta.SUM,_xlfn.LAMBDA(_xlpm.x,ROWS(_xlpm.x))))"
+        );
+        // Optional LAMBDA parameters are `_xlop.` in the file (ISOMITTED.xlsx saved by Excel).
+        for typed in ["LAMBDA(x,[y],ISOMITTED(y))(1)", "LAMBDA(x,_xlop.y,ISOMITTED(y))(1)"] {
+            assert_eq!(
+                ensure_openxml_formula_prefixes(typed),
+                "_xlfn.LAMBDA(_xlpm.x,_xlop.y,_xlfn.ISOMITTED(_xlpm.y))(1)"
+            );
+        }
+        assert_eq!(
             strip_openxml_formula_prefixes("_xlfn.GROUPBY(A2:A5,B2:B5,_xleta.SUM)"),
             "GROUPBY(A2:A5,B2:B5,SUM)"
         );

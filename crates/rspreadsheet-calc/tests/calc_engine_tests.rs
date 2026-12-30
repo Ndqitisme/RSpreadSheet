@@ -507,7 +507,7 @@ fn ieee754_15_digit_float_equality_and_1900_feb_29_leap_bug() {
     set_formula(&mut wb, &mut calc, s0, 1, 1, "=DATE(1900, 2, 29)");
     set_formula(&mut wb, &mut calc, s0, 1, 2, "=DATE(1900, 3, 1)");
     set_formula(&mut wb, &mut calc, s0, 1, 3, r#"=DATEVALUE("1900-02-29")"#);
-    set_formula(&mut wb, &mut calc, s0, 1, 4, r#"=DATEVALUE("29/02/1900")"#);
+    set_formula(&mut wb, &mut calc, s0, 1, 4, r#"=DATEVALUE("2/29/1900")"#);
     set_formula(
         &mut wb,
         &mut calc,

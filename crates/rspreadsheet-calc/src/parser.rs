@@ -441,8 +441,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     Ok(Token {
                         kind: TokenKind::TrimColon {
-                            trim_lead: true,
-                            trim_trail: false,
+                            trim_lead: false,
+                            trim_trail: true,
                         },
                         offset: start,
                         had_leading_space,
@@ -471,8 +471,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     Ok(Token {
                         kind: TokenKind::TrimColon {
-                            trim_lead: false,
-                            trim_trail: true,
+                            trim_lead: true,
+                            trim_trail: false,
                         },
                         offset: start,
                         had_leading_space,
@@ -1295,26 +1295,30 @@ impl<'a> Parser<'a> {
                                 let base_scope_len = self.lexical_params.len();
                                 let mut args = Vec::new();
                                 loop {
-                                    let is_param_slot =
-                                        if let TokenKind::Ident(ref raw_id) = self.peek().kind {
-                                            self.peek_n(1).kind == TokenKind::ArgSep
-                                                && is_valid_param_name(raw_id)
-                                        } else {
-                                            false
-                                        };
-                                    if is_param_slot {
-                                        let id_tok = self.bump();
-                                        let TokenKind::Ident(raw_id) = id_tok.kind else {
-                                            unreachable!()
-                                        };
-                                        let (clean_param, _) = strip_openxml_prefix(&raw_id);
-                                        let param_str = clean_param.to_string();
-                                        self.lexical_params.push(param_str.clone());
-                                        args.push(ExprAst::NameRef(param_str.into_boxed_str()));
-                                        self.bump(); // `','`
-                                    } else {
+                                    // An optional parameter is `[name]` on screen and `_xlop.name` in files.
+                                    let param = match &self.peek().kind {
+                                        TokenKind::Ident(raw_id) => {
+                                            match strip_ascii_prefix_ignore_case(raw_id, "_xlop.") {
+                                                Some(name) => Some((name, true)),
+                                                None => Some((strip_openxml_prefix(raw_id).0, false)),
+                                            }
+                                        }
+                                        TokenKind::StructuredBracket(name) => Some((name.trim(), true)),
+                                        _ => None,
+                                    };
+                                    let Some((name, optional)) = param.filter(|(name, _)| {
+                                        self.peek_n(1).kind == TokenKind::ArgSep
+                                            && is_valid_param_name(name)
+                                    }) else {
                                         break;
-                                    }
+                                    };
+                                    let name = name.to_string();
+                                    let declared =
+                                        if optional { format!("[{name}]") } else { name.clone() };
+                                    args.push(ExprAst::NameRef(declared.into_boxed_str()));
+                                    self.lexical_params.push(name);
+                                    self.bump(); // parameter
+                                    self.bump(); // `','`
                                 }
                                 frames.push(ParseCont::LambdaBody {
                                     base_scope_len,
@@ -2664,7 +2668,7 @@ fn wrap_trim_colon_if_needed(colon_tok: TokenKind, range_ast: ExprAst) -> ExprAs
 fn is_valid_param_name(raw: &str) -> bool {
     let (clean, _) = strip_openxml_prefix(raw);
     !clean.is_empty()
-        && !clean.contains('$')
+        && !clean.contains(['$', '[', ']', '#', '@', ' '])
         && !clean.eq_ignore_ascii_case("TRUE")
         && !clean.eq_ignore_ascii_case("FALSE")
 }

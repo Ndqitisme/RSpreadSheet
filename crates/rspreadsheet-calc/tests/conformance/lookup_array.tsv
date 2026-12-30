@@ -1,0 +1,2949 @@
+# Lookup, reference, dynamic array, LAMBDA and database functions.
+
+# ADDRESS
+[grid]
+[cases]
+ADDRESS	=ADDRESS(2,3)	"$C$2"	MS	absolute reference
+ADDRESS	=ADDRESS(2,3,2)	"C$2"	MS
+ADDRESS	=ADDRESS(2,3,2,FALSE)	"R2C[3]"	MS
+ADDRESS	=ADDRESS(2,3,1,FALSE,"EXCEL SHEET")	"'EXCEL SHEET'!R2C3"	MS
+ADDRESS	=ADDRESS(77,300)	"$KN$77"	MS
+ADDRESS	=ADDRESS(1,1,,,"Sheet2")	"Sheet2!$A$1"	MS
+ADDRESS	=ADDRESS(2,3,3,TRUE,"[Book1]Sheet1")	"[Book1]Sheet1!$C2"	XL:FormulaEvalTestData.xls!EverythingTests!F128
+ADDRESS	=ADDRESS(1048576,16384,4)	"XFD1048576"	DEF	last cell of the sheet
+ADDRESS	=ADDRESS(1048577,1)	#VALUE!	DEF	past the last row
+ADDRESS	=ADDRESS(0,1)	#VALUE!	DEF
+ADDRESS	=ADDRESS(#N/A,1)	#N/A	DEF
+[grid]
+A15:C15	{3,7,1}
+A16:C16	{-1,3,1}
+[cases]
+ADDRESS	=ADDRESS(2,3,1,1,"Sheet2")	"Sheet2!$C$2"	XL:ADDRESS.xlsx!Sheet1!E2
+ADDRESS	=ADDRESS(1,1)	"$A$1"	XL:ADDRESS.xlsx!Sheet1!C5
+ADDRESS	=ADDRESS(3,5,4)	"E3"	XL:ADDRESS.xlsx!Sheet1!A11
+ADDRESS	=ADDRESS(A15,B15,C15)	"$G$3"	XL:ADDRESS.xlsx!Sheet1!E15
+ADDRESS	=ADDRESS(A15,B15,C15,0)	"R3C7"	XL:ADDRESS.xlsx!Sheet1!G15
+ADDRESS	=ADDRESS(A16,B16,C16)	#VALUE!	XL:ADDRESS.xlsx!Sheet1!E16
+ADDRESS	=ADDRESS(A16,B16,C16,0)	#VALUE!	XL:ADDRESS.xlsx!Sheet1!G16
+ADDRESS	=ADDRESS(1,1,1,1,"A Wird One$")	"'A Wird One$'!$A$1"	XL:ADDRESS.xlsx!Sheet1!B33
+ADDRESS	=ADDRESS(2,3,1,1,"Me lo invente")	"'Me lo invente'!$C$2"	XL:ADDRESS.xlsx!Sheet1!B38
+ADDRESS	=ADDRESS(2,3,5)	#VALUE!	XL:ADDRESS.xlsx!Sheet1!B40
+
+# ANCHORARRAY
+[grid]
+A1	=SEQUENCE(3)
+C1	5
+[cases]
+ANCHORARRAY	=SUM(A1#)	6	MS	spilled range operator
+ANCHORARRAY	=A1#*2	{2;4;6}	MS
+ANCHORARRAY	=C1#	#REF!	DEF	not the top left cell of a spilled array
+[grid]
+H3	1
+J3	=TRIMRANGE(H:H)
+H4	2
+H5	3
+[cases]
+ANCHORARRAY	=SUM(ANCHORARRAY(J3))	6	XL:TRIMRANGE.xlsx!Sheet1!K3
+[grid]
+A2	23
+C2	=FILTER(A2:A12, A2:A12>10)
+A3	24
+A4	12
+A5	8
+A6	9
+A7	12
+[cases]
+ANCHORARRAY	=SUM(ANCHORARRAY(C2))	71	XL:SORT.xlsx!Sheet3!E2
+[grid]
+D85	=SEQUENCE(3,1,-1)
+[cases]
+ANCHORARRAY	=NOT(ANCHORARRAY(D85))	{FALSE;TRUE;FALSE}	XL:NOT.xlsx!NOT!E85
+[grid]
+A1:B1	{1,-2}
+C1	=IF(A1:A4>2,SIN(A1:A4),COS(A1:A4))
+A2:B2	{2,-3}
+A3:B3	{3,-4}
+A4:B4	{4,-5}
+[cases]
+ANCHORARRAY	=IF(A1:A4>2,B1:B4,ANCHORARRAY(C1))	{0.5403023058681398;-0.4161468365471424;-4;-5}	XL:IF_ARRAY.xlsx!Sheet1!H1
+[grid]
+A3	=SEQUENCE(10,2,5,2)
+[cases]
+ANCHORARRAY	=SUM(ANCHORARRAY(A3))	480	XL:DynamicArrays.xlsx!DynamicArrays!A14
+[grid]
+B88	=CHAR(SEQUENCE(3,1,88))
+[cases]
+ANCHORARRAY	=CONCAT(ANCHORARRAY(B88))	"XYZ"	XL:CHAR_issue_1663.xlsx!Sheet1!B87
+[grid]
+A1	=TEXTSPLIT("Hi, that's, AWSEOME,come, With, mE", ",")
+[cases]
+ANCHORARRAY	=LOWER(ANCHORARRAY(A1))	{"hi"," that's"," awseome","come"," with"," me"}	XL:UPPER_LOWER.xlsx!Sheet1!A2
+ANCHORARRAY	=UPPER(ANCHORARRAY(A1))	{"HI"," THAT'S"," AWSEOME","COME"," WITH"," ME"}	XL:UPPER_LOWER.xlsx!Sheet1!A3
+[grid]
+A1	1
+D1	=A1:A5
+A2	2
+A3	3
+A4	4
+[cases]
+ANCHORARRAY	=SUM(ANCHORARRAY(D1))	10	XL:dynamic_arrays.xlsx!Sheet1!F1
+
+# AREAS
+[grid]
+[cases]
+AREAS	=AREAS(B2:D4)	1	MS
+AREAS	=AREAS((B2:D4,E5,F6:I9))	3	MS
+AREAS	=AREAS(B2:D4 B2)	1	MS
+[grid]
+A4:F4	{1,2,3,4,5,6}
+A5:F5	{7,8,9,10,11,12}
+A6:F6	{13,14,15,16,17,18}
+A7:F7	{19,20,21,22,23,24}
+A8:F8	{25,26,27,28,29,30}
+A9:F9	{31,32,33,34,35,36}
+A10:F10	{37,38,39,40,41,42}
+A11:F11	{43,44,45,46,47,48}
+A12:F12	{49,50,51,52,53,54}
+A13:F13	{55,56,57,58,59,60}
+Sheet2!A4	100
+Sheet2!A5	700
+Sheet2!A6	1300
+Sheet2!A7	1900
+Sheet2!A8	2500
+Sheet2!A9	3100
+Sheet2!A10	3700
+Sheet2!A11	4300
+Sheet2!A12	4900
+Sheet2!A13	5500
+[cases]
+AREAS	=AREAS((A4:A13,C4:C13))	2	XL:UNION_INTERSECTION.xlsx!Examples!K21
+AREAS	=AREAS(A4:F13)	1	XL:UNION_INTERSECTION.xlsx!Examples!K22
+AREAS	=AREAS((A4:A13,C4:C13,E4:E13,A4:A6))	4	XL:UNION_INTERSECTION.xlsx!Examples!K23
+AREAS	=AREAS(Sheet2!A4:A13)	1	XL:UNION_INTERSECTION.xlsx!Examples!K35
+
+# ARRAYFORMULA
+[grid]
+A1:B3	{1,10;2,20;3,30}
+[cases]
+ARRAYFORMULA	=ARRAYFORMULA(A1:A3*B1:B3)	{10;40;90}	GS
+ARRAYFORMULA	=ARRAYFORMULA(SUM(IF(A1:A3>1,B1:B3,0)))	50	GS
+ARRAYFORMULA	=ARRAYFORMULA(#N/A)	#N/A	DEF
+
+# BYCOL
+[grid]
+A1:C2	{1,2,3;4,5,6}
+[cases]
+BYCOL	=BYCOL(A1:C2,LAMBDA(array,MAX(array)))	{4,5,6}	MS
+BYCOL	=BYCOL(A1:C2,LAMBDA(array,SUMSQ(array)))	{17,29,45}	MS
+BYCOL	=BYCOL(A1:C2,SUM)	{5,7,9}	MS	function name alone
+BYCOL	=BYCOL(A1:C2,LAMBDA(array,array))	#CALC!	MS	not a single value
+BYCOL	=BYCOL(A1:C2,LAMBDA(a,b,SUM(a)))	#VALUE!	MS	wrong number of parameters
+BYCOL	=BYCOL(A1:C2,LAMBDA(c,COLUMN(c)))	{1,2,3}	WEB:techcommunity.microsoft.com	cells arrive as references
+[grid]
+A1:C1	{1,2,3}
+A2:C2	{4,5,6}
+[cases]
+BYCOL	=BYCOL(A1:C2, LAMBDA(x, SUM(x)))	{5,7,9}	XL:BYCOL_BYROW.xlsx!Sheet1!D8
+
+# BYROW
+[grid]
+A1:C2	{1,2,3;4,5,6}
+[cases]
+BYROW	=BYROW(A1:C2,LAMBDA(array,MAX(array)))	{3;6}	MS
+BYROW	=BYROW(A1:C2,LAMBDA(array,AVERAGE(array)))	{2;5}	MS
+BYROW	=BYROW(A1:C2,LAMBDA(array,array))	#CALC!	MS
+BYROW	=BYROW(A1:C2,LAMBDA(r,SUBTOTAL(103,r)))	{3;3}	WEB:techcommunity.microsoft.com
+BYROW	=BYROW(A1:C2,5)	#VALUE!	MS
+[grid]
+A1:C1	{1,2,3}
+A2:C2	{4,5,6}
+[cases]
+BYROW	=BYROW(A1:C2,LAMBDA(x,MAX(x)))	{3;6}	XL:BYCOL_BYROW.xlsx!Sheet1!A6
+[grid]
+[cases]
+BYROW	=CONCAT(BYROW({72;105},LAMBDA(r,CHAR(r))))	"Hi"	XL:CHAR_issue_1663.xlsx!Sheet1!B83
+
+# CHOOSE
+[grid]
+A2:B5	{"1st","Nails";"2nd","Screws";"3rd","Nuts";"Finished","Bolts"}
+[cases]
+CHOOSE	=CHOOSE(2,A2,A3,A4,A5)	"2nd"	MS
+CHOOSE	=CHOOSE(4,B2,B3,B4,B5)	"Bolts"	MS
+CHOOSE	=CHOOSE(3,"Wide",115,"world",8)	"world"	MS
+[grid]
+A2:A5	{23;45;12;10}
+[cases]
+CHOOSE	=SUM(A2:CHOOSE(2,A3,A4,A5))	80	MS	returns a reference
+CHOOSE	=SUM(CHOOSE(2,A1:A10,B1:B10,C1:C10))	0	MS
+CHOOSE	=CHOOSE(1.9,"a","b")	"a"	MS	truncated
+CHOOSE	=CHOOSE(0,"a","b")	#VALUE!	MS
+CHOOSE	=CHOOSE(3,"a","b")	#VALUE!	MS
+CHOOSE	=CHOOSE(#N/A,"a","b")	#N/A	DEF
+CHOOSE	=CHOOSE({1,2},A2:A3,A4:A5)	{23,12;45,10}	DEF
+CHOOSE	=CHOOSE(1,5,1/0)	5	DEF	only the chosen value counts
+[grid]
+A4:B4	{"1st","Nails"}
+A5:B5	{"2nd","Screws"}
+A6:B6	{"3rd","Nuts"}
+A7:B7	{"Finished","Bolts"}
+A9	"Ranges"
+A10	23
+A11	45
+A12	12
+A26	"index_num evaluated"
+A27	1
+[cases]
+CHOOSE	=CHOOSE(2, A4, A5, A6, A7)	"2nd"	XL:CHOOSE.xlsx!CHOOSE!D4
+CHOOSE	=CHOOSE(4, B4, B5, B6, B7)	"Bolts"	XL:CHOOSE.xlsx!CHOOSE!D5
+CHOOSE	=CHOOSE(3,"Wide",115,"world",8)	"world"	XL:CHOOSE.xlsx!CHOOSE!D6
+CHOOSE	=SUM(A9:CHOOSE(2,A10,A11,A12))	68	XL:CHOOSE.xlsx!CHOOSE!B10
+CHOOSE	=SUM(CHOOSE(2,A9:A10,A9:A11,A9:A12))	68	XL:CHOOSE.xlsx!CHOOSE!B11
+CHOOSE	=CHOOSE(-1, A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B16
+CHOOSE	=CHOOSE(0, A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B17
+CHOOSE	=CHOOSE(1, A4)	"1st"	XL:CHOOSE.xlsx!CHOOSE!B18
+CHOOSE	=CHOOSE("test", A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B20
+CHOOSE	=CHOOSE(FALSE, A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B21
+CHOOSE	=CHOOSE(TRUE, A4)	"1st"	XL:CHOOSE.xlsx!CHOOSE!B22
+CHOOSE	=CHOOSE(A25:A27,A4,A5,A6)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B23
+
+# CHOOSECOLS
+[grid]
+A1:E2	{1,2,3,4,5;6,7,8,9,10}
+[cases]
+CHOOSECOLS	=CHOOSECOLS(A1:E2,1,3,5,1)	{1,3,5,1;6,8,10,6}	MS
+CHOOSECOLS	=CHOOSECOLS(A1:E2,-1)	{5;10}	MS	from the end
+CHOOSECOLS	=CHOOSECOLS(A1:E2,{2,-2})	{2,4;7,9}	MS
+CHOOSECOLS	=CHOOSECOLS(A1:E2,0)	#VALUE!	MS
+CHOOSECOLS	=CHOOSECOLS(A1:E2,6)	#VALUE!	MS
+CHOOSECOLS	=CHOOSECOLS(A1:E2,#N/A)	#N/A	DEF
+[grid]
+A1:E1	{1,2,3,4,5}
+A2:E2	{6,7,8,9,10}
+A3:E3	{11,12,13,14,15}
+A4:E4	{16,17,18,19,20}
+A5:E5	{21,22,23,24,25}
+A6:E6	{26,27,28,29,30}
+[cases]
+CHOOSECOLS	=CHOOSECOLS(A1:E6,1,3,5,1)	{1,3,5,1;6,8,10,6;11,13,15,11;16,18,20,16;21,23,25,21;26,28,30,26}	XL:CHOOSECOLS_CHOOSEROWS.xlsx!Sheet1!A9
+CHOOSECOLS	=CHOOSECOLS(A1:E6,-1,-2,3)	{5,4,3;10,9,8;15,14,13;20,19,18;25,24,23;30,29,28}	XL:CHOOSECOLS_CHOOSEROWS.xlsx!Sheet1!A24
+
+# CHOOSEROWS
+[grid]
+A1:B6	{1,2;3,4;5,6;7,8;9,10;11,12}
+[cases]
+CHOOSEROWS	=CHOOSEROWS(A1:B6,1,3,5,1)	{1,2;5,6;9,10;1,2}	MS
+CHOOSEROWS	=CHOOSEROWS(A1:B6,{1;4})	{1,2;7,8}	MS
+CHOOSEROWS	=CHOOSEROWS(A1:B6,-1,-2)	{11,12;9,10}	MS
+CHOOSEROWS	=CHOOSEROWS(A1:B6,0)	#VALUE!	MS
+CHOOSEROWS	=CHOOSEROWS(A1:B6,-7)	#VALUE!	MS
+[grid]
+A1:E1	{1,2,3,4,5}
+A2:E2	{6,7,8,9,10}
+A3:E3	{11,12,13,14,15}
+A4:E4	{16,17,18,19,20}
+A5:E5	{21,22,23,24,25}
+A6:E6	{26,27,28,29,30}
+[cases]
+CHOOSEROWS	=CHOOSEROWS(A1:E6,1,1,5,2)	{1,2,3,4,5;1,2,3,4,5;21,22,23,24,25;6,7,8,9,10}	XL:CHOOSECOLS_CHOOSEROWS.xlsx!Sheet1!A18
+
+# COLUMN
+[grid]
+[cases]
+COLUMN	=COLUMN(D10)	4	MS
+COLUMN	=COLUMN()	27	MS	the formula is in AA1
+COLUMN	=COLUMN(B1:D1)	{2,3,4}	MS
+COLUMN	=COLUMN(XFD1)	16384	DEF
+[grid]
+B2:D2	{1,EMPTY,3}
+[cases]
+COLUMN	=MAX((2:2<>"")*COLUMN(2:2))	4	DEF	last used column; whole rows as in ROW_COLUM.xlsx!Ranges!D18
+[grid]
+C3	"a"
+[cases]
+COLUMN	=MAX((A3:J3<>"")*COLUMN(A3:J3))	3	XL:ROW_COLUM.xlsx!Sheet2!A2
+[grid]
+B1:C1	{4,5}
+A10	3
+A11	4
+[cases]
+COLUMN	=COLUMN(C2:E4)	{3,4,5}	XL:ROW_COLUM.xlsx!Ranges!A1
+COLUMN	=SUM(COLUMN(C2:E2))	12	XL:ROW_COLUM.xlsx!Ranges!F4
+COLUMN	=SUM(COLUMN(OFFSET(C2,0,1,1,3)))	15	XL:ROW_COLUM.xlsx!Ranges!I9
+[grid]
+A1:C1	{"Cell","ROW","COLUM"}
+A2	"A1"
+A3	"S34"
+A4	"AA23"
+A5	"hola"
+A8	"A01"
+E8	"<= Row numbers can start with 0"
+AA23	"Content of AA23"
+S34	"Hey Jude"
+[cases]
+COLUMN	=COLUMN(INDIRECT(A2))	1	XL:ROW_COLUM.xlsx!INDIRECT!C2
+COLUMN	=COLUMN(INDIRECT(A5))	#REF!	XL:ROW_COLUM.xlsx!INDIRECT!C5
+[grid]
+A1	"ROW"
+E1:G1	{"REFERENCES","ROW","COLUMN"}
+K1:L1	{"ROW_INDIRECT","COLUMN_INDIRECT"}
+E2	"A1"
+J3	"A4"
+J4	"D5:E7"
+J5	"$F$9"
+J6	"OTHER!D5"
+J7	"NonExist!W3"
+J8	"h"
+J9	5
+J10	"$RS34"
+J11	"WW$56"
+A12	"COLUM"
+J14	"D:D"
+J16	"$FF:FG"
+J17	"$7:8"
+J18	"$AB:$BC"
+J19	"$12:$23"
+J20	"XFD:XFD"
+J21	"XFE:XFE"
+J22	"05:05"
+M22	"<= Rows can start with 0"
+J23	"SS077:SW090"
+J24	"s:s"
+M24	"<= lowercase is valid"
+[cases]
+COLUMN	=COLUMN(E2)	5	XL:ROW_COLUM.xlsx!ROW_COLUMN!G2
+COLUMN	=COLUMN(INDIRECT(J2))	#REF!	XL:ROW_COLUM.xlsx!ROW_COLUMN!L2
+[grid]
+A1	5
+C1	"<=Points to D4"
+G1:H1	{1,1}
+J1	5.7
+L1:M1	{12.5,5}
+O1:P1	{1,1}
+A3:C3	{7,1,77}
+P3	6
+A4	5
+D4	88
+P4	7
+A5:B5	{-3,2}
+P5	-23.7
+P8	13
+C10	"<=This is not implicit intersection"
+H12	"II can't have an area =>"
+P16	1
+K19	"<= II cannot have an area"
+A21	"Simple Example"
+B22:C22	{"Date ","Ammount"}
+B23:C23	{"Monday",45}
+E23	"SUM every 5 days"
+B24:C24	{"Tuesday",33}
+G24	"Week 1"
+B25:C25	{"Wednesday",123}
+G25	"Week 2"
+B26:C26	{"Thursday",91}
+G26	"Week 3"
+B27:C27	{"Friday",-67}
+B28:C28	{"Monday",82}
+B29:C29	{"Tuesday",43}
+B30:C30	{"Wednesday",57}
+B31:C31	{"Thursday",12}
+I31	42
+B32:C32	{"Friday",-87}
+B33:C33	{"Monday",-123}
+K33	1
+B34:C34	{"Tuesday",45.8}
+B35:C35	{"Wednesday",7}
+B36:C36	{"Thursday",12}
+L36	"<=Refers to I31"
+B37:C37	{"Friday",44}
+L37	"<=Refers to I31"
+Z37	3
+L38	"<=Negative values in width/height produce #VALUE!"
+Z38	1
+W39	"W39"
+Z39:AA39	{2,3}
+A40	"Limits"
+Y40	3
+AA40	1
+A41:C41	{"Refeerence","rows","columns"}
+E41:F41	{"COLUMN","ROW"}
+Y41:AA41	{50,12,-13.5}
+A42:C42	{"A1",0,0}
+Z42	7
+A43:C43	{"A1",-2,1}
+L43	"<= This will not insertsect"
+AA43:AB43	{3,7}
+A44	"A1"
+AB44	5
+A45:C45	{"A1",2,-1}
+A46:C46	{"AA23",12,56}
+A47:C47	{"XFD12",0,0}
+A48:C48	{"XFD12",1,1}
+L48	"<= Numbers > 1 are round down, numbers in between 0 and one are rounded up"
+L54	"<= This evaluates to #VALUE! In EqualTo"
+[cases]
+COLUMN	=COLUMN(OFFSET(INDIRECT(A42),B42,C42))	1	XL:ROW_COLUM.xlsx!OFFSET!E42
+COLUMN	=COLUMN(OFFSET(INDIRECT(A43),B43,C43))	#REF!	XL:ROW_COLUM.xlsx!OFFSET!E43
+
+# COLUMNS
+[grid]
+[cases]
+COLUMNS	=COLUMNS(C1:E4)	3	MS
+COLUMNS	=COLUMNS({1,2,3;4,5,6})	3	MS
+COLUMNS	=COLUMNS(1:1)	16384	DEF
+COLUMNS	=COLUMNS(5)	1	DEF
+COLUMNS	=COLUMNS(#N/A)	#N/A	DEF
+[grid]
+A1:B1	{"Rows","Columns"}
+E2	"ROWS/COLUMNS and OFFSET"
+[cases]
+COLUMNS	=COLUMNS(A1)	1	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!B2
+COLUMNS	=COLUMNS(DE45)	1	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!B3
+COLUMNS	=COLUMNS(OFFSET(B1,5,5,13,30))	30	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!F3
+COLUMNS	=COLUMNS(I5:M19)	5	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!B4
+COLUMNS	=COLUMNS(OFFSET(B18:I39,2,3))	8	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!F4
+COLUMNS	=COLUMNS(OFFSET(S8:Y16,1,1,7))	7	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!F5
+COLUMNS	=COLUMNS(C:C)	1	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!B6
+COLUMNS	=COLUMNS(OFFSET(S8:X19, 3.5, 7.2, 14.9, 2.3))	2	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!F6
+[grid]
+A1:F1	{1,2,3,4,5,6}
+[cases]
+COLUMNS	=COLUMNS(A1:INDEX($A$1:$F$1,4))	4	XL:range_operator_issue_1586.xlsx!RANGE!B9
+[grid]
+Data!A2:D2	{"North","A",12,10}
+Data!E2	=C2*D2
+Data!A3:D3	{"South","B",45,15}
+Data!E3	=C3*D3
+Data!A4:D4	{"East","C",67,20}
+Data!E4	=C4*D4
+Data!A5:D5	{"West","A",23,12}
+Data!E5	=C5*D5
+Data!A6:D6	{"North","B",89,18}
+Data!E6	=C6*D6
+Data!A7:D7	{"South","C",34,25}
+Data!E7	=C7*D7
+Data!A8:D8	{"East","A",56,8}
+Data!E8	=C8*D8
+Data!A9:D9	{"West","B",78,30}
+Data!E9	=C9*D9
+Data!A10:D10	{"North","C",15,22}
+Data!E10	=C10*D10
+Data!A11:D11	{"South","A",92,14}
+Data!E11	=C11*D11
+Data!A12:D12	{"East","B",41,16}
+Data!E12	=C12*D12
+Data!A13:D13	{"West","C",63,11}
+Data!E13	=C13*D13
+Data!A14:D14	{"North","A",27,28}
+Data!E14	=C14*D14
+Data!A15:D15	{"South","B",70,9}
+Data!E15	=C15*D15
+Data!A16:D16	{"East","C",38,19}
+Data!E16	=C16*D16
+Data!A17:D17	{"West","A",55,24}
+Data!E17	=C17*D17
+Data!A18:D18	{"North","B",81,13}
+Data!E18	=C18*D18
+Data!A19:D19	{"South","C",19,21}
+Data!E19	=C19*D19
+Data!A20:D20	{"East","A",48,17}
+Data!E20	=C20*D20
+Data!A21:D21	{"West","B",60,26}
+Data!E21	=C21*D21
+@name	SalesTable	=Data!$A$2:$E$21
+[cases]
+COLUMNS	=COLUMNS(SalesTable)	5	XL:named_ranges_issue_1586.xlsx!Tests!E33
+COLUMNS	=COLUMNS(Data!A2:E21)	5	XL:named_ranges_issue_1586.xlsx!Tests!F33
+[grid]
+[cases]
+COLUMNS	=COLUMNS(NOT({1,0;0,1;1,1}))	2	XL:NOT.xlsx!NOT!B57
+
+# DAVERAGE
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DAVERAGE	=DAVERAGE(A4:E10,"Yield",A1:B2)	12	MS
+DAVERAGE	=DAVERAGE(A4:E10,3,A4:E10)	13	MS	the database as its own criteria
+DAVERAGE	=DAVERAGE(A4:E10,"Yield",A1:F2)	10	DEF	two conditions on one field
+DAVERAGE	=DAVERAGE(A4:E10,"Nope",A1:B2)	#VALUE!	DEF	no such field
+[grid]
+A1:C5	{"Salesperson","Category","Sales";"Davolio","Meat",450;"davolio","Produce",6328;"Buchanan","Produce",6544;"Davolion","Produce",10}
+E1:E2	{EMPTY;TRUE}
+E2	=C2>AVERAGE($C$2:$C$5)
+G1	"Salesperson"
+G2	"Dav"
+H1	"Salesperson"
+H2	"=Davolio"
+I1:I2	{"Salesperson";"D*n"}
+[cases]
+DAVERAGE	=DAVERAGE(A1:C5,"Sales",E1:E2)	6436	MS	a formula is evaluated for every record
+DAVERAGE	=DAVERAGE(A1:C5,"Sales",G1:G2)	~2262.67	MS	text matches whatever begins with it
+DAVERAGE	=DAVERAGE(A1:C5,"Sales",H1:H2)	3389	MS	"=text" matches the whole cell, case does not matter
+DAVERAGE	=DAVERAGE(A1:C5,"Sales",I1:I2)	10	MS	wildcards
+[grid]
+A1:B1	{"Tree","Height"}
+F1	"Height"
+H1	"Tree"
+A2:B2	{"=Apple",">10"}
+F2	"<16"
+H2	"*pp*"
+A4:E4	{"Tree","Height","Age","Yield","Profit"}
+A5:E5	{"Apple",18,20,14,105}
+A6:E6	{"Pear",12,12,10,96}
+A7:E7	{"Cherry",13,14,9,105}
+A8:E8	{"Apple",14,15,10,75}
+A9:E9	{"Pear",9,8,8,76.8}
+A10:E10	{"Apple",8,9,6,45}
+[cases]
+DAVERAGE	=DAVERAGE(A4:E10, "Yield", A1:B2)	12	XL:DAVERAGE.xlsx!Sheet1!A12
+DAVERAGE	=DAVERAGE(A4:E10, 3, A4:E10)	13	XL:DAVERAGE.xlsx!Sheet1!A13
+DAVERAGE	=DAVERAGE(A4:E10,"Yield", F1:F2)	8.6	XL:DAVERAGE.xlsx!Sheet1!A16
+DAVERAGE	=DAVERAGE(A4:E10,D4,H1:H2)	10	XL:DAVERAGE.xlsx!Sheet1!A17
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:F14	{"Region","Region","Product","Region","Quarter","Units"}
+A15:F15	{"East","East","Widget","East","Q1",">100"}
+D16:E16	{"West","Q2"}
+[cases]
+DAVERAGE	=DAVERAGE($A$1:$G$11,$F$1,A14:A15)	21500	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!D28
+DAVERAGE	=DAVERAGE($A$1:$G$11,E1,B14:C15)	160	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!D29
+DAVERAGE	=DAVERAGE($A$1:$G$11,F1,D14:E16)	9000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!D30
+DAVERAGE	=DAVERAGE(A1:G11,F1,F14:F15)	22685.714285714286	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!D31
+
+# DCOUNT
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DCOUNT	=DCOUNT(A4:E10,"Age",A1:F2)	1	MS
+DCOUNT	=DCOUNT(A4:E10,,A1:A2)	3	MS	without a field all matching records count
+DCOUNT	=DCOUNT(A4:E10,"Tree",A1:A2)	0	MS	text does not count
+[grid]
+A1:H1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Benefits","Date"}
+A2:H2	{"East","Alice","Q1","Widget",120,12000,12000,45306}
+A3:H3	{"West","Bob","Q1","Gadget",80,9600,9600,45324}
+A4:F4	{"East","Cara","Q2","Widget",200,20000}
+H4	45392
+A5:F5	{"South","Dan","Q1","Widget",150,15000}
+H5	45369
+A6:F6	{"West","Ella","Q2","Gadget",50,6000}
+H6	45434
+A7:F7	{"East","Frank","Q3","Gizmo",300,30000}
+H7	45481
+A8:H8	{"North","Gina","Q3","Widget",100,11000,11000,45503}
+A9:F9	{"West","Hank","Q3","Widget",400,38000}
+H9	45515
+A10:F10	{"East","Ivy","Q4","Gadget",250,24000}
+H10	45571
+A11:H11	{"South","Jake","Q4","Widget",200,19800,19800,45621}
+A14:F14	{"Region","Region","Product","Region","Quarter","Units"}
+H14:L14	{"Units","Revenue","Date","Product","Revenue"}
+A15:F15	{"East","East","Widget","East","Q1",">100"}
+H15:K15	{">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DCOUNT	=DCOUNT($A$1:$H$11,$F$1,A14:A15)	4	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B28
+DCOUNT	=DCOUNT($A$1:$H$11,E1,B14:C15)	2	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B29
+DCOUNT	=DCOUNT($A$1:$H$11,F1,D14:E16)	2	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B30
+DCOUNT	=DCOUNT(A1:H11,F1,F14:F15)	7	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B31
+DCOUNT	=DCOUNT(A1:H11,F1,H14:I15)	3	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B32
+DCOUNT	=DCOUNT(A1:H11,F1,J14:J15)	5	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B33
+DCOUNT	=DCOUNT(A1:H11,F1,K14:K15)	4	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B34
+DCOUNT	=DCOUNT(A1:H11,F1,L14:L15)	10	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!B35
+
+# DCOUNTA
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DCOUNTA	=DCOUNTA(A4:E10,"Profit",A1:F2)	1	MS
+DCOUNTA	=DCOUNTA(A4:E10,"Tree",A1:A2)	3	MS
+DCOUNTA	=DCOUNTA(A4:E10,,A1:A3)	5	MS	rows of criteria are alternatives
+[grid]
+A1:H1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Benefits","Date"}
+A2:H2	{"East","Alice","Q1","Widget",120,12000,12000,45306}
+A3:H3	{"West","Bob","Q1","Gadget",80,9600,9600,45324}
+A4:F4	{"East","Cara","Q2","Widget",200,20000}
+H4	45392
+A5:F5	{"South","Dan","Q1","Widget",150,15000}
+H5	45369
+A6:F6	{"West","Ella","Q2","Gadget",50,6000}
+H6	45434
+A7:F7	{"East","Frank","Q3","Gizmo",300,30000}
+H7	45481
+A8:H8	{"North","Gina","Q3","Widget",100,11000,11000,45503}
+A9:F9	{"West","Hank","Q3","Widget",400,38000}
+H9	45515
+A10:F10	{"East","Ivy","Q4","Gadget",250,24000}
+H10	45571
+A11:H11	{"South","Jake","Q4","Widget",200,19800,19800,45621}
+A14:F14	{"Region","Region","Product","Region","Quarter","Units"}
+H14:L14	{"Units","Revenue","Date","Product","Revenue"}
+A15:F15	{"East","East","Widget","East","Q1",">100"}
+H15:K15	{">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DCOUNTA	=DCOUNTA($A$1:$H$11,$F$1,$A$14:$A$15)	4	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C28
+DCOUNTA	=DCOUNTA($A1:$H11,$E1,$B14:$C15)	2	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C29
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$D14:$E16)	2	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C30
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$F14:$F15)	7	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C31
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$H14:$I15)	3	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C32
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$J14:$J15)	5	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C33
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$K14:$K15)	4	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C34
+DCOUNTA	=DCOUNTA($A1:$H11,$F1,$L14:$L15)	10	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DCOUNT_DCOUNTA!C35
+
+# DGET
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DGET	=DGET(A4:E10,"Yield",A1:A3)	#NUM!	MS	more than one record
+DGET	=DGET(A4:E10,"Yield",A1:F2)	10	DEF	exactly one record
+DGET	=DGET(A4:E10,"Yield",H1:H2)	#VALUE!	MS	no record
+[grid]
+A1:H1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date","Contractor"}
+A2:H2	{"East","Alice","Q1","Widget",120,12000,45306,TRUE}
+A3:H3	{"West","Bob","Q1","Gadget",80,9600,45324,FALSE}
+A4:H4	{"East","Cara","Q2","Widget",200,20000,45392,TRUE}
+A5:H5	{"South","Dan","Q1","Widget",150,15000,45369,TRUE}
+A6:H6	{"West","Ella","Q2","Gadget",50,6000,45434,FALSE}
+A7:H7	{"East","Frank","Q3","Gizmo",300,30000,45481,TRUE}
+A8:H8	{"North","Gina","Q3","Widget",100,11000,45503,FALSE}
+A9:H9	{"West","Hank","Q3","Widget",400,38000,45515,FALSE}
+A10:H10	{"East","Ivy","Q4","Gadget",250,24000,45571,TRUE}
+A11:H11	{"South","Jake","Q4","Widget",200,19800,45621,TRUE}
+A14:K14	{"Region","Region","Region","Rgn","Region","Product","Region","Product","Units","Units","Revenue"}
+A15:K15	{"North","East","North-East","North-East","North","Widget","North","Widget",100,">100",">35000"}
+G16:H16	{"South","Gizmo"}
+[cases]
+DGET	=DGET($A$1:$H$11,$F$1,A14:A15)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B24
+DGET	=DGET($A$1:$H$11,$F$1,B14:B15)	#NUM!	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B25
+DGET	=DGET($A$1:$H$11,$F$1,C14:C15)	#VALUE!	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B26
+DGET	=DGET($A$1:$H$11,$F$1,D14:D15)	#VALUE!	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B27
+DGET	=DGET($A$1:$H$11,$F$1,E14:F15)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B28
+DGET	=DGET($A$1:$H$11,$F$1,G14:H16)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B29
+DGET	=DGET($A$1:$H$11,$F$1,I14:I15)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B30
+DGET	=DGET(A1:G11,F1,J14:K15)	38000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DGET!B31
+
+# DMAX
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DMAX	=DMAX(A4:E10,"Profit",A1:F3)	96	DEF	apples of 10 to 16 feet and all pears
+DMAX	=DMAX(A4:E10,"Profit",A1:A2)	105	DEF	all apples
+DMAX	=DMAX(A4:E10,"Profit",H1:H2)	0	DEF	no record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DMAX	=DMAX($A$1:$G$11,$F$1,A14:A15)	30000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C28
+DMAX	=DMAX($A$1:$G$11,E1,B14:C15)	200	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C29
+DMAX	=DMAX($A$1:$G$11,F1,D14:E16)	12000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C30
+DMAX	=DMAX(A1:G11,F1,F14:F15)	38000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C31
+DMAX	=DMAX(A1:G11,F1,G14:H15)	19800	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C32
+DMAX	=DMAX(A1:G11,F1,I14:I15)	38000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C33
+DMAX	=DMAX(A1:G11,F1,J14:J15)	30000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C34
+DMAX	=DMAX(A1:G11,F1,K14:K15)	38000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!C35
+
+# DMIN
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DMIN	=DMIN(A4:E10,"Profit",A1:B2)	75	MS	apple trees over 10 feet
+DMIN	=DMIN(A4:E10,"Profit",A1:A3)	45	DEF
+DMIN	=DMIN(A4:E10,5,H1:H2)	0	DEF	no record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DMIN	=DMIN($A$1:$G$11,$F$1,A14:A15)	12000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B28
+DMIN	=DMIN($A$1:$G$11,$E$1,B14:C15)	120	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B29
+DMIN	=DMIN(A1:G11,F1,D14:E16)	6000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B30
+DMIN	=DMIN(A1:G11,F1,F14:F15)	12000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B31
+DMIN	=DMIN(A1:G11,F1,G14:H15)	12000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B32
+DMIN	=DMIN(A1:G11,F1,I14:I15)	11000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B33
+DMIN	=DMIN(A1:G11,F1,J14:J15)	6000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B34
+DMIN	=DMIN(A1:G11,F1,K14:K15)	6000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!B35
+
+# DPRODUCT
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DPRODUCT	=DPRODUCT(A4:E10,"Yield",A1:B2)	140	DEF	14*10
+DPRODUCT	=DPRODUCT(A4:E10,"Yield",A1:F3)	800	MS	10*10*8
+DPRODUCT	=DPRODUCT(A4:E10,"Yield",H1:H2)	0	DEF	no record
+[grid]
+A1:H1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date","Contractor"}
+A2:H2	{"East","Alice","Q1","Widget",120,12000,45306,TRUE}
+A3:H3	{"West","Bob","Q1","Gadget",80,9600,45324,FALSE}
+A4:H4	{"East","Cara","Q2","Widget",200,20000,45392,TRUE}
+A5:H5	{"South","Dan","Q1","Widget",150,15000,45369,TRUE}
+A6:H6	{"West","Ella","Q2","Gadget",50,6000,45434,FALSE}
+A7:H7	{"East","Frank","Q3","Gizmo",300,30000,45481,TRUE}
+A8:H8	{"North","Gina","Q3","Widget",100,11000,45503,FALSE}
+A9:H9	{"West","Hank","Q3","Widget",400,38000,45515,FALSE}
+A10:H10	{"East","Ivy","Q4","Gadget",250,24000,45571,TRUE}
+A11:H11	{"South","Jake","Q4","Widget",200,19800,45621,TRUE}
+A14:K14	{"Region","Region","Region","Rgn","Region","Product","Region","Product","Units","Units","Revenue"}
+A15:K15	{"North","East","North-East","North-East","North","WiDPRODUCT","North","WiDPRODUCT",100,">100",">35000"}
+G16:H16	{"South","Gizmo"}
+[cases]
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,A14:A15)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B24
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,B14:B15)	172800000000000000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B25
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,C14:C15)	0	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B26
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,D14:D15)	0	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B27
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,E14:F15)	0	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B28
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,G14:H16)	0	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B29
+DPRODUCT	=DPRODUCT($A$1:$H$11,$F$1,I14:I15)	11000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B30
+DPRODUCT	=DPRODUCT(A1:G11,F1,J14:K15)	38000	XL:DCOUNT_DCOUNTA_DGET_DPRODUCT.xlsx!DPRODUCT!B31
+
+# DROP
+[grid]
+A2:C4	{1,2,3;4,5,6;7,8,9}
+[cases]
+DROP	=DROP(A2:C4,2)	{7,8,9}	MS
+DROP	=DROP(A2:C4,,2)	{3;6;9}	MS
+DROP	=DROP(A2:C4,-2)	{1,2,3}	MS
+DROP	=DROP(A2:C4,2,2)	9	MS
+DROP	=DROP(A2:C4,,-1)	{1,2;4,5;7,8}	MS
+DROP	=DROP(A2:C4,3)	#CALC!	MS	nothing left
+DROP	=DROP(A2:C4,0)	{1,2,3;4,5,6;7,8,9}	DEF
+DROP	=DROP(A2:C4,#N/A)	#N/A	DEF
+[grid]
+A2	"Monday"
+A3	"Tuesday"
+A4	"Wednesday"
+A5	"Thursday"
+A6	"Friday"
+A7	"Saturday"
+A8	"Sunday"
+A13:I13	{"January","February","March","April","May","June","July","August","September"}
+A14:I14	{"January","February","March","April","May","June","July","August","September"}
+A15:I15	{"January","February","March","April","May","June","July","August","September"}
+A16:I16	{"January","February","March","April","May","June","July","August","September"}
+[cases]
+DROP	=DROP(A2:A8,2)	{"Wednesday";"Thursday";"Friday";"Saturday";"Sunday"}	XL:DROP_TAKE.xlsx!Sheet1!B2
+DROP	=DROP(A2:A8,-2)	{"Monday";"Tuesday";"Wednesday";"Thursday";"Friday"}	XL:DROP_TAKE.xlsx!Sheet1!O2
+DROP	=DROP(A13:I16, 3,6)	{"July","August","September"}	XL:DROP_TAKE.xlsx!Sheet1!M19
+
+# DSTDEV
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DSTDEV	=DSTDEV(A4:E10,"Yield",A1:A3)	~2.96648	MS
+DSTDEV	=DSTDEV(A4:E10,"Yield",A1:F2)	#DIV/0!	DEF	one record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DSTDEV	=DSTDEV($A$1:$G$11,$F$1,A14:A15)	7549.83443527075	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D28
+DSTDEV	=DSTDEV($A$1:$G$11,E1,B14:C15)	56.568542494923804	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D29
+DSTDEV	=DSTDEV($A$1:$G$11,F1,D14:E16)	4242.640687119285	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D30
+DSTDEV	=DSTDEV(A1:G11,F1,F14:F15)	8930.738784562855	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D31
+DSTDEV	=DSTDEV(A1:G11,F1,G14:H15)	3934.4631145812004	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D32
+DSTDEV	=DSTDEV(A1:G11,F1,I14:I15)	10211.17035407793	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D33
+DSTDEV	=DSTDEV(A1:G11,F1,J14:J15)	11447.270417003348	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D34
+DSTDEV	=DSTDEV(A1:G11,F1,K14:K15)	9960.388211979156	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!D35
+
+# DSTDEVP
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DSTDEVP	=DSTDEVP(A4:E10,"Yield",A1:A3)	~2.653300	MS
+DSTDEVP	=DSTDEVP(A4:E10,"Yield",A1:F2)	0	DEF	one record
+DSTDEVP	=DSTDEVP(A4:E10,"Yield",H1:H2)	#DIV/0!	DEF	no record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DSTDEVP	=DSTDEVP($A$1:$G$11,$F$1,A14:A15)	6538.34841531101	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E28
+DSTDEVP	=DSTDEVP($A$1:$G$11,E1,B14:C15)	40	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E29
+DSTDEVP	=DSTDEVP($A$1:$G$11,F1,D14:E16)	3000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E30
+DSTDEVP	=DSTDEVP(A1:G11,F1,F14:F15)	8268.257472566578	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E31
+DSTDEVP	=DSTDEVP(A1:G11,F1,G14:H15)	3212.475680841802	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E32
+DSTDEVP	=DSTDEVP(A1:G11,F1,I14:I15)	9133.148416619539	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E33
+DSTDEVP	=DSTDEVP(A1:G11,F1,J14:J15)	9913.626985114983	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E34
+DSTDEVP	=DSTDEVP(A1:G11,F1,K14:K15)	9449.253938803846	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!E35
+
+# DSUM
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DSUM	=DSUM(A4:E10,"Profit",A1:A2)	225	MS
+DSUM	=DSUM(A4:E10,"Profit",A1:F3)	248	MS
+DSUM	=DSUM(A4:E10,5,A1:A2)	225	MS	field by number
+DSUM	=DSUM(A4:E10,"Profit",H1:H3)	503	DEF	a blank row of criteria matches everything
+DSUM	=DSUM(A4:E10,6,A1:A2)	#VALUE!	DEF	no such column
+DSUM	=DSUM(A4:E10,"Profit",H1:H2)	0	DEF	no record
+DSUM	=DSUM(A4:E4,"Profit",A1:A2)	#VALUE!	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E43	a database of headers only
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DSUM	=DSUM($A$1:$G$11,$F$1,A14:A15)	86000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E28
+DSUM	=DSUM($A$1:$G$11,E1,B14:C15)	320	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E29
+DSUM	=DSUM($A$1:$G$11,F1,D14:E16)	18000	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E30
+DSUM	=DSUM(A1:G11,F1,F14:F15)	158800	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E31
+DSUM	=DSUM(A1:G11,F1,G14:H15)	46800	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E32
+DSUM	=DSUM(A1:G11,F1,I14:I15)	122800	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E33
+DSUM	=DSUM(A1:G11,F1,J14:J15)	69600	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E34
+DSUM	=DSUM(A1:G11,F1,K14:K15)	185400	XL:DMIN_DMAX_DAVERAGE_DSUM.xlsx!DMIN_DMAX_DAVERAGE_DSUM!E35
+
+# DVAR
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DVAR	=DVAR(A4:E10,"Yield",A1:A3)	8.8	MS
+DVAR	=DVAR(A4:E10,"Yield",A1:F2)	#DIV/0!	DEF	one record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DVAR	=DVAR($A$1:$G$11,$F$1,A14:A15)	57000000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B28
+DVAR	=DVAR($A$1:$G$11,$E$1,B14:C15)	3200	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B29
+DVAR	=DVAR(A1:G11,F1,D14:E16)	18000000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B30
+DVAR	=DVAR(A1:G11,F1,F14:F15)	79758095.23809521	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B31
+DVAR	=DVAR(A1:G11,F1,G14:H15)	15480000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B32
+DVAR	=DVAR(A1:G11,F1,I14:I15)	104268000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B33
+DVAR	=DVAR(A1:G11,F1,J14:J15)	131040000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B34
+DVAR	=DVAR(A1:G11,F1,K14:K15)	99209333.33333333	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!B35
+
+# DVARP
+[grid]
+A1:F3	{"Tree","Height","Age","Yield","Profit","Height";"=Apple",">10",EMPTY,EMPTY,EMPTY,"<16";"=Pear",EMPTY,EMPTY,EMPTY,EMPTY,EMPTY}
+A4:E10	{"Tree","Height","Age","Yield","Profit";"Apple",18,20,14,105;"Pear",12,12,10,96;"Cherry",13,14,9,105;"Apple",14,15,10,75;"Pear",9,8,8,77;"Apple",8,9,6,45}
+H1:H2	{"Tree";"=Plum"}
+[cases]
+DVARP	=DVARP(A4:E10,"Yield",A1:A3)	7.04	MS
+DVARP	=DVARP(A4:E10,"Yield",A1:F2)	0	DEF	one record
+[grid]
+A1:G1	{"Region","Salesperson","Quarter","Product","Units","Revenue","Date"}
+A2:G2	{"East","Alice","Q1","Widget",120,12000,45306}
+A3:G3	{"West","Bob","Q1","Gadget",80,9600,45324}
+A4:G4	{"East","Cara","Q2","Widget",200,20000,45392}
+A5:G5	{"South","Dan","Q1","Widget",150,15000,45369}
+A6:G6	{"West","Ella","Q2","Gadget",50,6000,45434}
+A7:G7	{"East","Frank","Q3","Gizmo",300,30000,45481}
+A8:G8	{"North","Gina","Q3","Widget",100,11000,45503}
+A9:G9	{"West","Hank","Q3","Widget",400,38000,45515}
+A10:G10	{"East","Ivy","Q4","Gadget",250,24000,45571}
+A11:G11	{"South","Jake","Q4","Widget",200,19800,45621}
+A14:K14	{"Region","Region","Product","Region","Quarter","Units","Units","Revenue","Date","Product","Revenue"}
+A15:J15	{"East","East","Widget","East","Q1",">100",">100","<20000",">=2024-07-01","G*"}
+D16:E16	{"West","Q2"}
+[cases]
+DVARP	=DVARP($A$1:$G$11,$F$1,A14:A15)	42750000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C28
+DVARP	=DVARP($A$1:$G$11,E1,B14:C15)	1600	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C29
+DVARP	=DVARP($A$1:$G$11,F1,D14:E16)	9000000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C30
+DVARP	=DVARP(A1:G11,F1,F14:F15)	68364081.63265306	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C31
+DVARP	=DVARP(A1:G11,F1,G14:H15)	10320000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C32
+DVARP	=DVARP(A1:G11,F1,I14:I15)	83414400	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C33
+DVARP	=DVARP(A1:G11,F1,J14:J15)	98280000	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C34
+DVARP	=DVARP(A1:G11,F1,K14:K15)	89288400	XL:DVAR_DVARP_DSTDEV_DSTDEVP.xlsx!DVAR_DVARP_DSTDEV_DSTDEVP!C35
+
+# EXPAND
+[grid]
+A2:B3	{1,2;3,4}
+[cases]
+EXPAND	=EXPAND(A2:B3,3,3)	{1,2,#N/A;3,4,#N/A;#N/A,#N/A,#N/A}	MS
+EXPAND	=EXPAND(A2,3,3,"-")	{1,"-","-";"-","-","-";"-","-","-"}	MS
+EXPAND	=EXPAND(A2:B3,1)	#VALUE!	MS	smaller than the array
+EXPAND	=EXPAND(A2:B3,,3,0)	{1,2,0;3,4,0}	MS	missing rows are not expanded
+[grid]
+A5:C5	{1,2,3}
+A6:C6	{4,5,6}
+[cases]
+EXPAND	=EXPAND(A5:C6,6)	{1,2,3;4,5,6;#N/A,#N/A,#N/A;#N/A,#N/A,#N/A;#N/A,#N/A,#N/A;#N/A,#N/A,#N/A}	XL:EXPAND.xlsx!Sheet1!E5
+EXPAND	=EXPAND(A5:C6,4,4,"x")	{1,2,3,"x";4,5,6,"x";"x","x","x","x";"x","x","x","x"}	XL:EXPAND.xlsx!Sheet1!I5
+[grid]
+A2:C2	{1,2,3}
+A3:C3	{4,5,6}
+[cases]
+EXPAND	=EXPAND(A2:C3,4,5)	{1,2,3,#N/A,#N/A;4,5,6,#N/A,#N/A;#N/A,#N/A,#N/A,#N/A,#N/A;#N/A,#N/A,#N/A,#N/A,#N/A}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C34
+EXPAND	=EXPAND(A2:C3,,5)	{1,2,3,#N/A,#N/A;4,5,6,#N/A,#N/A}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C38
+EXPAND	=EXPAND(A2:C3,4,)	{1,2,3;4,5,6;#N/A,#N/A,#N/A;#N/A,#N/A,#N/A}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C42
+EXPAND	=EXPAND(A2:C3,,5,"x")	{1,2,3,"x","x";4,5,6,"x","x"}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C46
+EXPAND	=EXPAND(A2:C3,4,,"x")	{1,2,3;4,5,6;"x","x","x";"x","x","x"}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C50
+EXPAND	=EXPAND(A2:C3,,)	{1,2,3;4,5,6}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C54
+EXPAND	=EXPAND(A2:C3,Z99,5)	#VALUE!	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C58
+EXPAND	=EXPAND(A2:C3,,2)	#VALUE!	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C62
+
+# FILTER
+[grid]
+A1:C5	{"Region","Item",1;"East","Apple",6380;"West","Grape",5619;"North","Pear",4565;"East","Grape",5323}
+[cases]
+FILTER	=FILTER(A2:C5,B2:B5="Apple","")	{"East","Apple",6380}	MS
+FILTER	=FILTER(A2:C5,(B2:B5="Grape")*(A2:A5="East"),"")	{"East","Grape",5323}	MS	both conditions
+FILTER	=FILTER(A2:A5,(B2:B5="Pear")+(A2:A5="West"))	{"West";"North"}	MS	either condition
+FILTER	=FILTER(A2:C5,B2:B5="Kiwi","none")	"none"	MS
+FILTER	=FILTER(A2:C5,B2:B5="Kiwi")	#CALC!	MS	empty array
+FILTER	=FILTER(A2:C5,{TRUE,FALSE,TRUE})	{"East",6380;"West",5619;"North",4565;"East",5323}	MS	columns
+FILTER	=FILTER(A2:C5,{1;0;#N/A;1})	#N/A	MS	error in include
+FILTER	=FILTER(A2:C5,{1;0;1})	#VALUE!	DEF	sizes differ
+FILTER	=ISREF(FILTER(A2:A3,{0;0},A4:A5))	FALSE	XL:ISREF.xlsx!Sheet1!D17
+[grid]
+A1	1
+G1:H1	{3,"yes"}
+A2	2
+G2:H2	{5,1}
+A3	3
+G3:H3	{7,1}
+A4	4
+A9:C9	{"a","Finance","HR"}
+A10:C10	{"b","Calc","HR"}
+A11:C11	{"c","Finance","Calc"}
+A12:C12	{"d","Calc","Calc"}
+[cases]
+FILTER	=FILTER(A1:A4,  A1:A4>3)	4	XL:FILTER_ERRORS.xlsx!Sheet1!C1
+FILTER	=FILTER(G1:G3,H1:H3)	#VALUE!	XL:FILTER_ERRORS.xlsx!Sheet1!J1
+FILTER	=FILTER(A9:A12,(B9:B12="Finance")+(C9:C12="HR"))	{"a";"b";"c"}	XL:FILTER_ERRORS.xlsx!Sheet1!E9
+FILTER	=FILTER(A9:A12,(B9:B12="Finance")*(C9:C12="HR"))	"a"	XL:FILTER_ERRORS.xlsx!Sheet1!F9
+[grid]
+A2	23
+A3	24
+A4	12
+A5	8
+A6	9
+A7	12
+[cases]
+FILTER	=FILTER(A2:A12, A2:A12>10)	{23;24;12;12}	XL:SORT.xlsx!Sheet3!C2
+
+# FLATTEN
+[grid]
+A1:B4	{1,2;3,4}
+B3	5
+B4	6
+[cases]
+FLATTEN	=FLATTEN(A1:B2,"sample middle",B3:B4)	{1;2;3;4;"sample middle";5;6}	GS
+FLATTEN	=FLATTEN({"A";"B"}&"|"&{1,2})	{"A|1";"A|2";"B|1";"B|2"}	GS
+FLATTEN	=ROWS(FLATTEN(A1:B4))	8	GS	empty cells are kept
+FLATTEN	=FLATTEN({1,#N/A})	{1;#N/A}	DEF
+
+# FORMULATEXT
+[grid]
+A2	=SUM(B1:B2)
+A3	5
+A5	=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(3)
+[cases]
+FORMULATEXT	=FORMULATEXT(A2)	"=SUM(B1:B2)"	MS
+FORMULATEXT	=FORMULATEXT(A3)	#N/A	MS	no formula
+FORMULATEXT	=FORMULATEXT(A4)	#N/A	MS	empty
+FORMULATEXT	=FORMULATEXT(A5)	"=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(3)"	MS	optional parameters are written in brackets
+[grid]
+D1	4
+B10	=MATCH(4,D1,0)
+B11	=MATCH(4,D1)
+[cases]
+FORMULATEXT	=FORMULATEXT(B10)	"=MATCH(4,D1,0)"	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!A10
+FORMULATEXT	=FORMULATEXT(B11)	"=MATCH(4,D1)"	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!A11
+[grid]
+B2	FALSE
+B3	=""
+B4	0
+B11	=MATCH(A1,B1:B4,0)
+B12	=MATCH(A1,B1:B3,0)
+[cases]
+FORMULATEXT	=FORMULATEXT(B11)	"=MATCH(A1,B1:B4,0)"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!A11
+FORMULATEXT	=FORMULATEXT(B12)	"=MATCH(A1,B1:B3,0)"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!A12
+[grid]
+E1	10
+E2	20
+E3	30
+E4	40
+E5	50
+B11	=MATCH(35,E:E,1)
+B12	=MATCH(35,E:E)
+[cases]
+FORMULATEXT	=FORMULATEXT(B11)	"=MATCH(35,E:E,1)"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!A11
+FORMULATEXT	=FORMULATEXT(B12)	"=MATCH(35,E:E)"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!A12
+[grid]
+E1	1
+B13	=VLOOKUP(A1,D1:E1,2,FALSE)
+B14	=VLOOKUP(0,D1:E1,2,FALSE)
+[cases]
+FORMULATEXT	=FORMULATEXT(B13)	"=VLOOKUP(A1,D1:E1,2,FALSE)"	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!A13
+FORMULATEXT	=FORMULATEXT(B14)	"=VLOOKUP(0,D1:E1,2,FALSE)"	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!A14
+
+# GROUPBY
+[grid]
+A1:D7	{"Year","City","Item","Sales";2020,"Rome","x",10;2020,"Oslo","x",20;2021,"Rome","y",30;2021,"Rome","x",40;2020,"Rome","y",50;2021,"Oslo","x",60}
+F2:F7	{TRUE;TRUE;TRUE;TRUE;FALSE;FALSE}
+[cases]
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM)	{2020,80;2021,130;"Total",210}	MS	grand total by default
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM,,,-2)	{2021,130;2020,80;"Total",210}	MS	sorted by the values, largest first
+GROUPBY	=GROUPBY(A1:A7,D1:D7,SUM,3)	{"Year","Sales";2020,80;2021,130;"Total",210}	MS	headers shown
+GROUPBY	=GROUPBY(A1:A7,D1:D7,SUM,1)	{2020,80;2021,130;"Total",210}	MS	headers not shown
+GROUPBY	=GROUPBY(A1:A7,D1:D7,SUM)	{2020,80;2021,130;"Total",210}	WEB:exceljet.net	headers found by themselves
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM,,0)	{2020,80;2021,130}	MS	no totals
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM,,-1)	{"Total",210;2020,80;2021,130}	MS	total on top
+GROUPBY	=GROUPBY(A2:B7,D2:D7,SUM,0,2)	{2020,"Oslo",20;2020,"Rome",60;2020,"",80;2021,"Oslo",60;2021,"Rome",70;2021,"",130;"Grand Total","",210}	WEB:ablebits.com	subtotals
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM,,2)	#VALUE!	WEB:exceljet.net	subtotals need two row fields
+GROUPBY	=GROUPBY(A2:A7,D2:D7,SUM,,,,F2:F7)	{2020,30;2021,70;"Total",100}	MS	filter_array
+GROUPBY	=GROUPBY(A2:B7,D2:D7,SUM,0,0,,,1)	{2020,"Oslo",20;2020,"Rome",60;2021,"Oslo",60;2021,"Rome",70}	MS	table relationship
+GROUPBY	=GROUPBY(A2:B7,D2:D7,SUM,0,2,,,1)	#VALUE!	MS	a table has no subtotals
+GROUPBY	=GROUPBY(A2:A7,D2:D7,PERCENTOF,0,0)	{2020,0.38095238095238093;2021,0.6190476190476191}	MS
+GROUPBY	=GROUPBY(A2:A7,D2:D7,LAMBDA(v,MAX(v)-MIN(v)),0,0)	{2020,40;2021,30}	MS
+GROUPBY	=GROUPBY(A1:A7,D1:D7,HSTACK(COUNT,SUM),1)	{"","COUNT","SUM";2020,3,80;2021,3,130;"Total",6,210}	WEB:exceljet.net	several functions add a header row
+GROUPBY	=GROUPBY(A1:A7,D1:D7,HSTACK(COUNT,SUM),3)	{"","COUNT","SUM";"Year","Sales","Sales";2020,3,80;2021,3,130;"Total",6,210}	WEB:exceljet.net	source headers go second
+GROUPBY	=GROUPBY(A2:A7,D2:D7,VSTACK(HSTACK(COUNT,SUM),{"Orders","Cost"}),0)	{"","Orders","Cost";2020,3,80;2021,3,130;"Total",6,210}	WEB:exceljet.net	own labels
+GROUPBY	=GROUPBY(A2:A7,D2:D7,VSTACK(HSTACK(COUNT,SUM),{"Orders","Cost","More"}),0)	#VALUE!	WEB:exceljet.net	one label for each function
+GROUPBY	=GROUPBY(A2:A7,D2:D6,SUM)	#VALUE!	DEF	sizes differ
+
+# HLOOKUP
+[grid]
+A1:C4	{"Axles","Bearings","Bolts";4,4,9;5,7,10;6,8,11}
+[cases]
+HLOOKUP	=HLOOKUP("Axles",A1:C4,2,TRUE)	4	MS
+HLOOKUP	=HLOOKUP("Bearings",A1:C4,3,FALSE)	7	MS
+HLOOKUP	=HLOOKUP("B",A1:C4,3,TRUE)	5	MS	largest value below "B"
+HLOOKUP	=HLOOKUP("Bolts",A1:C4,4)	11	MS
+HLOOKUP	=HLOOKUP(3,{1,2,3;"a","b","c";"d","e","f"},2,TRUE)	"c"	MS
+HLOOKUP	=HLOOKUP("Bolt?",A1:C4,2,FALSE)	9	MS	wildcard
+HLOOKUP	=HLOOKUP("Axles",A1:C4,0)	#VALUE!	MS
+HLOOKUP	=HLOOKUP("Axles",A1:C4,5)	#REF!	MS
+HLOOKUP	=HLOOKUP("A",A1:C4,2)	#N/A	MS	below the first value
+[grid]
+C9	1
+[cases]
+HLOOKUP	=HLOOKUP(A1,C8:C9,2,FALSE)	#N/A	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!B24
+HLOOKUP	=HLOOKUP(0,C8:C9,2,FALSE)	#N/A	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!B25
+[grid]
+A1:C1	{1,"one",10}
+A2:C2	{2,"two",20}
+[cases]
+HLOOKUP	=HLOOKUP(1,$A$1:$C$2,0, FALSE)	#VALUE!	XL:HLOOKUP_VLOOKUP_issue_1762.xlsx!HLOOKUP!E1
+HLOOKUP	=HLOOKUP(1,$A$1:$C$2,1.9, FALSE)	1	XL:HLOOKUP_VLOOKUP_issue_1762.xlsx!HLOOKUP!F1
+[grid]
+[cases]
+HLOOKUP	=HLOOKUP(2,{1,2,3;"a","b","c"},2,FALSE)	"b"	XL:MATCH_LOOKUP_arrays.xlsx!HLOOKUP!D4
+HLOOKUP	=HLOOKUP("b",VSTACK({"a","b","c"},{10,20,30}),2,FALSE)	20	XL:MATCH_LOOKUP_arrays.xlsx!HLOOKUP!D5
+[grid]
+D1	4
+[cases]
+HLOOKUP	=HLOOKUP(4,D1,1,FALSE)	4	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B17
+HLOOKUP	=HLOOKUP(4,D1,2,FALSE)	#REF!	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B18
+[grid]
+C6	FALSE
+D6	=""
+E6	0
+B7:E7	{"h1","h2","h3","h4"}
+[cases]
+HLOOKUP	=HLOOKUP(A1,B6:E7,2,FALSE)	"h4"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B31
+HLOOKUP	=HLOOKUP(A1,B6:D7,2,FALSE)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B32
+[grid]
+ROWS!A1:E1	{10,20,30,40,50}
+ROWS!A2:E2	{"a","b","c","d","e"}
+[cases]
+HLOOKUP	=HLOOKUP(25,ROWS!1:2,2)	"b"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B77
+[grid]
+C1:E1	{"Albacete",1,"banana"}
+C2:E2	{"Aranda",2,"alca"}
+C3:E3	{"Berlin",3,"apple"}
+C4:E4	{"Madrid",4,"orange"}
+C5:E5	{"Zimbawe",5,"done"}
+[cases]
+HLOOKUP	=HLOOKUP(M9,$C$1:$G$6, 1)	#N/A	XL:HVLOOKUP.xlsx!VLOOKUP!N9
+[grid]
+C1:G1	{"Albacete","Aranda","Berlin","Madrid","Zimbawe"}
+C2:G2	{1,2,3,4,5}
+M2	=C1
+C3:G3	{"banana","alca","apple","orange","done"}
+[cases]
+HLOOKUP	=HLOOKUP(M2,$C$1:$G$6, 1)	"Albacete"	XL:HVLOOKUP.xlsx!HLOOKUP!N2
+[grid]
+C1:H1	{"English","Apple","Orange","Pear","Strawberry","Potato"}
+C2:H2	{"Spanish","Manzana","Naranja","Pera","Fresa","Patata"}
+C3:H3	{"German","Apfel","Orange","Birne","Erdbeere","Kartoffel"}
+C6	=D1
+[cases]
+HLOOKUP	=HLOOKUP(C6,$C$1:$N$5, 2,FALSE)	"Manzana"	XL:HVLOOKUP.xlsx!HLinear!C7
+
+# HSTACK
+[grid]
+A2:C3	{"A","B","C";"D","E","F"}
+E2:G3	{"AA","BB","CC";"DD","EE","FF"}
+[cases]
+HSTACK	=HSTACK(A2:C3,E2:G3)	{"A","B","C","AA","BB","CC";"D","E","F","DD","EE","FF"}	MS
+HSTACK	=HSTACK({1;2;3},{"A";"B"},{"X";"Y";"Z"})	{1,"A","X";2,"B","Y";3,#N/A,"Z"}	MS	short columns end in #N/A
+HSTACK	=HSTACK(1,#DIV/0!)	{1,#DIV/0!}	DEF
+[grid]
+B3	1
+D3	2
+F3	3
+B4	23
+D4	32
+F4	45
+B5	12
+D5	1
+F5	2
+B6	-12
+D6	=1/0
+F6	"Hell is in hello"
+B12:D12	{"a","b","c"}
+B16:C16	{"d","e"}
+B19:E19	{"f","g","h","j"}
+B23	1
+D23	5
+B24	2
+D24	6
+B25	3
+C32	1
+C33	2
+C34	3
+[cases]
+HSTACK	=HSTACK(B3:B6,D3:D6,F3:F6)	{1,2,3;23,32,45;12,1,2;-12,#DIV/0!,"Hell is in hello"}	XL:HSTACK_VSTACK.xlsx!Sheet1!H3
+HSTACK	=HSTACK(B12:D12,B16:C16,B19:E19)	{"a","b","c","d","e","f","g","h","j"}	XL:HSTACK_VSTACK.xlsx!Sheet1!F12
+HSTACK	=HSTACK(B23:B26,D23:D24)	{1,5;2,6;3,#N/A;0,#N/A}	XL:HSTACK_VSTACK.xlsx!Sheet1!G23
+HSTACK	=HSTACK({"one";"two";"three"},C32:C34)	{"one",1;"two",2;"three",3}	XL:HSTACK_VSTACK.xlsx!Sheet1!F32
+
+# HYPERLINK
+[grid]
+D1	"Classic"
+[cases]
+HYPERLINK	=HYPERLINK("http://example.microsoft.com/report/budget report.xlsx","Click for report")	"Click for report"	MS
+HYPERLINK	=HYPERLINK("[http://example.microsoft.com/report/budget report.xlsx]Annual!F10",D1)	"Classic"	MS
+HYPERLINK	=HYPERLINK("http://example.com")	"http://example.com"	MS	the location is shown
+HYPERLINK	=HYPERLINK("http://example.com",#N/A)	#N/A	MS	an error in friendly_name is shown
+HYPERLINK	=HYPERLINK("http://example.com",5)+1	6	MS	friendly_name can be a number
+[grid]
+[cases]
+HYPERLINK	=HYPERLINK("https://www.example.com","Example via HYPERLINK")	"Example via HYPERLINK"	XL:link_test.xlsx!Sheet1!D13
+HYPERLINK	=HYPERLINK("#Target!A1","Go to Target!A1")	"Go to Target!A1"	XL:link_test.xlsx!Sheet1!D14
+HYPERLINK	=HYPERLINK("mailto:test@example.com?subject=Test","Mail via HYPERLINK")	"Mail via HYPERLINK"	XL:link_test.xlsx!Sheet1!D15
+HYPERLINK	=HYPERLINK("C:\Temp\test.xlsx","Open local file")	"Open local file"	XL:link_test.xlsx!Sheet1!D16
+HYPERLINK	=HYPERLINK("https://"&E21,E21)	0	XL:link_test.xlsx!Sheet1!D17
+
+# INDEX
+[grid]
+A1:C11	{"Fruit","Price","Count";"Apples",0.69,40;"Bananas",0.34,38;"Lemons",0.55,15;"Oranges",0.25,25;"Pears",0.59,40;EMPTY,EMPTY,EMPTY;"Almonds",2.8,10;"Cashews",3.55,16;"Peanuts",1.25,20;"Walnuts",1.75,12}
+[cases]
+INDEX	=INDEX(A2:C6,2,3)	38	MS
+INDEX	=INDEX((A1:C6,A8:C11),2,2,2)	3.55	DEF	second row and column of the second area
+INDEX	=SUM(INDEX(A1:C11,0,3,1))	216	MS	whole column
+INDEX	=SUM(B2:INDEX(A2:C6,5,2))	2.42	MS	returns a reference
+INDEX	=INDEX({1,2;3,4},0,2)	{2;4}	MS
+INDEX	=INDEX({1,2;3,4},1,0)	{1,2}	MS
+INDEX	=INDEX(A2:A6,2)	"Bananas"	MS	one row or column takes one number
+INDEX	=INDEX(A2:C6,6,1)	#REF!	MS	outside the range
+INDEX	=INDEX(A2:C6,1.9,3.9)	40	DEF	truncated
+INDEX	=INDEX(A2:C6,-1,1)	#VALUE!	DEF
+INDEX	=INDEX(A2:C6,#N/A,1)	#N/A	DEF
+INDEX	=INDEX((A1:C6,A8:C11),1,1,3)	#REF!	MS	no third area
+[grid]
+[cases]
+INDEX	=INDEX({1,2,3},2)	2	XL:INDEX.xlsx!INDEX!A3
+INDEX	=INDEX({1,2,3,4},,)	{1,2,3,4}	XL:INDEX.xlsx!INDEX!A4
+INDEX	=INDEX({1,2;3,4},,1)	{1;3}	XL:INDEX.xlsx!INDEX!A6
+[grid]
+A1:F1	{1,2,3,4,5,6}
+[cases]
+INDEX	=SUM(INDEX($A$1:$F$1,2):INDEX($A$1:$F$1,4))	9	XL:range_operator_issue_1586.xlsx!RANGE!B3
+INDEX	=SUM(A1:INDEX($A$1:$F$1,4))	10	XL:range_operator_issue_1586.xlsx!RANGE!B4
+INDEX	=SUM(INDEX($A$1:$F$1,2):D1)	9	XL:range_operator_issue_1586.xlsx!RANGE!B5
+[grid]
+A1	5
+A2	3
+A3	8
+A4	1
+[cases]
+INDEX	=INDEX(SORT(A1:A4,,-1),1)	8	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B6
+INDEX	=INDEX(SORT(A1:A4,,),1)	1	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B7
+[grid]
+A2	"Albania"
+A3	"Indonesia"
+A4	"India"
+A5	"Germany"
+A6	"Spain"
+D6	=XMATCH("[A-Z][a-z]+y",A2:A9,3,1)
+A7	"Venezuela"
+D7	=XMATCH("[A-Z][a-z]+y",A2:A9,3,-1)
+A8	"Italy"
+A9	"Francialy"
+[cases]
+INDEX	=INDEX(A2:A9,D6)	"Germany"	XL:XMATCH.xlsx!Sheet1!E6
+INDEX	=INDEX(A2:A9,D7)	"Francialy"	XL:XMATCH.xlsx!Sheet1!E7
+[grid]
+Inputs!D2:E2	{"North",0.05}
+Inputs!D3:E3	{"South",0.04}
+Inputs!D4:E4	{"East",0.06}
+Inputs!D5:E5	{"West",0.03}
+@name	CommRates	=Inputs!$E$2:$E$5
+@name	CommRegions	=Inputs!$D$2:$D$5
+[cases]
+INDEX	=INDEX(CommRates,MATCH("East",CommRegions,0))	0.06	XL:named_ranges_issue_1586.xlsx!Tests!E28
+INDEX	=INDEX(Inputs!E2:E5,MATCH("East",Inputs!D2:D5,0))	0.06	XL:named_ranges_issue_1586.xlsx!Tests!F28
+[grid]
+[cases]
+INDEX	=INDEX(NOT({0,1}),1,2)	FALSE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B24
+INDEX	=NOT(INDEX({0,1},1,1))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B25
+[grid]
+[cases]
+INDEX	=INDEX(NOT({0,1,2}),2)	FALSE	XL:NOT.xlsx!NOT!B53
+INDEX	=INDEX(NOT({0;1;2}),1)	TRUE	XL:NOT.xlsx!NOT!B54
+
+# INDIRECT
+[grid]
+A2:B5	{"B2",1.333;"B3",45;"George",10;5,62}
+@name	George	=Sheet1!$B$4
+[cases]
+INDIRECT	=INDIRECT(A2)	1.333	MS
+INDIRECT	=INDIRECT(A3)	45	MS
+INDIRECT	=INDIRECT(A4)	10	MS	defined name
+INDIRECT	=INDIRECT("B"&A5)	62	MS
+INDIRECT	=SUM(INDIRECT("B2:B5"))	118.333	MS
+INDIRECT	=INDIRECT("R5C2",FALSE)	62	MS	R1C1 style
+INDIRECT	=INDIRECT("R[4]C[-25]",FALSE)	62	DEF	relative to AA1
+INDIRECT	=SUM(INDIRECT("R[1]C[-25]:R[4]C2",FALSE))	118.333	DEF	relative and absolute mixed
+INDIRECT	=INDIRECT("R[4]C2",FALSE)	62	DEF
+INDIRECT	=ROW(INDIRECT("R[-1]C",FALSE))	1048576	DEF	wraps round the top edge, as INDIRECT.xlsx!WrapAroud shows
+INDIRECT	=COLUMN(INDIRECT("RC",FALSE))	27	DEF
+INDIRECT	=ROWS(INDIRECT("C",FALSE))	1048576	DEF	whole column; only its place counts, so this is no circular reference
+INDIRECT	=INDIRECT("R0C1",FALSE)	#REF!	XL:INDIRECT.xlsx!errors
+INDIRECT	=INDIRECT("no such name")	#REF!	MS
+INDIRECT	=INDIRECT("")	#REF!	MS
+INDIRECT	=INDIRECT("XFE1")	#REF!	MS	past the last column
+INDIRECT	=INDIRECT("1+2")	#REF!	DEF	not a reference
+INDIRECT	=INDIRECT(#N/A)	#N/A	DEF
+[grid]
+J1:L1	{"Cell","Expected","Actual"}
+J2:K2	{"A1","5"}
+J3:K3	{"A2","21"}
+J4:K4	{"A3","50"}
+J5:K5	{"A4","5"}
+J6:K6	{"A5",#REF!}
+My sheet!B2	50
+Sheet2!A1:C1	{1,2,3}
+Sheet2!A2:C2	{4,5,6}
+[cases]
+INDIRECT	=INDIRECT("Sheet2!R2C2", FALSE)	5	XL:INDIRECT.xlsx!r1c1_in_other_sheets!A1
+INDIRECT	=SUM(INDIRECT("sheet2!R1C1:R2C3", FALSE))	21	XL:INDIRECT.xlsx!r1c1_in_other_sheets!A2
+INDIRECT	=INDIRECT("'My sheet'!R2C2", FALSE)	50	XL:INDIRECT.xlsx!r1c1_in_other_sheets!A3
+INDIRECT	=INDIRECT("Sheet7!R2C2", FALSE)	#REF!	XL:INDIRECT.xlsx!r1c1_in_other_sheets!A5
+[grid]
+A1:C1	{1,2,3}
+J1:L1	{"Cell","Expected","Actual"}
+A2:C2	{4,5,6}
+J2:K2	{"E1","5"}
+J3:K3	{"E2","5"}
+J4:K4	{"E3","5"}
+J5:K5	{"E4","21"}
+J6:K6	{"E5",#REF!}
+J7:K7	{"E6",#REF!}
+[cases]
+INDIRECT	=INDIRECT("B2")	5	XL:INDIRECT.xlsx!a1_notation!E1
+INDIRECT	=INDIRECT("B2", TRUE)	5	XL:INDIRECT.xlsx!a1_notation!E2
+INDIRECT	=INDIRECT("B2", 1)	5	XL:INDIRECT.xlsx!a1_notation!E3
+INDIRECT	=SUM(INDIRECT("A1:C2", TRUE))	21	XL:INDIRECT.xlsx!a1_notation!E4
+INDIRECT	=INDIRECT("R2C2")	#REF!	XL:INDIRECT.xlsx!a1_notation!E5
+INDIRECT	=INDIRECT("R2C2", TRUE)	#REF!	XL:INDIRECT.xlsx!a1_notation!E6
+[grid]
+J1:L1	{"Cell","Expected","Actual"}
+J2:K2	{"A1","7"}
+J3:K3	{"A2","15"}
+J4:K4	{"A3","16"}
+J5:K5	{"A4","21"}
+J6:K6	{"A5","5"}
+J7:K7	{"A6","7"}
+Sheet2!A1:C1	{1,2,3}
+Sheet2!A2:C2	{4,5,6}
+[cases]
+INDIRECT	=SUM(INDIRECT("Sheet2!C2", FALSE))	7	XL:INDIRECT.xlsx!r1c1_whole_rows_and_columns!A1
+INDIRECT	=SUM(INDIRECT("Sheet2!R2", FALSE))	15	XL:INDIRECT.xlsx!r1c1_whole_rows_and_columns!A2
+INDIRECT	=SUM(INDIRECT("Sheet2!C2:C3", FALSE))	16	XL:INDIRECT.xlsx!r1c1_whole_rows_and_columns!A3
+INDIRECT	=SUM(INDIRECT("Sheet2!R1:R2", FALSE))	21	XL:INDIRECT.xlsx!r1c1_whole_rows_and_columns!A4
+[grid]
+A1:C1	{1,2,3}
+J1:L1	{"Cell","Expected","Actual"}
+A2:C2	{4,5,6}
+J2:K2	{"E1","5"}
+J3:K3	{"E2","3"}
+J4:K4	{"E3","4"}
+J5:K5	{"E4","21"}
+J6:K6	{"E5","16"}
+J7:K7	{"E6","5"}
+J8:K8	{"E7",#REF!}
+[cases]
+INDIRECT	=INDIRECT("R2C2", FALSE)	5	XL:INDIRECT.xlsx!r1c1_notation!E1
+INDIRECT	=INDIRECT("R1C3", 0)	3	XL:INDIRECT.xlsx!r1c1_notation!E2
+INDIRECT	=INDIRECT("r2c1", FALSE)	4	XL:INDIRECT.xlsx!r1c1_notation!E3
+INDIRECT	=SUM(INDIRECT("R1C1:R2C3", FALSE))	21	XL:INDIRECT.xlsx!r1c1_notation!E4
+INDIRECT	=INDIRECT("R2C2",)	5	XL:INDIRECT.xlsx!r1c1_notation!E6
+INDIRECT	=INDIRECT("B2", FALSE)	#REF!	XL:INDIRECT.xlsx!r1c1_notation!E7
+[grid]
+A1:C1	{1,2,3}
+J1:L1	{"Cell","Expected","Actual"}
+A2:C2	{4,5,6}
+J2:K2	{"E1","1"}
+J3:K3	{"F1","2"}
+J4:K4	{"G1","3"}
+J5:K5	{"E2","4"}
+J6:K6	{"F2","5"}
+J7:K7	{"G2","6"}
+J8:K8	{"H1","(empty)"}
+J9:K9	{"E3","(empty)"}
+[cases]
+INDIRECT	=INDIRECT("R1C1:R2C3", FALSE)	{1,2,3;4,5,6}	XL:INDIRECT.xlsx!r1c1_range_spills!E1
+[grid]
+A1:C1	{1,2,3}
+J1:L1	{"Cell","Expected","Actual"}
+A2:C2	{4,5,6}
+J4:K4	{"E3",#REF!}
+J5:K5	{"E4",#REF!}
+J6:K6	{"E5",#REF!}
+J7:K7	{"E6",#VALUE!}
+J8:K8	{"E7",#DIV/0!}
+J9:K9	{"E8",#DIV/0!}
+[cases]
+INDIRECT	=INDIRECT("", FALSE)	#REF!	XL:INDIRECT.xlsx!errors!E3
+INDIRECT	=INDIRECT("R0C1", FALSE)	#REF!	XL:INDIRECT.xlsx!errors!E4
+INDIRECT	=INDIRECT("R1C1:R2", FALSE)	#REF!	XL:INDIRECT.xlsx!errors!E5
+INDIRECT	=INDIRECT("R1C1", "no")	#VALUE!	XL:INDIRECT.xlsx!errors!E6
+INDIRECT	=INDIRECT(1/0, FALSE)	#DIV/0!	XL:INDIRECT.xlsx!errors!E7
+[grid]
+A1:B1	{1,10}
+F1	0
+J1:L1	{"Cell","Expected","Actual"}
+F2	3
+J2:K2	{"F3","model_h0_w!R1C1:R2C3"}
+J3:K3	{"A3","141"}
+J4:K4	{"B3","252"}
+J5:K5	{"C3","363"}
+J6:K6	{"A5","1"}
+J7:K7	{"B5","20"}
+J8:K8	{"A6","4"}
+J9:K9	{"B6","50"}
+model_h0_w!A1:C1	{1,2,3}
+model_h0_w!A2:C2	{4,5,6}
+[cases]
+INDIRECT	=A1:B1*INDIRECT("model_h0_w!R1C1:R2C2", FALSE)	{1,20;4,50}	XL:INDIRECT.xlsx!r1c1_reference_built_from_cells!A5
+[grid]
+A1:C1	{"Cell","ROW","COLUM"}
+A2	"A1"
+A3	"S34"
+A4	"AA23"
+A5	"hola"
+A8	"A01"
+E8	"<= Row numbers can start with 0"
+AA23	"Content of AA23"
+S34	"Hey Jude"
+[cases]
+INDIRECT	=INDIRECT(A2)	"Cell"	XL:ROW_COLUM.xlsx!INDIRECT!D2
+INDIRECT	=INDIRECT(A5)	#REF!	XL:ROW_COLUM.xlsx!INDIRECT!D5
+INDIRECT	=INDIRECT(A3)	"Hey Jude"	XL:ROW_COLUM.xlsx!INDIRECT!D3
+INDIRECT	=INDIRECT(A4)	"Content of AA23"	XL:ROW_COLUM.xlsx!INDIRECT!D4
+INDIRECT	=INDIRECT(A6)	#REF!	XL:ROW_COLUM.xlsx!INDIRECT!D6
+[grid]
+A1:F1	{1,2,3,4,5,6}
+A2:C2	{"label","RESULT","NOTES"}
+A3	"INDEX:INDEX (cols 2–4)"
+C3	"9"
+A4	"ref:INDEX (A1 to col 4)"
+C4	"10"
+A5	"INDEX:ref (col 2 to D1)"
+C5	"9"
+A6	"OFFSET:OFFSET (B1 to D1)"
+C6	"9"
+A7	"INDIRECT:INDIRECT (B1 to D1)"
+C7	"Not entered: INDIRECT is blocked for me — enter manually (expected 9)"
+A8	"CHOOSE:ref (A1 to D1)"
+C8	"10"
+A9	"COLUMNS of ref:INDEX"
+C9	"4"
+[cases]
+INDIRECT	=SUM(INDIRECT("B1"):INDIRECT("D1"))	9	XL:range_operator_issue_1586.xlsx!RANGE!B7
+[grid]
+A1	"Hola"
+C5	=ADDRESS(1,1)
+A14:D14	{"row","colum","absolute","relative"}
+A15:C15	{3,7,1}
+A16:C16	{-1,3,1}
+A17:C17	{45,56,1}
+A18:C18	{23,45,1}
+A19:C19	{23,45,2}
+A20:C20	{23,45,3}
+A21:C21	{23,45,4}
+A22:C22	{23,45,5}
+A23:C23	{0,3,1}
+A24:C24	{23.4,34.7,2}
+[cases]
+INDIRECT	=INDIRECT(C5)	"Hola"	XL:ADDRESS.xlsx!Sheet1!D7
+
+# ISOMITTED
+[grid]
+[cases]
+ISOMITTED	=LAMBDA(x,y,IF(ISOMITTED(y),"Missing second argument",y))(1,)	"Missing second argument"	MS
+ISOMITTED	=LAMBDA(x,[y],ISOMITTED(y))(1)	TRUE	XL:ISOMITTED.xlsx!Sheet1!A6
+ISOMITTED	=LAMBDA(x,[y],ISOMITTED(y))(1,0)	FALSE	DEF
+[grid]
+A2	1
+A3	2
+A4	"hola"
+A5	=1/0
+A7	TRUE
+A9	=NA()
+A11	4
+A12	2.3
+A13	"10"
+A14	FALSE
+[cases]
+ISOMITTED	=ISOMITTED(A2:A16)	FALSE	XL:IS_family_array.xlsx!Sheet1!L2
+ISOMITTED	=ISOMITTED({1,2,3,4,"HOLA"})	FALSE	XL:IS_family_array.xlsx!Sheet1!K23
+
+# LAMBDA
+[grid]
+A1	=LAMBDA(a,b,SQRT(a^2+b^2))(3,4)
+B1	"Something wicked this way comes."
+[cases]
+LAMBDA	=LAMBDA(temp,(5/9)*(temp-32))(104)	40	MS	ToCelsius
+LAMBDA	=LAMBDA(a,b,SQRT((a^2+b^2)))(3,4)	5	MS	Hypotenuse
+LAMBDA	=LAMBDA(text,LEN(TRIM(text))-LEN(SUBSTITUTE(TRIM(text)," ",""))+1)(B1)	5	MS	CountWords
+LAMBDA	=LAMBDA(year,TEXT(DATE(year,11,CHOOSE(WEEKDAY(DATE(year,11,1)),26,25,24,23,22,28,27)),"mm/dd/yyyy"))(2020)	"11/26/2020"	MS	ThanksgivingDate
+LAMBDA	=LAMBDA(number,number+1)(1)	2	MS
+LAMBDA	=LAMBDA(x,y,x+y)(1)	#VALUE!	MS	wrong number of arguments
+LAMBDA	=LAMBDA(x,x)(1,2)	#VALUE!	MS	wrong number of arguments
+LAMBDA	=LAMBDA(x,x)	#CALC!	MS	not called
+LAMBDA	=LET(f,LAMBDA(me,n,IF(n<2,1,n*me(me,n-1))),f(f,5))	120	DEF	recursion
+[grid]
+[cases]
+LAMBDA	=LAMBDA(x, x+1)(5)	6	XL:LAMBDA.xlsx!Sheet1!A1
+LAMBDA	=LAMBDA(x,y, SQRT(x*x+y*y))(3,4)	5	XL:LAMBDA.xlsx!Sheet1!A2
+[grid]
+C3	1
+C4	2
+C5	3
+[cases]
+LAMBDA	=LAMBDA(x,SUBTOTAL(9,x))(C3:C5)	6	XL:SUBTOTAL_AGGREGATE_LAMBDA_LET.xlsx!Sheet1!C6
+[grid]
+A5:B5	{12,3}
+[cases]
+LAMBDA	=LAMBDA(x,y, IF(ISOMITTED(y),"Missing second argument",x+y))(1,)	"Missing second argument"	XL:ISOMITTED.xlsx!Sheet1!A1
+LAMBDA	=LAMBDA(a,[b],IF(ISOMITTED(b),a/2,a*b))(A5)	6	XL:ISOMITTED.xlsx!Sheet1!A6
+LAMBDA	=LAMBDA(a,[b],IF(ISOMITTED(b),a/2,a*b))(A5, B5)	36	XL:ISOMITTED.xlsx!Sheet1!A7
+[grid]
+K1	"text"
+K2	7
+[cases]
+LAMBDA	=LAMBDA(x, ISREF(x))(K1)	TRUE	XL:ISREF.xlsx!Sheet1!A19
+LAMBDA	=LAMBDA(x, ISREF(x))(K1:K2)	TRUE	XL:ISREF.xlsx!Sheet1!A20
+LAMBDA	=LAMBDA(x, ISREF(x))(5)	FALSE	XL:ISREF.xlsx!Sheet1!A21
+LAMBDA	=LAMBDA(x, ISREF(x))(K1+1)	FALSE	XL:ISREF.xlsx!Sheet1!A22
+[grid]
+K1	"text"
+K2	7
+[cases]
+LAMBDA	=LAMBDA(x, ISREF(x))(K1)	TRUE	XL:MIN_MAX_extras.xlsx!Sheet1!A14
+LAMBDA	=LAMBDA(x, ISREF(x))(K1:K2)	TRUE	XL:MIN_MAX_extras.xlsx!Sheet1!A15
+
+# LET
+[grid]
+A2:C8	{"Amy","East","Apple";"Fred","South","Banana";"Amy","West","Mango";"Fred","East",EMPTY;"Fred","West","Banana";"Hector","North","Apple";"Xi","South","Mango"}
+[cases]
+LET	=LET(x,5,SUM(x,1))	6	MS
+LET	=LET(filterCriteria,"Fred",filteredRange,FILTER(A2:C8,A2:A8=filterCriteria),IF(ISBLANK(filteredRange),"-",filteredRange))	{"Fred","South","Banana";"Fred","East","-";"Fred","West","Banana"}	MS
+LET	=LET(x,2,y,x*3,x+y)	8	MS	a name can use the ones before it
+LET	=LET(sum,5,SUM(sum,1))	6	DEF	a variable does not hide the function of the same name
+LET	=LET(x,#N/A,x+1)	#N/A	DEF
+[grid]
+A1	=LET(x,1,SUM(x,3))
+D10	1
+[cases]
+LET	=LET(x,1,SUM(x,3))	4	XL:LET.xlsx!Sheet1!A1
+LET	=LET(x,A1,y,34, x+y)	38	XL:LET.xlsx!Sheet1!B3
+LET	=1+LET(x,1,x*8)	9	XL:LET.xlsx!Sheet1!D4
+LET	=x+LET(x,1,x)	#NAME?	XL:LET.xlsx!Sheet1!D5
+LET	=2+LET(x,8,LET(x,2, x+x)*x)	34	XL:LET.xlsx!Sheet1!D6
+LET	=LET(a,D10+7, SUM(a))	8	XL:LET.xlsx!Sheet1!F10
+[grid]
+D1:E1	{7,6}
+[cases]
+LET	=LET(area, LAMBDA(x,y,x*y), area(D1,E1))	42	XL:LAMBDA.xlsx!Sheet1!F4
+
+# LOOKUP
+[grid]
+A2:B6	{4.14,"red";4.19,"orange";5.17,"yellow";5.77,"green";6.39,"blue"}
+[cases]
+LOOKUP	=LOOKUP(4.19,A2:A6,B2:B6)	"orange"	MS
+LOOKUP	=LOOKUP(5.75,A2:A6,B2:B6)	"yellow"	MS	nearest smaller value
+LOOKUP	=LOOKUP(7.66,A2:A6,B2:B6)	"blue"	MS
+LOOKUP	=LOOKUP(0,A2:A6,B2:B6)	#N/A	MS
+LOOKUP	=LOOKUP("C",{"a","b","c","d";1,2,3,4})	3	MS	wide array: first row
+LOOKUP	=LOOKUP("bump",{"a",1;"b",2;"c",3})	2	MS	tall array: first column
+LOOKUP	=LOOKUP(2,1/(A2:A6<5.5),B2:B6)	"yellow"	WEB:exceljet.net	last match; errors are passed over
+LOOKUP	=LOOKUP(#N/A,A2:A6,B2:B6)	#N/A	DEF
+[grid]
+[cases]
+LOOKUP	=LOOKUP(3,{1,2,3,4,5})	3	XL:MATCH_LOOKUP_arrays.xlsx!LOOKUP!D4
+LOOKUP	=LOOKUP(3,{1,2,3,4,5},{10,20,30,40,50})	30	XL:MATCH_LOOKUP_arrays.xlsx!LOOKUP!D5
+LOOKUP	=LOOKUP(7,SEQUENCE(10))	7	XL:MATCH_LOOKUP_arrays.xlsx!LOOKUP!D6
+LOOKUP	=LOOKUP(2,UNIQUE({1;2;2;3}))	2	XL:MATCH_LOOKUP_arrays.xlsx!LOOKUP!D8
+[grid]
+D1:E1	{4,"four"}
+@name	Key	=Sheet1!$D$1
+[cases]
+LOOKUP	=LOOKUP(4,D1)	4	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B19
+LOOKUP	=LOOKUP(3,D1)	#N/A	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B20
+LOOKUP	=LOOKUP(4,D1,E1)	"four"	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B21
+LOOKUP	=LOOKUP(4,Key)	4	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B23
+[grid]
+E1:F1	{-1,1}
+E2:F2	{0,2}
+E3:F3	{1,3}
+[cases]
+LOOKUP	=LOOKUP(A1,E1:E3)	0	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B34
+LOOKUP	=LOOKUP(,E1:E3)	0	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B35
+LOOKUP	=LOOKUP(A1,F1:F3)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B36
+[grid]
+E1:F1	{10,"a"}
+I1:J1	{10,"r1"}
+E2:F2	{20,"b"}
+I2:J2	{20,"r2"}
+E3:F3	{30,"c"}
+J3	"r3"
+E4:F4	{40,"d"}
+I4:J4	{40,"r4"}
+E5:F5	{50,"e"}
+I5:J5	{50,"r5"}
+[cases]
+LOOKUP	=LOOKUP(25,I:I,J:J)	"r2"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B47
+LOOKUP	=LOOKUP(25,E:E,F:F)	"b"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B70
+LOOKUP	=LOOKUP(999,E1:E100,F1:F100)	"e"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B71
+
+# MAKEARRAY
+[grid]
+[cases]
+MAKEARRAY	=MAKEARRAY(3,3,LAMBDA(r,c,r*c))	{1,2,3;2,4,6;3,6,9}	MS
+MAKEARRAY	=MAKEARRAY(0,1,LAMBDA(r,c,1))	#VALUE!	MS
+MAKEARRAY	=MAKEARRAY(2,2,LAMBDA(r,r))	#VALUE!	MS	wrong number of parameters
+[grid]
+[cases]
+MAKEARRAY	=MAKEARRAY(3,3, LAMBDA(x,y,x*y))	{1,2,3;2,4,6;3,6,9}	XL:MAKEARRAY.xlsx!Sheet1!A1
+[grid]
+[cases]
+MAKEARRAY	=CONCAT(MAKEARRAY(1,3,LAMBDA(r,c,CHAR(64+c))))	"ABC"	XL:CHAR_issue_1663.xlsx!Sheet1!B84
+
+# MAP
+[grid]
+A1:C2	{1,2,3;4,5,6}
+[cases]
+MAP	=MAP(A1:C2,LAMBDA(a,IF(a>4,a*a,a)))	{1,2,3;4,25,36}	MS
+MAP	=MAP({TRUE;TRUE;FALSE},{TRUE;FALSE;FALSE},LAMBDA(a,b,AND(a,b)))	{TRUE;FALSE;FALSE}	MS
+MAP	=MAP(A1:C2,LAMBDA(a,b,a))	#VALUE!	MS	wrong number of parameters
+MAP	=MAP(A1:B1,LAMBDA(a,AGGREGATE(3,5,a)))	{1,1}	WEB:techcommunity.microsoft.com	cells arrive as references
+[grid]
+A1:C1	{34,2,3}
+A2:C2	{4,5,6}
+A5:C5	{2,12,3}
+A6:C6	{3,23,4}
+[cases]
+MAP	=MAP(A1:C2,A5:C6,LAMBDA(x,y, x*y))	{68,24,9;12,115,24}	XL:MAP_REDUCE.xlsx!Sheet1!G1
+[grid]
+[cases]
+MAP	=CONCAT(MAP({72,105},LAMBDA(x,CHAR(x))))	"Hi"	XL:CHAR_issue_1663.xlsx!Sheet1!B82
+
+# MATCH
+[grid]
+A2:B5	{"Bananas",25;"Oranges",38;"Apples",40;"Pears",41}
+[cases]
+MATCH	=MATCH(39,B2:B5,1)	2	MS	nearest smaller value
+MATCH	=MATCH(41,B2:B5,0)	4	MS
+MATCH	=MATCH(40,B2:B5,-1)	#N/A	MS	not in descending order
+MATCH	=MATCH("b",{"a","b","c"},0)	2	MS
+MATCH	=MATCH("ORANGES",A2:A5,0)	2	MS	case does not matter
+MATCH	=MATCH("?ears",A2:A5,0)	4	MS	wildcards
+MATCH	=MATCH("*an*",A2:A5,0)	1	MS
+MATCH	=MATCH("a~*",{"ab","a*"},0)	2	MS	escaped wildcard
+MATCH	=MATCH(39,{41,40,38,25},-1)	2	MS	nearest larger value
+MATCH	=MATCH(39,B2:B5)	2	MS	match_type 1 by default
+MATCH	=MATCH("38",B2:B5,0)	#N/A	DEF	text is no number
+MATCH	=MATCH(#DIV/0!,B2:B5,0)	#DIV/0!	DEF
+[grid]
+[cases]
+MATCH	=MATCH(5,{1,3,5,7,9},0)	3	XL:MATCH_LOOKUP_arrays.xlsx!MATCH!D4
+MATCH	=MATCH(7,SEQUENCE(10),0)	7	XL:MATCH_LOOKUP_arrays.xlsx!MATCH!D5
+MATCH	=MATCH(20,SORT({30;10;20}),1)	2	XL:MATCH_LOOKUP_arrays.xlsx!MATCH!D6
+MATCH	=MATCH("banana",UNIQUE({"apple";"banana";"apple";"cherry"}),0)	2	XL:MATCH_LOOKUP_arrays.xlsx!MATCH!D7
+MATCH	=MATCH(15,SEQUENCE(5,1,5,5),0)	3	XL:MATCH_LOOKUP_arrays.xlsx!MATCH!D8
+[grid]
+D1	4
+[cases]
+MATCH	=MATCH(4,D1,0)	1	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B10
+MATCH	=MATCH(4,D1)	1	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B11
+MATCH	=MATCH(4,D1,-1)	1	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B12
+MATCH	=MATCH(5,D1,0)	#N/A	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B13
+[grid]
+A2:B2	{2,4}
+B3	2
+B4	3
+[cases]
+MATCH	=MATCH(A2,$B$2:$B$4,0)	2	XL:MATCH_issue_1779.xlsx!MATCH!E7
+[grid]
+E1	10
+E2	20
+E3	30
+E4	40
+E5	50
+[cases]
+MATCH	=MATCH(35,E:E,1)	3	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B11
+MATCH	=MATCH(35,E:E)	3	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B12
+MATCH	=MATCH(35,E1:E100,1)	3	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B13
+MATCH	=MATCH(999,E1:E100)	5	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B16
+[grid]
+A2:B2	{"Alpha","alpha"}
+G2:H2	{1,1.3}
+A3:B3	{"Beta","a"}
+G3	2
+A4	"Delta"
+G4	3
+A5	"Delta"
+G5	4
+A6	"Gamma"
+G6	5
+A7	"Omega"
+G7	6
+[cases]
+MATCH	=MATCH(B2, $A$2:$A$7)	1	XL:MATCH.xlsx!Sheet1!C2
+MATCH	=MATCH(B2, $A$2:$A$7,0)	1	XL:MATCH.xlsx!Sheet1!D2
+MATCH	=MATCH(H2,$G$2:$G$7)	1	XL:MATCH.xlsx!Sheet1!I2
+MATCH	=MATCH(B3, $A$2:$A$7)	#N/A	XL:MATCH.xlsx!Sheet1!C3
+[grid]
+Data!A1:E1	{"Region","Product","Units","Price","Revenue"}
+@name	SalesHeader	=Data!$A$1:$E$1
+[cases]
+MATCH	=MATCH("Revenue",SalesHeader,0)	5	XL:named_ranges_issue_1586.xlsx!Tests!E31
+MATCH	=MATCH("Revenue",Data!A1:E1,0)	5	XL:named_ranges_issue_1586.xlsx!Tests!F31
+[grid]
+B2	FALSE
+B3	=""
+B4	0
+[cases]
+MATCH	=MATCH(A1,B1:B4,0)	4	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B11
+MATCH	=MATCH(A1,B1:B3,0)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B12
+MATCH	=MATCH(A1,B4,0)	1	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B13
+MATCH	=MATCH(A1,B1,0)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B14
+
+# OFFSET
+[grid]
+B6:D10	{4,10,EMPTY;8,3,3;3,6,5;4,34,EMPTY;EMPTY,EMPTY,EMPTY}
+[cases]
+OFFSET	=OFFSET(D3,3,-2,1,1)	4	MS
+OFFSET	=SUM(OFFSET(D3:F5,3,-2,3,3))	42	DEF	the page prints 34 for its own sheet, where C9 is the total
+OFFSET	=OFFSET(D3,-3,-3)	#REF!	MS	off the sheet
+OFFSET	=OFFSET(B6,1,1)	3	MS	size of the reference by default
+OFFSET	=ROWS(OFFSET(B6:C8,1,0))	3	MS
+OFFSET	=SUM(OFFSET(C9,0,0,-2,-2))	47	DEF	C8:C9 and B8:B9
+OFFSET	=OFFSET(B6,0,0,0)	#REF!	XL:ROW_COLUM.xlsx!OFFSET!K47
+OFFSET	=OFFSET(B6,#N/A,0)	#N/A	DEF
+[grid]
+B4	"OFFSET Function"
+F5:G5	{"Label","Output"}
+B6:D6	{"Product","Nov","Dec"}
+F6	"""=OFFSET(B6,1E10,0)"""
+B7:D7	{"Cofaidh",100,150}
+F7	"""=OFFSET(B7,0,0,1E10,1)"""
+B8:D8	{"Tì",80,120}
+F8	"""=OFFSET(B7,1,1E10,1,1E10)"""
+B9:D9	{"Bainne",90,180}
+F9	"""=SUM(OFFSET(B6,1,1,,))"""
+F10	"""=SUM(OFFSET(B6,1,2,))"""
+F11	"""=SUM(OFFSET(B6:C7,1,1,1,))"""
+F12	"""=SUM(OFFSET(B6:C7,1,1,,1))"""
+F13	"""=SUM(OFFSET(B6,1,2))"""
+[cases]
+OFFSET	=OFFSET(B6,10000000000,0)	#REF!	XL:OFFSET_issue_1955.xlsx!Sheet1!G6
+OFFSET	=OFFSET(B7,0,0,10000000000,1)	#REF!	XL:OFFSET_issue_1955.xlsx!Sheet1!G7
+OFFSET	=SUM(OFFSET(B6,1,1,,))	100	XL:OFFSET_issue_1955.xlsx!Sheet1!G9
+OFFSET	=SUM(OFFSET(B6,1,2,))	150	XL:OFFSET_issue_1955.xlsx!Sheet1!G10
+OFFSET	=SUM(OFFSET(B6:C7,1,1,1,))	250	XL:OFFSET_issue_1955.xlsx!Sheet1!G11
+OFFSET	=SUM(OFFSET(B6:C7,1,1,,1))	180	XL:OFFSET_issue_1955.xlsx!Sheet1!G12
+OFFSET	=SUM(OFFSET(B6,1,2))	150	XL:OFFSET_issue_1955.xlsx!Sheet1!G13
+[grid]
+A1:F1	{1,2,3,4,5,6}
+A2:C2	{"label","RESULT","NOTES"}
+A3	"INDEX:INDEX (cols 2–4)"
+C3	"9"
+A4	"ref:INDEX (A1 to col 4)"
+C4	"10"
+A5	"INDEX:ref (col 2 to D1)"
+C5	"9"
+A6	"OFFSET:OFFSET (B1 to D1)"
+C6	"9"
+A7	"INDIRECT:INDIRECT (B1 to D1)"
+C7	"Not entered: INDIRECT is blocked for me — enter manually (expected 9)"
+A8	"CHOOSE:ref (A1 to D1)"
+C8	"10"
+A9	"COLUMNS of ref:INDEX"
+C9	"4"
+[cases]
+OFFSET	=SUM(OFFSET(A1,0,1):OFFSET(A1,0,3))	9	XL:range_operator_issue_1586.xlsx!RANGE!B6
+[grid]
+A1	5
+C1	"<=Points to D4"
+G1:H1	{1,1}
+J1	5.7
+L1:M1	{12.5,5}
+O1:P1	{1,1}
+A3:C3	{7,1,77}
+P3	6
+A4	5
+D4	88
+P4	7
+A5:B5	{-3,2}
+P5	-23.7
+P8	13
+C10	"<=This is not implicit intersection"
+H12	"II can't have an area =>"
+P16	1
+K19	"<= II cannot have an area"
+A21	"Simple Example"
+B22:C22	{"Date ","Ammount"}
+B23:C23	{"Monday",45}
+E23	"SUM every 5 days"
+B24:C24	{"Tuesday",33}
+G24	"Week 1"
+B25:C25	{"Wednesday",123}
+G25	"Week 2"
+B26:C26	{"Thursday",91}
+G26	"Week 3"
+B27:C27	{"Friday",-67}
+B28:C28	{"Monday",82}
+B29:C29	{"Tuesday",43}
+B30:C30	{"Wednesday",57}
+B31:C31	{"Thursday",12}
+I31	42
+B32:C32	{"Friday",-87}
+B33:C33	{"Monday",-123}
+K33	1
+B34:C34	{"Tuesday",45.8}
+B35:C35	{"Wednesday",7}
+B36:C36	{"Thursday",12}
+L36	"<=Refers to I31"
+B37:C37	{"Friday",44}
+L37	"<=Refers to I31"
+Z37	3
+L38	"<=Negative values in width/height produce #VALUE!"
+Z38	1
+W39	"W39"
+Z39:AA39	{2,3}
+A40	"Limits"
+Y40	3
+AA40	1
+A41:C41	{"Refeerence","rows","columns"}
+E41:F41	{"COLUMN","ROW"}
+Y41:AA41	{50,12,-13.5}
+A42:C42	{"A1",0,0}
+Z42	7
+A43:C43	{"A1",-2,1}
+L43	"<= This will not insertsect"
+AA43:AB43	{3,7}
+A44	"A1"
+AB44	5
+A45:C45	{"A1",2,-1}
+A46:C46	{"AA23",12,56}
+A47:C47	{"XFD12",0,0}
+A48:C48	{"XFD12",1,1}
+L48	"<= Numbers > 1 are round down, numbers in between 0 and one are rounded up"
+L54	"<= This evaluates to #VALUE! In EqualTo"
+[cases]
+OFFSET	=OFFSET(A1,3,3)	88	XL:ROW_COLUM.xlsx!OFFSET!B1
+OFFSET	=SUM(OFFSET(C3:C10,-1,-2))	9	XL:ROW_COLUM.xlsx!OFFSET!H3
+OFFSET	=SUM(OFFSET(A1,0,7,1,8))	25.2	XL:ROW_COLUM.xlsx!OFFSET!M11
+OFFSET	=OFFSET(K33,-2,-2)	42	XL:ROW_COLUM.xlsx!OFFSET!K36
+OFFSET	=OFFSET(W39,2,2)	50	XL:ROW_COLUM.xlsx!OFFSET!K40
+OFFSET	=OFFSET(W39, 2,2,1,1)	50	XL:ROW_COLUM.xlsx!OFFSET!K41
+[grid]
+A1	"IFERROR Function — Use Cases & Corner Cases"
+A2	"Syntax:  =IFERROR(value, value_if_error)   —   if 'value' evaluates to ANY error, return 'value_if_error'; otherwise return 'value'."
+F2	"Sample Data (referenced by formulas at left)"
+F3:H3	{"Item","Value","Divisor"}
+A4:D4	{"Scenario","Formula (shown as text)","Live result","Notes"}
+F4:H4	{"Apple",100,5}
+A5	"1. BASIC USE CASES"
+F5:H5	{"Banana",250,0}
+A6	"Guard against divide-by-zero"
+D6	"250/0 is #DIV/0!, so the fallback ""N/A"" is returned."
+F6:H6	{"Cherry",80,8}
+A7	"Failed lookup → friendly message"
+D7	"Code ""X9"" isn't in the table (#N/A) → returns the message instead of an ugly error."
+F7:H7	{"Date",60,0}
+A8	"Successful case passes through untouched"
+D8	"No error, so IFERROR just returns the real value (20)."
+A9	"Blank instead of error"
+D9	"Returns an empty string """" — looks blank but is text, not a true empty cell."
+A10	"2. CORNER CASES"
+F10	"Lookup Table"
+A11	"Zero is NOT an error"
+D11	"Returns 0. IFERROR only reacts to errors — a legitimate 0 passes through."
+F11:G11	{"Code","Price"}
+A12	"Blank cell is NOT an error"
+D12	"Empty cell evaluates to 0, not an error → returns 0, not the fallback."
+F12:G12	{"X1",10}
+A13	"DANGER: it hides ALL errors, even typos"
+D13	"SUMM is a typo (#NAME?). IFERROR silently swallows it — a real bug gets hidden. Wrap only the risky part."
+F13:G13	{"X2",20}
+A14	"Use IFNA to catch ONLY #N/A"
+D14	"IFNA ignores the typo and still shows #NAME? — safer than IFERROR when you only expect lookup misses."
+F14:G14	{"X3",30}
+A15	"Nested fallback chain (try, then try, then default)"
+D15	"First lookup fails, so it falls to the second (finds X2 → 20). Add more nests for longer fallback chains."
+A16	"The fallback can itself be an error"
+D16	"Both 250/0 and 80/0 are #DIV/0!. IFERROR does NOT re-check the fallback — whatever it is, is returned as-is."
+A17	"3. EVERY ERROR TYPE IFERROR CATCHES"
+E17	"(raw)"
+A18	"#DIV/0!  divide by zero"
+D18	"Raw error shown next →"
+A19	"#N/A  value not available"
+D19	"Raw error shown next →"
+A20	"#NAME?  unrecognized name/typo"
+D20	"Raw error shown next →"
+A21	"#VALUE!  wrong argument type"
+D21	"Raw error shown next →"
+A22	"#REF!  invalid cell reference"
+D22	"Raw error shown next →"
+A23	"#NUM!  invalid number"
+D23	"Raw error shown next →"
+A25	"4. ARRAYS & RANGES"
+A26	"IFERROR works element-by-element: it tests each item in the array/range and replaces ONLY the ones that error. In modern Excel the result spills automatically; in legacy Excel you must press Ctrl+Shift+Enter."
+A27	"Element-wise over a range (spills down 4 rows ↓)"
+D27	"100/5=20, 250/0→n/a, 80/8=10, 60/0→n/a. Each cell checked independently."
+C28	"n/a"
+C29	10
+C30	"n/a"
+A31	"Aggregate while ignoring errors (the classic trick)"
+D31	"Errors become 0, then SUM adds the rest: 20+0+10+0 = 30. Lets you total a column that contains errors."
+A32	"Array constants also work element-wise (spills ↓)"
+D32	"5, then 20/0→x, then 6. A single value_if_error is broadcast to every failing element."
+C33	"x"
+C34	6
+A36	"5. value_if_error AS AN ARRAY OR RANGE"
+A37	"Fallback is a range → the WHOLE range is returned when value errors"
+D37	"value is a single #N/A, so the entire fallback range G12:G14 is returned and spills down 3 rows (10, 20, 30)."
+C38	20
+C39	30
+A40	"Fallback is a range, but value is OK → only the single good value is returned (no spill)"
+D40	"No error, so IFERROR returns just 7. The fallback's 3×1 shape is ignored — unlike the error case above, nothing spills."
+A43	"6. BOTH ARGUMENTS ARE ARRAYS (same size → paired)"
+A44	"Both arrays the same size → matched element-by-element"
+D44	"Each failing element pulls the SAME-position fallback: row 2 → ""Banana"", row 4 → ""Date"". Good values (20, 10) pass through unchanged."
+C45	"Banana"
+C46	10
+C47	"Date"
+A48	"7. DIFFERENT DIMENSIONS (broadcasting)"
+A49	"Fallback SHORTER than value → leftover error positions become #N/A"
+D49	"value is 4×1 but fallback only 2×1. Row 2 error → 20; row 4 error has no matching fallback element → #N/A. Sizes should match."
+C50	20
+C51	10
+C52	#N/A
+A53	"Column value × row fallback → broadcasts into a 2-D grid"
+D53	8
+F53	"value is 3×1 (all #DIV/0!), fallback is 1×2 → they broadcast to a 3×2 block (spills into C:D); every error is filled from the fallback row (7, 8)."
+C54:D54	{7,8}
+C55:D55	{7,8}
+[cases]
+OFFSET	=IFERROR(OFFSET(A1,-1,0), "caught")	"caught"	XL:IFERROR.xlsx!Sheet1!C22
+OFFSET	=OFFSET(A1,-1,0)	#REF!	XL:IFERROR.xlsx!Sheet1!E22
+
+# PERCENTOF
+[grid]
+A1:B4	{"Cakes",10;"Pies",20;"Cakes",30;"Tarts",40}
+[cases]
+PERCENTOF	=PERCENTOF(B1:B2,B1:B4)	0.3	MS
+PERCENTOF	=PERCENTOF(5,0)	#DIV/0!	MS
+PERCENTOF	=PERCENTOF(FILTER(B1:B4,A1:A4="Cakes"),B1:B4)	0.4	MS
+PERCENTOF	=PERCENTOF(#N/A,B1:B4)	#N/A	DEF
+
+# PIVOTBY
+[grid]
+A1:D7	{"Year","City","Item","Sales";2020,"Rome","x",10;2020,"Oslo","x",20;2021,"Rome","y",30;2021,"Rome","x",40;2020,"Rome","y",50;2021,"Oslo","x",60}
+[cases]
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM)	{"",2020,2021,"Total";"Oslo",20,60,80;"Rome",60,70,130;"Total",80,130,210}	MS
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM,,,-2)	{"",2020,2021,"Total";"Rome",60,70,130;"Oslo",20,60,80;"Total",80,130,210}	MS	sorted by the values, largest first
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM,,0,,0)	{"",2020,2021;"Oslo",20,60;"Rome",60,70}	MS	no totals
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM,,-1,,-1)	{"","Total",2020,2021;"Total",210,80,130;"Oslo",80,20,60;"Rome",130,60,70}	MS	totals first
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM,,0,,0,,D2:D7<60)	{"",2020,2021;"Oslo",20,"";"Rome",60,70}	MS	filter_array
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,PERCENTOF,,0,,0)	{"",2020,2021;"Oslo",0.25,0.46153846153846156;"Rome",0.75,0.5384615384615384}	MS	relative to the column by default
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,PERCENTOF,,0,,0,,,1)	{"",2020,2021;"Oslo",0.25,0.75;"Rome",0.46153846153846156,0.5384615384615384}	MS	relative to the row
+PIVOTBY	=PIVOTBY(B2:B7,,D2:D7,SUM)	{"Oslo",80;"Rome",130;"Total",210}	WEB:exceljet.net	without column fields
+PIVOTBY	=PIVOTBY(B2:B7,A2:A7,D2:D7,SUM,,2)	#VALUE!	MS	subtotals need two row fields
+
+# REDUCE
+[grid]
+A1:C2	{1,2,3;4,5,6}
+[cases]
+REDUCE	=REDUCE(,A1:C2,LAMBDA(a,b,a+b^2))	91	MS	the page's example, started from the first value
+REDUCE	=REDUCE(0,A1:C2,LAMBDA(a,b,IF(ISEVEN(b),1+a,a)))	3	MS
+REDUCE	=REDUCE(1,A1:C2,LAMBDA(a,b,IF(b>2,a*b,a)))	360	DEF
+REDUCE	=REDUCE(0,A1:C2,LAMBDA(a,a))	#VALUE!	MS	wrong number of parameters
+[grid]
+A1:C1	{34,2,3}
+A2:C2	{4,5,6}
+[cases]
+REDUCE	=REDUCE(0,A1:C2, LAMBDA(x,y, SQRT(x*x+y*y)))	35.298725189445584	XL:MAP_REDUCE.xlsx!Sheet1!E1
+
+# ROW
+[grid]
+[cases]
+ROW	=ROW()	1	MS	the formula is in AA1
+ROW	=ROW(C10)	10	MS
+ROW	=ROW(C4:D6)	{4;5;6}	MS
+ROW	=ROW(5)	#VALUE!	DEF	no reference
+[grid]
+B1:C5	{"a",EMPTY;"b",1;EMPTY,EMPTY;EMPTY,EMPTY;"c",EMPTY}
+[cases]
+ROW	=MAX((B:B<>"")*ROW(B:B))	5	DEF	last used row; whole columns as in ROW_COLUM.xlsx!Ranges!C18
+ROW	=MAX(IF(C:C<>"",ROW(C:C)))	2	DEF
+ROW	=MAX(ROW(A:A))	1048576	DEF
+[grid]
+C3	"a"
+C4	"b"
+C5	"c"
+C6	"d"
+[cases]
+ROW	=MAX((C1:C20<>"")*ROW(C1:C20))	6	XL:ROW_COLUM.xlsx!Sheet2!A1
+[grid]
+[cases]
+ROW	=SUM(ROW(C2:C4))	9	XL:ROW_COLUM.xlsx!Ranges!F3
+ROW	=SUM(ROW(C2:C4)*COLUMN(C2:E2))	108	XL:ROW_COLUM.xlsx!Ranges!F5
+ROW	=ROW(C2:E4)	{2;3;4}	XL:ROW_COLUM.xlsx!Ranges!A9
+[grid]
+A1:C1	{"Cell","ROW","COLUM"}
+A2	"A1"
+A3	"S34"
+A4	"AA23"
+A5	"hola"
+A8	"A01"
+E8	"<= Row numbers can start with 0"
+AA23	"Content of AA23"
+S34	"Hey Jude"
+[cases]
+ROW	=ROW(INDIRECT(A2))	1	XL:ROW_COLUM.xlsx!INDIRECT!B2
+ROW	=ROW(INDIRECT(A5))	#REF!	XL:ROW_COLUM.xlsx!INDIRECT!B5
+[grid]
+A1	"ROW"
+E1:G1	{"REFERENCES","ROW","COLUMN"}
+K1:L1	{"ROW_INDIRECT","COLUMN_INDIRECT"}
+E2	"A1"
+J3	"A4"
+J4	"D5:E7"
+J5	"$F$9"
+J6	"OTHER!D5"
+J7	"NonExist!W3"
+J8	"h"
+J9	5
+J10	"$RS34"
+J11	"WW$56"
+A12	"COLUM"
+J14	"D:D"
+J16	"$FF:FG"
+J17	"$7:8"
+J18	"$AB:$BC"
+J19	"$12:$23"
+J20	"XFD:XFD"
+J21	"XFE:XFE"
+J22	"05:05"
+M22	"<= Rows can start with 0"
+J23	"SS077:SW090"
+J24	"s:s"
+M24	"<= lowercase is valid"
+[cases]
+ROW	=ROW(E2)	2	XL:ROW_COLUM.xlsx!ROW_COLUMN!F2
+ROW	=ROW(INDIRECT(J2))	#REF!	XL:ROW_COLUM.xlsx!ROW_COLUMN!K2
+[grid]
+A1	5
+C1	"<=Points to D4"
+G1:H1	{1,1}
+J1	5.7
+L1:M1	{12.5,5}
+O1:P1	{1,1}
+A3:C3	{7,1,77}
+P3	6
+A4	5
+D4	88
+P4	7
+A5:B5	{-3,2}
+P5	-23.7
+P8	13
+C10	"<=This is not implicit intersection"
+H12	"II can't have an area =>"
+P16	1
+K19	"<= II cannot have an area"
+A21	"Simple Example"
+B22:C22	{"Date ","Ammount"}
+B23:C23	{"Monday",45}
+E23	"SUM every 5 days"
+B24:C24	{"Tuesday",33}
+G24	"Week 1"
+B25:C25	{"Wednesday",123}
+G25	"Week 2"
+B26:C26	{"Thursday",91}
+G26	"Week 3"
+B27:C27	{"Friday",-67}
+B28:C28	{"Monday",82}
+B29:C29	{"Tuesday",43}
+B30:C30	{"Wednesday",57}
+B31:C31	{"Thursday",12}
+I31	42
+B32:C32	{"Friday",-87}
+B33:C33	{"Monday",-123}
+K33	1
+B34:C34	{"Tuesday",45.8}
+B35:C35	{"Wednesday",7}
+B36:C36	{"Thursday",12}
+L36	"<=Refers to I31"
+B37:C37	{"Friday",44}
+L37	"<=Refers to I31"
+Z37	3
+L38	"<=Negative values in width/height produce #VALUE!"
+Z38	1
+W39	"W39"
+Z39:AA39	{2,3}
+A40	"Limits"
+Y40	3
+AA40	1
+A41:C41	{"Refeerence","rows","columns"}
+E41:F41	{"COLUMN","ROW"}
+Y41:AA41	{50,12,-13.5}
+A42:C42	{"A1",0,0}
+Z42	7
+A43:C43	{"A1",-2,1}
+L43	"<= This will not insertsect"
+AA43:AB43	{3,7}
+A44	"A1"
+AB44	5
+A45:C45	{"A1",2,-1}
+A46:C46	{"AA23",12,56}
+A47:C47	{"XFD12",0,0}
+A48:C48	{"XFD12",1,1}
+L48	"<= Numbers > 1 are round down, numbers in between 0 and one are rounded up"
+L54	"<= This evaluates to #VALUE! In EqualTo"
+[cases]
+ROW	=ROW(OFFSET(INDIRECT(A42),B42,C42))	1	XL:ROW_COLUM.xlsx!OFFSET!F42
+ROW	=ROW(OFFSET(INDIRECT(A43),B43,C43))	#REF!	XL:ROW_COLUM.xlsx!OFFSET!F43
+
+# ROWS
+[grid]
+[cases]
+ROWS	=ROWS(C1:E4)	4	MS
+ROWS	=ROWS({1,2,3;4,5,6})	2	MS
+ROWS	=ROWS(A:A)	1048576	DEF
+ROWS	=ROWS(#N/A)	#N/A	DEF
+[grid]
+A1	5
+A2	3
+A3	8
+A4	1
+[cases]
+ROWS	=ROWS(UNIQUE(A1:A4,,))	4	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B18
+[grid]
+A1:B1	{"Rows","Columns"}
+E2	"ROWS/COLUMNS and OFFSET"
+H6	=COLUMN(OFFSET(S8:X19, 3.5, 7.2, 14.9, 2.3))
+[cases]
+ROWS	=ROWS(A1)	1	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!A2
+ROWS	=ROWS(AA23)	1	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!A3
+ROWS	=ROWS(OFFSET(A1,5,5,13,30))	13	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!E3
+ROWS	=ROWS(H2:Q12)	11	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!A4
+ROWS	=ROWS(OFFSET(N16:U21,4,7))	6	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!E4
+ROWS	=ROWS(OFFSET(E13:U19,3,5,7))	7	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!E5
+ROWS	=ROWS(C:C)	1048576	XL:ROW_COLUM.xlsx!ROWS_COLUMNS!A6
+[grid]
+Data!A2:D2	{"North","A",12,10}
+Data!E2	=C2*D2
+Data!A3:D3	{"South","B",45,15}
+Data!E3	=C3*D3
+Data!A4:D4	{"East","C",67,20}
+Data!E4	=C4*D4
+Data!A5:D5	{"West","A",23,12}
+Data!E5	=C5*D5
+Data!A6:D6	{"North","B",89,18}
+Data!E6	=C6*D6
+Data!A7:D7	{"South","C",34,25}
+Data!E7	=C7*D7
+Data!A8:D8	{"East","A",56,8}
+Data!E8	=C8*D8
+Data!A9:D9	{"West","B",78,30}
+Data!E9	=C9*D9
+Data!A10:D10	{"North","C",15,22}
+Data!E10	=C10*D10
+Data!A11:D11	{"South","A",92,14}
+Data!E11	=C11*D11
+Data!A12:D12	{"East","B",41,16}
+Data!E12	=C12*D12
+Data!A13:D13	{"West","C",63,11}
+Data!E13	=C13*D13
+Data!A14:D14	{"North","A",27,28}
+Data!E14	=C14*D14
+Data!A15:D15	{"South","B",70,9}
+Data!E15	=C15*D15
+Data!A16:D16	{"East","C",38,19}
+Data!E16	=C16*D16
+Data!A17:D17	{"West","A",55,24}
+Data!E17	=C17*D17
+Data!A18:D18	{"North","B",81,13}
+Data!E18	=C18*D18
+Data!A19:D19	{"South","C",19,21}
+Data!E19	=C19*D19
+Data!A20:D20	{"East","A",48,17}
+Data!E20	=C20*D20
+Data!A21:D21	{"West","B",60,26}
+Data!E21	=C21*D21
+@name	SalesTable	=Data!$A$2:$E$21
+[cases]
+ROWS	=ROWS(SalesTable)	20	XL:named_ranges_issue_1586.xlsx!Tests!E32
+ROWS	=ROWS(Data!A2:E21)	20	XL:named_ranges_issue_1586.xlsx!Tests!F32
+[grid]
+A5	TRUE
+A6	FALSE
+A7	1
+A8	0
+A9	-1
+[cases]
+ROWS	=ROWS(NOT({1,0;0,1;1,1}))	3	XL:NOT.xlsx!NOT!B56
+ROWS	=ROWS(NOT(A5:A9))	5	XL:NOT.xlsx!NOT!B58
+
+# SCAN
+[grid]
+A1:C2	{1,2,3;4,5,6}
+[cases]
+SCAN	=SCAN(1,A1:C2,LAMBDA(a,b,a*b))	{1,2,6;24,120,720}	MS
+SCAN	=SCAN("",{"a","b","c"},LAMBDA(a,b,a&b))	{"a","ab","abc"}	MS
+SCAN	=SCAN(,A1:C1,LAMBDA(a,b,a+b))	{1,3,6}	DEF
+[grid]
+A1:C1	{3,4,7}
+A2:C2	{4,5,8}
+A6:C6	{"Monday","Tuesday","Wednesday"}
+[cases]
+SCAN	=SCAN(1,A1:C2, LAMBDA(x,y,x+8*y))	{25,57,113;145,185,249}	XL:SCAN.xlsx!Sheet1!E1
+SCAN	=SCAN("Days: ", A6:C6, LAMBDA(x,y, CONCAT(x, " AND ", y)))	{"Days:  AND Monday","Days:  AND Monday AND Tuesday","Days:  AND Monday AND Tuesday AND Wednesday"}	XL:SCAN.xlsx!Sheet1!E7
+
+# SEQUENCE
+[grid]
+[cases]
+SEQUENCE	=SEQUENCE(4,5)	{1,2,3,4,5;6,7,8,9,10;11,12,13,14,15;16,17,18,19,20}	MS
+SEQUENCE	=SEQUENCE(5,1,1001,1000)	{1001;2001;3001;4001;5001}	MS
+SEQUENCE	=SEQUENCE(3)	{1;2;3}	MS	other arguments are 1
+SEQUENCE	=SEQUENCE(2,2,,2)	{1,3;5,7}	MS	missing start
+SEQUENCE	=SEQUENCE(,3)	{1,2,3}	MS	missing rows
+SEQUENCE	=SEQUENCE(3,1,10,-5)	{10;5;0}	DEF
+SEQUENCE	=SEQUENCE(-1)	#VALUE!	DEF
+SEQUENCE	=SEQUENCE(#N/A)	#N/A	DEF
+[grid]
+[cases]
+SEQUENCE	=SUM(--NOT(SEQUENCE(5,1,0)))	1	XL:NOT.xlsx!NOT!B61
+SEQUENCE	=NOT(SEQUENCE(1,4,-1))	{FALSE,TRUE,FALSE,FALSE}	XL:NOT.xlsx!NOT!E83
+SEQUENCE	=SEQUENCE(3,1,-1)	{-1;0;1}	XL:NOT.xlsx!NOT!D85
+[grid]
+[cases]
+SEQUENCE	=SEQUENCE(3,1,0)	{0;1;2}	XL:NOT_implicit_array.xlsx!NOT_implicit_array!D28
+[grid]
+H2	=1/0
+[cases]
+SEQUENCE	=SEQUENCE(10)	{1;2;3;4;5;6;7;8;9;10}	XL:SEQUENCE.xlsx!Sheet1!A1
+SEQUENCE	=SEQUENCE(H2)	#DIV/0!	XL:SEQUENCE.xlsx!Sheet1!I2
+SEQUENCE	=SEQUENCE(3,4)	{1,2,3,4;5,6,7,8;9,10,11,12}	XL:SEQUENCE.xlsx!Sheet1!C6
+[grid]
+[cases]
+SEQUENCE	=SEQUENCE(10,2,5,2)	{5,7;9,11;13,15;17,19;21,23;25,27;29,31;33,35;37,39;41,43}	XL:DynamicArrays.xlsx!DynamicArrays!A3
+[grid]
+[cases]
+SEQUENCE	=SUM(POWER(SEQUENCE(4), 2))	30	XL:POWER.xlsx!array_inside_other_functions!A5
+[grid]
+[cases]
+SEQUENCE	=CONCAT(CHAR(SEQUENCE(26,1,65)))	"ABCDEFGHIJKLMNOPQRSTUVWXYZ"	XL:CHAR_issue_1663.xlsx!Sheet1!B68
+SEQUENCE	=LEN(CONCAT(CHAR(SEQUENCE(255))))	255	XL:CHAR_issue_1663.xlsx!Sheet1!B79
+SEQUENCE	=AND(CODE(CHAR(SEQUENCE(255)))=SEQUENCE(255))	TRUE	XL:CHAR_issue_1663.xlsx!Sheet1!B80
+
+# SINGLE
+[grid]
+A1:A3	{10;20;30}
+[cases]
+SINGLE	=@A1:A3	10	MS	the value in the row of the formula
+SINGLE	=@A2:A3	#VALUE!	MS	no value in the row of the formula
+SINGLE	=@{7,8;9,10}	7	MS	top left value of an array
+SINGLE	=@INDEX(A1:A3,2)	20	MS
+[grid]
+[cases]
+SINGLE	=SINGLE(NOT({0,1}))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B12
+SINGLE	=NOT(SINGLE(({0,1}*1)))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B20
+SINGLE	=NOT(SINGLE(({1,2}>{2,1})))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B21
+SINGLE	=IF(TRUE,NOT(SINGLE({0,1})))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B22
+[grid]
+A2	65
+A3	33
+A4	97
+[cases]
+SINGLE	=SINGLE(CHAR({72,73}))	"H"	XL:CHAR_issue_1663.xlsx!Sheet1!B101
+SINGLE	=SINGLE(CHAR({72;73}))	"H"	XL:CHAR_issue_1663.xlsx!Sheet1!B102
+SINGLE	=SINGLE(CHAR(SEQUENCE(3,1,80)))	"P"	XL:CHAR_issue_1663.xlsx!Sheet1!B103
+SINGLE	=SINGLE(CHAR(65))	"A"	XL:CHAR_issue_1663.xlsx!Sheet1!B105
+SINGLE	=SINGLE(CHAR(A2:A4))	"A"	XL:CHAR_issue_1663.xlsx!Sheet1!B106
+[grid]
+A1	-2
+A2	"text"
+A3	TRUE
+A4	-10
+A5	"100"
+A6	=""
+[cases]
+SINGLE	=MAX(SINGLE(A1:A6))	-2	XL:MAX_MIN.xlsx!Sheet1!H1
+
+# SORT
+[grid]
+A2:C5	{"b",3,1;"a",1,2;"c",2,3;"a",0,4}
+[cases]
+SORT	=SORT(A2:C5)	{"a",1,2;"a",0,4;"b",3,1;"c",2,3}	MS	first column, ascending, ties in the old order
+SORT	=SORT(A2:C5,2,-1)	{"b",3,1;"c",2,3;"a",1,2;"a",0,4}	MS
+SORT	=SORT(A2:C5,{1,2},{1,1})	{"a",0,4;"a",1,2;"b",3,1;"c",2,3}	MS
+SORT	=SORT({3,1,2},,,TRUE)	{1,2,3}	MS	by column
+SORT	=SORT(A2:C5,4)	#VALUE!	DEF	no fourth column
+SORT	=SORT(A2:C5,1,2)	#VALUE!	DEF	sort_order is 1 or -1
+SORT	=SORT({TRUE;"a";2;#N/A})	{2;"a";TRUE;#N/A}	DEF	numbers, text, booleans, errors
+[grid]
+A1:B1	{1,"abra"}
+A2:B2	{5,"cada"}
+A3:B3	{2,"abra"}
+A4:B4	{-2,"nos"}
+A5:B5	{5,"sin tu"}
+A6:B6	{7,"sf"}
+A7:B7	{"Hola","ad"}
+A8:B8	{"De","sa"}
+A9:B9	{"HOLA","df"}
+A10	=name
+B10	"ghdf"
+A11:B11	{"Qwer","xvsd"}
+B12	12
+A13:B13	{"AAAA","de"}
+A14:B14	{123,"efv"}
+A15:B15	{"2","uhgf"}
+A16	=1/0
+B16	"nht"
+A17	=NA()
+B17	"ettyer"
+[cases]
+SORT	=SORT(A1:A25)	{-2;1;2;5;5;7;123;"2";"AAAA";"De";"Hola";"HOLA";"Qwer";#DIV/0!;#NAME?;#N/A;0;0;0;0;0;0;0;0;0}	XL:SORT.xlsx!Sheet1!D1
+SORT	=SORT(A1:A25,1,-1)	{#N/A;#NAME?;#DIV/0!;"Qwer";"Hola";"HOLA";"De";"AAAA";"2";123;7;5;5;2;1;-2;0;0;0;0;0;0;0;0;0}	XL:SORT.xlsx!Sheet1!E1
+SORT	=SORT(A1:A25,1,1,TRUE)	{1;5;2;-2;5;7;"Hola";"De";"HOLA";#NAME?;"Qwer";0;"AAAA";123;"2";#DIV/0!;#N/A;0;0;0;0;0;0;0;0}	XL:SORT.xlsx!Sheet1!F1
+SORT	=SORT(A1:B25,2)	{0,12;1,"abra";2,"abra";"Hola","ad";5,"cada";"AAAA","de";"HOLA","df";123,"efv";#N/A,"ettyer";#NAME?,"ghdf";#DIV/0!,"nht";-2,"nos";"De","sa";7,"sf";5,"sin tu";"2","uhgf";"Qwer","xvsd";0,0;0,0;0,0;0,0;0,0;0,0;0,0;0,0}	XL:SORT.xlsx!Sheet1!J1
+SORT	=SORT(A1:B25)	{-2,"nos";1,"abra";2,"abra";5,"cada";5,"sin tu";7,"sf";123,"efv";"2","uhgf";"AAAA","de";"De","sa";"Hola","ad";"HOLA","df";"Qwer","xvsd";#DIV/0!,"nht";#NAME?,"ghdf";#N/A,"ettyer";0,12;0,0;0,0;0,0;0,0;0,0;0,0;0,0;0,0}	XL:SORT.xlsx!Sheet1!M1
+
+# SORTBY
+[grid]
+D2:E9	{"Tom",52;"Fred",65;"Amy",22;"Sal",73;"Fritz",19;"Srivan",39;"Xi",19;"Hector",66}
+[cases]
+SORTBY	=SORTBY(D2:E9,E2:E9)	{"Fritz",19;"Xi",19;"Amy",22;"Srivan",39;"Tom",52;"Fred",65;"Hector",66;"Sal",73}	MS
+SORTBY	=SORTBY(D2:D9,E2:E9,-1)	{"Sal";"Hector";"Fred";"Tom";"Srivan";"Amy";"Fritz";"Xi"}	MS
+SORTBY	=SORTBY(D2:D9,E2:E9,1,D2:D9,-1)	{"Xi";"Fritz";"Amy";"Srivan";"Tom";"Fred";"Hector";"Sal"}	MS	second key
+SORTBY	=SORTBY(D2:D9,E2:E8)	#VALUE!	MS	sizes differ
+SORTBY	=SORTBY(D2:D9,E2:E9,0)	#VALUE!	MS	sort_order is 1 or -1
+[grid]
+A1:B1	{1,"abra"}
+A2:B2	{5,"cada"}
+A3:B3	{2,"abra"}
+A4:B4	{-2,"nos"}
+A5:B5	{5,"sin tu"}
+A6:B6	{7,"sf"}
+A7:B7	{"Hola","ad"}
+A8:B8	{"De","sa"}
+A9:B9	{"HOLA","df"}
+A10	=name
+B10	"ghdf"
+A11:B11	{"Qwer","xvsd"}
+B12	12
+A13:B13	{"AAAA","de"}
+A14:B14	{123,"efv"}
+A15:B15	{"2","uhgf"}
+A16	=1/0
+B16	"nht"
+A17	=NA()
+B17	"ettyer"
+[cases]
+SORTBY	=SORTBY(A1:A17,B1:B17)	{0;1;2;"Hola";5;"AAAA";"HOLA";123;#N/A;#NAME?;#DIV/0!;-2;"De";7;5;"2";"Qwer"}	XL:SORT.xlsx!Sheet1!P1
+SORTBY	=SORTBY(A1:A17,B1:B17,-1)	{"Qwer";"2";5;7;"De";-2;#DIV/0!;#NAME?;#N/A;123;"HOLA";"AAAA";5;"Hola";1;2;0}	XL:SORT.xlsx!Sheet1!R1
+
+# SORTN
+[grid]
+A1:C6	{"Student","Test 1 score","Test 2 score";"Alice",100,90;"Bob",75,85;"Carol",80,85;"Devon",100,95;"Eloise",80,90}
+[cases]
+SORTN	=SORTN(A2:C6)	{"Alice",100,90}	GS
+SORTN	=SORTN(A2:C6,2)	{"Alice",100,90;"Bob",75,85}	GS
+SORTN	=SORTN(A2:C6,3,0,B2:B6,FALSE)	{"Alice",100,90;"Devon",100,95;"Carol",80,85}	GS
+SORTN	=SORTN(A2:C6,3,1,B2:B6,FALSE)	{"Alice",100,90;"Devon",100,95;"Carol",80,85;"Eloise",80,90}	GS	ties with the last row
+SORTN	=SORTN(A2:C6,3,2,B2:B6,FALSE)	{"Alice",100,90;"Carol",80,85;"Bob",75,85}	GS	without duplicates
+SORTN	=SORTN(A2:C6,3,3,B2:B6,FALSE)	{"Alice",100,90;"Devon",100,95;"Carol",80,85;"Eloise",80,90;"Bob",75,85}	GS	unique rows with their duplicates
+SORTN	=SORTN(A2:C6,3,3,2,FALSE,3,FALSE)	{"Devon",100,95;"Alice",100,90;"Eloise",80,90}	GS	two sort columns
+
+# TAKE
+[grid]
+A2:C4	{1,2,3;4,5,6;7,8,9}
+[cases]
+TAKE	=TAKE(A2:C4,2)	{1,2,3;4,5,6}	MS
+TAKE	=TAKE(A2:C4,,2)	{1,2;4,5;7,8}	MS
+TAKE	=TAKE(A2:C4,-2)	{4,5,6;7,8,9}	MS
+TAKE	=TAKE(A2:C4,2,2)	{1,2;4,5}	MS
+TAKE	=TAKE(A2:C4,9,-1)	{3;6;9}	MS	more rows than there are
+TAKE	=TAKE(A2:C4,0)	#CALC!	MS	empty array
+[grid]
+A2:C2	{1,2,3}
+A3:C3	{4,5,6}
+[cases]
+TAKE	=TAKE(A2:C3,1,2)	{1,2}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C6
+TAKE	=TAKE(A2:C3,,2)	{1,2;4,5}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C10
+TAKE	=TAKE(A2:C3,2,)	{1,2,3;4,5,6}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C14
+TAKE	=TAKE(A2:C3,,-2)	{2,3;5,6}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C18
+TAKE	=TAKE(A2:C3,,)	{1,2,3;4,5,6}	XL:DROP_TAKE_issue_2008.xlsx!TAKE_EXPAND!C22
+[grid]
+A2	"Monday"
+A3	"Tuesday"
+A4	"Wednesday"
+A5	"Thursday"
+A6	"Friday"
+A7	"Saturday"
+A8	"Sunday"
+A13:I13	{"January","February","March","April","May","June","July","August","September"}
+A14:I14	{"January","February","March","April","May","June","July","August","September"}
+A15:I15	{"January","February","March","April","May","June","July","August","September"}
+A16:I16	{"January","February","March","April","May","June","July","August","September"}
+[cases]
+TAKE	=TAKE($A$2:$A$8, 2)	{"Monday";"Tuesday"}	XL:DROP_TAKE.xlsx!Sheet1!K2
+TAKE	=TAKE(A2:A8,-3)	{"Friday";"Saturday";"Sunday"}	XL:DROP_TAKE.xlsx!Sheet1!P2
+TAKE	=TAKE(A13:I16,3,2)	{"January","February";"January","February";"January","February"}	XL:DROP_TAKE.xlsx!Sheet1!M13
+TAKE	=TAKE($A$2:$A$8, 1)	"Monday"	XL:DROP_TAKE.xlsx!Sheet1!M2
+
+# TOCOL
+[grid]
+A2:D4	{"Ben","Peter","Mary","Sam";"John","Hillary","Jenny","James";"Agnes","Harry","Felicity","Joe"}
+[cases]
+TOCOL	=TOCOL(A2:D4)	{"Ben";"Peter";"Mary";"Sam";"John";"Hillary";"Jenny";"James";"Agnes";"Harry";"Felicity";"Joe"}	MS
+[grid]
+A2:D4	{"Ben","Peter","Mary","Sam";"John","Hillary",#N/A,"James";"Agnes","Harry",EMPTY,"Joe"}
+[cases]
+TOCOL	=TOCOL(A2:D4,1)	{"Ben";"Peter";"Mary";"Sam";"John";"Hillary";#N/A;"James";"Agnes";"Harry";"Joe"}	MS	without blanks
+TOCOL	=TOCOL(A2:D4,3)	{"Ben";"Peter";"Mary";"Sam";"John";"Hillary";"James";"Agnes";"Harry";"Joe"}	MS	without blanks and errors
+TOCOL	=TOCOL(A2:D4,3,TRUE)	{"Ben";"John";"Agnes";"Peter";"Hillary";"Harry";"Mary";"Sam";"James";"Joe"}	MS	by column
+TOCOL	=TOCOL(A2:D4,4)	#VALUE!	DEF
+[grid]
+A1:D1	{"a",1,"c","g"}
+A2:C2	{"b",2,"d"}
+A3	"c"
+C3	=NA()
+D3	"i"
+A4:D4	{"d",4,"f","j"}
+[cases]
+TOCOL	=TOCOL(A1:D4)	{"a";1;"c";"g";"b";2;"d";0;"c";0;#N/A;"i";"d";4;"f";"j"}	XL:TOCOL.xlsx!Sheet1!A7
+TOCOL	=TOCOL(A1:D4,0,TRUE)	{"a";"b";"c";"d";1;2;0;4;"c";"d";#N/A;"f";"g";0;"i";"j"}	XL:TOCOL.xlsx!Sheet1!C7
+TOCOL	=TOCOL(A1:D4,1)	{"a";1;"c";"g";"b";2;"d";"c";#N/A;"i";"d";4;"f";"j"}	XL:TOCOL.xlsx!Sheet1!E7
+TOCOL	=TOCOL(A1:D4,2)	{"a";1;"c";"g";"b";2;"d";0;"c";0;"i";"d";4;"f";"j"}	XL:TOCOL.xlsx!Sheet1!G7
+TOCOL	=TOCOL(A1:D4,3)	{"a";1;"c";"g";"b";2;"d";"c";"i";"d";4;"f";"j"}	XL:TOCOL.xlsx!Sheet1!I7
+
+# TOROW
+[grid]
+A2:D4	{"Ben","Peter","Mary","Sam";"John","Hillary",#N/A,"James";"Agnes","Harry",EMPTY,"Joe"}
+[cases]
+TOROW	=TOROW(A2:D3,2)	{"Ben","Peter","Mary","Sam","John","Hillary","James"}	MS	without errors
+TOROW	=TOROW(A2:D4,3)	{"Ben","Peter","Mary","Sam","John","Hillary","James","Agnes","Harry","Joe"}	MS
+TOROW	=TOROW(A2:D4,3,TRUE)	{"Ben","John","Agnes","Peter","Hillary","Harry","Mary","Sam","James","Joe"}	MS	by column
+TOROW	=TOROW(C4:C5,1)	#CALC!	DEF	nothing left
+
+# TRANSPOSE
+[grid]
+[cases]
+TRANSPOSE	=TRANSPOSE({1,2,3;4,5,6})	{1,4;2,5;3,6}	MS
+TRANSPOSE	=TRANSPOSE({1,#N/A})	{1;#N/A}	DEF
+[grid]
+A1	"a"
+I1:L1	{1,2,3,4}
+A2	"b"
+A3	"c"
+A4	"d"
+E5	=TRANSPOSE({1,2,3;4,5,6})
+[cases]
+TRANSPOSE	=TRANSPOSE(A1:A4)	{"a","b","c","d"}	XL:TRANSPOSE.xlsx!Sheet1!C1
+TRANSPOSE	=TRANSPOSE({1,2,3,4})	{1;2;3;4}	XL:TRANSPOSE.xlsx!Sheet1!C4
+TRANSPOSE	=TRANSPOSE(I1:L1)	{1;2;3;4}	XL:TRANSPOSE.xlsx!Sheet1!M4
+TRANSPOSE	=TRANSPOSE({1,2,3;4,5,6})	{1,4;2,5;3,6}	XL:TRANSPOSE.xlsx!Sheet1!E5
+TRANSPOSE	=TRANSPOSE(ANCHORARRAY(E5))	{1,2,3;4,5,6}	XL:TRANSPOSE.xlsx!Sheet1!H5
+[grid]
+[cases]
+TRANSPOSE	=TRANSPOSE(ISLOGICAL({TRUE,FALSE,1,0,3}))	{TRUE;TRUE;FALSE;FALSE;FALSE}	XL:IS_family_array.xlsx!Sheet1!H19
+TRANSPOSE	=TRANSPOSE(ISNA({1,#N/A,3}))	{FALSE;TRUE;FALSE}	XL:IS_family_array.xlsx!Sheet1!I19
+TRANSPOSE	=TRANSPOSE(ISNONTEXT({1,2,"HOLA",TRUE}))	{TRUE;TRUE;FALSE;TRUE}	XL:IS_family_array.xlsx!Sheet1!J19
+
+# TRIMRANGE
+[grid]
+B3:C5	{1,EMPTY;EMPTY,2;EMPTY,3}
+[cases]
+TRIMRANGE	=ROWS(TRIMRANGE(A1:E10))	3	MS	both sides by default
+TRIMRANGE	=COLUMNS(TRIMRANGE(A1:E10))	2	MS
+TRIMRANGE	=ROWS(TRIMRANGE(A1:E10,1))	8	MS	leading rows only
+TRIMRANGE	=ROWS(TRIMRANGE(A1:E10,2))	5	MS	trailing rows only
+TRIMRANGE	=ROWS(TRIMRANGE(A1:E10,0,0))	10	MS	nothing
+TRIMRANGE	=ROWS(A1:.E10)	5	MS	trailing blanks only
+TRIMRANGE	=ROWS(A1.:E10)	8	MS	leading blanks only
+TRIMRANGE	=ROWS(B:.B)	3	MS	whole column up to the last value
+TRIMRANGE	=ROWS(A1.:.E10)	3	MS
+[grid]
+A3:B3	{1,2}
+H3	1
+A4	3
+H4	2
+B5	4
+H5	3
+A7	7
+B9	"Hola"
+[cases]
+TRIMRANGE	=TRIMRANGE(A3:C22)	{1,2;3,0;0,4;0,0;7,0;0,0;0,"Hola"}	XL:TRIMRANGE.xlsx!Sheet1!E3
+TRIMRANGE	=TRIMRANGE(H:H)	{1;2;3}	XL:TRIMRANGE.xlsx!Sheet1!J3
+
+# UNIQUE
+[grid]
+A2:B7	{"x",1;"y",2;"x",1;"z",3;"X",2;"y",2}
+[cases]
+UNIQUE	=UNIQUE(A2:A7)	{"x";"y";"z"}	MS	case does not matter
+UNIQUE	=UNIQUE(A2:B7)	{"x",1;"y",2;"z",3;"X",2}	MS	whole rows
+UNIQUE	=UNIQUE(A2:B7,,TRUE)	{"z",3;"X",2}	MS	rows that occur once
+UNIQUE	=UNIQUE({1,2,1,3},TRUE)	{1,2,3}	MS	by column
+UNIQUE	=UNIQUE({1;1},,TRUE)	#CALC!	DEF	nothing occurs once
+UNIQUE	=UNIQUE({1;"1";TRUE})	{1;"1";TRUE}	DEF	types are kept apart
+[grid]
+A1	"Marie"
+A2	"Random"
+A3	"Elisa"
+A4	"Marisa"
+A5	"Marie"
+A6	"Random"
+[cases]
+UNIQUE	=UNIQUE(A1:A13)	{"Marie";"Random";"Elisa";"Marisa";0}	XL:SORT.xlsx!Sheet2!C1
+UNIQUE	=UNIQUE(A1:A12,,FALSE)	{"Marie";"Random";"Elisa";"Marisa";0}	XL:SORT.xlsx!Sheet2!E1
+UNIQUE	=UNIQUE(A1:A15,,TRUE)	{"Elisa";"Marisa"}	XL:SORT.xlsx!Sheet2!G1
+UNIQUE	=UNIQUE(A1:A15,)	{"Marie";"Random";"Elisa";"Marisa";0}	XL:SORT.xlsx!Sheet2!I1
+UNIQUE	=UNIQUE(A1:A12,FALSE)	{"Marie";"Random";"Elisa";"Marisa";0}	XL:SORT.xlsx!Sheet2!K1
+
+# VLOOKUP
+[grid]
+A2:C5	{101,"Davis","Sara";102,"Fortana","Olivier";103,"Leal","Karina";104,"Patten","Michael"}
+[cases]
+VLOOKUP	=VLOOKUP(102,A2:C5,2,FALSE)	"Fortana"	MS
+VLOOKUP	=VLOOKUP("Fortana",B2:C5,2,FALSE)	"Olivier"	MS
+VLOOKUP	=VLOOKUP("L??l",B2:C5,2,FALSE)	"Karina"	MS	wildcards
+VLOOKUP	=VLOOKUP(103.5,A2:C5,2)	"Leal"	MS	approximate by default
+VLOOKUP	=VLOOKUP(100,A2:C5,2)	#N/A	MS
+VLOOKUP	=VLOOKUP(105,A2:C5,2,FALSE)	#N/A	MS
+VLOOKUP	=VLOOKUP(102,A2:C5,4,FALSE)	#REF!	MS
+VLOOKUP	=VLOOKUP(102,A2:C5,0,FALSE)	#VALUE!	MS
+VLOOKUP	=VLOOKUP("102",A2:C5,2,FALSE)	#N/A	MS	text is no number
+VLOOKUP	=VLOOKUP(#N/A,A2:C5,2,FALSE)	#N/A	DEF
+VLOOKUP	=VLOOKUP(102,A2:C5,2,)	"Fortana"	LO	empty last slot is FALSE
+[grid]
+A1:C1	{1,"one",10}
+A2:C2	{2,"two",20}
+[cases]
+VLOOKUP	=VLOOKUP(2,$A$1:$C$2,0,FALSE)	#VALUE!	XL:HLOOKUP_VLOOKUP_issue_1762.xlsx!HLOOKUP!H1
+VLOOKUP	=VLOOKUP(2,$A$1:$C$2,-1,FALSE)	#VALUE!	XL:HLOOKUP_VLOOKUP_issue_1762.xlsx!HLOOKUP!H2
+[grid]
+E1	1
+[cases]
+VLOOKUP	=VLOOKUP(A1,D1:E1,2,FALSE)	#N/A	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!B13
+VLOOKUP	=VLOOKUP(0,D1:E1,2,FALSE)	#N/A	XL:HLOOKUP_VLOOKUP_issue_1912.xlsx!HLOOKUP_VLOOKUP!B14
+[grid]
+C1:E1	{"Albacete",1,"banana"}
+C2:E2	{"Aranda",2,"alca"}
+M2	=C1
+C3:E3	{"Berlin",3,"apple"}
+C4:E4	{"Madrid",4,"orange"}
+C5:E5	{"Zimbawe",5,"done"}
+[cases]
+VLOOKUP	=VLOOKUP(M2,$C$1:$G$5, 1)	"Albacete"	XL:HVLOOKUP.xlsx!VLOOKUP!N2
+VLOOKUP	=VLOOKUP(M2,$C$1:$G$5, 10)	#REF!	XL:HVLOOKUP.xlsx!VLOOKUP!P2
+[grid]
+C1:E1	{"English","Spanish","German"}
+C2:E2	{"Apple","Manzana","Apfel"}
+C3:E3	{"Orange","Naranja","Orange"}
+C4:E4	{"Pear","Pera","Birne"}
+C5:E5	{"Strawberry","Fresa","Erdbeere"}
+C6:E6	{"Potato","Patata","Kartoffel"}
+C9:D9	{"Apple","Orange"}
+[cases]
+VLOOKUP	=VLOOKUP(C9,$C$1:$E$6, 2,FALSE)	"Manzana"	XL:HVLOOKUP.xlsx!VLinear!C10
+VLOOKUP	=VLOOKUP(D9,$C$1:$E$6, 2,FALSE)	"Naranja"	XL:HVLOOKUP.xlsx!VLinear!D10
+[grid]
+[cases]
+VLOOKUP	=VLOOKUP(2,{1,"a";2,"b";3,"c"},2,FALSE)	"b"	XL:MATCH_LOOKUP_arrays.xlsx!VLOOKUP!D4
+VLOOKUP	=VLOOKUP("b",HSTACK({"a";"b";"c"},{10;20;30}),2,FALSE)	20	XL:MATCH_LOOKUP_arrays.xlsx!VLOOKUP!D5
+[grid]
+D1	4
+[cases]
+VLOOKUP	=VLOOKUP(4,D1,1,FALSE)	4	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B14
+VLOOKUP	=VLOOKUP(4,D1,1)	4	XL:MATCH_LOOKUP_issue_1917.xlsx!MATCH_LOOKUP!B15
+[grid]
+Inputs!D2:E2	{"North",0.05}
+Inputs!D3:E3	{"South",0.04}
+Inputs!D4:E4	{"East",0.06}
+Inputs!D5:E5	{"West",0.03}
+@name	CommissionTable	=Inputs!$D$2:$E$5
+[cases]
+VLOOKUP	=VLOOKUP("South",CommissionTable,2,FALSE)	0.04	XL:named_ranges_issue_1586.xlsx!Tests!E27
+VLOOKUP	=VLOOKUP("South",Inputs!D2:E5,2,FALSE)	0.04	XL:named_ranges_issue_1586.xlsx!Tests!F27
+[grid]
+C1	"r1"
+B2:C2	{FALSE,"r2"}
+B3	=""
+C3	"r3"
+B4:C4	{0,"r4"}
+[cases]
+VLOOKUP	=VLOOKUP(A1,B1:C4,2,FALSE)	"r4"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B26
+VLOOKUP	=VLOOKUP(A1,B1:C3,2,FALSE)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B27
+[grid]
+I1:L1	{10,"r1",10,"m1"}
+I2:L2	{20,"r2","x","m2"}
+J3:L3	{"r3",30,"m3"}
+I4:L4	{40,"r4",40,"m4"}
+I5:L5	{50,"r5",50,"m5"}
+[cases]
+VLOOKUP	=VLOOKUP(25,I:J,2)	"r2"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B45
+VLOOKUP	=VLOOKUP(25,K:L,2)	"m1"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B52
+[grid]
+F12:G12	{"X1",10}
+F13:G13	{"X2",20}
+F14:G14	{"X3",30}
+[cases]
+VLOOKUP	=IFERROR(VLOOKUP("X9",F12:G14,2,FALSE), "Not found")	"Not found"	XL:IFERROR.xlsx!Sheet1!C7
+VLOOKUP	=IFERROR(VLOOKUP("X9",F12:G14,2,FALSE), IFERROR(VLOOKUP("X2",F12:G14,2,FALSE), "none"))	20	XL:IFERROR.xlsx!Sheet1!C15
+
+# VSTACK
+[grid]
+[cases]
+VSTACK	=VSTACK({"A","B","C";"D","E","F"},{"AA","BB","CC";"DD","EE","FF"})	{"A","B","C";"D","E","F";"AA","BB","CC";"DD","EE","FF"}	MS
+VSTACK	=VSTACK({1,2;3,4;5,6},{"A","B";"C","D"},{"X","Y"})	{1,2;3,4;5,6;"A","B";"C","D";"X","Y"}	MS
+VSTACK	=VSTACK({1,2},{"A","B","C"})	{1,2,#N/A;"A","B","C"}	MS	short rows end in #N/A
+[grid]
+Data!B3	4
+Data!B4	8
+Data!B5	15
+Data!B6	16
+Data!B7	23
+Data!B8	42
+Data!B9	8
+Data!B10	7
+Data!B11	1
+Data!B12	30
+Data!B15	4
+Data!B16	8
+Data!B18	16
+Data!B19	23
+Data!B21	8
+Data!B22	7
+Data!B23	1
+Data!B24	30
+Data!B39	4
+Data!B40	8
+Data!B42	16
+Data!B43	23
+Data!B44	=NA()
+Data!B45	8
+Data!B47	1
+Data!B48	30
+Data!B80	=1/0
+Data!B81	=NA()
+Data!B82	=SQRT(-1)
+Data!B85	12
+[cases]
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$15:$B$16,Data!$B$18:$B$19,Data!$B$21:$B$24))	8	XL:AGGREGATE.xlsx!MODE.SNGL_13!F12
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$39:$B$40,Data!$B$42:$B$45,Data!$B$47:$B$48))	#N/A	XL:AGGREGATE.xlsx!MODE.SNGL_13!F27
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$39:$B$40,Data!$B$42:$B$43,Data!$B$45,Data!$B$47:$B$48))	8	XL:AGGREGATE.xlsx!MODE.SNGL_13!F29
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$3:$B$12,Data!$B$85))	8	XL:AGGREGATE.xlsx!MODE.SNGL_13!F68
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$3:$B$12,Data!$B$15:$B$16,Data!$B$18:$B$19,Data!$B$21:$B$24,Data!$B$85))	8	XL:AGGREGATE.xlsx!MODE.SNGL_13!F69
+VSTACK	=MODE.SNGL(VSTACK(Data!$B$3:$B$12,Data!$B$80:$B$82))	#DIV/0!	XL:AGGREGATE.xlsx!MODE.SNGL_13!F70
+
+# WRAPCOLS
+[grid]
+A2:G2	{"A","B","C","D","E","F","G"}
+[cases]
+WRAPCOLS	=WRAPCOLS(A2:G2,3)	{"A","D","G";"B","E",#N/A;"C","F",#N/A}	MS
+WRAPCOLS	=WRAPCOLS(A2:G2,3,"x")	{"A","D","G";"B","E","x";"C","F","x"}	MS
+WRAPCOLS	=WRAPCOLS(A2:C2,5)	{"A";"B";"C"}	MS	fits one column: no padding
+WRAPCOLS	=WRAPCOLS(A2:G2,0)	#NUM!	MS
+WRAPCOLS	=WRAPCOLS({1,2;3,4},2)	#VALUE!	MS	not a vector
+[grid]
+[cases]
+WRAPCOLS	=WRAPCOLS({1,2,3},0)	#NUM!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B2
+WRAPCOLS	=WRAPCOLS({1,2,3},-1)	#NUM!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B4
+WRAPCOLS	=WRAPCOLS({1,2;3,4},0)	#VALUE!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B6
+WRAPCOLS	=SUM(WRAPCOLS({1,2,3},1))	6	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B8
+[grid]
+A1:F1	{"London","Paris","Madrid","Berlin","Rome",12}
+G1	=1/0
+H1	"Warsaw"
+[cases]
+WRAPCOLS	=WRAPCOLS(A1:H1,3)	{"London","Berlin",#DIV/0!;"Paris","Rome","Warsaw";"Madrid",12,#N/A}	XL:WRAPCOLS_ROWS.xlsx!WRAPCOLS_ROWS!A5
+WRAPCOLS	=WRAPCOLS(A1:H1,3,"xxx")	{"London","Berlin",#DIV/0!;"Paris","Rome","Warsaw";"Madrid",12,"xxx"}	XL:WRAPCOLS_ROWS.xlsx!WRAPCOLS_ROWS!F5
+WRAPCOLS	=WRAPCOLS(IF(1=0, {1,2,3}),2)	FALSE	XL:WRAPCOLS_ROWS.xlsx!WRAPCOLS_ROWS!A17
+
+# WRAPROWS
+[grid]
+A2:G2	{"A","B","C","D","E","F","G"}
+[cases]
+WRAPROWS	=WRAPROWS(A2:G2,3)	{"A","B","C";"D","E","F";"G",#N/A,#N/A}	MS
+WRAPROWS	=WRAPROWS(A2:G2,3,"x")	{"A","B","C";"D","E","F";"G","x","x"}	MS
+WRAPROWS	=WRAPROWS(A2:C2,5)	{"A","B","C"}	MS	fits one row: no padding
+WRAPROWS	=WRAPROWS(A2:G2,-1)	#NUM!	MS
+WRAPROWS	=WRAPROWS({1,2;3,4},2)	#VALUE!	MS	not a vector
+[grid]
+[cases]
+WRAPROWS	=WRAPROWS({1,2,3},0)	#NUM!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B3
+WRAPROWS	=WRAPROWS({1,2,3},"a")	#VALUE!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B7
+WRAPROWS	=WRAPROWS({1,2,3},0.5)	#NUM!	XL:WRAPCOLS_ROWS.xlsx!issue_1729!B5
+[grid]
+A1:F1	{"London","Paris","Madrid","Berlin","Rome",12}
+G1	=1/0
+H1	"Warsaw"
+[cases]
+WRAPROWS	=WRAPROWS(A1:H1,2)	{"London","Paris";"Madrid","Berlin";"Rome",12;#DIV/0!,"Warsaw"}	XL:WRAPCOLS_ROWS.xlsx!WRAPCOLS_ROWS!A10
+WRAPROWS	=WRAPROWS(A1:H1,5, NA())	{"London","Paris","Madrid","Berlin","Rome";12,#DIV/0!,"Warsaw",#N/A,#N/A}	XL:WRAPCOLS_ROWS.xlsx!WRAPCOLS_ROWS!E10
+
+# XLOOKUP
+[grid]
+A2:C6	{"China","CN","+86";"India","IN","+91";"United States","US","+1";"Indonesia","ID","+62";"Brazil","BR","+55"}
+E2:F7	{10,9700;22,39475;24,84200;32,160725;35,204100;37,510300}
+[cases]
+XLOOKUP	=XLOOKUP("Brazil",A2:A6,C2:C6)	"+55"	MS
+XLOOKUP	=XLOOKUP("India",A2:A6,B2:C6)	{"IN","+91"}	MS	whole row
+XLOOKUP	=XLOOKUP("Peru",A2:A6,C2:C6,"not found")	"not found"	MS
+XLOOKUP	=XLOOKUP("Peru",A2:A6,C2:C6)	#N/A	MS
+XLOOKUP	=XLOOKUP(46523,F2:F7,E2:E7,0,1,1)	24	MS	next larger
+XLOOKUP	=XLOOKUP(46523,F2:F7,E2:E7,0,-1)	22	MS	next smaller
+XLOOKUP	=XLOOKUP("Ind*",A2:A6,C2:C6,,2)	"+91"	MS	wildcard
+XLOOKUP	=XLOOKUP("Ind*",A2:A6,C2:C6,,2,-1)	"+62"	MS	from the end
+XLOOKUP	=XLOOKUP("Ind*",A2:A6,C2:C6)	#N/A	MS	no wildcards without match_mode 2
+XLOOKUP	=SUM(XLOOKUP(22,E2:E7,F2:F7):XLOOKUP(32,E2:E7,F2:F7))	284400	MS	returns a reference
+XLOOKUP	=XLOOKUP(22,E2:E7,F2:F6)	#VALUE!	MS	sizes differ
+XLOOKUP	=XLOOKUP(24,E2:E7,F2:F7,,0,2)	84200	MS	binary search
+XLOOKUP	=XLOOKUP(#DIV/0!,E2:E7,F2:F7)	#DIV/0!	DEF
+[grid]
+D1:H1	{2,5,4,5,3}
+D2:H2	{"a","b","c","d","e"}
+D4:E4	{2,3}
+[cases]
+XLOOKUP	=XLOOKUP(D4,$D$1:$H$1,$D$2:$H$2)	"a"	XL:XLOOKUP.xlsx!RowArray!D5
+XLOOKUP	=XLOOKUP(E4,$D$1:$H$1,$D$2:$H$2)	"e"	XL:XLOOKUP.xlsx!RowArray!E5
+[grid]
+A2:B2	{"Green",123}
+D2	"*r*"
+A3:B3	{"Blue",1234}
+A4:B4	{"Oreo",321}
+A5:B5	{"Barb",12}
+A6:B6	{"Tuesday",2}
+A7:B7	{"Friday","Yay!"}
+[cases]
+XLOOKUP	=XLOOKUP(D2,$A$2:$A$10,$B$2:$B$10,,2)	123	XL:XLOOKUP.xlsx!Wildcards!E2
+XLOOKUP	=XLOOKUP(D2,$A$2:$A$10,$B$2:$B$10,,2, -1)	"Yay!"	XL:XLOOKUP.xlsx!Wildcards!F2
+[grid]
+A1:B1	{"Country","Prefix"}
+L1:M1	{"a",1}
+A2:B2	{"China","+84"}
+E2	"India"
+L2:M2	{"b",2}
+A3:B3	{"India","+99"}
+L3:M3	{"c",3}
+A4:B4	{"Spain","+34"}
+L4:M4	{"d",4}
+L5:M5	{"e",5}
+M6	6
+A7	"Lookup array and return array of diferent sizes"
+A9:B9	{1,"a"}
+A10:B10	{2,"b"}
+A11:B11	{3,"c"}
+A12:B12	{4,"d"}
+A14:B14	{1,2}
+A15:B15	{3,4}
+[cases]
+XLOOKUP	=XLOOKUP(,L:L,M:M,,1,2)	6	XL:XLOOKUP.xlsx!Errors!N1
+XLOOKUP	=XLOOKUP(E2,A:A,B:B)	"+99"	XL:XLOOKUP.xlsx!Errors!F2
+[grid]
+B1:G1	{"Green","Blue","Oreo","Barb","Tuesday","Friday"}
+B2:G2	{123,1234,321,12,2,"Yay!"}
+B4:C4	{"*r*","*o"}
+[cases]
+XLOOKUP	=XLOOKUP(B4,$B$1:$J$1,$B$2:$J$2,,2)	123	XL:XLOOKUP.xlsx!WilcardRows!B5
+XLOOKUP	=XLOOKUP(C4,$B$1:$J$1,$B$2:$J$2,,2)	321	XL:XLOOKUP.xlsx!WilcardRows!C5
+[grid]
+D1:H1	{2,3,4,5,6}
+D2:H2	{"a","b","c","d","e"}
+D4:E4	{2,1.8}
+[cases]
+XLOOKUP	=XLOOKUP(D4,$D$1:$H$1,$D$2:$H$2,,-1,2)	"a"	XL:XLOOKUP.xlsx!SmallerRow!D5
+XLOOKUP	=XLOOKUP(E4,$D$1:$H$1,$D$2:$H$2,,-1,2)	#N/A	XL:XLOOKUP.xlsx!SmallerRow!E5
+[grid]
+B1:F1	{2,3,4,5,6}
+B2:F2	{"a","b","c","d","e"}
+B4:C4	{2,1.8}
+[cases]
+XLOOKUP	=XLOOKUP(B4,$B$1:$F$1,$B$2:$F$2,,1,2)	"a"	XL:XLOOKUP.xlsx!LargerRows!B5
+XLOOKUP	=XLOOKUP(C4,$B$1:$F$1,$B$2:$F$2,,1,2)	"a"	XL:XLOOKUP.xlsx!LargerRows!C5
+[grid]
+A4:B4	{2,"a"}
+D4	2.1234
+A5:B5	{5,"b"}
+A6:B6	{4,"c"}
+A7:B7	{5,"d"}
+A8:B8	{3,"e"}
+A9:B9	{TRUE,"f"}
+A10:B10	{"ala","g"}
+[cases]
+XLOOKUP	=XLOOKUP(D4,$A$4:$A$10,$B$4:$B$10,,-1)	"a"	XL:XLOOKUP.xlsx!ReturnSmaller!E4
+XLOOKUP	=XLOOKUP(D4,$A$4:$A$10,$B$4:$B$10,,-1,-1)	"a"	XL:XLOOKUP.xlsx!ReturnSmaller!F4
+[grid]
+A4:B4	{2,"a"}
+D4	2.1234
+A5:B5	{5,"b"}
+A6:B6	{4,"c"}
+A7:B7	{5,"d"}
+A8:B8	{3,"e"}
+A9:B9	{TRUE,"f"}
+A10:B10	{"ala","g"}
+[cases]
+XLOOKUP	=XLOOKUP(D4,$A$4:$A$10,$B$4:$B$10,,1)	"e"	XL:XLOOKUP.xlsx!ReturnLarger!E4
+XLOOKUP	=XLOOKUP(D4,$A$4:$A$10,$B$4:$B$10,,1,-1)	"e"	XL:XLOOKUP.xlsx!ReturnLarger!F4
+[grid]
+A1:B1	{1,"aa"}
+A2:B2	{2,"a"}
+D2	2
+A3:B3	{3,"b"}
+A4:B4	{4,"c"}
+A5:B5	{5,"d"}
+A6:B6	{5,"e"}
+A7:B7	{5,"f"}
+A8:B8	{6,"g"}
+A9:B9	{7,"h"}
+A10:B10	{7,"i"}
+A11:B11	{7,"j"}
+A12:B12	{8,"k"}
+A13:B13	{9,"l"}
+[cases]
+XLOOKUP	=XLOOKUP(D2,A:A,B:B,,-1,2)	"a"	XL:XLOOKUP.xlsx!MultipleElements!E2
+XLOOKUP	=XLOOKUP(D2,A:A,B:B,,1,2)	"a"	XL:XLOOKUP.xlsx!MultipleElements!F2
+[grid]
+R1:T1	{2,"a",45}
+R2:S2	{3,"b"}
+R3:S3	{4,"c"}
+R4:S4	{5,"d"}
+R5:S5	{6,"f"}
+R6:S6	{7,"gh"}
+S8	"q"
+S9	"we"
+R10:S10	{45,"qq"}
+R13:S13	{19,"sff"}
+R14:S14	{23,"dddd"}
+R17:S17	{5,"Town"}
+R20:S20	{-23,"hola"}
+[cases]
+XLOOKUP	=XLOOKUP(T1,R:R,S:S,"Not found :/")	"qq"	XL:XLOOKUP.xlsx!ExactMatch!U1
+XLOOKUP	=XLOOKUP(T1,R:R,S:S,"Not fount :)",,-1)	"qq"	XL:XLOOKUP.xlsx!ExactMatch!V1
+[grid]
+Inputs!D2:E2	{"North",0.05}
+Inputs!D3:E3	{"South",0.04}
+Inputs!D4:E4	{"East",0.06}
+Inputs!D5:E5	{"West",0.03}
+@name	CommRates	=Inputs!$E$2:$E$5
+@name	CommRegions	=Inputs!$D$2:$D$5
+[cases]
+XLOOKUP	=XLOOKUP("West",CommRegions,CommRates)	0.03	XL:named_ranges_issue_1586.xlsx!Tests!E29
+XLOOKUP	=XLOOKUP("West",Inputs!D2:D5,Inputs!E2:E5)	0.03	XL:named_ranges_issue_1586.xlsx!Tests!F29
+[grid]
+E1:F1	{10,"a"}
+O1:P1	{1,"r1"}
+E2:F2	{20,"b"}
+O2:P2	{3,"r2"}
+E3:F3	{30,"c"}
+O3:P3	{5,"r3"}
+E4:F4	{40,"d"}
+O4:P4	{7,"r4"}
+E5:F5	{50,"e"}
+O5:P5	{9,"r5"}
+O6:P6	{11,"r6"}
+[cases]
+XLOOKUP	=XLOOKUP(6,O1:O31,P1:P31,,-1)	"r3"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B88
+XLOOKUP	=XLOOKUP(99,E:E,F:F,,-1,2)	"e"	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B89
+[grid]
+C1	"r1"
+B2:C2	{FALSE,"r2"}
+B3	=""
+C3	"r3"
+B4:C4	{0,"r4"}
+[cases]
+XLOOKUP	=XLOOKUP(A1,B1:B4,C1:C4)	"r1"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B39
+XLOOKUP	=XLOOKUP(,B1:B4,C1:C4)	"r1"	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B40
+
+# XMATCH
+[grid]
+C3:C7	{"Apple";"Grape";"Pear";"Banana";"Cherry"}
+[cases]
+XMATCH	=XMATCH("Gra",C3:C7,1)	2	MS	exact or next larger
+XMATCH	=XMATCH(4,{5,4,3,2,1})	2	MS
+XMATCH	=XMATCH(4.5,{5,4,3,2,1},1)	1	MS
+XMATCH	=XMATCH("*rry",C3:C7,2)	5	MS
+XMATCH	=XMATCH("Plum",C3:C7)	#N/A	MS
+XMATCH	=XMATCH(3,{1,3,3,5},0,-1)	3	MS	from the end
+XMATCH	=XMATCH(4,{7,5,3,1},-1,-2)	3	MS	descending binary search
+XMATCH	=XMATCH(1,{1,2},4)	#VALUE!	DEF	no such match_mode
+[grid]
+A2	"Albania"
+C2	"Spain"
+A3	"Indonesia"
+A4	"India"
+A5	"Germany"
+A6	"Spain"
+A7	"Venezuela"
+A8	"Italy"
+A9	"Francialy"
+[cases]
+XMATCH	=XMATCH(C2,A2:A7)	5	XL:XMATCH.xlsx!Sheet1!D2
+XMATCH	=XMATCH("Ind*",A2:A7,2)	2	XL:XMATCH.xlsx!Sheet1!F2
+XMATCH	=XMATCH("Ind*",A2:A7,2,-1)	3	XL:XMATCH.xlsx!Sheet1!G2
+XMATCH	=XMATCH("[A-Z][a-z]+y",A2:A9,3,1)	4	XL:XMATCH.xlsx!Sheet1!D6
+XMATCH	=XMATCH("[A-Z][a-z]+y",A2:A9,3,-1)	8	XL:XMATCH.xlsx!Sheet1!D7
+[grid]
+A1	5
+A2	3
+A3	8
+A4	1
+[cases]
+XMATCH	=XMATCH(8,A1:A4,,)	3	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B12
+XMATCH	=XMATCH(8,A1:A4,)	3	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B13
+XMATCH	=XMATCH(4,A1:A4,-1,)	2	XL:EMPTY_OPTIONAL_ARGS.xlsx!EMPTY_OPTIONAL_ARGS!B14
+[grid]
+E1	10
+R1	10
+E2	20
+R2	20
+E3	30
+R3	20
+E4	40
+R4	20
+E5	50
+R5	30
+R6	30
+R7	40
+[cases]
+XMATCH	=XMATCH(35,E:E,-1)	3	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B84
+XMATCH	=XMATCH(35,E1:E100,-1)	3	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B85
+XMATCH	=XMATCH(99,E1:E100,-1,2)	5	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B86
+XMATCH	=XMATCH(99,E:E,-1,2)	5	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B87
+XMATCH	=XMATCH(20,R:R,-1)	2	XL:MATCH_LOOKUP_issue_1414.xlsx!SORTED!B112
+[grid]
+E1	-1
+B2	FALSE
+E2	0
+B3	=""
+E3	1
+B4	0
+[cases]
+XMATCH	=XMATCH(A1,B1:B4)	1	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B47
+XMATCH	=XMATCH(,B1:B4)	1	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B48
+XMATCH	=XMATCH(A1,B2:B4)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B49
+XMATCH	=XMATCH(A1,E1:E3,1)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B50
+XMATCH	=XMATCH("",B1:B4)	3	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B51
+
+# A vertical vector of functions lays the results out in rows.
+[grid]
+A1:B3	{"a",1;"a",3;"b",5}
+[cases]
+GROUPBY,PIVOTBY	=ROWS(GROUPBY(A1:A3,B1:B3,VSTACK(SUM,AVERAGE),0,0))	4	MS	KNOWN: only a horizontal vector works

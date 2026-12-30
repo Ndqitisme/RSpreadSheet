@@ -23,7 +23,9 @@ use crate::eval::{
 };
 use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
-use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv};
+use crate::value::{
+    Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv, TextInputLocaleScope,
+};
 
 /// Bound range watched by a formula cell so insertions/edits anywhere inside the live rectangle
 /// mark the dependent formula dirty in `O(watchers_on_sheet)` without expanding `1,048,576` point edges.
@@ -2039,11 +2041,12 @@ impl CalcGraph {
     /// Marks `fid` as a legacy pre-`XLDAPR` Excel formula (plain `<f>` without `t="array"` or
     /// `XLDAPR` metadata) so multi-cell references in scalar/operator positions evaluate via
     /// Excel implicit intersection instead of Dynamic Array spilling, and never export as
-    /// `<f t="array" ref="...">`. Static dynamic-array functions (`UNIQUE`, `FILTER`, `SEQUENCE`,
-    /// `XLOOKUP`, etc.) always remain dynamic arrays regardless of `legacy`.
+    /// `<f t="array" ref="...">`. Formulas that call a function introduced with dynamic arrays
+    /// (`UNIQUE`, `FILTER`, `SEQUENCE`, `XLOOKUP`, etc.) always remain dynamic arrays regardless of `legacy`,
+    /// because files from other programs often leave the metadata out.
     pub fn set_legacy_implicit_intersection(&mut self, fid: FormulaId, legacy: bool) {
         if let Some(entry) = self.formulas.get_mut(&fid) {
-            let effective = legacy && !entry.ast.is_static_dynamic_array();
+            let effective = legacy && !entry.ast.calls_dynamic_array_era_function();
             entry.legacy_implicit_intersection = effective;
             if effective {
                 entry.last_was_dynamic_array = false;
@@ -3643,6 +3646,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection: false,
             vm_vals_pool: Vec::new(),
+            _text_input_locale: TextInputLocaleScope::enter(self.culture.locale),
         }
     }
 
@@ -4044,6 +4048,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection,
             vm_vals_pool: Vec::new(),
+            _text_input_locale: TextInputLocaleScope::enter(self.culture.locale),
         };
         let raw_val = session.eval_expr(owner.sheet, ast, &self.empty_env);
         let val = session.finalize_top_level(raw_val);
@@ -5557,7 +5562,10 @@ impl StaticPrecedentsSplit {
     }
 }
 
-fn lazy_branch_cutoff(func: &BuiltinOrLambda, arity: usize) -> Option<usize> {
+/// Index of the first argument whose references are not read, or only read on some paths: the
+/// branches of `IF` and the like, and a reference that is only looked at for its position or formula.
+fn deferred_arg_start(func: &BuiltinOrLambda, args: &[ExprAst]) -> Option<usize> {
+    let arity = args.len();
     let BuiltinOrLambda::Named(name) = func else {
         return None;
     };
@@ -5573,6 +5581,17 @@ fn lazy_branch_cutoff(func: &BuiltinOrLambda, arity: usize) -> Option<usize> {
         Some(if arity >= 3 { 2usize } else { 1usize })
     } else if clean.eq_ignore_ascii_case("LAMBDA") && arity > 0 {
         Some(arity - 1)
+    } else if matches!(
+        args,
+        [ExprAst::CellRef(_) | ExprAst::RangeRef(_) | ExprAst::StructuredRef(_)]
+    ) && [
+        "ROW", "COLUMN", "ROWS", "COLUMNS", "AREAS", "ISREF", "ISFORMULA", "FORMULATEXT",
+    ]
+    .iter()
+    .any(|name| clean.eq_ignore_ascii_case(name))
+    {
+        // `ROWS(A$1:A5)` is not circular when `A5` refers back to it.
+        Some(0)
     } else {
         None
     }
@@ -5755,7 +5774,7 @@ fn visit_static_precedent_subtree(
                 if let BuiltinOrLambda::Callee(c) = func {
                     nodes.push((c, is_cond));
                 }
-                let lazy_kind = lazy_branch_cutoff(func, args.len());
+                let lazy_kind = deferred_arg_start(func, args);
                 for (idx, arg) in args.iter().enumerate().rev() {
                     let child_cond = is_cond || lazy_kind.is_some_and(|cut| idx >= cut);
                     nodes.push((arg, child_cond));
@@ -5871,7 +5890,7 @@ fn collect_static_precedents(
                         if let BuiltinOrLambda::Callee(c) = func {
                             nodes.push((c, false));
                         }
-                        let lazy_kind = lazy_branch_cutoff(func, args.len());
+                        let lazy_kind = deferred_arg_start(func, args);
                         for (idx, arg) in args.iter().enumerate().rev() {
                             let child_cond = lazy_kind.is_some_and(|cut| idx >= cut);
                             nodes.push((arg, child_cond));

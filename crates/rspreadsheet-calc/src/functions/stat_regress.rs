@@ -7,6 +7,7 @@
 use rspreadsheet_model::CellError;
 
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
+use crate::functions::stat_dist::{lift_single_value_args, StatFn};
 use crate::value::{Array2D, EvalScalar, EvalValue};
 
 /// Relative residual norm below which a predictor column is dropped as collinear.
@@ -19,12 +20,24 @@ pub fn try_eval_eager(
     args: &[EvalValue],
 ) -> Option<EvalValue> {
     match upper_name {
-        "LINEST" => Some(fn_linest_or_logest(session, args, false)),
-        "LOGEST" => Some(fn_linest_or_logest(session, args, true)),
-        "TREND" => Some(fn_trend_or_growth(session, args, false)),
-        "GROWTH" => Some(fn_trend_or_growth(session, args, true)),
+        "LINEST" => Some(lift_flags(session, args, 2, |s, a| fn_linest_or_logest(s, a, false))),
+        "LOGEST" => Some(lift_flags(session, args, 2, |s, a| fn_linest_or_logest(s, a, true))),
+        "TREND" => Some(lift_flags(session, args, 3, |s, a| fn_trend_or_growth(s, a, false))),
+        "GROWTH" => Some(lift_flags(session, args, 3, |s, a| fn_trend_or_growth(s, a, true))),
         _ => None,
     }
+}
+
+/// Runs a regression once per element of an array passed as `const` or `stats`. A range passed there
+/// is not an array to Excel: [`optional_bool_arg`] takes its first cell.
+fn lift_flags(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    first_flag: usize,
+    eval: StatFn,
+) -> EvalValue {
+    let is_flag_array = |i: usize| i >= first_flag && matches!(args[i], EvalValue::Array(_));
+    lift_single_value_args(session, args, &is_flag_array, eval)
 }
 
 // Householder QR Least-Squares Solver
@@ -532,6 +545,12 @@ fn optional_bool_arg(
 ) -> Result<bool, CellError> {
     match arg {
         None | Some(EvalValue::Omitted) => Ok(default),
+        Some(EvalValue::Reference(rref)) => {
+            let area = rref.first_area().ok_or(CellError::Ref)?;
+            session
+                .read_cell_at(&area.target, area.rect.top_row, area.rect.left_col)
+                .to_bool()
+        }
         Some(v) => session.to_scalar(v).to_bool(),
     }
 }

@@ -1,0 +1,921 @@
+# Operators, references and literals. Generated from workbooks computed by Excel, plus hand-written cases.
+
+[grid]
+[cases]
+_OPERATOR	=(2=3)=4	FALSE	XL:Operators.xlsx!Binary!D7
+_OPERATOR	=(5=4)=3	FALSE	XL:Operators.xlsx!Binary!E7
+_OPERATOR	=((-3)=2)=(-2)	FALSE	XL:Operators.xlsx!Binary!F7
+_OPERATOR	=(0.5=0.25)=2	FALSE	XL:Operators.xlsx!Binary!G7
+_OPERATOR	=(TRUE=2)=2	FALSE	XL:Operators.xlsx!Binary!H7
+_OPERATOR	=("7"=7)=FALSE	TRUE	XL:Operators.xlsx!Binary!I7
+_OPERATOR	=(1=0)=1	FALSE	XL:Operators.xlsx!Binary!J7
+_OPERATOR	=2=(3=4)	FALSE	XL:Operators.xlsx!Binary!D8
+_OPERATOR	=5=(4=3)	FALSE	XL:Operators.xlsx!Binary!E8
+_OPERATOR	=(-3)=(2=(-2))	FALSE	XL:Operators.xlsx!Binary!F8
+_OPERATOR	=0.5=(0.25=2)	FALSE	XL:Operators.xlsx!Binary!G8
+_OPERATOR	=TRUE=(2=2)	TRUE	XL:Operators.xlsx!Binary!H8
+_OPERATOR	="7"=(7=FALSE)	FALSE	XL:Operators.xlsx!Binary!I8
+_OPERATOR	=1=(0=1)	FALSE	XL:Operators.xlsx!Binary!J8
+_OPERATOR	=2=3=4	FALSE	XL:Operators.xlsx!Binary!D9
+_OPERATOR	=5=4=3	FALSE	XL:Operators.xlsx!Binary!E9
+_OPERATOR	=(-3)=2=(-2)	FALSE	XL:Operators.xlsx!Binary!F9
+_OPERATOR	=0.5=0.25=2	FALSE	XL:Operators.xlsx!Binary!G9
+_OPERATOR	=TRUE=2=2	FALSE	XL:Operators.xlsx!Binary!H9
+_OPERATOR	="7"=7=FALSE	TRUE	XL:Operators.xlsx!Binary!I9
+_OPERATOR	=1=0=1	FALSE	XL:Operators.xlsx!Binary!J9
+_OPERATOR	=(2=3)<>4	TRUE	XL:Operators.xlsx!Binary!D10
+_OPERATOR	=(5=4)<>3	TRUE	XL:Operators.xlsx!Binary!E10
+_OPERATOR	=((-3)=2)<>(-2)	TRUE	XL:Operators.xlsx!Binary!F10
+_OPERATOR	=(0.5=0.25)<>2	TRUE	XL:Operators.xlsx!Binary!G10
+_OPERATOR	=(TRUE=2)<>2	TRUE	XL:Operators.xlsx!Binary!H10
+_OPERATOR	=("7"=7)<>FALSE	FALSE	XL:Operators.xlsx!Binary!I10
+_OPERATOR	=(1=0)<>1	TRUE	XL:Operators.xlsx!Binary!J10
+_OPERATOR	=2=(3<>4)	FALSE	XL:Operators.xlsx!Binary!D11
+_OPERATOR	=5=(4<>3)	FALSE	XL:Operators.xlsx!Binary!E11
+_OPERATOR	=(-3)=(2<>(-2))	FALSE	XL:Operators.xlsx!Binary!F11
+_OPERATOR	=0.5=(0.25<>2)	FALSE	XL:Operators.xlsx!Binary!G11
+_OPERATOR	=TRUE=(2<>2)	FALSE	XL:Operators.xlsx!Binary!H11
+_OPERATOR	="7"=(7<>FALSE)	FALSE	XL:Operators.xlsx!Binary!I11
+_OPERATOR	=1=(0<>1)	FALSE	XL:Operators.xlsx!Binary!J11
+_OPERATOR	=2=3<>4	TRUE	XL:Operators.xlsx!Binary!D12
+_OPERATOR	=5=4<>3	TRUE	XL:Operators.xlsx!Binary!E12
+_OPERATOR	=(-3)=2<>(-2)	TRUE	XL:Operators.xlsx!Binary!F12
+_OPERATOR	=0.5=0.25<>2	TRUE	XL:Operators.xlsx!Binary!G12
+_OPERATOR	=TRUE=2<>2	TRUE	XL:Operators.xlsx!Binary!H12
+_OPERATOR	="7"=7<>FALSE	FALSE	XL:Operators.xlsx!Binary!I12
+_OPERATOR	=1=0<>1	TRUE	XL:Operators.xlsx!Binary!J12
+_OPERATOR	=(2=3)<4	FALSE	XL:Operators.xlsx!Binary!D13
+_OPERATOR	=(5=4)<3	FALSE	XL:Operators.xlsx!Binary!E13
+_OPERATOR	=((-3)=2)<(-2)	FALSE	XL:Operators.xlsx!Binary!F13
+_OPERATOR	=(0.5=0.25)<2	FALSE	XL:Operators.xlsx!Binary!G13
+_OPERATOR	=(TRUE=2)<2	FALSE	XL:Operators.xlsx!Binary!H13
+_OPERATOR	=("7"=7)<FALSE	FALSE	XL:Operators.xlsx!Binary!I13
+_OPERATOR	=(1=0)<1	FALSE	XL:Operators.xlsx!Binary!J13
+_OPERATOR	=2=(3<4)	FALSE	XL:Operators.xlsx!Binary!D14
+_OPERATOR	=5=(4<3)	FALSE	XL:Operators.xlsx!Binary!E14
+_OPERATOR	=(-3)=(2<(-2))	FALSE	XL:Operators.xlsx!Binary!F14
+_OPERATOR	=0.5=(0.25<2)	FALSE	XL:Operators.xlsx!Binary!G14
+_OPERATOR	=TRUE=(2<2)	FALSE	XL:Operators.xlsx!Binary!H14
+_OPERATOR	="7"=(7<FALSE)	FALSE	XL:Operators.xlsx!Binary!I14
+_OPERATOR	=1=(0<1)	FALSE	XL:Operators.xlsx!Binary!J14
+_OPERATOR	=2=3<4	FALSE	XL:Operators.xlsx!Binary!D15
+_OPERATOR	=5=4<3	FALSE	XL:Operators.xlsx!Binary!E15
+_OPERATOR	=(-3)=2<(-2)	FALSE	XL:Operators.xlsx!Binary!F15
+_OPERATOR	=0.5=0.25<2	FALSE	XL:Operators.xlsx!Binary!G15
+_OPERATOR	=TRUE=2<2	FALSE	XL:Operators.xlsx!Binary!H15
+_OPERATOR	="7"=7<FALSE	FALSE	XL:Operators.xlsx!Binary!I15
+_OPERATOR	=1=0<1	FALSE	XL:Operators.xlsx!Binary!J15
+_OPERATOR	=(2=3)<=4	FALSE	XL:Operators.xlsx!Binary!D16
+_OPERATOR	=(5=4)<=3	FALSE	XL:Operators.xlsx!Binary!E16
+_OPERATOR	=((-3)=2)<=(-2)	FALSE	XL:Operators.xlsx!Binary!F16
+_OPERATOR	=(0.5=0.25)<=2	FALSE	XL:Operators.xlsx!Binary!G16
+_OPERATOR	=(TRUE=2)<=2	FALSE	XL:Operators.xlsx!Binary!H16
+_OPERATOR	=("7"=7)<=FALSE	TRUE	XL:Operators.xlsx!Binary!I16
+_OPERATOR	=(1=0)<=1	FALSE	XL:Operators.xlsx!Binary!J16
+_OPERATOR	=2=(3<=4)	FALSE	XL:Operators.xlsx!Binary!D17
+_OPERATOR	=5=(4<=3)	FALSE	XL:Operators.xlsx!Binary!E17
+_OPERATOR	=(-3)=(2<=(-2))	FALSE	XL:Operators.xlsx!Binary!F17
+_OPERATOR	=0.5=(0.25<=2)	FALSE	XL:Operators.xlsx!Binary!G17
+_OPERATOR	=TRUE=(2<=2)	TRUE	XL:Operators.xlsx!Binary!H17
+_OPERATOR	="7"=(7<=FALSE)	FALSE	XL:Operators.xlsx!Binary!I17
+_OPERATOR	=1=(0<=1)	FALSE	XL:Operators.xlsx!Binary!J17
+_OPERATOR	=2=3<=4	FALSE	XL:Operators.xlsx!Binary!D18
+_OPERATOR	=5=4<=3	FALSE	XL:Operators.xlsx!Binary!E18
+_OPERATOR	=(-3)=2<=(-2)	FALSE	XL:Operators.xlsx!Binary!F18
+_OPERATOR	=0.5=0.25<=2	FALSE	XL:Operators.xlsx!Binary!G18
+_OPERATOR	=TRUE=2<=2	FALSE	XL:Operators.xlsx!Binary!H18
+_OPERATOR	="7"=7<=FALSE	TRUE	XL:Operators.xlsx!Binary!I18
+_OPERATOR	=1=0<=1	FALSE	XL:Operators.xlsx!Binary!J18
+_OPERATOR	=(2=3)>4	TRUE	XL:Operators.xlsx!Binary!D19
+_OPERATOR	=(5=4)>3	TRUE	XL:Operators.xlsx!Binary!E19
+_OPERATOR	=((-3)=2)>(-2)	TRUE	XL:Operators.xlsx!Binary!F19
+_OPERATOR	=(0.5=0.25)>2	TRUE	XL:Operators.xlsx!Binary!G19
+_OPERATOR	=(TRUE=2)>2	TRUE	XL:Operators.xlsx!Binary!H19
+_OPERATOR	=("7"=7)>FALSE	FALSE	XL:Operators.xlsx!Binary!I19
+_OPERATOR	=(1=0)>1	TRUE	XL:Operators.xlsx!Binary!J19
+_OPERATOR	=2=(3>4)	FALSE	XL:Operators.xlsx!Binary!D20
+_OPERATOR	=5=(4>3)	FALSE	XL:Operators.xlsx!Binary!E20
+_OPERATOR	=(-3)=(2>(-2))	FALSE	XL:Operators.xlsx!Binary!F20
+_OPERATOR	=0.5=(0.25>2)	FALSE	XL:Operators.xlsx!Binary!G20
+_OPERATOR	=TRUE=(2>2)	FALSE	XL:Operators.xlsx!Binary!H20
+_OPERATOR	="7"=(7>FALSE)	FALSE	XL:Operators.xlsx!Binary!I20
+_OPERATOR	=1=(0>1)	FALSE	XL:Operators.xlsx!Binary!J20
+_OPERATOR	=2=3>4	TRUE	XL:Operators.xlsx!Binary!D21
+_OPERATOR	=5=4>3	TRUE	XL:Operators.xlsx!Binary!E21
+_OPERATOR	=(-3)=2>(-2)	TRUE	XL:Operators.xlsx!Binary!F21
+_OPERATOR	=0.5=0.25>2	TRUE	XL:Operators.xlsx!Binary!G21
+_OPERATOR	=TRUE=2>2	TRUE	XL:Operators.xlsx!Binary!H21
+_OPERATOR	="7"=7>FALSE	FALSE	XL:Operators.xlsx!Binary!I21
+_OPERATOR	=1=0>1	TRUE	XL:Operators.xlsx!Binary!J21
+_OPERATOR	=(2=3)>=4	TRUE	XL:Operators.xlsx!Binary!D22
+_OPERATOR	=(5=4)>=3	TRUE	XL:Operators.xlsx!Binary!E22
+_OPERATOR	=((-3)=2)>=(-2)	TRUE	XL:Operators.xlsx!Binary!F22
+_OPERATOR	=(0.5=0.25)>=2	TRUE	XL:Operators.xlsx!Binary!G22
+_OPERATOR	=(TRUE=2)>=2	TRUE	XL:Operators.xlsx!Binary!H22
+_OPERATOR	=("7"=7)>=FALSE	TRUE	XL:Operators.xlsx!Binary!I22
+_OPERATOR	=(1=0)>=1	TRUE	XL:Operators.xlsx!Binary!J22
+_OPERATOR	=2=(3>=4)	FALSE	XL:Operators.xlsx!Binary!D23
+_OPERATOR	=5=(4>=3)	FALSE	XL:Operators.xlsx!Binary!E23
+_OPERATOR	=(-3)=(2>=(-2))	FALSE	XL:Operators.xlsx!Binary!F23
+_OPERATOR	=0.5=(0.25>=2)	FALSE	XL:Operators.xlsx!Binary!G23
+_OPERATOR	=TRUE=(2>=2)	TRUE	XL:Operators.xlsx!Binary!H23
+_OPERATOR	="7"=(7>=FALSE)	FALSE	XL:Operators.xlsx!Binary!I23
+_OPERATOR	=1=(0>=1)	FALSE	XL:Operators.xlsx!Binary!J23
+_OPERATOR	=2=3>=4	TRUE	XL:Operators.xlsx!Binary!D24
+
+[grid]
+[cases]
+_OPERATOR	=-2	-2	XL:Operators.xlsx!Unary!D7
+_OPERATOR	=-5	-5	XL:Operators.xlsx!Unary!E7
+_OPERATOR	=-(-3)	3	XL:Operators.xlsx!Unary!F7
+_OPERATOR	=-0.5	-0.5	XL:Operators.xlsx!Unary!G7
+_OPERATOR	=-TRUE	-1	XL:Operators.xlsx!Unary!H7
+_OPERATOR	=-"7"	-7	XL:Operators.xlsx!Unary!I7
+_OPERATOR	=-1	-1	XL:Operators.xlsx!Unary!J7
+_OPERATOR	=--2	2	XL:Operators.xlsx!Unary!D8
+_OPERATOR	=--5	5	XL:Operators.xlsx!Unary!E8
+_OPERATOR	=--(-3)	-3	XL:Operators.xlsx!Unary!F8
+_OPERATOR	=--0.5	0.5	XL:Operators.xlsx!Unary!G8
+_OPERATOR	=--TRUE	1	XL:Operators.xlsx!Unary!H8
+_OPERATOR	=--"7"	7	XL:Operators.xlsx!Unary!I8
+_OPERATOR	=--1	1	XL:Operators.xlsx!Unary!J8
+_OPERATOR	=-(-2)	2	XL:Operators.xlsx!Unary!D9
+_OPERATOR	=-(-5)	5	XL:Operators.xlsx!Unary!E9
+_OPERATOR	=-(-(-3))	-3	XL:Operators.xlsx!Unary!F9
+_OPERATOR	=-(-0.5)	0.5	XL:Operators.xlsx!Unary!G9
+_OPERATOR	=-(-TRUE)	1	XL:Operators.xlsx!Unary!H9
+_OPERATOR	=-(-"7")	7	XL:Operators.xlsx!Unary!I9
+_OPERATOR	=-(-1)	1	XL:Operators.xlsx!Unary!J9
+_OPERATOR	=+2	2	XL:Operators.xlsx!Unary!D10
+_OPERATOR	=+5	5	XL:Operators.xlsx!Unary!E10
+_OPERATOR	=+(-3)	-3	XL:Operators.xlsx!Unary!F10
+_OPERATOR	=+0.5	0.5	XL:Operators.xlsx!Unary!G10
+_OPERATOR	=+TRUE	TRUE	XL:Operators.xlsx!Unary!H10
+_OPERATOR	=+"7"	"7"	XL:Operators.xlsx!Unary!I10
+_OPERATOR	=+1	1	XL:Operators.xlsx!Unary!J10
+_OPERATOR	=-+2	-2	XL:Operators.xlsx!Unary!D11
+_OPERATOR	=-+5	-5	XL:Operators.xlsx!Unary!E11
+_OPERATOR	=-+(-3)	3	XL:Operators.xlsx!Unary!F11
+_OPERATOR	=-+0.5	-0.5	XL:Operators.xlsx!Unary!G11
+_OPERATOR	=-+TRUE	-1	XL:Operators.xlsx!Unary!H11
+_OPERATOR	=-+"7"	-7	XL:Operators.xlsx!Unary!I11
+_OPERATOR	=-+1	-1	XL:Operators.xlsx!Unary!J11
+_OPERATOR	=+-2	-2	XL:Operators.xlsx!Unary!D12
+_OPERATOR	=+-5	-5	XL:Operators.xlsx!Unary!E12
+_OPERATOR	=+-(-3)	3	XL:Operators.xlsx!Unary!F12
+_OPERATOR	=+-0.5	-0.5	XL:Operators.xlsx!Unary!G12
+_OPERATOR	=+-TRUE	-1	XL:Operators.xlsx!Unary!H12
+_OPERATOR	=+-"7"	-7	XL:Operators.xlsx!Unary!I12
+_OPERATOR	=+-1	-1	XL:Operators.xlsx!Unary!J12
+_OPERATOR	=2--3	5	XL:Operators.xlsx!Unary!D13
+_OPERATOR	=5--4	9	XL:Operators.xlsx!Unary!E13
+_OPERATOR	=(-3)--2	-1	XL:Operators.xlsx!Unary!F13
+_OPERATOR	=0.5--0.25	0.75	XL:Operators.xlsx!Unary!G13
+_OPERATOR	=TRUE--2	3	XL:Operators.xlsx!Unary!H13
+_OPERATOR	="7"--7	14	XL:Operators.xlsx!Unary!I13
+_OPERATOR	=1--0	1	XL:Operators.xlsx!Unary!J13
+_OPERATOR	=2-(-3)	5	XL:Operators.xlsx!Unary!D14
+_OPERATOR	=5-(-4)	9	XL:Operators.xlsx!Unary!E14
+_OPERATOR	=(-3)-(-2)	-1	XL:Operators.xlsx!Unary!F14
+_OPERATOR	=0.5-(-0.25)	0.75	XL:Operators.xlsx!Unary!G14
+_OPERATOR	=TRUE-(-2)	3	XL:Operators.xlsx!Unary!H14
+_OPERATOR	="7"-(-7)	14	XL:Operators.xlsx!Unary!I14
+_OPERATOR	=1-(-0)	1	XL:Operators.xlsx!Unary!J14
+_OPERATOR	=2+-3	-1	XL:Operators.xlsx!Unary!D15
+_OPERATOR	=5+-4	1	XL:Operators.xlsx!Unary!E15
+_OPERATOR	=(-3)+-2	-5	XL:Operators.xlsx!Unary!F15
+_OPERATOR	=0.5+-0.25	0.25	XL:Operators.xlsx!Unary!G15
+_OPERATOR	=TRUE+-2	-1	XL:Operators.xlsx!Unary!H15
+_OPERATOR	="7"+-7	0	XL:Operators.xlsx!Unary!I15
+_OPERATOR	=1+-0	1	XL:Operators.xlsx!Unary!J15
+_OPERATOR	=2-+3	-1	XL:Operators.xlsx!Unary!D16
+_OPERATOR	=5-+4	1	XL:Operators.xlsx!Unary!E16
+_OPERATOR	=(-3)-+2	-5	XL:Operators.xlsx!Unary!F16
+_OPERATOR	=0.5-+0.25	0.25	XL:Operators.xlsx!Unary!G16
+_OPERATOR	=TRUE-+2	-1	XL:Operators.xlsx!Unary!H16
+_OPERATOR	="7"-+7	0	XL:Operators.xlsx!Unary!I16
+_OPERATOR	=1-+0	1	XL:Operators.xlsx!Unary!J16
+_OPERATOR	=2*-3	-6	XL:Operators.xlsx!Unary!D17
+_OPERATOR	=5*-4	-20	XL:Operators.xlsx!Unary!E17
+_OPERATOR	=(-3)*-2	6	XL:Operators.xlsx!Unary!F17
+_OPERATOR	=0.5*-0.25	-0.125	XL:Operators.xlsx!Unary!G17
+_OPERATOR	=TRUE*-2	-2	XL:Operators.xlsx!Unary!H17
+_OPERATOR	="7"*-7	-49	XL:Operators.xlsx!Unary!I17
+_OPERATOR	=1*-0	0	XL:Operators.xlsx!Unary!J17
+_OPERATOR	=2*(-3)	-6	XL:Operators.xlsx!Unary!D18
+_OPERATOR	=5*(-4)	-20	XL:Operators.xlsx!Unary!E18
+_OPERATOR	=(-3)*(-2)	6	XL:Operators.xlsx!Unary!F18
+_OPERATOR	=0.5*(-0.25)	-0.125	XL:Operators.xlsx!Unary!G18
+_OPERATOR	=TRUE*(-2)	-2	XL:Operators.xlsx!Unary!H18
+_OPERATOR	="7"*(-7)	-49	XL:Operators.xlsx!Unary!I18
+_OPERATOR	=1*(-0)	0	XL:Operators.xlsx!Unary!J18
+_OPERATOR	=2/-3	-0.6666666666666666	XL:Operators.xlsx!Unary!D19
+_OPERATOR	=5/-4	-1.25	XL:Operators.xlsx!Unary!E19
+_OPERATOR	=(-3)/-2	1.5	XL:Operators.xlsx!Unary!F19
+_OPERATOR	=0.5/-0.25	-2	XL:Operators.xlsx!Unary!G19
+_OPERATOR	=TRUE/-2	-0.5	XL:Operators.xlsx!Unary!H19
+_OPERATOR	="7"/-7	-1	XL:Operators.xlsx!Unary!I19
+_OPERATOR	=1/-0	#DIV/0!	XL:Operators.xlsx!Unary!J19
+_OPERATOR	=2/(-3)	-0.6666666666666666	XL:Operators.xlsx!Unary!D20
+_OPERATOR	=5/(-4)	-1.25	XL:Operators.xlsx!Unary!E20
+_OPERATOR	=(-3)/(-2)	1.5	XL:Operators.xlsx!Unary!F20
+_OPERATOR	=0.5/(-0.25)	-2	XL:Operators.xlsx!Unary!G20
+_OPERATOR	=TRUE/(-2)	-0.5	XL:Operators.xlsx!Unary!H20
+_OPERATOR	="7"/(-7)	-1	XL:Operators.xlsx!Unary!I20
+_OPERATOR	=1/(-0)	#DIV/0!	XL:Operators.xlsx!Unary!J20
+_OPERATOR	=2&-3	"2-3"	XL:Operators.xlsx!Unary!D21
+_OPERATOR	=5&-4	"5-4"	XL:Operators.xlsx!Unary!E21
+_OPERATOR	=(-3)&-2	"-3-2"	XL:Operators.xlsx!Unary!F21
+_OPERATOR	=0.5&-0.25	"0.5-0.25"	XL:Operators.xlsx!Unary!G21
+_OPERATOR	=TRUE&-2	"TRUE-2"	XL:Operators.xlsx!Unary!H21
+_OPERATOR	="7"&-7	"7-7"	XL:Operators.xlsx!Unary!I21
+_OPERATOR	=1&-0	"10"	XL:Operators.xlsx!Unary!J21
+_OPERATOR	=2&(-3)	"2-3"	XL:Operators.xlsx!Unary!D22
+_OPERATOR	=5&(-4)	"5-4"	XL:Operators.xlsx!Unary!E22
+_OPERATOR	=(-3)&(-2)	"-3-2"	XL:Operators.xlsx!Unary!F22
+_OPERATOR	=0.5&(-0.25)	"0.5-0.25"	XL:Operators.xlsx!Unary!G22
+_OPERATOR	=TRUE&(-2)	"TRUE-2"	XL:Operators.xlsx!Unary!H22
+_OPERATOR	="7"&(-7)	"7-7"	XL:Operators.xlsx!Unary!I22
+_OPERATOR	=1&(-0)	"10"	XL:Operators.xlsx!Unary!J22
+_OPERATOR	=2=-3	FALSE	XL:Operators.xlsx!Unary!D23
+_OPERATOR	=5=-4	FALSE	XL:Operators.xlsx!Unary!E23
+_OPERATOR	=(-3)=-2	FALSE	XL:Operators.xlsx!Unary!F23
+_OPERATOR	=0.5=-0.25	FALSE	XL:Operators.xlsx!Unary!G23
+_OPERATOR	=TRUE=-2	FALSE	XL:Operators.xlsx!Unary!H23
+_OPERATOR	="7"=-7	FALSE	XL:Operators.xlsx!Unary!I23
+_OPERATOR	=1=-0	FALSE	XL:Operators.xlsx!Unary!J23
+_OPERATOR	=2=(-3)	FALSE	XL:Operators.xlsx!Unary!D24
+
+[grid]
+[cases]
+_OPERATOR	=((2-3)-4)-5	-10	XL:Operators.xlsx!Deep!D7
+_OPERATOR	=((5-4)-3)-2	-4	XL:Operators.xlsx!Deep!E7
+_OPERATOR	=(((-3)-2)-(-2))-3	-6	XL:Operators.xlsx!Deep!F7
+_OPERATOR	=((0.5-0.25)-2)-4	-5.75	XL:Operators.xlsx!Deep!G7
+_OPERATOR	=((TRUE-2)-2)-FALSE	-3	XL:Operators.xlsx!Deep!H7
+_OPERATOR	=(("7"-7)-FALSE)-"7"	-7	XL:Operators.xlsx!Deep!I7
+_OPERATOR	=((1-0)-1)-0	0	XL:Operators.xlsx!Deep!J7
+_OPERATOR	=(2-(3-4))-5	-2	XL:Operators.xlsx!Deep!D8
+_OPERATOR	=(5-(4-3))-2	2	XL:Operators.xlsx!Deep!E8
+_OPERATOR	=((-3)-(2-(-2)))-3	-10	XL:Operators.xlsx!Deep!F8
+_OPERATOR	=(0.5-(0.25-2))-4	-1.75	XL:Operators.xlsx!Deep!G8
+_OPERATOR	=(TRUE-(2-2))-FALSE	1	XL:Operators.xlsx!Deep!H8
+_OPERATOR	=("7"-(7-FALSE))-"7"	-7	XL:Operators.xlsx!Deep!I8
+_OPERATOR	=(1-(0-1))-0	2	XL:Operators.xlsx!Deep!J8
+_OPERATOR	=(2-3)-(4-5)	0	XL:Operators.xlsx!Deep!D9
+_OPERATOR	=(5-4)-(3-2)	0	XL:Operators.xlsx!Deep!E9
+_OPERATOR	=((-3)-2)-((-2)-3)	0	XL:Operators.xlsx!Deep!F9
+_OPERATOR	=(0.5-0.25)-(2-4)	2.25	XL:Operators.xlsx!Deep!G9
+_OPERATOR	=(TRUE-2)-(2-FALSE)	-3	XL:Operators.xlsx!Deep!H9
+_OPERATOR	=("7"-7)-(FALSE-"7")	7	XL:Operators.xlsx!Deep!I9
+_OPERATOR	=(1-0)-(1-0)	0	XL:Operators.xlsx!Deep!J9
+_OPERATOR	=2-((3-4)-5)	8	XL:Operators.xlsx!Deep!D10
+_OPERATOR	=5-((4-3)-2)	6	XL:Operators.xlsx!Deep!E10
+_OPERATOR	=(-3)-((2-(-2))-3)	-4	XL:Operators.xlsx!Deep!F10
+_OPERATOR	=0.5-((0.25-2)-4)	6.25	XL:Operators.xlsx!Deep!G10
+_OPERATOR	=TRUE-((2-2)-FALSE)	1	XL:Operators.xlsx!Deep!H10
+_OPERATOR	="7"-((7-FALSE)-"7")	7	XL:Operators.xlsx!Deep!I10
+_OPERATOR	=1-((0-1)-0)	2	XL:Operators.xlsx!Deep!J10
+_OPERATOR	=2-(3-(4-5))	-2	XL:Operators.xlsx!Deep!D11
+_OPERATOR	=5-(4-(3-2))	2	XL:Operators.xlsx!Deep!E11
+_OPERATOR	=(-3)-(2-((-2)-3))	-10	XL:Operators.xlsx!Deep!F11
+_OPERATOR	=0.5-(0.25-(2-4))	-1.75	XL:Operators.xlsx!Deep!G11
+_OPERATOR	=TRUE-(2-(2-FALSE))	1	XL:Operators.xlsx!Deep!H11
+_OPERATOR	="7"-(7-(FALSE-"7"))	-7	XL:Operators.xlsx!Deep!I11
+_OPERATOR	=1-(0-(1-0))	2	XL:Operators.xlsx!Deep!J11
+_OPERATOR	=2-3-4-5	-10	XL:Operators.xlsx!Deep!D12
+_OPERATOR	=5-4-3-2	-4	XL:Operators.xlsx!Deep!E12
+_OPERATOR	=(-3)-2-(-2)-3	-6	XL:Operators.xlsx!Deep!F12
+_OPERATOR	=0.5-0.25-2-4	-5.75	XL:Operators.xlsx!Deep!G12
+_OPERATOR	=TRUE-2-2-FALSE	-3	XL:Operators.xlsx!Deep!H12
+_OPERATOR	="7"-7-FALSE-"7"	-7	XL:Operators.xlsx!Deep!I12
+_OPERATOR	=1-0-1-0	0	XL:Operators.xlsx!Deep!J12
+_OPERATOR	=((2+3)-4)+5	6	XL:Operators.xlsx!Deep!D13
+_OPERATOR	=((5+4)-3)+2	8	XL:Operators.xlsx!Deep!E13
+_OPERATOR	=(((-3)+2)-(-2))+3	4	XL:Operators.xlsx!Deep!F13
+_OPERATOR	=((0.5+0.25)-2)+4	2.75	XL:Operators.xlsx!Deep!G13
+_OPERATOR	=((TRUE+2)-2)+FALSE	1	XL:Operators.xlsx!Deep!H13
+_OPERATOR	=(("7"+7)-FALSE)+"7"	21	XL:Operators.xlsx!Deep!I13
+_OPERATOR	=((1+0)-1)+0	0	XL:Operators.xlsx!Deep!J13
+_OPERATOR	=(2+(3-4))+5	6	XL:Operators.xlsx!Deep!D14
+_OPERATOR	=(5+(4-3))+2	8	XL:Operators.xlsx!Deep!E14
+_OPERATOR	=((-3)+(2-(-2)))+3	4	XL:Operators.xlsx!Deep!F14
+_OPERATOR	=(0.5+(0.25-2))+4	2.75	XL:Operators.xlsx!Deep!G14
+_OPERATOR	=(TRUE+(2-2))+FALSE	1	XL:Operators.xlsx!Deep!H14
+_OPERATOR	=("7"+(7-FALSE))+"7"	21	XL:Operators.xlsx!Deep!I14
+_OPERATOR	=(1+(0-1))+0	0	XL:Operators.xlsx!Deep!J14
+_OPERATOR	=(2+3)-(4+5)	-4	XL:Operators.xlsx!Deep!D15
+_OPERATOR	=(5+4)-(3+2)	4	XL:Operators.xlsx!Deep!E15
+_OPERATOR	=((-3)+2)-((-2)+3)	-2	XL:Operators.xlsx!Deep!F15
+_OPERATOR	=(0.5+0.25)-(2+4)	-5.25	XL:Operators.xlsx!Deep!G15
+_OPERATOR	=(TRUE+2)-(2+FALSE)	1	XL:Operators.xlsx!Deep!H15
+_OPERATOR	=("7"+7)-(FALSE+"7")	7	XL:Operators.xlsx!Deep!I15
+_OPERATOR	=(1+0)-(1+0)	0	XL:Operators.xlsx!Deep!J15
+_OPERATOR	=2+((3-4)+5)	6	XL:Operators.xlsx!Deep!D16
+_OPERATOR	=5+((4-3)+2)	8	XL:Operators.xlsx!Deep!E16
+_OPERATOR	=(-3)+((2-(-2))+3)	4	XL:Operators.xlsx!Deep!F16
+_OPERATOR	=0.5+((0.25-2)+4)	2.75	XL:Operators.xlsx!Deep!G16
+_OPERATOR	=TRUE+((2-2)+FALSE)	1	XL:Operators.xlsx!Deep!H16
+_OPERATOR	="7"+((7-FALSE)+"7")	21	XL:Operators.xlsx!Deep!I16
+_OPERATOR	=1+((0-1)+0)	0	XL:Operators.xlsx!Deep!J16
+_OPERATOR	=2+(3-(4+5))	-4	XL:Operators.xlsx!Deep!D17
+_OPERATOR	=5+(4-(3+2))	4	XL:Operators.xlsx!Deep!E17
+_OPERATOR	=(-3)+(2-((-2)+3))	-2	XL:Operators.xlsx!Deep!F17
+_OPERATOR	=0.5+(0.25-(2+4))	-5.25	XL:Operators.xlsx!Deep!G17
+_OPERATOR	=TRUE+(2-(2+FALSE))	1	XL:Operators.xlsx!Deep!H17
+_OPERATOR	="7"+(7-(FALSE+"7"))	7	XL:Operators.xlsx!Deep!I17
+_OPERATOR	=1+(0-(1+0))	0	XL:Operators.xlsx!Deep!J17
+_OPERATOR	=2+3-4+5	6	XL:Operators.xlsx!Deep!D18
+_OPERATOR	=5+4-3+2	8	XL:Operators.xlsx!Deep!E18
+_OPERATOR	=(-3)+2-(-2)+3	4	XL:Operators.xlsx!Deep!F18
+_OPERATOR	=0.5+0.25-2+4	2.75	XL:Operators.xlsx!Deep!G18
+_OPERATOR	=TRUE+2-2+FALSE	1	XL:Operators.xlsx!Deep!H18
+_OPERATOR	="7"+7-FALSE+"7"	21	XL:Operators.xlsx!Deep!I18
+_OPERATOR	=1+0-1+0	0	XL:Operators.xlsx!Deep!J18
+_OPERATOR	=((2-3)+4)-5	-2	XL:Operators.xlsx!Deep!D19
+_OPERATOR	=((5-4)+3)-2	2	XL:Operators.xlsx!Deep!E19
+_OPERATOR	=(((-3)-2)+(-2))-3	-10	XL:Operators.xlsx!Deep!F19
+_OPERATOR	=((0.5-0.25)+2)-4	-1.75	XL:Operators.xlsx!Deep!G19
+_OPERATOR	=((TRUE-2)+2)-FALSE	1	XL:Operators.xlsx!Deep!H19
+_OPERATOR	=(("7"-7)+FALSE)-"7"	-7	XL:Operators.xlsx!Deep!I19
+_OPERATOR	=((1-0)+1)-0	2	XL:Operators.xlsx!Deep!J19
+_OPERATOR	=(2-(3+4))-5	-10	XL:Operators.xlsx!Deep!D20
+_OPERATOR	=(5-(4+3))-2	-4	XL:Operators.xlsx!Deep!E20
+_OPERATOR	=((-3)-(2+(-2)))-3	-6	XL:Operators.xlsx!Deep!F20
+_OPERATOR	=(0.5-(0.25+2))-4	-5.75	XL:Operators.xlsx!Deep!G20
+_OPERATOR	=(TRUE-(2+2))-FALSE	-3	XL:Operators.xlsx!Deep!H20
+_OPERATOR	=("7"-(7+FALSE))-"7"	-7	XL:Operators.xlsx!Deep!I20
+_OPERATOR	=(1-(0+1))-0	0	XL:Operators.xlsx!Deep!J20
+_OPERATOR	=(2-3)+(4-5)	-2	XL:Operators.xlsx!Deep!D21
+_OPERATOR	=(5-4)+(3-2)	2	XL:Operators.xlsx!Deep!E21
+_OPERATOR	=((-3)-2)+((-2)-3)	-10	XL:Operators.xlsx!Deep!F21
+_OPERATOR	=(0.5-0.25)+(2-4)	-1.75	XL:Operators.xlsx!Deep!G21
+_OPERATOR	=(TRUE-2)+(2-FALSE)	1	XL:Operators.xlsx!Deep!H21
+_OPERATOR	=("7"-7)+(FALSE-"7")	-7	XL:Operators.xlsx!Deep!I21
+_OPERATOR	=(1-0)+(1-0)	2	XL:Operators.xlsx!Deep!J21
+_OPERATOR	=2-((3+4)-5)	0	XL:Operators.xlsx!Deep!D22
+_OPERATOR	=5-((4+3)-2)	0	XL:Operators.xlsx!Deep!E22
+_OPERATOR	=(-3)-((2+(-2))-3)	0	XL:Operators.xlsx!Deep!F22
+_OPERATOR	=0.5-((0.25+2)-4)	2.25	XL:Operators.xlsx!Deep!G22
+_OPERATOR	=TRUE-((2+2)-FALSE)	-3	XL:Operators.xlsx!Deep!H22
+_OPERATOR	="7"-((7+FALSE)-"7")	7	XL:Operators.xlsx!Deep!I22
+_OPERATOR	=1-((0+1)-0)	0	XL:Operators.xlsx!Deep!J22
+_OPERATOR	=2-(3+(4-5))	0	XL:Operators.xlsx!Deep!D23
+_OPERATOR	=5-(4+(3-2))	0	XL:Operators.xlsx!Deep!E23
+_OPERATOR	=(-3)-(2+((-2)-3))	0	XL:Operators.xlsx!Deep!F23
+_OPERATOR	=0.5-(0.25+(2-4))	2.25	XL:Operators.xlsx!Deep!G23
+_OPERATOR	=TRUE-(2+(2-FALSE))	-3	XL:Operators.xlsx!Deep!H23
+_OPERATOR	="7"-(7+(FALSE-"7"))	7	XL:Operators.xlsx!Deep!I23
+_OPERATOR	=1-(0+(1-0))	0	XL:Operators.xlsx!Deep!J23
+_OPERATOR	=2-3+4-5	-2	XL:Operators.xlsx!Deep!D24
+
+[grid]
+[cases]
+_OPERATOR	=SUM((2+3)*4,2-(3-4))	23	XL:Operators.xlsx!Functions!D7
+_OPERATOR	=SUM((5+4)*3,5-(4-3))	31	XL:Operators.xlsx!Functions!E7
+_OPERATOR	=SUM(((-3)+2)*(-2),(-3)-(2-(-2)))	-5	XL:Operators.xlsx!Functions!F7
+_OPERATOR	=SUM((0.5+0.25)*2,0.5-(0.25-2))	3.75	XL:Operators.xlsx!Functions!G7
+_OPERATOR	=SUM((TRUE+2)*2,TRUE-(2-2))	7	XL:Operators.xlsx!Functions!H7
+_OPERATOR	=SUM(("7"+7)*FALSE,"7"-(7-FALSE))	0	XL:Operators.xlsx!Functions!I7
+_OPERATOR	=SUM((1+0)*1,1-(0-1))	3	XL:Operators.xlsx!Functions!J7
+_OPERATOR	=SUM(2+3*4,(2-3)-4)	9	XL:Operators.xlsx!Functions!D8
+_OPERATOR	=SUM(5+4*3,(5-4)-3)	15	XL:Operators.xlsx!Functions!E8
+_OPERATOR	=SUM((-3)+2*(-2),((-3)-2)-(-2))	-10	XL:Operators.xlsx!Functions!F8
+_OPERATOR	=SUM(0.5+0.25*2,(0.5-0.25)-2)	-0.75	XL:Operators.xlsx!Functions!G8
+_OPERATOR	=SUM(TRUE+2*2,(TRUE-2)-2)	2	XL:Operators.xlsx!Functions!H8
+_OPERATOR	=SUM("7"+7*FALSE,("7"-7)-FALSE)	7	XL:Operators.xlsx!Functions!I8
+_OPERATOR	=SUM(1+0*1,(1-0)-1)	1	XL:Operators.xlsx!Functions!J8
+_OPERATOR	=SUM((2&3)*4,2*(3&4))	160	XL:Operators.xlsx!Functions!D9
+_OPERATOR	=SUM((5&4)*3,5*(4&3))	377	XL:Operators.xlsx!Functions!E9
+_OPERATOR	=SUM((0.5&0.25)*2,0.5*(0.25&2))	#VALUE!	XL:Operators.xlsx!Functions!G9
+_OPERATOR	=SUM((TRUE&2)*2,TRUE*(2&2))	#VALUE!	XL:Operators.xlsx!Functions!H9
+_OPERATOR	=SUM(("7"&7)*FALSE,"7"*(7&FALSE))	#VALUE!	XL:Operators.xlsx!Functions!I9
+_OPERATOR	=SUM((1&0)*1,1*(0&1))	11	XL:Operators.xlsx!Functions!J9
+_OPERATOR	=IF((2<3)=(3<4),"same","different")	"same"	XL:Operators.xlsx!Functions!D12
+_OPERATOR	=IF((5<4)=(4<3),"same","different")	"same"	XL:Operators.xlsx!Functions!E12
+_OPERATOR	=IF(((-3)<2)=(2<(-2)),"same","different")	"different"	XL:Operators.xlsx!Functions!F12
+_OPERATOR	=IF((0.5<0.25)=(0.25<2),"same","different")	"different"	XL:Operators.xlsx!Functions!G12
+_OPERATOR	=IF((TRUE<2)=(2<2),"same","different")	"same"	XL:Operators.xlsx!Functions!H12
+_OPERATOR	=IF(("7"<7)=(7<FALSE),"same","different")	"different"	XL:Operators.xlsx!Functions!I12
+_OPERATOR	=IF((1<0)=(0<1),"same","different")	"different"	XL:Operators.xlsx!Functions!J12
+_OPERATOR	=IF(2<(3<4),1,2)	1	XL:Operators.xlsx!Functions!D13
+_OPERATOR	=IF(5<(4<3),1,2)	1	XL:Operators.xlsx!Functions!E13
+_OPERATOR	=IF((-3)<(2<(-2)),1,2)	1	XL:Operators.xlsx!Functions!F13
+_OPERATOR	=IF(0.5<(0.25<2),1,2)	1	XL:Operators.xlsx!Functions!G13
+_OPERATOR	=IF(TRUE<(2<2),1,2)	2	XL:Operators.xlsx!Functions!H13
+_OPERATOR	=IF("7"<(7<FALSE),1,2)	1	XL:Operators.xlsx!Functions!I13
+_OPERATOR	=IF(1<(0<1),1,2)	1	XL:Operators.xlsx!Functions!J13
+_OPERATOR	=IF((2<3)<4,1,2)	2	XL:Operators.xlsx!Functions!D14
+_OPERATOR	=IF((5<4)<3,1,2)	2	XL:Operators.xlsx!Functions!E14
+_OPERATOR	=IF(((-3)<2)<(-2),1,2)	2	XL:Operators.xlsx!Functions!F14
+_OPERATOR	=IF((0.5<0.25)<2,1,2)	2	XL:Operators.xlsx!Functions!G14
+_OPERATOR	=IF((TRUE<2)<2,1,2)	2	XL:Operators.xlsx!Functions!H14
+_OPERATOR	=IF(("7"<7)<FALSE,1,2)	2	XL:Operators.xlsx!Functions!I14
+_OPERATOR	=IF((1<0)<1,1,2)	2	XL:Operators.xlsx!Functions!J14
+_OPERATOR	=IF(2<3<4,1,2)	2	XL:Operators.xlsx!Functions!D15
+_OPERATOR	=IF(5<4<3,1,2)	2	XL:Operators.xlsx!Functions!E15
+_OPERATOR	=IF((-3)<2<(-2),1,2)	2	XL:Operators.xlsx!Functions!F15
+_OPERATOR	=IF(0.5<0.25<2,1,2)	2	XL:Operators.xlsx!Functions!G15
+_OPERATOR	=IF(TRUE<2<2,1,2)	2	XL:Operators.xlsx!Functions!H15
+_OPERATOR	=IF("7"<7<FALSE,1,2)	2	XL:Operators.xlsx!Functions!I15
+_OPERATOR	=IF(1<0<1,1,2)	2	XL:Operators.xlsx!Functions!J15
+_OPERATOR	=IF((2=3)&4="TRUE"&4,1,2)	2	XL:Operators.xlsx!Functions!D16
+_OPERATOR	=IF((5=4)&3="TRUE"&3,1,2)	2	XL:Operators.xlsx!Functions!E16
+_OPERATOR	=IF(((-3)=2)&(-2)="TRUE"&(-2),1,2)	2	XL:Operators.xlsx!Functions!F16
+_OPERATOR	=IF((0.5=0.25)&2="TRUE"&2,1,2)	2	XL:Operators.xlsx!Functions!G16
+_OPERATOR	=IF((TRUE=2)&2="TRUE"&2,1,2)	2	XL:Operators.xlsx!Functions!H16
+_OPERATOR	=IF(("7"=7)&FALSE="TRUE"&FALSE,1,2)	2	XL:Operators.xlsx!Functions!I16
+_OPERATOR	=IF((1=0)&1="TRUE"&1,1,2)	2	XL:Operators.xlsx!Functions!J16
+_OPERATOR	=IF(2=(3&4),1,2)	2	XL:Operators.xlsx!Functions!D17
+_OPERATOR	=IF(5=(4&3),1,2)	2	XL:Operators.xlsx!Functions!E17
+_OPERATOR	=IF((-3)=(2&(-2)),1,2)	2	XL:Operators.xlsx!Functions!F17
+_OPERATOR	=IF(0.5=(0.25&2),1,2)	2	XL:Operators.xlsx!Functions!G17
+_OPERATOR	=IF(TRUE=(2&2),1,2)	2	XL:Operators.xlsx!Functions!H17
+_OPERATOR	=IF("7"=(7&FALSE),1,2)	2	XL:Operators.xlsx!Functions!I17
+_OPERATOR	=IF(1=(0&1),1,2)	2	XL:Operators.xlsx!Functions!J17
+_OPERATOR	=IF(2=3&4,1,2)	2	XL:Operators.xlsx!Functions!D18
+_OPERATOR	=IF(5=4&3,1,2)	2	XL:Operators.xlsx!Functions!E18
+_OPERATOR	=IF((-3)=2&(-2),1,2)	2	XL:Operators.xlsx!Functions!F18
+_OPERATOR	=IF(0.5=0.25&2,1,2)	2	XL:Operators.xlsx!Functions!G18
+_OPERATOR	=IF(TRUE=2&2,1,2)	2	XL:Operators.xlsx!Functions!H18
+_OPERATOR	=IF("7"=7&FALSE,1,2)	2	XL:Operators.xlsx!Functions!I18
+_OPERATOR	=IF(1=0&1,1,2)	2	XL:Operators.xlsx!Functions!J18
+_OPERATOR	=AND((2<3)=4,2<(3=4))	FALSE	XL:Operators.xlsx!Functions!D19
+_OPERATOR	=AND((5<4)=3,5<(4=3))	FALSE	XL:Operators.xlsx!Functions!E19
+_OPERATOR	=AND(((-3)<2)=(-2),(-3)<(2=(-2)))	FALSE	XL:Operators.xlsx!Functions!F19
+_OPERATOR	=AND((0.5<0.25)=2,0.5<(0.25=2))	FALSE	XL:Operators.xlsx!Functions!G19
+_OPERATOR	=AND((TRUE<2)=2,TRUE<(2=2))	FALSE	XL:Operators.xlsx!Functions!H19
+_OPERATOR	=AND(("7"<7)=FALSE,"7"<(7=FALSE))	TRUE	XL:Operators.xlsx!Functions!I19
+_OPERATOR	=AND((1<0)=1,1<(0=1))	FALSE	XL:Operators.xlsx!Functions!J19
+_OPERATOR	=OR(2&3=4,(2&3)=4,2&(3=4))	FALSE	XL:Operators.xlsx!Functions!D20
+_OPERATOR	=OR(5&4=3,(5&4)=3,5&(4=3))	FALSE	XL:Operators.xlsx!Functions!E20
+_OPERATOR	=OR((-3)&2=(-2),((-3)&2)=(-2),(-3)&(2=(-2)))	FALSE	XL:Operators.xlsx!Functions!F20
+_OPERATOR	=OR(0.5&0.25=2,(0.5&0.25)=2,0.5&(0.25=2))	FALSE	XL:Operators.xlsx!Functions!G20
+_OPERATOR	=OR(TRUE&2=2,(TRUE&2)=2,TRUE&(2=2))	FALSE	XL:Operators.xlsx!Functions!H20
+_OPERATOR	=OR("7"&7=FALSE,("7"&7)=FALSE,"7"&(7=FALSE))	FALSE	XL:Operators.xlsx!Functions!I20
+_OPERATOR	=OR(1&0=1,(1&0)=1,1&(0=1))	FALSE	XL:Operators.xlsx!Functions!J20
+_OPERATOR	=NOT(2=3)=4	FALSE	XL:Operators.xlsx!Functions!D21
+_OPERATOR	=NOT(5=4)=3	FALSE	XL:Operators.xlsx!Functions!E21
+_OPERATOR	=NOT((-3)=2)=(-2)	FALSE	XL:Operators.xlsx!Functions!F21
+_OPERATOR	=NOT(0.5=0.25)=2	FALSE	XL:Operators.xlsx!Functions!G21
+_OPERATOR	=NOT(TRUE=2)=2	FALSE	XL:Operators.xlsx!Functions!H21
+_OPERATOR	=NOT("7"=7)=FALSE	FALSE	XL:Operators.xlsx!Functions!I21
+_OPERATOR	=NOT(1=0)=1	FALSE	XL:Operators.xlsx!Functions!J21
+_OPERATOR	=NOT((2=3)=4)	TRUE	XL:Operators.xlsx!Functions!D22
+_OPERATOR	=NOT((5=4)=3)	TRUE	XL:Operators.xlsx!Functions!E22
+_OPERATOR	=NOT(((-3)=2)=(-2))	TRUE	XL:Operators.xlsx!Functions!F22
+_OPERATOR	=NOT((0.5=0.25)=2)	TRUE	XL:Operators.xlsx!Functions!G22
+_OPERATOR	=NOT((TRUE=2)=2)	TRUE	XL:Operators.xlsx!Functions!H22
+_OPERATOR	=NOT(("7"=7)=FALSE)	FALSE	XL:Operators.xlsx!Functions!I22
+_OPERATOR	=NOT((1=0)=1)	TRUE	XL:Operators.xlsx!Functions!J22
+_OPERATOR	=NOT(2=(3=4))	TRUE	XL:Operators.xlsx!Functions!D23
+_OPERATOR	=NOT(5=(4=3))	TRUE	XL:Operators.xlsx!Functions!E23
+_OPERATOR	=NOT((-3)=(2=(-2)))	TRUE	XL:Operators.xlsx!Functions!F23
+_OPERATOR	=NOT(0.5=(0.25=2))	TRUE	XL:Operators.xlsx!Functions!G23
+_OPERATOR	=NOT(TRUE=(2=2))	FALSE	XL:Operators.xlsx!Functions!H23
+_OPERATOR	=NOT("7"=(7=FALSE))	TRUE	XL:Operators.xlsx!Functions!I23
+_OPERATOR	=NOT(1=(0=1))	TRUE	XL:Operators.xlsx!Functions!J23
+_OPERATOR	=ABS(2-(3-4))	3	XL:Operators.xlsx!Functions!D24
+_OPERATOR	=ABS(5-(4-3))	4	XL:Operators.xlsx!Functions!E24
+_OPERATOR	=ABS((-3)-(2-(-2)))	7	XL:Operators.xlsx!Functions!F24
+_OPERATOR	=ABS(0.5-(0.25-2))	2.25	XL:Operators.xlsx!Functions!G24
+_OPERATOR	=ABS(TRUE-(2-2))	1	XL:Operators.xlsx!Functions!H24
+_OPERATOR	=ABS("7"-(7-FALSE))	0	XL:Operators.xlsx!Functions!I24
+_OPERATOR	=ABS(1-(0-1))	2	XL:Operators.xlsx!Functions!J24
+_OPERATOR	=ABS((2-3)-4)	5	XL:Operators.xlsx!Functions!D25
+_OPERATOR	=ABS((5-4)-3)	2	XL:Operators.xlsx!Functions!E25
+_OPERATOR	=ABS(((-3)-2)-(-2))	3	XL:Operators.xlsx!Functions!F25
+_OPERATOR	=ABS((0.5-0.25)-2)	1.75	XL:Operators.xlsx!Functions!G25
+_OPERATOR	=ABS((TRUE-2)-2)	3	XL:Operators.xlsx!Functions!H25
+_OPERATOR	=ABS(("7"-7)-FALSE)	0	XL:Operators.xlsx!Functions!I25
+_OPERATOR	=ABS((1-0)-1)	0	XL:Operators.xlsx!Functions!J25
+_OPERATOR	=ABS(-(2+3))^4	625	XL:Operators.xlsx!Functions!D26
+_OPERATOR	=ABS(-(5+4))^3	729	XL:Operators.xlsx!Functions!E26
+
+[grid]
+[cases]
+_OPERATOR	=-2^2	4	XL:Operators.xlsx!Literals!B2
+_OPERATOR	=(-2)^2	4	XL:Operators.xlsx!Literals!B3
+_OPERATOR	=-(2^2)	-4	XL:Operators.xlsx!Literals!B4
+_OPERATOR	=2^-2	0.25	XL:Operators.xlsx!Literals!B5
+_OPERATOR	=2^3^2	64	XL:Operators.xlsx!Literals!B6
+_OPERATOR	=(2^3)^2	64	XL:Operators.xlsx!Literals!B7
+_OPERATOR	=2^(3^2)	512	XL:Operators.xlsx!Literals!B8
+_OPERATOR	=-2^3^2	64	XL:Operators.xlsx!Literals!B9
+_OPERATOR	=10-5-2	3	XL:Operators.xlsx!Literals!B10
+_OPERATOR	=10-(5-2)	7	XL:Operators.xlsx!Literals!B11
+_OPERATOR	=(10-5)-2	3	XL:Operators.xlsx!Literals!B12
+_OPERATOR	=10-5+2	7	XL:Operators.xlsx!Literals!B13
+_OPERATOR	=10-(5+2)	3	XL:Operators.xlsx!Literals!B14
+_OPERATOR	=100/10/2	5	XL:Operators.xlsx!Literals!B15
+_OPERATOR	=100/(10/2)	20	XL:Operators.xlsx!Literals!B16
+_OPERATOR	=100/10*2	20	XL:Operators.xlsx!Literals!B17
+_OPERATOR	=100/(10*2)	5	XL:Operators.xlsx!Literals!B18
+_OPERATOR	=2+3*4	14	XL:Operators.xlsx!Literals!B19
+_OPERATOR	=(2+3)*4	20	XL:Operators.xlsx!Literals!B20
+_OPERATOR	=2*3+4	10	XL:Operators.xlsx!Literals!B21
+_OPERATOR	=2*(3+4)	14	XL:Operators.xlsx!Literals!B22
+_OPERATOR	=2*3^2	18	XL:Operators.xlsx!Literals!B23
+_OPERATOR	=(2*3)^2	36	XL:Operators.xlsx!Literals!B24
+_OPERATOR	=2^3*2	16	XL:Operators.xlsx!Literals!B25
+_OPERATOR	=2^(3*2)	64	XL:Operators.xlsx!Literals!B26
+_OPERATOR	=2+3^2	11	XL:Operators.xlsx!Literals!B27
+_OPERATOR	=(2+3)^2	25	XL:Operators.xlsx!Literals!B28
+_OPERATOR	=8/2^2	2	XL:Operators.xlsx!Literals!B29
+_OPERATOR	=(8/2)^2	16	XL:Operators.xlsx!Literals!B30
+_OPERATOR	=1+2+3	6	XL:Operators.xlsx!Literals!B31
+_OPERATOR	=1+(2+3)	6	XL:Operators.xlsx!Literals!B32
+_OPERATOR	=100+1	101	XL:Operators.xlsx!Literals!B33
+_OPERATOR	=0.01-1	-0.99	XL:Operators.xlsx!Literals!B34
+_OPERATOR	=(100)^2	10000	XL:Operators.xlsx!Literals!B35
+_OPERATOR	=50%	0.5	XL:Operators.xlsx!Literals!B36
+_OPERATOR	=50%%	0.005	XL:Operators.xlsx!Literals!B37
+_OPERATOR	=50%*2	1	XL:Operators.xlsx!Literals!B38
+_OPERATOR	=2*50%	1	XL:Operators.xlsx!Literals!B39
+_OPERATOR	=200%^2	4	XL:Operators.xlsx!Literals!B40
+_OPERATOR	=(200%)^2	4	XL:Operators.xlsx!Literals!B41
+_OPERATOR	=2^50%	1.4142135623730951	XL:Operators.xlsx!Literals!B42
+_OPERATOR	=(2^50)%	11258999068426.24	XL:Operators.xlsx!Literals!B43
+_OPERATOR	=-50%	-0.5	XL:Operators.xlsx!Literals!B44
+_OPERATOR	=(-50)%	-0.5	XL:Operators.xlsx!Literals!B45
+_OPERATOR	=-(50%)	-0.5	XL:Operators.xlsx!Literals!B46
+_OPERATOR	=1+2%	1.02	XL:Operators.xlsx!Literals!B47
+_OPERATOR	=(1+2)%	0.03	XL:Operators.xlsx!Literals!B48
+_OPERATOR	=(1+2)%%	0.0003	XL:Operators.xlsx!Literals!B49
+_OPERATOR	=10%+10%	0.2	XL:Operators.xlsx!Literals!B50
+_OPERATOR	=(10%+10)%	0.10099999999999999	XL:Operators.xlsx!Literals!B51
+_OPERATOR	=100*(10+5)%	15	XL:Operators.xlsx!Literals!B52
+_OPERATOR	=100*10+5%	1000.05	XL:Operators.xlsx!Literals!B53
+_OPERATOR	=(1&2)%	0.12	XL:Operators.xlsx!Literals!B54
+_OPERATOR	=1&2%	"10.02"	XL:Operators.xlsx!Literals!B55
+_OPERATOR	=(1=1)%	0.01	XL:Operators.xlsx!Literals!B56
+_OPERATOR	=(1<2)%+1	1.01	XL:Operators.xlsx!Literals!B57
+_OPERATOR	=1&2	"12"	XL:Operators.xlsx!Literals!B58
+_OPERATOR	=1&2+3	"15"	XL:Operators.xlsx!Literals!B59
+_OPERATOR	=(1&2)+3	15	XL:Operators.xlsx!Literals!B60
+_OPERATOR	=1&(2+3)	"15"	XL:Operators.xlsx!Literals!B61
+_OPERATOR	=1+2&3	"33"	XL:Operators.xlsx!Literals!B62
+_OPERATOR	=1+(2&3)	24	XL:Operators.xlsx!Literals!B63
+_OPERATOR	=(1+2)&3	"33"	XL:Operators.xlsx!Literals!B64
+_OPERATOR	=1+2&3+4	"37"	XL:Operators.xlsx!Literals!B65
+_OPERATOR	=(1+2&3)+4	37	XL:Operators.xlsx!Literals!B66
+_OPERATOR	=1+(2&3)+4	28	XL:Operators.xlsx!Literals!B67
+_OPERATOR	=1&2*3	"16"	XL:Operators.xlsx!Literals!B68
+_OPERATOR	=(1&2)*3	36	XL:Operators.xlsx!Literals!B69
+_OPERATOR	=1&(2*3)	"16"	XL:Operators.xlsx!Literals!B70
+_OPERATOR	=1*2&3	"23"	XL:Operators.xlsx!Literals!B71
+_OPERATOR	=1*(2&3)	23	XL:Operators.xlsx!Literals!B72
+_OPERATOR	=1&2^2	"14"	XL:Operators.xlsx!Literals!B73
+_OPERATOR	=(1&2)^2	144	XL:Operators.xlsx!Literals!B74
+_OPERATOR	=1&-2	"1-2"	XL:Operators.xlsx!Literals!B75
+_OPERATOR	=-1&2	"-12"	XL:Operators.xlsx!Literals!B76
+_OPERATOR	=-(1&2)	-12	XL:Operators.xlsx!Literals!B77
+_OPERATOR	=1&2&3	"123"	XL:Operators.xlsx!Literals!B78
+_OPERATOR	=(1&2)&3	"123"	XL:Operators.xlsx!Literals!B79
+_OPERATOR	=1&(2&3)	"123"	XL:Operators.xlsx!Literals!B80
+_OPERATOR	="a"&"b"&"c"	"abc"	XL:Operators.xlsx!Literals!B81
+_OPERATOR	="a"&("b"&"c")	"abc"	XL:Operators.xlsx!Literals!B82
+_OPERATOR	="1"&"2"*3	"16"	XL:Operators.xlsx!Literals!B83
+_OPERATOR	=("1"&"2")*3	36	XL:Operators.xlsx!Literals!B84
+_OPERATOR	="1"+"2"&"3"	"33"	XL:Operators.xlsx!Literals!B85
+_OPERATOR	="1"+("2"&"3")	24	XL:Operators.xlsx!Literals!B86
+_OPERATOR	=10/(1&0)	1	XL:Operators.xlsx!Literals!B87
+_OPERATOR	=10/1&0	"100"	XL:Operators.xlsx!Literals!B88
+_OPERATOR	=10-(1&0)	0	XL:Operators.xlsx!Literals!B89
+_OPERATOR	=10-1&0	"90"	XL:Operators.xlsx!Literals!B90
+_OPERATOR	=1<2<3	FALSE	XL:Operators.xlsx!Literals!B91
+_OPERATOR	=(1<2)<3	FALSE	XL:Operators.xlsx!Literals!B92
+_OPERATOR	=1<(2<3)	TRUE	XL:Operators.xlsx!Literals!B93
+_OPERATOR	=3>2>1	TRUE	XL:Operators.xlsx!Literals!B94
+_OPERATOR	=(3>2)>1	TRUE	XL:Operators.xlsx!Literals!B95
+_OPERATOR	=3>(2>1)	FALSE	XL:Operators.xlsx!Literals!B96
+_OPERATOR	=1=1=1	FALSE	XL:Operators.xlsx!Literals!B97
+_OPERATOR	=(1=1)=1	FALSE	XL:Operators.xlsx!Literals!B98
+_OPERATOR	=1=(1=1)	FALSE	XL:Operators.xlsx!Literals!B99
+_OPERATOR	=1=1=TRUE	TRUE	XL:Operators.xlsx!Literals!B100
+_OPERATOR	=1=(1=TRUE)	FALSE	XL:Operators.xlsx!Literals!B101
+_OPERATOR	=TRUE=(1=1)	TRUE	XL:Operators.xlsx!Literals!B102
+_OPERATOR	=1<>1=FALSE	TRUE	XL:Operators.xlsx!Literals!B103
+_OPERATOR	=1<>(1=FALSE)	TRUE	XL:Operators.xlsx!Literals!B104
+_OPERATOR	=2>1=TRUE	TRUE	XL:Operators.xlsx!Literals!B105
+_OPERATOR	=2>(1=TRUE)	FALSE	XL:Operators.xlsx!Literals!B106
+_OPERATOR	=1=1+1	FALSE	XL:Operators.xlsx!Literals!B107
+_OPERATOR	=(1=1)+1	2	XL:Operators.xlsx!Literals!B108
+_OPERATOR	=1+1=2	TRUE	XL:Operators.xlsx!Literals!B109
+_OPERATOR	=1+(1=2)	1	XL:Operators.xlsx!Literals!B110
+_OPERATOR	=(1=1)+(2=2)	2	XL:Operators.xlsx!Literals!B112
+_OPERATOR	=(1=1)*(2=2)	1	XL:Operators.xlsx!Literals!B113
+_OPERATOR	=(1=1)-(2=3)	1	XL:Operators.xlsx!Literals!B114
+_OPERATOR	=1=1*2	FALSE	XL:Operators.xlsx!Literals!B115
+_OPERATOR	=(1=1)*2	2	XL:Operators.xlsx!Literals!B116
+_OPERATOR	=2*(1=1)	2	XL:Operators.xlsx!Literals!B117
+_OPERATOR	=2*1=1	FALSE	XL:Operators.xlsx!Literals!B118
+_OPERATOR	=(1<2)^2	1	XL:Operators.xlsx!Literals!B119
+_OPERATOR	=2^(1<2)	2	XL:Operators.xlsx!Literals!B120
+_OPERATOR	=2^1<2	FALSE	XL:Operators.xlsx!Literals!B121
+_OPERATOR	=-(1=1)	-1	XL:Operators.xlsx!Literals!B122
+
+[grid]
+[cases]
+_OPERATOR	=(0.1+0.2)+0.3	0.6000000000000001	XL:Operators.xlsx!Float!B4
+_OPERATOR	=0.1+0.2+0.3=0.6	TRUE	XL:Operators.xlsx!Float!B5
+_OPERATOR	=0.1+(0.2+0.3)=0.6	TRUE	XL:Operators.xlsx!Float!B6
+_OPERATOR	=(0.1+0.2+0.3)-0.6	0	XL:Operators.xlsx!Float!B7
+_OPERATOR	=(0.1+(0.2+0.3))-0.6	0	XL:Operators.xlsx!Float!B8
+_OPERATOR	=((0.1+(0.2+0.3))-0.6)*10000000000000000	0	XL:Operators.xlsx!Float!B10
+_OPERATOR	=0.1+0.2-0.3	0	XL:Operators.xlsx!Float!B11
+_OPERATOR	=(0.1+0.2)-0.3	0	XL:Operators.xlsx!Float!B13
+_OPERATOR	=0.1+(0.2-0.3)	0	XL:Operators.xlsx!Float!B14
+_OPERATOR	=0.1*3/3	0.10000000000000002	XL:Operators.xlsx!Float!B17
+_OPERATOR	=0.1*(3/3)	0.1	XL:Operators.xlsx!Float!B18
+_OPERATOR	=(0.1*3)/3=0.1	TRUE	XL:Operators.xlsx!Float!B19
+_OPERATOR	=(1/3)*3=1	TRUE	XL:Operators.xlsx!Float!B28
+_OPERATOR	=1/3+1/3+1/3=1	TRUE	XL:Operators.xlsx!Float!B29
+_OPERATOR	=1/3+(1/3+1/3)=1	TRUE	XL:Operators.xlsx!Float!B30
+_OPERATOR	=1.1*1.1*1.1	1.3310000000000004	XL:Operators.xlsx!Float!B31
+_OPERATOR	=1.1*(1.1*1.1)	1.3310000000000004	XL:Operators.xlsx!Float!B32
+_OPERATOR	=(1.1*1.1*1.1-1.1*(1.1*1.1))*10000000000000000	0	XL:Operators.xlsx!Float!B33
+_OPERATOR	=(0.7+0.1+0.2-(0.7+(0.1+0.2)))*10000000000000000	0	XL:Operators.xlsx!Float!B36
+_OPERATOR	=0.7*10+0.1*10	8	XL:Operators.xlsx!Float!B38
+
+[grid]
+[cases]
+_OPERATOR	=1+2	3	XL:arithmetic.xlsx!Sheet1!E2
+_OPERATOR	=1-2	-1	XL:arithmetic.xlsx!Sheet1!F2
+_OPERATOR	=1*2	2	XL:arithmetic.xlsx!Sheet1!G2
+_OPERATOR	=1/2	0.5	XL:arithmetic.xlsx!Sheet1!H2
+_OPERATOR	=0.1+0.2	0.30000000000000004	XL:arithmetic.xlsx!Sheet1!E3
+_OPERATOR	=0.1-0.2	-0.1	XL:arithmetic.xlsx!Sheet1!F3
+_OPERATOR	=0.1*0.2	0.020000000000000004	XL:arithmetic.xlsx!Sheet1!G3
+_OPERATOR	=0.1/0.2	0.5	XL:arithmetic.xlsx!Sheet1!H3
+_OPERATOR	=1+2	3	XL:arithmetic.xlsx!Sheet1!A5
+_OPERATOR	=1/0	#DIV/0!	XL:arithmetic.xlsx!Sheet1!M5
+_OPERATOR	=1/2/3	0.16666666666666666	XL:arithmetic.xlsx!Sheet1!A10
+_OPERATOR	=1/(2/3)	1.5	XL:arithmetic.xlsx!Sheet1!B10
+_OPERATOR	=1/2/3/4	0.041666666666666664	XL:arithmetic.xlsx!Sheet1!A11
+_OPERATOR	=1/(2/(3/4))	0.375	XL:arithmetic.xlsx!Sheet1!B11
+_OPERATOR	=1/2/3/4/5	0.008333333333333333	XL:arithmetic.xlsx!Sheet1!A12
+_OPERATOR	=1/(2/(3/4)/5)	1.875	XL:arithmetic.xlsx!Sheet1!B12
+_OPERATOR	=10/5*6/4	3	XL:arithmetic.xlsx!Sheet1!A13
+_OPERATOR	=10/(5*6)/4	0.08333333333333333	XL:arithmetic.xlsx!Sheet1!B13
+_OPERATOR	=3.5*7/8*4*9/2/6/7	1.3125	XL:arithmetic.xlsx!Sheet1!A14
+_OPERATOR	=(3.5+2.3)/(23*7+2/3/4)/(1/2/3/4+2.7*5)/4*5/(4+5*2)	0.00023728081639146792	XL:arithmetic.xlsx!Sheet1!A16
+_OPERATOR	=1/2/3	0.16666666666666666	XL:arithmetic.xlsx!Sheet1!A20
+_OPERATOR	=1/(2/3)	1.5	XL:arithmetic.xlsx!Sheet1!B20
+
+[grid]
+[cases]
+_OPERATOR	="1e400"+1	#VALUE!	XL:arithmetic.xlsx!Sheet2!C1
+_OPERATOR	="inf"+1	#VALUE!	XL:arithmetic.xlsx!Sheet2!A2
+
+[grid]
+[cases]
+_OPERATOR	=123.45+1	124.45	XL:percentage.xlsx!Sheet1!B1
+_OPERATOR	=90.5*2	181	XL:percentage.xlsx!Sheet1!B2
+_OPERATOR	=0.06*50%	0.03	XL:percentage.xlsx!Sheet1!B3
+_OPERATOR	="abc"&"pqr"	"abcpqr"	XL:percentage.xlsx!Sheet1!B4
+_OPERATOR	="2020-Jan-30"	"2020-Jan-30"	XL:percentage.xlsx!Sheet1!B5
+_OPERATOR	=TRUE	TRUE	XL:percentage.xlsx!Sheet1!B6
+
+[grid]
+[cases]
+_OPERATOR	=1/0	#DIV/0!	XL:logical.xlsx!Sheet1!L2
+_OPERATOR	=TRUE()	TRUE	XL:logical.xlsx!Sheet1!A14
+_OPERATOR	=FALSE()	FALSE	XL:logical.xlsx!Sheet1!A15
+
+[grid]
+[cases]
+_OPERATOR	=1=1	TRUE	XL:logical.xlsx!Compare!C2
+_OPERATOR	=1<1	FALSE	XL:logical.xlsx!Compare!D2
+_OPERATOR	=1>1	FALSE	XL:logical.xlsx!Compare!E2
+_OPERATOR	=1<=1	TRUE	XL:logical.xlsx!Compare!F2
+_OPERATOR	=1>=1	TRUE	XL:logical.xlsx!Compare!G2
+_OPERATOR	=1<>1	FALSE	XL:logical.xlsx!Compare!H2
+_OPERATOR	=1=2	FALSE	XL:logical.xlsx!Compare!C3
+_OPERATOR	=1<2	TRUE	XL:logical.xlsx!Compare!D3
+_OPERATOR	=1>2	FALSE	XL:logical.xlsx!Compare!E3
+_OPERATOR	=1<=2	TRUE	XL:logical.xlsx!Compare!F3
+_OPERATOR	=1>=2	FALSE	XL:logical.xlsx!Compare!G3
+_OPERATOR	=1<>2	TRUE	XL:logical.xlsx!Compare!H3
+_OPERATOR	=NA()	#N/A	XL:logical.xlsx!Compare!A11
+_OPERATOR	=NA()	#N/A	XL:logical.xlsx!Compare!B11
+
+[grid]
+[cases]
+_OPERATOR	="x < y"	"x < y"	XL:escape_strings.xlsx!Sheet1!A2
+_OPERATOR	="<><<<>"	"<><<<>"	XL:escape_strings.xlsx!Sheet1!A5
+
+[grid]
+[cases]
+_OPERATOR	=1.2+1.4+1.6	4.199999999999999	XL:quotes.xlsx!Sheet1!A4
+_OPERATOR	=12+34+42	88	XL:quotes.xlsx!Sheet1!B4
+
+[grid]
+[cases]
+_OPERATOR	=1+2/45	1.0444444444444445	XL:quotes.xlsx!Shecond Sheet!C2
+# References. The grid and results of UNION_INTERSECTION.xlsx, Examples.
+[grid]
+A1	"Union  ( , )  and Intersection  ( space )  Reference Operators — Showcase"
+A2	"Examples sheet data grid (A4:F13)"
+A3	"Col A"
+B3	"Col B"
+C3	"Col C"
+D3	"Col D"
+E3	"Col E"
+F3	"Col F"
+A4	1
+B4	2
+C4	3
+D4	4
+E4	5
+F4	6
+A5	7
+B5	8
+C5	9
+D5	10
+E5	11
+F5	12
+A6	13
+B6	14
+C6	15
+D6	16
+E6	17
+F6	18
+A7	19
+B7	20
+C7	21
+D7	22
+E7	23
+F7	24
+A8	25
+B8	26
+C8	27
+D8	28
+E8	29
+F8	30
+A9	31
+B9	32
+C9	33
+D9	34
+E9	35
+F9	36
+A10	37
+B10	38
+C10	39
+D10	40
+E10	41
+F10	42
+A11	43
+B11	44
+C11	45
+D11	46
+E11	47
+F11	48
+A12	49
+B12	50
+C12	51
+D12	52
+E12	53
+F12	54
+A13	55
+B13	56
+C13	57
+D13	58
+E13	59
+F13	60
+A15	"Tip: the formulas in column K are live — select any result cell to see the operator in the formula bar. Column J shows the same formula as text via FORMULATEXT."
+Sheet2!A1	"Sheet2 — helper data for cross-sheet examples"
+Sheet2!A2	"Sheet2 data grid (A4:F13) — values are 100× the Examples grid"
+Sheet2!A3	"Col A"
+Sheet2!B3	"Col B"
+Sheet2!C3	"Col C"
+Sheet2!D3	"Col D"
+Sheet2!E3	"Col E"
+Sheet2!F3	"Col F"
+Sheet2!A4	100
+Sheet2!B4	200
+Sheet2!C4	300
+Sheet2!D4	400
+Sheet2!E4	500
+Sheet2!F4	600
+Sheet2!A5	700
+Sheet2!B5	800
+Sheet2!C5	900
+Sheet2!D5	1000
+Sheet2!E5	1100
+Sheet2!F5	1200
+Sheet2!A6	1300
+Sheet2!B6	1400
+Sheet2!C6	1500
+Sheet2!D6	1600
+Sheet2!E6	1700
+Sheet2!F6	1800
+Sheet2!A7	1900
+Sheet2!B7	2000
+Sheet2!C7	2100
+Sheet2!D7	2200
+Sheet2!E7	2300
+Sheet2!F7	2400
+Sheet2!A8	2500
+Sheet2!B8	2600
+Sheet2!C8	2700
+Sheet2!D8	2800
+Sheet2!E8	2900
+Sheet2!F8	3000
+Sheet2!A9	3100
+Sheet2!B9	3200
+Sheet2!C9	3300
+Sheet2!D9	3400
+Sheet2!E9	3500
+Sheet2!F9	3600
+Sheet2!A10	3700
+Sheet2!B10	3800
+Sheet2!C10	3900
+Sheet2!D10	4000
+Sheet2!E10	4100
+Sheet2!F10	4200
+Sheet2!A11	4300
+Sheet2!B11	4400
+Sheet2!C11	4500
+Sheet2!D11	4600
+Sheet2!E11	4700
+Sheet2!F11	4800
+Sheet2!A12	4900
+Sheet2!B12	5000
+Sheet2!C12	5100
+Sheet2!D12	5200
+Sheet2!E12	5300
+Sheet2!F12	5400
+Sheet2!A13	5500
+Sheet2!B13	5600
+Sheet2!C13	5700
+Sheet2!D13	5800
+Sheet2!E13	5900
+Sheet2!F13	6000
+[cases]
+_REFERENCE	=SUM((A4:A13,C4:C13))	580	XL:UNION_INTERSECTION.xlsx!Examples!K17
+_REFERENCE	=SUM(A4:A13,C4:C13)	580	XL:UNION_INTERSECTION.xlsx!Examples!K18
+_REFERENCE	=SUM((A4:A9,A7:A13))	355	XL:UNION_INTERSECTION.xlsx!Examples!K19
+_REFERENCE	=SUM((A4:A13,C4:C13,E4:E13))	900	XL:UNION_INTERSECTION.xlsx!Examples!K20
+_REFERENCE	=AREAS((A4:A13,C4:C13))	2	XL:UNION_INTERSECTION.xlsx!Examples!K21
+_REFERENCE	=AREAS(A4:F13)	1	XL:UNION_INTERSECTION.xlsx!Examples!K22
+_REFERENCE	=AREAS((A4:A13,C4:C13,E4:E13,A4:A6))	4	XL:UNION_INTERSECTION.xlsx!Examples!K23
+_REFERENCE	=INDEX((A4:A13,C4:C13),3,1,2)	15	XL:UNION_INTERSECTION.xlsx!Examples!K24
+_REFERENCE	=(A4:A13,C4:C13)	#VALUE!	XL:UNION_INTERSECTION.xlsx!Examples!K25
+_REFERENCE	=SUM(A4:F8 C4:D13)	155	XL:UNION_INTERSECTION.xlsx!Examples!K26
+_REFERENCE	=SUM(A4:A13 C4:C13)	#NULL!	XL:UNION_INTERSECTION.xlsx!Examples!K29
+_REFERENCE	=SUM((A4:A13,C4:C13) A7:F7)	40	XL:UNION_INTERSECTION.xlsx!Examples!K31
+_REFERENCE	=SUM(A4:A13,Sheet2!A4:A13)	28280	XL:UNION_INTERSECTION.xlsx!Examples!K32
+_REFERENCE	=SUM((A4:A13,Sheet2!A4:A13))	#VALUE!	XL:UNION_INTERSECTION.xlsx!Examples!K33
+_REFERENCE	=SUM(A4:F13 Sheet2!C4:D13)	#VALUE!	XL:UNION_INTERSECTION.xlsx!Examples!K34
+_REFERENCE	=AREAS(Sheet2!A4:A13)	1	XL:UNION_INTERSECTION.xlsx!Examples!K35
+
+# References to other sheets, names, whole rows and columns.
+[grid]
+A1:B3	{1,10;2,20;3,30}
+Kho hàng!A1:A3	{5;6;7}
+@name	Prices	='Kho hàng'!$A$1:$A$3
+@name	Rate	=0.5
+[cases]
+_REFERENCE	='Kho hàng'!A2	6	DEF
+_REFERENCE	=SUM('Kho hàng'!A1:A3)*Rate	9	DEF
+_REFERENCE	=SUM(Prices,A:A)	24	DEF
+_REFERENCE	=SUM(2:2)	22	DEF
+_REFERENCE	=Missing!A1	#REF!	DEF
+_REFERENCE	=NoSuchName+1	#NAME?	DEF
+_REFERENCE	=A1:B2 B2:B3	20	DEF	intersection
+_REFERENCE	=A1 B2	#NULL!	DEF
+_REFERENCE	=A1:B3*2	{2,20;4,40;6,60}	DEF	spills
+_REFERENCE	=A1:A3*{1,2}	{1,2;2,4;3,6}	DEF	broadcasts
+_REFERENCE	=A1:A3+B1:B2	{11;22;#N/A}	MS	arrays of different sizes give #N/A
+_REFERENCE	=D9	0	DEF	an empty cell
+
+# Formulas from files without dynamic-array metadata.
+[grid]
+@legacy	TRUE
+A1:B3	{1,10;2,20;3,30}
+[cases]
+_LEGACY	=A1:A3*2	2	DEF	implicit intersection with row 1
+_LEGACY	=NOT({0,1})	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B2
+_LEGACY	=NOT({"x",0})	#VALUE!	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B9
+_LEGACY	=NOT(TRANSPOSE({0,1}))	TRUE	XL:NOT_implicit_array.xlsx!NOT_implicit_array!B16
+_LEGACY	=CHAR({65,66,67})	"A"	XL:CHAR_issue_1663.xlsx!Sheet1!B91
+_LEGACY	=ROW(A2:B3)	2	DEF	first row of the reference
+_LEGACY	=SUM(IF({1,0},A1:A3,B1:B3))	66	DEF	SUM reads the whole array
+
+# The same text means another number under another culture.
+[grid]
+@locale	vi-VN
+A1	"1.234,5"
+[cases]
+_COERCION	=A1+0	1234.5	DEF
+_COERCION	="1.234"+0	1234	DEF
+_COERCION	="3/4/2026"+0	46115	DEF	3 April
+[grid]
+A1	"1,234.5"
+[cases]
+_COERCION	=A1+0	1234.5	DEF
+_COERCION	="3/4/2026"+0	46085	DEF	March 4
+_COERCION	=TRUE+TRUE	2	DEF
+_COERCION	="abc"+1	#VALUE!	DEF
+_COERCION	="x"-1/0	#VALUE!	XL:Operators.xlsx!Deep!H117	the left operand counts first

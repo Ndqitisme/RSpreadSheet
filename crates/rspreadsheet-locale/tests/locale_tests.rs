@@ -4,7 +4,8 @@ use rspreadsheet_locale::{
     CellFormatKind, LocaleId, NumberCulture, builtin_num_fmt_code, builtin_num_fmt_code_for_locale,
     excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub, format_excel_text,
     format_excel_value, format_excel_value_for_locale, is_date_num_fmt, parse_date_input,
-    round_15_significant, serial_to_ymdhms, ymd_to_serial, ymdhms_to_serial,
+    parse_date_text, parse_time_text, round_15_significant, serial_to_ymdhms, ymd_to_serial,
+    ymdhms_to_serial,
 };
 
 #[test]
@@ -365,7 +366,8 @@ fn ssf_excel_value_and_text_formatter() {
         format_excel_value(450.0, "[>=1000]#,##0.0,\"K\";0", vi, false).text,
         "450"
     );
-    assert_eq!(format_excel_value(5.0, "0.##", vi, false).text, "5");
+    // Excel keeps the decimal separator: `TEXT(12,"#.#")` is `12.` (TEXT.xlsx, cell I3).
+    assert_eq!(format_excel_value(5.0, "0.##", vi, false).text, "5,");
     assert_eq!(format_excel_value(5.2, "0.??", vi, false).text, "5,2 ");
     assert_eq!(format_excel_value(-0.1, "#", vi, false).text, "");
 }
@@ -463,34 +465,38 @@ fn ssf_subseconds_conditionals_infix_fractions_weekdays_and_engineering() {
         "25.000 /ngày"
     );
 
+    // The blanks and the last convergent as Excel shows them in Apache POI's 54686_fraction_formats.xls.
     let fmt_12 = builtin_num_fmt_code(12).unwrap(); // `# ?/?`
     let fmt_13 = builtin_num_fmt_code(13).unwrap(); // `# ??/??`
     assert_eq!(format_excel_value(1.5, fmt_12, vi, false).text, "1 1/2");
-    assert_eq!(format_excel_value(1.5, fmt_13, vi, false).text, "1 1/2");
+    assert_eq!(format_excel_value(1.5, fmt_13, vi, false).text, "1  1/2 ");
     assert_eq!(format_excel_value(-1.5, fmt_12, vi, false).text, "-1 1/2");
-    assert_eq!(format_excel_value(0.5, fmt_12, vi, false).text, "1/2");
-    assert_eq!(format_excel_value(2.0, fmt_12, vi, false).text, "2");
-    assert_eq!(format_excel_value(0.0, fmt_12, vi, false).text, "0");
+    assert_eq!(format_excel_value(0.5, fmt_12, vi, false).text, " 1/2");
+    assert_eq!(format_excel_value(2.0, fmt_12, vi, false).text, "2    ");
+    assert_eq!(format_excel_value(0.0, fmt_12, vi, false).text, "0    ");
     assert_eq!(
         format_excel_value(std::f64::consts::PI, fmt_12, vi, false).text,
         "3 1/7"
     );
     assert_eq!(
         format_excel_value(std::f64::consts::PI, fmt_13, vi, false).text,
-        "3 14/99"
+        "3  1/7 "
     );
     assert_eq!(format_excel_value(1.5, "?/?", vi, false).text, "3/2");
     assert_eq!(format_excel_value(1.5, "# ?/4", vi, false).text, "1 2/4");
     assert_eq!(
         format_excel_value(1e20, fmt_12, vi, false).text,
-        "100000000000000000000"
+        "100000000000000000000    "
     );
 
     // [L4] `@` excluded from datetime detection, `ddd`/`dddd` weekdays (1900 & 1904), and engineering `##0.0E+0` (id 48).
     assert!(!is_date_num_fmt(165, Some("d@")));
     assert!(!is_date_num_fmt(165, Some("[Blue]m-@")));
     assert_eq!(format_excel_text("123", "d@").text, "d123");
-    assert_eq!(format_excel_value(45.0, "d@", vi, false).text, "d45");
+    // A format with only a text section leaves a number in `General`, as LibreOffice shows it too.
+    assert_eq!(format_excel_value(45.0, "d@", vi, false).text, "45");
+    assert_eq!(format_excel_text("abc", "0;-0;@!").text, "abc!");
+    assert_eq!(format_excel_value(-5.0, "0;-0;@!", vi, false).text, "-5");
 
     // 2026-12-25 is Friday in both 1900 and 1904 date systems.
     let s1900_fri = ymd_to_serial(2026, 12, 25, false).unwrap();
@@ -520,7 +526,7 @@ fn ssf_subseconds_conditionals_infix_fractions_weekdays_and_engineering() {
 
     // Built-in 48 `##0.0E+0`: exponent locked to multiples of 3, including rounding carry across 10^3!
     let fmt_48 = builtin_num_fmt_code(48).unwrap();
-    assert_eq!(format_excel_value(0.0, fmt_48, vi, false).text, "0,0E+0");
+    assert_eq!(format_excel_value(0.0, fmt_48, vi, false).text, "000,0E+0");
     assert_eq!(
         format_excel_value(12_345.0, fmt_48, vi, false).text,
         "12,3E+3"
@@ -622,7 +628,7 @@ fn ssf_r2_1_quoted_and_escaped_slash_and_fraction_denominator() {
     assert_eq!(format_excel_value(1.5, "# ?/?", vi, false).text, "1 1/2");
     assert_eq!(
         format_excel_value(std::f64::consts::PI, "# ??/??", vi, false).text,
-        "3 14/99"
+        "3  1/7 "
     );
     assert_eq!(format_excel_value(1.5, "# ?/4", vi, false).text, "1 2/4");
     assert_eq!(
@@ -635,7 +641,7 @@ fn ssf_r2_1_quoted_and_escaped_slash_and_fraction_denominator() {
     );
     assert_eq!(
         format_excel_value(0.25, "# ?/100", vi, false).text,
-        "25/100"
+        " 25/100"
     );
     assert_eq!(format_excel_value(0.7, "0/10", vi, false).text, "7/10");
 
@@ -959,4 +965,54 @@ fn indexed_colors_1_through_56_and_negative_1904_dates() {
         format_excel_value(-2.0, "m/d/yyyy", &en, false).text,
         "########"
     );
+}
+
+#[test]
+fn formula_date_text_follows_the_locale_and_excel_rules() {
+    let day = |y, m, d| ymd_to_serial(y, m, d, false);
+    let parse = |text: &str, locale| parse_date_text(text, locale, false, Some(2026));
+
+    // All-number dates: the order depends on the locale unless a four-digit year leads.
+    assert_eq!(parse("3/4/2026", LocaleId::EnUs), day(2026, 3, 4));
+    assert_eq!(parse("3/4/2026", LocaleId::ViVn), day(2026, 4, 3));
+    assert_eq!(parse("26/3/4", LocaleId::ZhCn), day(2026, 3, 4));
+    for locale in [LocaleId::EnUs, LocaleId::ViVn, LocaleId::ZhCn] {
+        assert_eq!(parse("2026-3-4", locale), day(2026, 3, 4));
+        assert_eq!(parse("2026 - 03 - 04", locale), day(2026, 3, 4));
+        assert_eq!(parse("4-Mar-2026", locale), day(2026, 3, 4));
+        assert_eq!(parse("Mar 4, 2026", locale), day(2026, 3, 4));
+        assert_eq!(parse("March 2026", locale), day(2026, 3, 1));
+        assert_eq!(parse("4-MAR", locale), day(2026, 3, 4));
+        assert_eq!(parse("2026-03-04 4:35 PM", locale), day(2026, 3, 4).map(|d| d + 995.0 / 1440.0));
+        assert_eq!(parse("2026-03-04 25:00", locale), day(2026, 3, 5).map(|d| d + 1.0 / 24.0));
+        for text in [
+            "", "8", "10.0", "abc", "2026.01.01", "2026-01-01x", "-2026-01-01", "2026-13-01",
+            "2026-02-29", "June 22 2000", "2000 June 22", "1/2-2026", "1/1/10000", "1/1/026",
+            "May June", "1/2/", "ngày 4/3/2026",
+        ] {
+            assert_eq!(parse(text, locale), None, "{text:?}");
+        }
+    }
+    assert_eq!(parse("22/6/2000", LocaleId::EnUs), None);
+    assert_eq!(parse("6/22/2000", LocaleId::ViVn), None);
+
+    // Two-digit years split at 30; without a clock a date needs its year.
+    assert_eq!(parse("1/1/29", LocaleId::EnUs), day(2029, 1, 1));
+    assert_eq!(parse("1/1/30", LocaleId::EnUs), day(1930, 1, 1));
+    assert_eq!(parse_date_text("4-Mar", LocaleId::EnUs, false, None), None);
+    assert_eq!(parse_date_text("1/2", LocaleId::EnUs, false, None), None);
+}
+
+#[test]
+fn formula_time_text_follows_excel_rules() {
+    let minutes = |text: &str| parse_time_text(text).map(|t| (t * 1440.0).round());
+    assert_eq!(minutes("4:35"), Some(275.0));
+    assert_eq!(minutes(" 4 : 35 PM "), Some(995.0));
+    assert_eq!(minutes("4 pm"), Some(960.0));
+    assert_eq!(minutes("12 AM"), Some(0.0));
+    assert_eq!(minutes("12:00 pm"), Some(720.0));
+    assert_eq!(minutes("23:59:60"), Some(1440.0));
+    for text in ["8", "1600", "4.35", ":35", "4::35", "13:00 PM", "4:35 A.M.", "0:0:86400", "-4:35", "pm", "4:35:1e1"] {
+        assert_eq!(parse_time_text(text), None, "{text:?}");
+    }
 }

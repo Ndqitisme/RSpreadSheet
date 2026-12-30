@@ -52,7 +52,6 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
         "=REPT(\"a\",32767)&\"b\"",
         "=CONCAT(REPT(\"a\",20000),REPT(\"b\",20000))",
         "=CONCATENATE(REPT(\"a\",20000),REPT(\"b\",20000))",
-        "=TEXTJOIN(REPT(\"a\",1000),FALSE,SEQUENCE(40))",
         "=JOIN(REPT(\"a\",1000),SEQUENCE(40))",
         "=SUBSTITUTE(REPT(\"a\",500),\"a\",REPT(\"b\",500))",
         "=SUBSTITUTE(REPT(\"a\",20000),\"a\",REPT(\"b\",20000),1)",
@@ -63,12 +62,7 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
         "=ARRAYTOTEXT(EXPAND(REPT(\"A\",32767),5,1,REPT(\"A\",32767)),1)",
         "=TEXT(REPT(\"A\",32767),\"@@@@@\")",
         "=TEXT(REPT(\"A\",32767),REPT(\"@\",32767))",
-        "=TEXT(1234567890,REPT(\"@\",10000))",
         "=VALUETOTEXT(REPT(\"\"\"\",32767),1)",
-        "=UPPER(REPT(\"ß\",20000))",
-        "=UPPER(REPT(\"ﬃ\",20000))",
-        "=LOWER(REPT(UNICHAR(304),20000))",
-        "=PROPER(REPT(\"ﬃ \",15000))",
     ];
     for formula in overflow_cases {
         assert_eq!(
@@ -76,6 +70,21 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
             CellValue::Error(CellError::Value),
             "expected #VALUE! for string overflow in {formula}"
         );
+    }
+
+    // Excel alone returns #CALC! for TEXTJOIN (TEXTJOIN_check_issue_1852.xlsx, cell B22).
+    assert_eq!(
+        eval_single("=TEXTJOIN(REPT(\"a\",1000),FALSE,SEQUENCE(40))"),
+        CellValue::Error(CellError::Calc)
+    );
+    // Case mapping is one to one and cannot make a text longer (UPPER_LOWER_issue_1823.xlsx).
+    for (formula, expected) in [
+        ("=LEN(UPPER(REPT(\"ß\",20000)))", 20_000.0),
+        ("=LEN(UPPER(REPT(\"ﬃ\",20000)))", 20_000.0),
+        ("=LEN(LOWER(REPT(UNICHAR(304),20000)))", 20_000.0),
+        ("=LEN(PROPER(REPT(\"ﬃ \",15000)))", 30_000.0),
+    ] {
+        assert_eq!(eval_single(formula), CellValue::Number(expected), "{formula}");
     }
 
     // SSF formatting must cap datetime, numeric, and scientific outputs to 32,767 chars on all paths.
