@@ -10,7 +10,9 @@
 
 #[cfg(feature = "collab")]
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
+use crate::ast::walk_from;
 use crate::xlfn::strip_openxml_prefix;
 use crate::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
@@ -84,7 +86,7 @@ pub fn detach_ast_for_collab(wb: &Workbook, root: &ExprAst) -> ExprAst {
 }
 
 fn detach_ast_strings_inner(wb: &Workbook, root: &ExprAst, clear_witnesses: bool) -> ExprAst {
-    let mut tasks = vec![MapTask::Visit(root)];
+    let mut tasks = walk_from(MapTask::Visit(root));
     let mut vals: Vec<ExprAst> = Vec::new();
 
     while let Some(task) = tasks.pop() {
@@ -197,7 +199,7 @@ pub fn encode_anchored_formula(wb: &Workbook, root: &ExprAst) -> String {
     let mut out = String::with_capacity(64);
     out.push_str(CRDT_FORMULA_PREFIX);
 
-    let mut stack: Vec<&ExprAst> = vec![root];
+    let mut stack: Vec<&ExprAst> = walk_from(root);
     while let Some(node) = stack.pop() {
         match node {
             ExprAst::Literal(val) => match val {
@@ -374,11 +376,14 @@ fn push_len_prefixed_str(out: &mut String, tag: char, s: &str) {
 }
 
 fn push_dec_usize(out: &mut String, val: usize) {
-    out.push_str(&val.to_string());
+    let _ = write!(out, "{val}");
 }
 
 fn push_hex_u64(out: &mut String, val: u64) {
-    out.push_str(&format!("{val:x}"));
+    let digits = (64 - (val | 1).leading_zeros()).div_ceil(4);
+    for shift in (0..digits).rev() {
+        out.push(char::from(b"0123456789abcdef"[(val >> (shift * 4) & 0xf) as usize]));
+    }
 }
 
 fn encode_bound_sheet(out: &mut String, sheet: &BoundSheet) {
@@ -1002,7 +1007,7 @@ pub fn collect_pending_tail_grid_expansion(
         }
     };
 
-    let mut stack = vec![root];
+    let mut stack = walk_from(root);
     while let Some(node) = stack.pop() {
         match node {
             ExprAst::CellRef(cr) => {
@@ -1139,7 +1144,7 @@ pub fn upgrade_anchored_ast_pending_tails(
     root: &mut ExprAst,
 ) -> bool {
     let mut changed = false;
-    let mut stack = vec![root];
+    let mut stack = walk_from(root);
     while let Some(node) = stack.pop() {
         match node {
             ExprAst::CellRef(cr) => {
@@ -1299,7 +1304,7 @@ pub fn find_unregistered_live_axes(
         }
     };
 
-    let mut stack = vec![root];
+    let mut stack = walk_from(root);
     while let Some(node) = stack.pop() {
         match node {
             ExprAst::CellRef(cr) => {
@@ -2195,7 +2200,7 @@ impl<'a> CollabProjectionCtx<'a> {
     pub fn project(&mut self, owner_sheet: SheetId, anchored: &ExprAst) -> String {
         let wb = self.wb;
         let collab = self.collab;
-        let mut tasks = vec![MapTask::Visit(anchored)];
+        let mut tasks = walk_from(MapTask::Visit(anchored));
         let mut vals: Vec<ExprAst> = Vec::new();
 
         while let Some(task) = tasks.pop() {
@@ -2396,6 +2401,90 @@ impl<'a> CollabProjectionCtx<'a> {
     }
 }
 
+/// Whether `bound`, an AST already bound on `wb`, is what projecting `anchored` and parsing the
+/// result would give again: both have the same shape and every reference points at the same rows and
+/// columns, all still there. Anything that has to be looked up by name or resolved in another way
+/// answers `false`. The witnesses of ranges are not compared; `ranges` says whether a formula with
+/// ranges may be kept at all.
+#[must_use]
+pub fn is_bound_as_anchored(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    bound: &ExprAst,
+    anchored: &ExprAst,
+    ranges: bool,
+) -> bool {
+    fn at<Id: StableAxisId>(axis: &rspreadsheet_model::AxisIndex<Id>, a: &BoundAxis<Id>) -> Option<u32> {
+        match a {
+            BoundAxis::Live { id, .. } => axis.index_of(*id),
+            _ => None,
+        }
+    }
+    fn in_order<Id: StableAxisId>(
+        axis: &rspreadsheet_model::AxisIndex<Id>,
+        first: &BoundAxis<Id>,
+        last: &BoundAxis<Id>,
+    ) -> bool {
+        match (at(axis, first), at(axis, last)) {
+            (Some(first), Some(last)) => first <= last,
+            _ => first.is_whole_axis() && last.is_whole_axis(),
+        }
+    }
+    let store = |sheet: &BoundSheet| match sheet {
+        BoundSheet::Current => wb.sheet(owner_sheet),
+        BoundSheet::Local(sid) => wb.sheet(*sid),
+        BoundSheet::Named(_) | BoundSheet::External(_) => None,
+    };
+    let mut stack = walk_from((bound, anchored));
+    while let Some(pair) = stack.pop() {
+        let same = match pair {
+            (ExprAst::Literal(CellValue::Text(_)), _) | (_, ExprAst::Literal(CellValue::Text(_))) => {
+                false
+            }
+            (ExprAst::Literal(a), ExprAst::Literal(b)) => a == b,
+            (ExprAst::TextLiteral(a), ExprAst::TextLiteral(b)) => a == b,
+            (ExprAst::OmittedArg, ExprAst::OmittedArg) => true,
+            (ExprAst::CellRef(a), ExprAst::CellRef(b)) => {
+                a == b
+                    && store(&a.sheet).is_some_and(|st| {
+                        at(&st.rows, &a.row).is_some() && at(&st.cols, &a.col).is_some()
+                    })
+            }
+            (ExprAst::RangeRef(a), ExprAst::RangeRef(b)) => {
+                ranges
+                    && a == b
+                    && store(&a.sheet).is_some_and(|st| {
+                        in_order(&st.rows, &a.r1, &a.r2) && in_order(&st.cols, &a.c1, &a.c2)
+                    })
+            }
+            (ExprAst::UnaryOp { op: a, expr: x }, ExprAst::UnaryOp { op: b, expr: y }) => {
+                stack.push((x, y));
+                a == b
+            }
+            (
+                ExprAst::BinaryOp { op: a, lhs: l1, rhs: r1 },
+                ExprAst::BinaryOp { op: b, lhs: l2, rhs: r2 },
+            ) => {
+                stack.push((l1, l2));
+                stack.push((r1, r2));
+                a == b
+            }
+            (
+                ExprAst::FuncCall { func: BuiltinOrLambda::Named(a), args: xs },
+                ExprAst::FuncCall { func: BuiltinOrLambda::Named(b), args: ys },
+            ) => {
+                stack.extend(xs.iter().zip(ys));
+                a == b && xs.len() == ys.len()
+            }
+            _ => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
 /// Projects a `StableId`-anchored [`ExprAst`] onto `wb` (deterministically resolving `PendingTail`
 /// and tombstoned endpoints purely from converged `collab` CRDT state when `collab` is enabled)
 /// into an invariant `en-US` A1 formula string ready for `CalcGraph::parse_and_bind`.
@@ -2413,7 +2502,7 @@ pub fn project_anchored_ast(
 
     #[cfg(not(feature = "collab"))]
     {
-        let mut tasks = vec![MapTask::Visit(anchored)];
+        let mut tasks = walk_from(MapTask::Visit(anchored));
         let mut vals: Vec<ExprAst> = Vec::new();
 
         while let Some(task) = tasks.pop() {
@@ -2517,7 +2606,7 @@ pub fn is_encoded_crdt_dynamic_array_formula(encoded: &str) -> bool {
 }
 
 fn ast_is_dynamic_array(root: &ExprAst) -> bool {
-    let mut stack = vec![root];
+    let mut stack = walk_from(root);
     while let Some(node) = stack.pop() {
         match node {
             ExprAst::UnaryOp {
@@ -2622,6 +2711,17 @@ impl<'a> ServerFormulaProjector<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_digits_match_the_standard_ones() {
+        for shift in 0..64 {
+            for val in [1u64 << shift, (1u64 << shift) - 1, 0x0123_4567_89ab_cdef >> shift, u64::MAX >> shift] {
+                let mut out = String::new();
+                push_hex_u64(&mut out, val);
+                assert_eq!(out, format!("{val:x}"));
+            }
+        }
+    }
 
     #[test]
     fn shared_formula_codec_dynamic_array_check_never_panics_on_utf8() {
