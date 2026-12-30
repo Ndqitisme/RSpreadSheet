@@ -23,7 +23,9 @@ use crate::eval::{
 };
 use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
-use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv};
+use crate::value::{
+    Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv, TextInputLocaleScope,
+};
 
 /// Bound range watched by a formula cell so insertions/edits anywhere inside the live rectangle
 /// mark the dependent formula dirty in `O(watchers_on_sheet)` without expanding `1,048,576` point edges.
@@ -3643,6 +3645,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection: false,
             vm_vals_pool: Vec::new(),
+            _text_date_locale: TextInputLocaleScope::enter(self.culture.locale),
         }
     }
 
@@ -4044,6 +4047,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection,
             vm_vals_pool: Vec::new(),
+            _text_date_locale: TextInputLocaleScope::enter(self.culture.locale),
         };
         let raw_val = session.eval_expr(owner.sheet, ast, &self.empty_env);
         let val = session.finalize_top_level(raw_val);

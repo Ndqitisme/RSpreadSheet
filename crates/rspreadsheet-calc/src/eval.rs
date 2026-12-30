@@ -27,7 +27,7 @@ use crate::functions;
 use crate::graph::CalcGraph;
 use crate::value::{
     Array2D, CustomEvalContext, EvalScalar, EvalValue, LambdaCallable, LexicalEnv, ResolvedArea,
-    ResolvedRef, ScalarKey, SheetTarget, excel_scalar_cmp, excel_scalar_eq,
+    ResolvedRef, ScalarKey, SheetTarget, TextInputLocaleScope, excel_scalar_cmp, excel_scalar_eq,
     fold_unicode_lowercase, parse_scalar_text_to_number,
 };
 
@@ -457,6 +457,7 @@ pub struct EvalSession<'a> {
     pub(crate) legacy_implicit_intersection: bool,
     /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
     pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
+    pub(crate) _text_date_locale: TextInputLocaleScope,
 }
 
 impl<'a> EvalSession<'a> {
@@ -5163,6 +5164,13 @@ fn default_platform_unix_ms() -> f64 {
 #[cfg(target_arch = "wasm32")]
 fn default_platform_unix_ms() -> f64 {
     1_798_156_800_000.0
+}
+
+/// Year on the user's wall clock, for dates written without one.
+pub(crate) fn local_calendar_year(now_unix_ms: Option<f64>, tz_offset_minutes: i32) -> i32 {
+    let unix_ms = now_unix_ms.unwrap_or_else(default_platform_unix_ms);
+    let local_ms = unix_ms + f64::from(tz_offset_minutes) * 60_000.0;
+    civil_from_unix_days((local_ms / 86_400_000.0).floor() as i64).0
 }
 
 const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {

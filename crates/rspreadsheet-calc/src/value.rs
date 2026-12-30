@@ -1,13 +1,14 @@
 //! Runtime evaluation values (`EvalScalar`, `Array2D`, `ResolvedRef`, `LambdaCallable`, `EvalValue`),
 //! Excel IEEE 754 15-digit coercion/comparison semantics, 2D array broadcasting, and `CustomFunction` SDK trait.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{
-    NumberCulture, excel_float_cmp, excel_float_eq, format_number_as_text, parse_date_input,
-    round_15_significant,
+    LocaleId, NumberCulture, excel_float_cmp, excel_float_eq, format_number_as_text,
+    parse_date_text, parse_number_text, parse_time_text, round_15_significant,
 };
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, SheetId, SheetStore, StringInterner, VisualRect, Workbook,
@@ -227,155 +228,36 @@ impl EvalScalar {
     }
 }
 
-/// Parses a standalone Excel time string (`"12:30"`, `"24:00:00"`, `"23:60:00"`, `"3:30 PM"`,
+/// Parses a standalone Excel time string (`"12:30"`, `"24:00:00"`, `"23:60:00"`, `"3:30 PM"`, `"4 pm"`,
 /// `"12:00:30.5 AM"`) into its numeric serial fraction (may be `>= 1.0` for overflowed hours such as
 /// `"25:30"` -> `1.0625`, matching Excel coercion and `TIMEVALUE`).
+#[inline]
 pub fn parse_standalone_time_serial(s: &str) -> Option<f64> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || !trimmed.contains(':') {
-        return None;
-    }
-    let (core, am_pm) = {
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some(prefix) = lower.strip_suffix("am") {
-            let cut = prefix.len();
-            (&trimmed[..cut], Some(false))
-        } else if let Some(prefix) = lower.strip_suffix("pm") {
-            let cut = prefix.len();
-            (&trimmed[..cut], Some(true))
-        } else {
-            (trimmed, None)
-        }
-    };
-    let core = core.trim();
-    let parts: Vec<&str> = core.split(':').collect();
-    if parts.len() < 2 || parts.len() > 3 {
-        return None;
-    }
-    if parts[0].is_empty()
-        || !parts[0].bytes().all(|b| b.is_ascii_digit())
-        || parts[1].is_empty()
-        || !parts[1].bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut hours: u64 = parts[0].parse().ok()?;
-    let mins: u64 = parts[1].parse().ok()?;
-    let secs: f64 = if let Some(sp) = parts.get(2) {
-        if sp.is_empty() || sp.starts_with('+') || sp.starts_with('-') {
-            return None;
-        }
-        let v: f64 = sp.parse().ok()?;
-        if !v.is_finite() || v < 0.0 {
-            return None;
-        }
-        v
-    } else {
-        0.0
-    };
-    if hours > 9999 || mins > 9999 || secs > 9999.0 {
-        return None;
-    }
-    if let Some(is_pm) = am_pm {
-        if hours > 12 {
-            return None;
-        }
-        if is_pm {
-            if hours < 12 {
-                hours += 12;
-            }
-        } else if hours == 12 {
-            hours = 0;
-        }
-    }
-    let total_secs = (hours as f64) * 3600.0 + (mins as f64) * 60.0 + secs;
-    if !total_secs.is_finite() || total_secs < 0.0 {
-        return None;
-    }
-    Some(total_secs / 86_400.0)
+    parse_time_text(s)
 }
 
-/// Strips optional currency symbol (`$`, `€`, `£`, `¥`, `₫`), optional accounting parentheses
-/// `($1,234.50)`, and strictly valid US 3-digit thousands separators (`1,234,567.89`).
-fn try_parse_currency_or_grouped_number(trimmed: &str) -> Option<f64> {
-    let mut s = trimmed;
-    let mut negative = false;
-    if s.starts_with('(') && s.ends_with(')') && s.len() >= 3 {
-        negative = true;
-        s = s[1..s.len() - 1].trim();
-    }
-    if let Some(rest) = s.strip_prefix('-') {
-        negative = !negative;
-        s = rest.trim();
-    } else if let Some(rest) = s.strip_prefix('+') {
-        s = rest.trim();
-    }
-    let is_currency = |ch: char| matches!(ch, '$' | '€' | '£' | '¥' | '₫');
-    let mut had_currency = false;
-    if let Some(first) = s.chars().next() {
-        if is_currency(first) {
-            had_currency = true;
-            s = s[first.len_utf8()..].trim();
+thread_local! {
+    static TEXT_INPUT_LOCALE: Cell<LocaleId> = const { Cell::new(LocaleId::ViVn) };
+}
+
+/// Makes text-to-number coercion use the workbook's separators and its day and month order for as
+/// long as it lives. [`EvalScalar::to_number`] has no access to the workbook's culture, so an
+/// evaluation session holds one of these.
+pub(crate) struct TextInputLocaleScope {
+    previous: LocaleId,
+}
+
+impl TextInputLocaleScope {
+    pub(crate) fn enter(locale: LocaleId) -> Self {
+        Self {
+            previous: TEXT_INPUT_LOCALE.with(|active| active.replace(locale)),
         }
     }
-    if !had_currency {
-        if let Some(last) = s.chars().next_back() {
-            if is_currency(last) {
-                had_currency = true;
-                s = s[..s.len() - last.len_utf8()].trim();
-            }
-        }
-    }
-    if !had_currency && !s.contains(',') {
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix('-') {
-        negative = !negative;
-        s = rest.trim();
-    } else if let Some(rest) = s.strip_prefix('+') {
-        s = rest.trim();
-    }
-    let (int_part, frac_and_exp) = match s.find(['.', 'e', 'E']) {
-        Some(idx) => (&s[..idx], &s[idx..]),
-        None => (s, ""),
-    };
-    if int_part.is_empty() && frac_and_exp.is_empty() {
-        return None;
-    }
-    let mut cleaned = String::with_capacity(s.len() + 1);
-    if negative {
-        cleaned.push('-');
-    }
-    if int_part.contains(',') {
-        let groups: Vec<&str> = int_part.split(',').collect();
-        if groups.len() < 2
-            || groups[0].is_empty()
-            || groups[0].len() > 3
-            || !groups[0].bytes().all(|b| b.is_ascii_digit())
-            || groups[1..]
-                .iter()
-                .any(|g| g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return None;
-        }
-        for g in groups {
-            cleaned.push_str(g);
-        }
-    } else {
-        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        cleaned.push_str(int_part);
-    }
-    if frac_and_exp.contains(',') {
-        return None;
-    }
-    cleaned.push_str(frac_and_exp);
-    let v = cleaned.parse::<f64>().ok()?;
-    if v.is_finite() {
-        Some(if v == 0.0 { 0.0 } else { v })
-    } else {
-        None
+}
+
+impl Drop for TextInputLocaleScope {
+    fn drop(&mut self) {
+        TEXT_INPUT_LOCALE.with(|active| active.set(self.previous));
     }
 }
 
@@ -386,37 +268,18 @@ pub fn parse_scalar_text_to_number(s: &str, date1904: bool) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(without_pct) = trimmed.strip_suffix('%') {
-        let base_str = without_pct.trim();
-        let base = base_str
-            .parse::<f64>()
-            .ok()
-            .or_else(|| try_parse_currency_or_grouped_number(base_str))?;
-        if base.is_finite() {
-            return Some(round_15_significant(base / 100.0));
-        }
-    }
-    if let Ok(v) = trimmed.parse::<f64>() {
-        if v.is_finite() {
-            return Some(if v == 0.0 { 0.0 } else { v });
-        }
-    }
-    if let Some((v, _)) = NumberCulture::try_parse_pinned_input(trimmed) {
-        if v.is_finite() {
-            return Some(v);
-        }
-    }
-    if let Some(v) = try_parse_currency_or_grouped_number(trimmed) {
+    let locale = TEXT_INPUT_LOCALE.with(Cell::get);
+    if let Some(v) = parse_number_text(trimmed, &locale.culture()) {
         return Some(v);
     }
     if let Some(t) = parse_standalone_time_serial(trimmed) {
         return Some(t);
     }
-    // A leading space keeps a date from being read as one, though not a number.
-    if s.starts_with(' ') {
+    // A space in front keeps a date as text in Excel, though not a number or a time.
+    if s.starts_with(char::is_whitespace) {
         return None;
     }
-    parse_date_input(trimmed, date1904)
+    parse_date_text(trimmed, locale, date1904, None)
 }
 
 /// Excel equality test (`=` and `<>`) with exact 15-digit IEEE 754 float precision,

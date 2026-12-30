@@ -25,7 +25,7 @@ pub mod text_regex;
 use rspreadsheet_model::{CellError, SheetId};
 
 use crate::eval::EvalSession;
-use crate::value::{EvalScalar, EvalValue};
+use crate::value::{Array2D, EvalScalar, EvalValue};
 
 /// Coerces an argument to `f64`, allowing Excel boolean coercion (`TRUE` = 1, `FALSE` = 0).
 #[inline]
@@ -55,6 +55,91 @@ pub(super) fn finite_or_num(val: f64) -> EvalValue {
     } else {
         EvalValue::error(CellError::Num)
     }
+}
+
+/// Checks that the first `count` arguments are given. The functions that came from the Analysis
+/// ToolPak answer `#N/A` for an argument left out between commas (`EDATE(,1)`), where other
+/// functions read a zero; an error in an earlier argument still wins.
+pub(super) fn require_args(args: &[EvalValue], count: usize) -> Result<(), CellError> {
+    for arg in args.iter().take(count) {
+        match arg {
+            EvalValue::Omitted => return Err(CellError::NA),
+            EvalValue::Scalar(EvalScalar::Error(e)) => return Err(*e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f` once for every element when any of the first `lifted` arguments is an array or a range,
+/// so that a function written for single values spills. The arguments after those pass through whole.
+pub(super) fn lift_leading_args<F>(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    lifted: usize,
+    mut f: F,
+) -> EvalValue
+where
+    F: FnMut(&mut EvalSession<'_>, &[EvalValue]) -> EvalValue,
+{
+    lift_leading_args_dyn(session, args, lifted, &mut f)
+}
+
+fn lift_leading_args_dyn(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    lifted: usize,
+    f: &mut dyn FnMut(&mut EvalSession<'_>, &[EvalValue]) -> EvalValue,
+) -> EvalValue {
+    let lifted = lifted.min(args.len());
+    let legacy = session.legacy_implicit_intersection;
+    let is_plural = |arg: &EvalValue| match arg {
+        EvalValue::Array(arr) => !arr.is_single(),
+        EvalValue::Reference(rref) => {
+            !legacy && !(rref.areas.len() == 1 && rref.areas[0].rect.is_single_cell())
+        }
+        _ => false,
+    };
+    if !args[..lifted].iter().any(is_plural) {
+        return f(session, args);
+    }
+    let mut arrays = Vec::with_capacity(lifted);
+    let (mut rows, mut cols) = (1usize, 1usize);
+    for arg in &args[..lifted] {
+        // An omitted argument stays omitted for every element.
+        if arg.is_omitted() {
+            arrays.push(None);
+            continue;
+        }
+        match session.to_array(arg) {
+            Ok(arr) => {
+                rows = rows.max(arr.rows);
+                cols = cols.max(arr.cols);
+                arrays.push(Some(arr));
+            }
+            Err(e) => return EvalValue::error(e),
+        }
+    }
+    let Some(total) = rows
+        .checked_mul(cols)
+        .filter(|&t| t <= crate::MAX_ARRAY_CELLS)
+    else {
+        return EvalValue::error(CellError::Num);
+    };
+    let mut call = args.to_vec();
+    let mut values = Vec::with_capacity(total);
+    for r in 0..rows {
+        for c in 0..cols {
+            for (slot, arr) in call.iter_mut().zip(&arrays) {
+                if let Some(arr) = arr {
+                    *slot = EvalValue::Scalar(arr.get_broadcast(r, c));
+                }
+            }
+            let result = f(session, &call);
+            values.push(session.to_scalar(&result));
+        }
+    }
+    EvalValue::Array(Array2D::new(rows, cols, values))
 }
 
 /// Complete globally-sorted catalog of built-in uppercase Excel & Excel 365 functions implemented in `rspreadsheet-calc`.

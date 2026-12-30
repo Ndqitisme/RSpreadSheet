@@ -16,8 +16,45 @@ use crate::eval::EvalSession;
 use crate::functions::special_math;
 use crate::value::EvalValue;
 
-/// Dispatches an eagerly-evaluated Engineering function call.
+/// Dispatches an eagerly-evaluated Engineering function call, once per element for array arguments.
 pub fn try_eval_eager(
+    session: &mut EvalSession<'_>,
+    upper_name: &str,
+    args: &[EvalValue],
+) -> Option<EvalValue> {
+    // These two add and multiply everything a range holds.
+    if matches!(upper_name, "IMSUM" | "IMPRODUCT") {
+        return eval_single(session, upper_name, args);
+    }
+    let mut known = true;
+    let res = lift_leading_args(session, args, args.len(), |session, args| {
+        if let Err(e) = require_args(args, toolpak_required_args(upper_name)) {
+            return EvalValue::error(e);
+        }
+        eval_single(session, upper_name, args).unwrap_or_else(|| {
+            known = false;
+            EvalValue::error(CellError::Name)
+        })
+    });
+    known.then_some(res)
+}
+
+/// Number of mandatory arguments of the functions that Excel took over from the Analysis ToolPak;
+/// `0` for the engineering functions added later.
+fn toolpak_required_args(upper_name: &str) -> usize {
+    match upper_name {
+        "CONVERT" => 3,
+        "COMPLEX" | "IMDIV" | "IMSUB" | "IMPOWER" | "BESSELI" | "BESSELJ" | "BESSELK"
+        | "BESSELY" => 2,
+        "BIN2DEC" | "BIN2HEX" | "BIN2OCT" | "DEC2BIN" | "DEC2HEX" | "DEC2OCT" | "HEX2BIN"
+        | "HEX2DEC" | "HEX2OCT" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" | "DELTA" | "GESTEP"
+        | "ERF" | "ERFC" | "IMABS" | "IMAGINARY" | "IMARGUMENT" | "IMCONJUGATE" | "IMCOS"
+        | "IMEXP" | "IMLN" | "IMLOG10" | "IMLOG2" | "IMREAL" | "IMSIN" | "IMSQRT" => 1,
+        _ => 0,
+    }
+}
+
+fn eval_single(
     session: &mut EvalSession<'_>,
     upper_name: &str,
     args: &[EvalValue],
@@ -87,7 +124,8 @@ pub fn try_eval_eager(
     Some(res)
 }
 
-pub(super) use super::{arg_num, arg_num_no_bool, finite_or_num};
+pub(super) use super::{arg_num_no_bool, finite_or_num};
+use super::{lift_leading_args, require_args};
 
 /// Coerces an argument to text string, propagating errors cleanly.
 pub(super) fn arg_text(
@@ -128,7 +166,7 @@ fn fn_delta(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         },
     };
-    if round_sig_15(n1) == round_sig_15(n2) {
+    if n1 == n2 {
         EvalValue::number(1.0)
     } else {
         EvalValue::number(0.0)
@@ -150,7 +188,7 @@ fn fn_gestep(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         },
     };
-    if round_sig_15(number) >= round_sig_15(step) {
+    if number >= step {
         EvalValue::number(1.0)
     } else {
         EvalValue::number(0.0)

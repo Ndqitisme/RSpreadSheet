@@ -3148,7 +3148,7 @@ A2	{1;2;3;4;5;6}
 B2	{40664;40665;40666;40667;40668;40669}
 [cases]
 COUNTIFS	=COUNTIFS(A2:A7,"<6",A2:A7,">1")	4	MS
-COUNTIFS	=COUNTIFS(A2:A7, "<5",B2:B7,"<5/3/2011")	2	MS	KNOWN: slashed dates in text are read as day/month/year in every locale
+COUNTIFS	=COUNTIFS(A2:A7, "<5",B2:B7,"<5/3/2011")	2	MS
 COUNTIFS	=COUNTIFS(A2:A7, "<" & A6,B2:B7,"<" & B4)	2	MS
 [grid]
 A2	23
