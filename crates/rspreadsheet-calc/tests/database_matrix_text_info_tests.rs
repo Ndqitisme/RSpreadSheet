@@ -637,3 +637,57 @@ fn info_cell_and_info_functions() {
         EvalScalar::Error(CellError::Value)
     );
 }
+
+/// The table "CELL format codes" and the text on "parentheses", "color" and "width" of the CELL page
+/// at support.microsoft.com.
+#[test]
+fn cell_reports_the_documented_format_codes() {
+    let cases = [
+        ("General", "G"),
+        ("0", "F0"),
+        ("#,##0", ",0"),
+        ("0.00", "F2"),
+        ("#,##0.00", ",2"),
+        ("$#,##0_);($#,##0)", "C0"),
+        ("$#,##0_);[Red]($#,##0)", "C0-"),
+        ("$#,##0.00_);($#,##0.00)", "C2"),
+        ("$#,##0.00_);[Red]($#,##0.00)", "C2-"),
+        ("0%", "P0"),
+        ("0.00%", "P2"),
+        ("0.00E+00", "S2"),
+        ("# ?/?", "G"),
+        ("m/d/yy", "D4"),
+        ("d-mmm-yy", "D1"),
+        ("d-mmm", "D2"),
+        ("mmm-yy", "D3"),
+        ("mm/dd", "D5"),
+        ("h:mm AM/PM", "D7"),
+        ("h:mm:ss AM/PM", "D6"),
+        ("h:mm", "D9"),
+        ("h:mm:ss", "D8"),
+    ];
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    let mut graph = CalcGraph::new();
+    let mut format_of = |wb: &mut Workbook, code: &str, info: &str| {
+        let style = wb.styles.intern(CellStyle {
+            num_fmt_code: Some(code.to_string()),
+            ..CellStyle::default()
+        });
+        set_num(wb, sid, 0, 0, 1.0);
+        set_style(wb, sid, 0, 0, style);
+        eval_formula(wb, &mut graph, 0, 1, &format!("=CELL(\"{info}\",A1)"))
+    };
+    for (code, want) in cases {
+        assert_eq!(format_of(&mut wb, code, "format"), EvalScalar::text(want), "{code}");
+    }
+    for (code, want) in [("(0)", 1.0), ("(0);(0)", 1.0), ("0;(0)", 0.0), ("0", 0.0)] {
+        assert_eq!(format_of(&mut wb, code, "parentheses"), EvalScalar::Number(want), "{code}");
+    }
+    for (code, want) in [("0;[Red]-0", 1.0), ("0", 0.0)] {
+        assert_eq!(format_of(&mut wb, code, "color"), EvalScalar::Number(want), "{code}");
+    }
+
+    eval_formula(&mut wb, &mut graph, 4, 0, "=CELL(\"width\",A1)");
+    assert_eq!(read_cell(&wb, sid, 4, 1), EvalScalar::Bool(true), "a default width");
+}
