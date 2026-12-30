@@ -5752,7 +5752,9 @@ export function buildSpreadsheetShadowCss(): string {
     min-width: 124px;
   }
 
+  /* The tabs scroll, so they give way before the tools beside them. */
   .rs-status-right {
+    flex-shrink: 0.01;
     gap: 6px;
   }
 
