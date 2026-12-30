@@ -5,6 +5,8 @@
 //! or re-apply registers that still carry `applied_hlc` emitted by this exact peer's transaction.
 //! Any cell or axis modified more recently by a collaborator is preserved 100% untouched.
 
+use std::sync::Arc;
+
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellStyle, ColId, CoordHashMap,
     CoordHashSet, MergedRegion, RowId, SheetId, SheetVisibility,
@@ -109,10 +111,11 @@ pub enum UndoTransition {
         prev: CellContent,
         next: CellContent,
     },
+    /// Shared with the pool of the replica, as a bulk edit gives thousands of cells the same style.
     CellStyle {
         coord: CellCoord,
-        prev: CellStyle,
-        next: CellStyle,
+        prev: Arc<CellStyle>,
+        next: Arc<CellStyle>,
     },
     CellComment {
         coord: CellCoord,
@@ -121,8 +124,8 @@ pub enum UndoTransition {
     },
     AutoFilter {
         sheet: SheetId,
-        prev: Option<AutoFilterState>,
-        next: Option<AutoFilterState>,
+        prev: Option<Box<AutoFilterState>>,
+        next: Option<Box<AutoFilterState>>,
     },
     MergeAlive {
         sheet: SheetId,
@@ -132,8 +135,8 @@ pub enum UndoTransition {
     },
     Record {
         key: RecordKey,
-        prev: Option<Record>,
-        next: Option<Record>,
+        prev: Option<Box<Record>>,
+        next: Option<Box<Record>>,
     },
 }
 
@@ -426,6 +429,12 @@ impl PeerUndoManager {
         self.active_targets.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+    }
+
+    /// Makes room for `records` more changes in the open transaction.
+    pub(crate) fn reserve(&mut self, records: usize) {
+        self.active_tx.records.reserve(records);
+        self.active_targets.reserve(records);
     }
 
     /// Opens a grouped undo transaction (supports nested `begin_transaction`/`commit_transaction` pairs).
