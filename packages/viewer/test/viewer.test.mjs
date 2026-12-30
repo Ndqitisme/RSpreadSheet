@@ -1419,7 +1419,7 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
         const ops = dom.canvasOps[0];
 
         // 1. Verify SimSun (`宋体`) was stripped on BOTH CJK and Vietnamese runs, upgraded to 13.5px,
-        //    and BOTH horizontal & vertical idle pill thumbs (#c4c7c5) rendered on the 1,000 x 26 sheet!
+        //    and BOTH horizontal & vertical idle pill thumbs (#bac2c8) rendered on the 1,000 x 26 sheet!
         const cjkText = ops.find((o) => o.op === 'fillText' && o.text === '订单');
         const viText = ops.find((o) => o.op === 'fillText' && o.text.includes('Thành phẩm ệộữẳ'));
         assert.ok(cjkText && viText, 'mixed Chinese + Vietnamese cell must render split runs');
@@ -1427,8 +1427,8 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
         assert.equal(viText.font.includes('宋体'), false, 'SimSun must be stripped from Vietnamese display font');
         assert.ok(viText.font.includes('13.5px'), `10pt must render at crisp 13.5px (got ${viText.font})`);
 
-        const idleThumbFills = ops.filter((o) => o.op === 'fill' && o.fillStyle === '#c4c7c5');
-        assert.equal(idleThumbFills.length, 2, '1,000x26 sheet must paint BOTH vertical and horizontal #c4c7c5 pill thumbs');
+        const idleThumbFills = ops.filter((o) => o.op === 'fill' && o.fillStyle === '#bac2c8');
+        assert.equal(idleThumbFills.length, 2, '1,000x26 sheet must paint BOTH vertical and horizontal #bac2c8 pill thumbs');
 
         // Helper to read active selection via native `copy` event TSV
         const readSelectedTsv = () => {
@@ -1446,19 +1446,19 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
         };
         assert.equal(readSelectedTsv(), '订单 SO261130 — Thành phẩm ệộữẳ', 'initial selection is A1');
 
-        // 2. Hover over vertical scrollbar gutter (x = 793, y = 40) -> cursor becomes 'default' & hover fill '#9aa0a6'
+        // 2. Hover over vertical scrollbar gutter (x = 793, y = 40) -> cursor becomes 'default' & hover fill '#929da6'
         ops.length = 0;
         canvas.dispatchEvent({ type: 'pointermove', clientX: 793, clientY: 40 });
         await flushFrame();
         assert.equal(canvas.style.cursor, 'default', 'cursor over 14px vertical gutter must be default');
-        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#9aa0a6'), 'hovered pill must tint #9aa0a6');
+        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#929da6'), 'hovered pill must tint #929da6');
 
         // 3. Grab vertical thumb at y=40, drag off-axis (clientX = 120) to bottom (clientY = 900) -> row '1000' visible,
-        //    active thumb tints '#80868b', and selection A1 NEVER changes!
+        //    active thumb tints '#737f88', and selection A1 NEVER changes!
         ops.length = 0;
         canvas.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 793, clientY: 40, preventDefault() {} });
         await flushFrame();
-        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#80868b'), 'active-drag pill must tint #80868b');
+        assert.ok(ops.some((o) => o.op === 'fill' && o.fillStyle === '#737f88'), 'active-drag pill must tint #737f88');
 
         ops.length = 0;
         canvas.dispatchEvent({ type: 'pointermove', clientX: 120, clientY: 900 });

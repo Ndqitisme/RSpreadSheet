@@ -13,11 +13,11 @@
   1. **Các ứng dụng bảng tính cộng tác hiện đại theo phong cách Warm Stone desktop** (thanh công cụ tinh gọn, bảng lọc ảo hóa, hệ màu tách biệt Light/Dark, bóng đổ nhiều lớp ấm).
   2. **unvell.ReoGrid (MIT)** (`ReoGridLooks` / `GridPalette`, `CellInkMap`, `CellTextFallback`, `NormalViewportController`, `CellsViewport`).
 - **5 điểm cụ thể học từ mẫu thật:**
-  1. **Bảng màu đá ấm (*Warm Stone*) tách riêng Light và Dark theo độ cao lớp:** Light đi từ nền trang `#FAF8F5` → thẻ/ô `#FFFFFF` → header `#F6F3EF` → lưới `#EFECE7` → viền `#E8E4DE`; Dark thiết kế riêng (không đảo màu) từ nền trang `#221F1C` → thẻ/ô `#2B2724` → header `#322E29` → lưới/viền `#3B362F`, kết hợp `CellInkMap` tự động giữ độ đọc (≥ 3,0:1 / 4,5:1) ở chế độ xem mà không sửa màu dữ liệu lưu trong file `.xlsx`.
+  1. **Bảng màu tách riêng Light và Dark theo độ cao lớp:** Light đi từ nền trang `#F1F4F7` → thẻ/ô `#FFFFFF` → header `#F4F7F9` → lưới `#DCE0E4` → viền `#C9D0D6`; Dark thiết kế riêng (không đảo màu) từ nền trang `#13171A` → thẻ/ô `#1A1F23` → header `#22282D` → lưới `#2D3339` → viền `#373E45`, kết hợp `CellInkMap` tự động giữ độ đọc (≥ 3,0:1 / 4,5:1) ở chế độ xem mà không sửa màu dữ liệu lưu trong file `.xlsx`.
   2. **Hai diện mạo lưới (`Sheet` và `Table`) có kích thước chuẩn hóa theo 96 DPI:** hàng mặc định `30px`, cột mặc định `120px`, header cột `28px` (Sheet, căn giữa) hoặc `32px` (Table, căn trái), cột số dòng `44px` (Sheet) / `40px` (Table), đệm ô ngang `8px` (Sheet) / `10px` (Table), căn dọc mặc định giữa ô (`middle`) và cắt tràn trong ô (`clip`).
-  3. **Một màu nhấn duy nhất (`#4295F5`) cho chọn và thao tác chính:** vùng chọn phủ `rgba(66, 149, 245, 0.10)` vẽ **dưới** vạch lưới và nội dung (`SelectionFillUnderContent = true`), viền vùng `1px`, viền ô hiện hành `2px` giữ nguyên nền ô, nút kéo fill-handle `8×8px` có viền `1px` trùng nền ô; header cột/dòng chứa vùng chọn tô `#EAF3FE` (Sáng) / `#303D4E` (Tối) kèm thanh nhấn `2px` ở mép trong.
+  3. **Một màu nhấn duy nhất (`#107EB7` / `#44A2D9`) cho chọn và thao tác chính:** vùng chọn phủ `rgba(16, 126, 183, 0.10)` vẽ **dưới** vạch lưới và nội dung (`SelectionFillUnderContent = true`), viền vùng `1px`, viền ô hiện hành `2px` giữ nguyên nền ô, nút kéo fill-handle `8×8px` có viền `1px` trùng nền ô; header cột/dòng chứa vùng chọn tô `#C7E9FD` (Sáng) / `#1C3A4E` (Tối) kèm thanh nhấn `2px` ở mép trong.
   4. **Cố định hàng/cột và khung sao chép không gây nhiễu thị giác:** thay đường kẻ xám cứng toàn khung bằng bóng cạnh mềm `6px` (`FrozenEdgeShadow`) chỉ xuất hiện khi khung chính đã cuộn qua vị trí cố định; khung kiến bò sao chép (`MarchingAnts`) dùng nét đứt `2px` kèm viền lót `4px` (`MarchingAntsGapColor`) để luôn nổi rõ trên cả viền vùng chọn lẫn Dark Mode.
-  5. **Khung công cụ và popup chặt chẽ theo bội số 4:** thanh tiêu đề `64px` (nút `36px` bo `8px`), ribbon `96px` (2 hàng nút `28px` bo `6px`), thanh công thức `48px` (Name Box `88×32px` + ô công thức bo `8px`, kéo giãn 1–3 dòng), chân thẻ `32px` chứa sheet tabs cao `30px` (rộng tối đa `200px`, chấm hiện diện `6px`), filter popup rộng `296px` bo `8px` và bóng đổ 2 lớp E2 mềm ấm `rgba(34, 30, 26, ...)`, thanh cuộn nổi dày `6px` bo `3px` cách mép `3px`.
+  5. **Khung công cụ và popup chặt chẽ theo bội số 4:** thanh tiêu đề `64px` (nút `36px` bo `8px`), ribbon `96px` (2 hàng nút `28px` bo `6px`), thanh công thức `48px` (Name Box `88×32px` + ô công thức bo `8px`, kéo giãn 1–3 dòng), chân thẻ `32px` chứa sheet tabs cao `30px` (rộng tối đa `200px`, chấm hiện diện `6px`), filter popup rộng `296px` bo `8px` và bóng đổ 2 lớp E2 `rgba(15, 35, 50, ...)`, thanh cuộn nổi dày `6px` bo `3px` cách mép `3px`.
 - **Khoảnh khắc đáng nhớ duy nhất của sản phẩm:** **Trải nghiệm chọn, gõ và cộng tác trực tiếp mượt 60fps trên Canvas** — di chuyển ô, kéo fill-handle, cuộn 100.000+ dòng ở `0ms` độ trễ cảm nhận, đồng thời hiển thị con trỏ đồng đội (viền `2px` + thẻ tên bo `4-4-4-0` tự căn độ tương phản) và đổi Sáng/Tối tức thì qua `CellInkMap` không nháy khung.
 
 ---
@@ -57,66 +57,74 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 - **Chữ lớn (`>= 18px` hoặc `>= 14px` đậm), biểu tượng, viền ô nhập tương tác & chỉ báo trạng thái:** bắt buộc `>= 3,00:1`.
 - **Đường lưới ô (`--rs-gridline`) và viền phân tách trang trí (`--rs-border`):** giữ độ tương phản dịu theo chuẩn bảng tính hiện đại để không lấn át dữ liệu; viền của phần tử nhập liệu/ô kiểm tương tác dùng riêng `--rs-border-control` đạt `>= 3,00:1`.
 
+### 3.0. Cách phối màu
+
+- **Một họ màu trung tính:** mọi nền, viền và chữ cùng nghiêng nhẹ về sắc xanh của màu nhấn (OKLCH hue 240–250, chroma 0,003–0,02), nên các lớp cạnh nhau không lệch tông ấm / lạnh.
+- **Màu nhấn xanh petrol** (hue 240) đối diện với cam gỉ của logo (hue 42) trên vòng màu: hai màu cân nhau mà không tranh chấp.
+- **Cam gỉ `--rs-ember`** (`#D75A21` / `#F18D57`) chỉ dành cho tín hiệu ngắn: chấm chưa lưu và đầu thanh tải. Không dùng cho nút hay chữ.
+- **Màu trạng thái** (xanh lá, hổ phách, đỏ) cùng độ sáng và độ rực với nhau trong mỗi chế độ, nên không màu nào nổi hơn màu nào.
+- `packages/theme/src/palette.ts` và `packages/theme/src/tokens.css` là nguồn; bảng dưới chép lại từ đó.
+
 ### 3.1. Bảng token màu cốt lõi (Light Mode & Dark Mode)
 
 | Token CSS | Canvas Key | Light Mode | Dark Mode | Tỉ lệ tương phản WCAG (đã tính đo) | Vai trò sử dụng |
 |---|---|---:|---:|---|---|
-| `--rs-bg-page` | `pageBg` | `#F8F9FA` | `#181A1D` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
-| `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#1E2024` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
-| `--rs-bg-header` | `headerBg` | `#F8F9FA` | `#26292E` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
-| `--rs-bg-subtle` | `footerBg` | `#F8F9FA` | `#1B1D21` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |
-| `--rs-bg-hover` | `hoverBg` | `#EDF2FA` | `#2A2E35` | — | Nền rê chuột cho nút, mục menu, hàng bộ lọc. |
-| `--rs-bg-active` | `pressedBg` | `#E4E7EB` | `#32363E` | — | Nền lúc nhấn giữ nút / trạng thái bật trung tính. |
-| `--rs-text-primary` | `cellText` | `#1F1F1F` | `#F1F3F5` | **L: 16,48:1** · **D: 14,67:1** *(trên surface)* | Chữ dữ liệu ô sắc nét ClearType, tiêu đề, chữ header kiểu Table. |
-| `--rs-text-label` | `labelText` | `#30343A` | `#D5D8DF` | **L: 12,56:1** · **D: 11,40:1** | Nhãn nút thứ cấp, biểu tượng mặc định, tiêu đề mục popup. |
-| `--rs-text-secondary` | `secondaryText` | `#444746` | `#B8BCC4` | **L: 9,50:1** · **D: 8,60:1** | Văn bản mô tả, chú giải trạng thái. |
-| `--rs-text-muted` | `headerText` | `#3C4043` | `#C4C7CE` | **L: 10,50:1** (surface), **9,97:1** (header) · **D: 9,68:1** (surface), **8,53:1** (header) | Chữ header cột `A/B/C`, số dòng `1..N` rõ nét chuẩn Google Sheets/Excel. |
-| `--rs-text-disabled` | `disabledText` | `#80868B` | `#6E737D` | *(WCAG miễn cho phần tử khóa)* | Chữ & biểu tượng trạng thái không khả dụng (`disabled`). |
-| `--rs-gridline` | `gridLine` | `#DCDFE4` | `#32363E` | Trang trí *(tách bạch rõ ô)* | Đường kẻ giữa các ô dữ liệu. |
-| `--rs-border` | `headBorder` | `#C7CBD1` | `#383D47` | Trang trí | Viền đáy header cột, viền phải header dòng, viền thẻ/popup. |
-| `--rs-border-strong` | `borderStrong` | `#B8BEC6` | `#484E5A` | Phân tách mạnh | Viền nút thứ cấp, viền hộp nhóm. |
-| `--rs-border-control` | `controlBorder` | `#747775` | `#828894` | **L: 4,53:1** · **D: 4,60:1** *(≥ 3:1)* | Viền ô nhập liệu (`input`), hộp kiểm (`checkbox`), công tắc chưa bật. |
-| `--rs-separator` | `separator` | `#E1E3E6` | `#2F333B` | Trang trí | Đường ngăn giữa các nhóm ribbon và nhóm menu ngữ cảnh. |
-| `--rs-accent` | `accent` | `#1A73E8` | `#4C8DF6` | **L: 4,50:1** · **D: 5,14:1** *(≥ 3:1 đồ họa)* | **Màu nhấn duy nhất:** viền vùng chọn, thanh nhấn header, fill-handle, vòng `focus-visible`. |
-| `--rs-accent-strong` | `accentStrong` | `#1557B0` | `#1557B0` | **6,95:1** với chữ `#FFFFFF` *(Hover `#174EA6`: 7,89:1)* | Nền nút hành động chính (Xuất Excel, Áp dụng, OK) mang chữ trắng. |
-| `--rs-accent-text` | `accentText` | `#0B57D0` | `#8AB4F8` | **L: 6,39:1** (surface), **4,92:1** (soft) · **D: 8,04:1** (surface), **6,49:1** (soft) | Chữ liên kết, chữ header đang chọn, chữ nút bật (`Active`), biểu tượng phễu lọc đang bật. |
-| `--rs-accent-indicator` | `accentIndicator` | `#1A73E8` | `#669DF6` | **L: 3,47:1** (soft), **4,50:1** (surface) · **D: 5,02:1** | Vòng focus bàn phím trên nền soft, chỉ báo mũi tên sắp xếp đang bật. |
-| `--rs-accent-soft` | `selectedHeaderBg` | `#D3E3FD` | `#1F3047` | — | Nền header cột/dòng đang chọn (`#D3E3FD` chuẩn Google Sheets), nền nút bật. |
-| `--rs-on-accent` | `onAccent` | `#FFFFFF` | `#FFFFFF` | **6,95:1** trên `--rs-accent-strong` | Chữ/biểu tượng trên nền `--rs-accent-strong` và thẻ tên đồng đội. |
+| `--rs-bg-page` | `pageBg` | `#F1F4F7` | `#13171A` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
+| `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#1A1F23` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
+| `--rs-bg-header` | `headerBg` | `#F4F7F9` | `#22282D` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
+| `--rs-bg-subtle` | `footerBg` | `#F7F9FA` | `#161A1F` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |
+| `--rs-bg-hover` | `hoverBg` | `#E8F0F5` | `#283038` | — | Nền rê chuột cho nút, mục menu, hàng bộ lọc. |
+| `--rs-bg-active` | `pressedBg` | `#DAE5EE` | `#303A44` | — | Nền lúc nhấn giữ nút / trạng thái bật trung tính. |
+| `--rs-text-primary` | `cellText` | `#1A2026` | `#EEF0F3` | **L:** 16,43:1 (surface) · **D:** 14,55:1 (surface) | Chữ dữ liệu ô sắc nét ClearType, tiêu đề, chữ header kiểu Table. |
+| `--rs-text-label` | `labelText` | `#313941` | `#D1D7DC` | **L:** 11,72:1 (surface) · **D:** 11,44:1 (surface) | Nhãn nút thứ cấp, biểu tượng mặc định, tiêu đề mục popup. |
+| `--rs-text-secondary` | `secondaryText` | `#454E58` | `#B4BCC3` | **L:** 8,46:1 (surface) · **D:** 8,64:1 (surface) | Văn bản mô tả, chú giải trạng thái. |
+| `--rs-text-muted` | `headerText` | `#3E4751` | `#BCC3CB` | **L:** 9,44:1 (surface), 8,77:1 (header) · **D:** 9,34:1 (surface), 8,38:1 (header) | Chữ header cột `A/B/C`, số dòng `1..N` rõ nét chuẩn Google Sheets/Excel. |
+| `--rs-text-disabled` | `disabledText` | `#868D95` | `#6A737B` | *(WCAG miễn cho phần tử khóa)* | Chữ & biểu tượng trạng thái không khả dụng (`disabled`). |
+| `--rs-gridline` | `gridLine` | `#DCE0E4` | `#2D3339` | Trang trí *(tách bạch rõ ô)* | Đường kẻ giữa các ô dữ liệu. |
+| `--rs-border` | `headBorder` | `#C9D0D6` | `#373E45` | Trang trí | Viền đáy header cột, viền phải header dòng, viền thẻ/popup. |
+| `--rs-border-strong` | `borderStrong` | `#B2BCC4` | `#454E58` | Phân tách mạnh | Viền nút thứ cấp, viền hộp nhóm. |
+| `--rs-border-control` | `controlBorder` | `#6D7982` | `#808B95` | **L:** 4,46:1 (surface) · **D:** 4,78:1 (surface) | Viền ô nhập liệu (`input`), hộp kiểm (`checkbox`), công tắc chưa bật. |
+| `--rs-separator` | `separator` | `#E1E5E9` | `#2C3238` | Trang trí | Đường ngăn giữa các nhóm ribbon và nhóm menu ngữ cảnh. |
+| `--rs-accent` | `accent` | `#107EB7` | `#44A2D9` | **L:** 4,48:1 (surface) · **D:** 5,87:1 (surface) | **Màu nhấn duy nhất:** viền vùng chọn, thanh nhấn header, fill-handle, vòng `focus-visible`. |
+| `--rs-accent-strong` | `accentStrong` | `#026392` | `#0C6797` | chữ `#FFFFFF`: **L:** 6,56:1 · **D:** 6,17:1 | Nền nút hành động chính (Xuất Excel, Áp dụng, OK) mang chữ trắng. |
+| `--rs-accent-text` | `accentText` | `#005D8C` | `#7EC8F2` | **L:** 7,13:1 (surface), 5,60:1 (soft) · **D:** 9,04:1 (surface), 6,48:1 (soft) | Chữ liên kết, chữ header đang chọn, chữ nút bật (`Active`), biểu tượng phễu lọc đang bật. |
+| `--rs-accent-indicator` | `accentIndicator` | `#107EB7` | `#55AFE3` | **L:** 3,52:1 (soft), 4,48:1 (surface) · **D:** 4,89:1 (soft), 6,82:1 (surface) | Vòng focus bàn phím trên nền soft, chỉ báo mũi tên sắp xếp đang bật. |
+| `--rs-accent-soft` | `selectedHeaderBg` | `#C7E9FD` | `#1C3A4E` | — | Nền header cột/dòng đang chọn, nền nút bật. |
+| `--rs-on-accent` | `onAccent` | `#FFFFFF` | `#FFFFFF` | xem `--rs-accent-strong` | Chữ/biểu tượng trên nền `--rs-accent-strong` và thẻ tên đồng đội. |
 
 ### 3.2. Màu trạng thái ngữ nghĩa (luôn đi kèm chữ hoặc biểu tượng)
 
-| Trạng thái | Light Text / Ink | Light Soft Bg | WCAG Light (on surface / on chip) | Dark Text / Ink | Dark Soft Bg | WCAG Dark (on surface / on chip) |
+| Trạng thái | Light Text / Ink | Light Soft Bg | WCAG Light (surface / chip) | Dark Text / Ink | Dark Soft Bg | WCAG Dark (surface / chip) |
 |---|---|---|---|---|---|---|
-| **Thành công** *(đã đồng bộ, hợp lệ)* | `#1F7A48` | `#E3F3E9` | **5,34:1** / **4,64:1** | `#4CC38A` | `#1F3328` | **6,68:1** / **6,07:1** |
-| **Cảnh báo** *(khóa vùng, xung đột)* | `#8C5E08` | `#F9F0DB` | **5,65:1** / **4,98:1** | `#E2B93B` | `#383020` | **7,92:1** / **6,97:1** |
-| **Lỗi / Nguy hiểm** *(mất mạng, xóa, `#REF!`)* | `#BE3B3B` | `#FAE8E8` | **5,41:1** / **4,58:1** *(Nút đỏ chữ trắng: 5,41:1)* | `#E5766B` | `#3A2626` | **5,03:1** / **4,80:1** |
-| **Khớp tìm kiếm** *(Find highlight)* | `#92400E` | `#FEF3C7` | **6,37:1** | `#F3BC63` | `#40331C` | **7,13:1** |
+| **Thành công** | `#1F6B41` | `#E0F7E9` | 6,49:1 / 5,76:1 | `#67CC95` | `#1E3328` | 8,42:1 / 6,83:1 |
+| **Cảnh báo** | `#84550F` | `#FEF2D9` | 6,39:1 / 5,75:1 | `#E4BB5F` | `#3A2E1B` | 9,15:1 / 7,29:1 |
+| **Lỗi / Nguy hiểm** | `#B32E2F` | `#FFEBEA` | 6,27:1 / 5,47:1 | `#F1938C` | `#422626` | 7,35:1 / 6,05:1 |
+| **Khớp tìm kiếm** | `#804810` | `#FDF1C3` | 7,36:1 / 6,50:1 | `#F3D173` | `#443416` | 11,22:1 / 8,11:1 |
 
 ### 3.3. Token Canvas đặc thù của Lưới Bảng Tính
 
 | Thành phần Canvas | Light Mode | Dark Mode | Quy tắc vẽ (kế thừa `ReoGrid`) |
 |---|---|---|---|
-| **Selection Fill** | `rgba(66, 149, 245, 0.10)` | `rgba(66, 149, 245, 0.16)` | Vẽ **dưới** vạch lưới và chữ (`SelectionFillUnderContent = true`). Ô hiện hành (*active cell*) không phủ tint để giữ độ rõ khi gõ. |
-| **Selection Border** | `#4295F5` (`1px`) | `#4295F5` (`1px`) | Đường viền mảnh quanh toàn vùng chọn; hỗ trợ nhiều vùng (`Ctrl+Click`). |
-| **Active Cell Ring** | `#4295F5` (`2px`) | `#4295F5` (`2px`) | Vẽ dày hướng vào trong (`DrawInnerRing`), không đè ra ngoài biên vùng chọn. |
-| **Fill Handle** | Nền `#4295F5`, viền `#FFFFFF` (`1px`) | Nền `#4295F5`, viền `#2B2724` (`1px`) | Hình vuông `8×8px` ở góc dưới-phải vùng chọn; đổi con trỏ chuột thành `crosshair`. |
-| **Selected Header Bar** | `#4295F5` (`2px`) | `#4295F5` (`2px`) | Vạch `2px` ở mép đáy header cột và mép phải header dòng thuộc vùng chọn. |
-| **Lead Corner Triangle** | `#CFC8BF` | `#4A443D` | Tam giác phẳng `8×8px` góc dưới-phải ô chọn tất cả, cách mép `4px`. |
-| **Marching Ants (Copy/Cut)** | Nét `#22252A` (`2px`, dash `[4, 4]`), lót `#FFFFFF` (`4px`) | Nét `#EDE9E4` (`2px`, dash `[4, 4]`), lót `#2B2724` (`4px`) | Tương phản **L: 15,37:1** / **D: 12,25:1**. Lớp lót `MarchingAntsGapColor` vẽ trước để nét đứt không bị chìm vào viền chọn xanh. Tốc độ pha ~`10fps` (dừng khi `prefers-reduced-motion`). |
-| **Frozen Edge Shadow** | `linear-gradient`: `rgba(34, 30, 26, 0.14)` → `rgba(34, 30, 26, 0)` (`6px`) | `linear-gradient`: `rgba(0, 0, 0, 0.42)` → `rgba(0, 0, 0, 0)` (`6px`) | **Không** vẽ đường kẻ xám cứng. Chỉ vẽ bên phải cột cố định khi `scrollX > 0` (chỉ kéo dài tới đáy hàng cuối) và bên dưới hàng cố định khi `scrollY > 0`. |
-| **Docked Scrollbar Gutter & Pill Thumb** | Rãnh `#F8F9FA` (viền `#E1E3E1`), con trượt `#C4C7C5` (hover `#9AA0A6`, kéo `#80868B`) | Rãnh `#1B1F24` (viền `#2D333B`), con trượt `#5F6368` (hover `#80868B`, kéo `#BDC1C6`) | Rãnh chuyên biệt `14px` tách rời không che ô; con trượt viên thuốc dày `8px` (hover/kéo nở `10px`), dài tối thiểu dọc `40px` / ngang `48px`, `cursor: default`. |
-| **Find Match Wash (trên ô)** | `rgba(245, 158, 11, 0.19)` (ô khớp hiện tại `0.34` + viền `#D97706`) | `rgba(243, 188, 99, 0.22)` (ô khớp hiện tại `0.38` + viền `#F3BC63`) | Phủ dưới chữ ô để không che nội dung. |
+| **Selection Fill** | `rgba(16, 126, 183, 0.10)` | `rgba(68, 162, 217, 0.17)` | Vẽ **dưới** vạch lưới và chữ (`SelectionFillUnderContent = true`). Ô hiện hành (*active cell*) không phủ tint để giữ độ rõ khi gõ. |
+| **Selection Border** | `#107EB7` (`1px`) | `#44A2D9` (`1px`) | Đường viền mảnh quanh toàn vùng chọn; hỗ trợ nhiều vùng (`Ctrl+Click`). |
+| **Active Cell Ring** | `#107EB7` (`2px`) | `#44A2D9` (`2px`) | Vẽ dày hướng vào trong (`DrawInnerRing`), không đè ra ngoài biên vùng chọn. |
+| **Fill Handle** | Nền `#107EB7`, viền `#FFFFFF` (`1px`) | Nền `#44A2D9`, viền `#1A1F23` (`1px`) | Hình vuông `8×8px` ở góc dưới-phải vùng chọn; đổi con trỏ chuột thành `crosshair`. |
+| **Selected Header Bar** | `#107EB7` (`2px`) | `#44A2D9` (`2px`) | Vạch `2px` ở mép đáy header cột và mép phải header dòng thuộc vùng chọn. |
+| **Lead Corner Triangle** | `#B2BCC4` | `#454E58` | Tam giác phẳng `8×8px` góc dưới-phải ô chọn tất cả, cách mép `4px`. |
+| **Marching Ants (Copy/Cut)** | Nét `#1A2026` (`2px`, dash `[4, 4]`), lót `#FFFFFF` (`4px`) | Nét `#EEF0F3` (`2px`, dash `[4, 4]`), lót `#1A1F23` (`4px`) | Tương phản **L: 16,43:1** / **D: 14,55:1**. Lớp lót `MarchingAntsGapColor` vẽ trước để nét đứt không bị chìm vào viền chọn xanh. Tốc độ pha ~`10fps` (dừng khi `prefers-reduced-motion`). |
+| **Frozen Edge Shadow** | `linear-gradient`: `rgba(26, 32, 38, 0.14)` → `rgba(26, 32, 38, 0)` (`6px`) | `linear-gradient`: `rgba(0, 0, 0, 0.44)` → `rgba(0, 0, 0, 0)` (`6px`) | **Không** vẽ đường kẻ xám cứng. Chỉ vẽ bên phải cột cố định khi `scrollX > 0` (chỉ kéo dài tới đáy hàng cuối) và bên dưới hàng cố định khi `scrollY > 0`. |
+| **Docked Scrollbar Gutter & Pill Thumb** | Rãnh `#F7F9FA` (viền `#E1E5E9`), con trượt `#BAC2C8` (hover `#929DA6`, kéo `#737F88`) | Rãnh `#161A1F` (viền `#2C3238`), con trượt `#535C65` (hover `#77828C`, kéo `#A9B2BB`) | Rãnh chuyên biệt `14px` tách rời không che ô; con trượt viên thuốc dày `8px` (hover/kéo nở `10px`), dài tối thiểu dọc `40px` / ngang `48px`, `cursor: default`. |
+| **Find Match Wash (trên ô)** | `rgba(232, 164, 40, 0.20)` (ô khớp hiện tại `0.38` + viền `#B7791F`) | `rgba(243, 209, 115, 0.22)` (ô khớp hiện tại `0.38` + viền `#F3D173`) | Phủ dưới chữ ô để không che nội dung. |
 
 ### 3.4. Quy tắc `CellInkMap` cho Dark Mode (hiển thị không làm hỏng dữ liệu `.xlsx`)
 
 Kế thừa nguyên bản thuật toán đã kiểm chứng từ kiến trúc `CellInkMap` của `ReoGrid` (chỉ áp dụng lúc vẽ trên màn hình; tuyệt đối không thay đổi dữ liệu lưu, `.xlsx` xuất ra, bản in, clipboard hay lịch sử Undo):
-1. **Ô không có nền và không có màu chữ riêng:** lấy `--rs-bg-surface` (`#2B2724`) và `--rs-text-primary` (`#EDE9E4`).
-2. **Ô có màu nền riêng (`fill`) nhưng không có màu chữ riêng (`AutoInk`):** giữ màu chữ theme nếu độ tương phản với nền ô đạt `>= 3,0:1`; ngược lại tự chọn giữa mực tối `InkOnLightFill = #22252A` và mực sáng `InkOnDarkFill = #EDE9E4` tùy bên nào tương phản cao hơn (ví dụ ô tô đỏ nhạt `#FFC7CE` giữ chữ tối sắc nét ngay trong Dark Mode).
-3. **Ô không có nền riêng nhưng có màu chữ riêng (`ReadableInk`):** ở Light Mode vẽ nguyên bản; ở Dark Mode nếu độ tương phản màu chữ với `#2B2724` dưới `3,0:1`:
-   - Nếu độ bão hòa HSL `< 0.12` (đen, xám trung tính): ánh xạ thẳng sang `#EDE9E4`.
-   - Nếu có sắc độ (`>= 0.12`): giữ nguyên `Hue` và `Saturation`, tăng `Lightness` bằng tìm kiếm nhị phân cho tới khi đạt `>= 4,5:1` trên `#2B2724`.
-4. **Viền ô lưu trong dữ liệu (`BorderColor`):** ở Dark Mode nếu viền khác màu gridline và tương phản với `#2B2724` dưới `3,0:1`, tự nâng `Lightness` cùng `Hue/Saturation` lên `>= 3,0:1`.
+1. **Ô không có nền và không có màu chữ riêng:** lấy `--rs-bg-surface` (`#1A1F23`) và `--rs-text-primary` (`#EEF0F3`).
+2. **Ô có màu nền riêng (`fill`) nhưng không có màu chữ riêng (`AutoInk`):** giữ màu chữ theme nếu độ tương phản với nền ô đạt `>= 3,0:1`; ngược lại tự chọn giữa mực tối `InkOnLightFill = #1A2026` và mực sáng `InkOnDarkFill = #EEF0F3` tùy bên nào tương phản cao hơn (ví dụ ô tô đỏ nhạt `#FFC7CE` giữ chữ tối sắc nét ngay trong Dark Mode).
+3. **Ô không có nền riêng nhưng có màu chữ riêng (`ReadableInk`):** ở Light Mode vẽ nguyên bản; ở Dark Mode nếu độ tương phản màu chữ với `#1A1F23` dưới `3,0:1`:
+   - Nếu độ bão hòa HSL `< 0.12` (đen, xám trung tính): ánh xạ thẳng sang `#EEF0F3`.
+   - Nếu có sắc độ (`>= 0.12`): giữ nguyên `Hue` và `Saturation`, tăng `Lightness` bằng tìm kiếm nhị phân cho tới khi đạt `>= 4,5:1` trên `#1A1F23`.
+4. **Viền ô lưu trong dữ liệu (`BorderColor`):** ở Dark Mode nếu viền khác màu gridline và tương phản với `#1A1F23` dưới `3,0:1`, tự nâng `Lightness` cùng `Hue/Saturation` lên `>= 3,0:1`.
 5. **Bản in / Print Preview:** luôn dùng chế độ nền sáng (`#FFFFFF`, mực mặc định `#22252A`) bất kể giao diện đang ở Light hay Dark.
 
 ### 3.5. Bảng 12 màu Con trỏ cộng tác nhiều người (*Peer Presence*)
@@ -142,125 +150,7 @@ Bảng 12 sắc màu hiện diện cộng tác chuẩn bảng tính Warm Stone, 
 
 ### 3.6. Khối biến CSS & Hợp đồng `CanvasThemeTokens` dùng ngay trong mã
 
-```css
-:root,
-[data-rs-theme="light"] {
-  color-scheme: light;
-  --rs-font-ui: 'Inter', 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
-  --rs-font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
-
-  --rs-bg-page: #FAF8F5;
-  --rs-bg-surface: #FFFFFF;
-  --rs-bg-header: #F6F3EF;
-  --rs-bg-subtle: #FBFAF8;
-  --rs-bg-hover: #F4F1EC;
-  --rs-bg-active: #EDE9E2;
-
-  --rs-text-primary: #22252A;
-  --rs-text-label: #4A4F56;
-  --rs-text-secondary: #565B62;
-  --rs-text-muted: #6B6F76;
-  --rs-text-disabled: #A3A7AD;
-
-  --rs-gridline: #EFECE7;
-  --rs-border: #E8E4DE;
-  --rs-border-strong: #D8D2C9;
-  --rs-border-control: #8F8980;
-  --rs-separator: #EFEBE4;
-
-  --rs-accent: #4295F5;
-  --rs-accent-strong: #1D6AD0;
-  --rs-accent-strong-hover: #1757B0;
-  --rs-accent-text: #306EC3;
-  --rs-accent-indicator: #2E7DE0;
-  --rs-accent-soft: #EAF3FE;
-  --rs-on-accent: #FFFFFF;
-
-  --rs-success: #1F7A48;
-  --rs-success-soft: #E3F3E9;
-  --rs-warning: #8C5E08;
-  --rs-warning-soft: #F9F0DB;
-  --rs-error: #BE3B3B;
-  --rs-error-soft: #FAE8E8;
-  --rs-highlight-bg: #FEF3C7;
-  --rs-highlight-text: #92400E;
-
-  --rs-selection-fill: rgba(66, 149, 245, 0.10);
-  --rs-marching-ants: #22252A;
-  --rs-marching-ants-gap: #FFFFFF;
-  --rs-frozen-shadow: rgba(34, 30, 26, 0.14);
-  --rs-scrollbar-gutter: 14px;
-  --rs-scroll-track: #F8F9FA;
-  --rs-scroll-track-border: #E1E3E1;
-  --rs-scroll-thumb: #C4C7C5;
-  --rs-scroll-thumb-hover: #9AA0A6;
-  --rs-scroll-thumb-active: #80868B;
-  --rs-lead-triangle: #CFC8BF;
-
-  --rs-radius-sm: 6px;
-  --rs-radius-md: 8px;
-  --rs-radius-lg: 12px;
-
-  --rs-shadow-e1: 0 1px 3px rgba(34, 30, 26, 0.08), 0 1px 2px rgba(34, 30, 26, 0.04);
-  --rs-shadow-e2: 0 8px 24px rgba(34, 30, 26, 0.14), 0 1px 4px rgba(34, 30, 26, 0.07);
-  --rs-shadow-e3: 0 16px 40px rgba(34, 30, 26, 0.18), 0 2px 8px rgba(34, 30, 26, 0.08);
-}
-
-[data-rs-theme="dark"] {
-  color-scheme: dark;
-  --rs-bg-page: #221F1C;
-  --rs-bg-surface: #2B2724;
-  --rs-bg-header: #322E29;
-  --rs-bg-subtle: #262320;
-  --rs-bg-hover: #332E2A;
-  --rs-bg-active: #3B362F;
-
-  --rs-text-primary: #EDE9E4;
-  --rs-text-label: #C5BFB6;
-  --rs-text-secondary: #B3ACA3;
-  --rs-text-muted: #A49E96;
-  --rs-text-disabled: #6E6961;
-
-  --rs-gridline: #3B362F;
-  --rs-border: #3B362F;
-  --rs-border-strong: #4A443C;
-  --rs-border-control: #7A736A;
-  --rs-separator: #37322B;
-
-  --rs-accent: #4295F5;
-  --rs-accent-strong: #1D6AD0;
-  --rs-accent-strong-hover: #1757B0;
-  --rs-accent-text: #6EB0F8;
-  --rs-accent-indicator: #4295F5;
-  --rs-accent-soft: #303D4E;
-  --rs-on-accent: #FFFFFF;
-
-  --rs-success: #4CC38A;
-  --rs-success-soft: #1F3328;
-  --rs-warning: #E2B93B;
-  --rs-warning-soft: #383020;
-  --rs-error: #E5766B;
-  --rs-error-soft: #3A2626;
-  --rs-highlight-bg: #40331C;
-  --rs-highlight-text: #F3BC63;
-
-  --rs-selection-fill: rgba(66, 149, 245, 0.16);
-  --rs-marching-ants: #EDE9E4;
-  --rs-marching-ants-gap: #2B2724;
-  --rs-frozen-shadow: rgba(0, 0, 0, 0.42);
-  --rs-scrollbar-gutter: 14px;
-  --rs-scroll-track: #1B1F24;
-  --rs-scroll-track-border: #2D333B;
-  --rs-scroll-thumb: #5F6368;
-  --rs-scroll-thumb-hover: #80868B;
-  --rs-scroll-thumb-active: #BDC1C6;
-  --rs-lead-triangle: #4A443D;
-
-  --rs-shadow-e1: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.20);
-  --rs-shadow-e2: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.25);
-  --rs-shadow-e3: 0 16px 40px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.30);
-}
-```
+Khối CSS đầy đủ nằm ở `packages/theme/src/tokens.css`; tài liệu không chép lại để tránh lệch số.
 
 ```ts
 export interface CanvasThemeTokens {
@@ -339,19 +229,34 @@ export interface CanvasThemeTokens {
 
 ## 5. Chuyển động
 
-Mỗi chuyển động phải giải thích rõ phần tử từ đâu ra, đi về đâu hoặc vừa có sự kiện gì; không có lý do thì bỏ.
+Mỗi chuyển động phải cho biết phần tử từ đâu ra, đi về đâu, hoặc vừa có việc gì xảy ra; không có lý do thì bỏ.
 
-| Tình huống | Thời lượng | Đường cong & Cách chuyển động |
-|---|---:|---|
-| **Thao tác lặp tần suất cao** (mũi tên, Tab, Enter, gõ/xóa ô, chọn chuột, kéo fill-handle, cuộn) | **`0ms`** | **Không chuyển động** — phản hồi tức thì trong cùng khung hình (`< 16,6ms`) để đạt cảm giác sắc nét 60fps. |
-| **Nhấn nút hành động (Header / Dialog)** | `80–100ms` | Thu `scale(0.97)` lúc nhấn, trả về `1` lúc thả; không áp dụng cho nút định dạng ribbon bấm liên tục. |
-| **Rê chuột, đổi màu nền nút / hàng menu / tab** | `120–150ms` | `cubic-bezier(0.16, 1, 0.3, 1)` (chậm dần về cuối). |
-| **Mở / đóng Context Menu, Filter Popup, Tooltip, Gợi ý hàm** | Vào `150–180ms` · Ra `100–120ms` | Phóng nhẹ `scale(0.96 → 1)` + `opacity(0 → 1)` từ đúng góc neo nút đã bấm (`transform-origin`), ngắt được giữa chừng. |
-| **Hộp thoại, Bảng người xem, Chuyển chế độ** | Vào `200–240ms` · Ra `150–180ms` | `cubic-bezier(0.16, 1, 0.3, 1)` (vào), `cubic-bezier(0.4, 0, 1, 1)` (ra nhanh hơn vào); nền scrim mờ dần đồng bộ. |
-| **Người cộng tác mới vào / có thao tác trực tiếp** | Vào `180ms` · Xung viền `120ms / 200ms` | Hàng người mới trượt nhẹ `12px` từ phải vào kèm fade; viền avatar nháy nhẹ khi người đó vừa di chuyển ô. |
+**Ba luật:**
+1. **Lưới không chờ:** gõ, chọn, cuộn và kéo có `0ms` chuyển động.
+2. **Trạng thái đến trước, chuyển động theo sau:** CSS đã hiện đúng kết quả ngay khung hình đầu; `motion.ts` chỉ trượt nó từ chỗ cũ tới. Popup đóng là đóng hẳn, bản mờ dần chỉ là bản sao không bấm được, nằm trong shadow root đóng.
+3. **Vào chậm hơn ra:** mở `150–220ms`, đóng `100–140ms`.
 
-- **Kỷ luật hiệu năng:** chỉ chuyển động trên thuộc tính GPU (`transform`, `opacity`, `color/background-color`); **cấm** chuyển động trên `width`, `height`, `top/left`, `margin` gây layout reflow.
-- **Tôn trọng `prefers-reduced-motion: reduce`:** tắt toàn bộ trượt, phóng, xung viền và chu kỳ chạy nét đứt của Marching Ants (giữ nét đứt tĩnh); mọi mở/đóng popup chỉ còn `opacity` trong `<= 120ms`. Chức năng không đổi.
+| Tình huống | Thời lượng | Cách chuyển động | Ý tưởng từ |
+|---|---:|---|---|
+| **Thao tác lặp tần suất cao** (mũi tên, Tab, Enter, gõ/xóa ô, chọn chuột, kéo fill-handle, cuộn) | **`0ms`** | Không chuyển động | — |
+| **Nhấn nút** (`--rs-duration-press`) | `80ms` | Nút lệnh: chỉ biểu tượng thu nhỏ, nút giữ nguyên cỡ. Hoàn tác / Làm lại xoay theo chiều của nó. Nút chính và phụ: `scale(0.97)` | Animate UI (Icons) |
+| **Rê chuột, đổi màu, viền ô nhập** (`--rs-duration-hover`) | `120ms` | Chỉ đổi màu; ô đang gõ có quầng sáng `4px` | Cult UI (Halo Input) |
+| **Vạch dưới thẻ ribbon và thẻ trang tính, nút chế độ xem, hàng đang trỏ trong menu, gợi ý hàm** (`--rs-duration-glide`) | `160ms` | Một vệt chọn duy nhất trượt từ mục cũ sang mục mới, đi tiếp từ giữa đường khi bị ngắt | Motion Primitives (Animated Background), Animate UI (Tabs, Dropdown Menu), Aceternity UI (Tabs) |
+| **Đổi thẻ ribbon** | `180ms` | Nhóm lệnh vào từ phía của thẻ vừa chọn (`12px`) | Cult UI (Direction Aware Tabs) |
+| **Menu, popup lọc, gợi ý, tìm kiếm** | Vào `150ms` · Ra `100ms` | Mở từ đúng nút hoặc điểm bấm | Animate UI (Dropdown Menu), Cult UI (Popover) |
+| **Hộp thoại** | Vào `220ms` · Ra `140ms` | Dâng `10px`, nền tối mờ dần cùng lúc; hộp thoại nối tiếp giữ nguyên nền | Aceternity UI (Animated Modal) |
+| **Ô đánh dấu** | `160ms` | Dấu tích bật từ giữa ô | Animate UI (Checkbox) |
+| **Thông báo** | `220ms` | Dâng `8px`, chấm màu bật sau | Animate UI (Toast), Cult UI (Halo Toast) |
+| **Điền xong một vùng** | `420ms` | Vùng vừa điền sáng lên một lần rồi tắt; phủ trên canvas, không vẽ lại lưới | React Bits (Micro Interactions) |
+| **Tổng, trung bình ở chân trang đổi số** | `200ms` | Chỉ số vừa đổi hiện dần; đang kéo chọn thì không | Animate UI (Sliding Number) |
+| **Thẻ trang tính** | `180ms` | Thẻ đổi chỗ trượt tới chỗ mới, thẻ mới dâng lên | Motion Primitives (Drag to Reorder) |
+| **Thanh tải** | `1,2s` lặp | Đầu thanh ánh cam gỉ | Libraries.dev (Border Beam) |
+| **Kho mẫu của ứng dụng desktop** | `320ms`, lệch `25ms` | Thẻ mẫu lần lượt dâng lên, bấm được ngay; rê chuột nhấc `3px` | Aceternity UI (Card Hover Effect), React Bits |
+
+Các thư viện trên chỉ được tham khảo ý tưởng; không có dòng mã nào chép từ chúng. React Bits và Animate UI dùng giấy phép MIT kèm Commons Clause, Aceternity UI có điều khoản riêng, nên mã của ba nơi này không được đưa vào kho.
+
+- **Kỷ luật hiệu năng:** chuyển động chỉ dùng `transform`, `scale`, `rotate`, `translate`, `opacity` và màu; **cấm** `width`, `height`, `top/left`, `margin`. Ngoại lệ duy nhất là độ dài thanh tải, vì nó là số liệu.
+- **Tôn trọng `prefers-reduced-motion: reduce`:** không gì trượt, phóng, xoay hay lặp; Marching Ants đứng yên; popup và hộp thoại chỉ mờ hiện trong `<= 110ms`. Chức năng không đổi.
 
 ---
 

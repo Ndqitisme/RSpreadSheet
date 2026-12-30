@@ -8443,9 +8443,10 @@ test('L3-1a/1b/5/6/7/9 (Core): disposed reject, save-warning modal cancel, stale
 test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM_*] zh-CN errors + vi-VN dòng + locale print footer, and dark-theme CSS tokens', async () => {
   // 1. L4-10: Dark-theme selector on .rs-formula-status-badge and defined loading-overlay backdrop token
   const css = buildSpreadsheetShadowCss();
-  assert.ok(
-    css.includes('.rs-root[data-rs-theme="dark"] .rs-formula-status-badge'),
-    'Dark-theme formula badge must target [data-rs-theme="dark"]',
+  assert.match(
+    css,
+    /\.rs-stale-chip \{[^}]*background: var\(--rs-warning-soft\);[^}]*color: var\(--rs-warning\);/,
+    'Formula badge must take both themes from the warning tokens',
   );
   assert.equal(
     css.includes('.rs-root[data-theme="dark"] .rs-formula-status-badge'),

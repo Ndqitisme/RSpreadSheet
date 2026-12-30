@@ -142,6 +142,16 @@ import {
   fitRibbonDensity,
 } from './ribbon-overflow.js';
 import {
+  bindOverlayMotion,
+  flashBlock,
+  glideIndicator,
+  indicatorBox,
+  settleFigure,
+  settleTabs,
+  tabPositions,
+  turnIcon,
+} from './motion.js';
+import {
   FONT_SIZE_STEPS,
   type HostFileMenuItem,
 } from './ribbon-dom.js';
@@ -1142,6 +1152,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private textSwatchColor = '#1D6AD0';
   private acEntries: readonly FunctionAutocompleteEntry[] = [];
   private acSelectedIndex = 0;
+  private lastStatusAggAt = 0;
   private acUserNavigated = false;
   private lastParamHintKey = '';
   private lastFormulaRefsBarKey = '';
@@ -3532,7 +3543,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         button,
       ),
     );
-    const { right, bottom } = this.stageRect(fill.target);
+    const filled = this.stageRect(fill.target);
+    const { right, bottom } = filled;
     const clientWidth = this.cachedStageWidth || this.canvasStageEl.clientWidth;
     const clientHeight = this.cachedStageHeight || this.canvasStageEl.clientHeight;
     button.style.left = `${Math.min(clientWidth - 36, right + 6)}px`;
@@ -3540,6 +3552,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.fillOptionsEl?.remove();
     this.fillOptionsEl = button;
     this.canvasStageEl.append(button);
+    flashBlock(this.canvasStageEl, filled);
   }
 
   /** Shows the note of the cell under the pointer, otherwise that of the active cell. */
@@ -4082,6 +4095,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       { passive: false },
     );
 
+    if (this.rootEl && this.overlayLayerEl) {
+      this.cleanupFns.push(bindOverlayMotion(this.rootEl, this.overlayLayerEl));
+    }
+
     // Dismiss open dropdowns / context menus when clicking outside overlayLayerEl (e.g. toolbar, formula bar, footer)
     this.rootEl?.addEventListener('pointerdown', (e: PointerEvent) => {
       if (!this.overlayLayerEl || this.overlayLayerEl.childElementCount === 0) return;
@@ -4468,8 +4485,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const btn = this.toolbarCmdButtons.get('toggle-theme');
     if (!btn) return;
     const isDark = this.controller.effectiveThemeMode === 'dark';
+    const changed = btn.getAttribute('aria-pressed') !== String(isDark);
     btn.innerHTML = renderIconSvg(isDark ? 'sun' : 'moon', { size: 16, strokeWidth: 1.5 });
     btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+    if (changed) turnIcon(btn);
   }
 
   /* --------------------------------------------------------------------------
@@ -5235,6 +5254,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     ) {
       if (activeIdx !== this.lastTabsActiveIdx) {
         const hasSelectedVisible = visibleSheets.some((s) => s.index === activeIdx);
+        const from = indicatorBox(
+          this.renderedTabButtons.find((tab) => tab.getAttribute('aria-selected') === 'true'),
+          '::after',
+        );
         this.renderedTabButtons.forEach((tab, visiblePos) => {
           const sIdx = Number(tab.dataset['sheetIdx'] ?? -1);
           const isSelected = sIdx === activeIdx;
@@ -5249,6 +5272,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         });
         this.lastTabsActiveIdx = activeIdx;
         this.revealActiveSheetTabInStrip();
+        glideIndicator(
+          from,
+          this.renderedTabButtons.find((tab) => tab.getAttribute('aria-selected') === 'true'),
+          '::after',
+        );
       }
       if (peersKey !== this.lastTabsPeersKey) {
         this.updateSheetTabPeersInPlace();
@@ -5324,6 +5352,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     addBtn.title = msg.addSheet;
     addBtn.setAttribute('aria-label', msg.addSheet);
 
+    const tabsWereAt = tabPositions(this.renderedTabButtons);
     setChildren(tabsContainer);
     if (this.readOnly) {
       setChildren(strip, listBtn, this.tabsPrevBtnEl, tabsContainer, this.tabsNextBtnEl);
@@ -5428,6 +5457,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.lastTabsActiveIdx = activeIdx;
     this.lastTabsPeersKey = peersKey;
     this.revealActiveSheetTabInStrip();
+    settleTabs(tabsWereAt, nextTabButtons);
   }
 
   private beginTabDrag(down: PointerEvent, sheet: number): void {
@@ -5585,6 +5615,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       'page-break': msg.viewModePageBreak,
       'page-layout': msg.viewModePageLayout,
     };
+    const buttons = [...this.statusViewModeBtns.values()];
+    const pressedBtn = (): HTMLButtonElement | undefined =>
+      buttons.find((btn) => btn.getAttribute('aria-pressed') === 'true');
+    const wasPressed = pressedBtn();
+    const from = indicatorBox(wasPressed, '::before');
     for (const [mode, btn] of this.statusViewModeBtns.entries()) {
       const label = labels[mode];
       if (btn.title !== label) {
@@ -5596,6 +5631,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         btn.setAttribute('aria-pressed', pressed);
       }
     }
+    if (pressedBtn() !== wasPressed) glideIndicator(from, pressedBtn(), '::before');
   }
 
   private ensureStatusBarDom(): void {
@@ -5733,6 +5769,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.statusAggGroupEl.hidden = shouldHide;
       }
       if (!shouldHide && this.lastStatusAggText !== nextAggKey) {
+        // While a selection is being dragged the figures only follow it; once it rests, a change shows.
+        const now = Date.now();
+        const rested = now - this.lastStatusAggAt > 250;
+        this.lastStatusAggAt = now;
+        const before = new Map(
+          (rested ? Array.from(this.statusAggTextEl.children) : []).map((el) => [
+            (el as HTMLElement).dataset['stat'],
+            el.querySelector?.('strong')?.textContent,
+          ]),
+        );
         setChildren(this.statusAggTextEl);
         for (const stat of statItems) {
           const btn = document.createElement('button');
@@ -5759,6 +5805,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
             });
           });
           this.statusAggTextEl.append(btn);
+          if (before.has(stat.id) && before.get(stat.id) !== stat.value) settleFigure(val);
         }
       }
       this.lastStatusAggText = nextAggKey;
@@ -5956,6 +6003,20 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.positionFormulaPopups();
   }
 
+  /** Moves the choice in the suggestion list, round from the last to the first. */
+  private stepAutocomplete(delta: 1 | -1): void {
+    this.acUserNavigated = true;
+    const rows = this.autocompleteEl?.querySelectorAll<HTMLElement>('.rs-ac-item');
+    const from = indicatorBox(rows?.[this.acSelectedIndex], '::before');
+    this.acSelectedIndex = (this.acSelectedIndex + delta + this.acEntries.length) % this.acEntries.length;
+    rows?.forEach((el, idx) => {
+      const selected = idx === this.acSelectedIndex;
+      el.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest' });
+    });
+    glideIndicator(from, rows?.[this.acSelectedIndex], '::before');
+  }
+
   private hideAutocomplete(): void {
     if (this.autocompleteEl) {
       this.autocompleteEl.hidden = true;
@@ -6105,18 +6166,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return false;
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault?.();
-      this.acUserNavigated = true;
-      const delta = ev.key === 'ArrowDown' ? 1 : -1;
-      this.acSelectedIndex =
-        (this.acSelectedIndex + delta + this.acEntries.length) % this.acEntries.length;
-      const rows = this.autocompleteEl?.querySelectorAll('.rs-ac-item');
-      rows?.forEach((el, idx) => {
-        const selected = idx === this.acSelectedIndex;
-        el.setAttribute('aria-selected', selected ? 'true' : 'false');
-        if (selected && typeof (el as HTMLElement).scrollIntoView === 'function') {
-          (el as HTMLElement).scrollIntoView({ block: 'nearest' });
-        }
-      });
+      this.stepAutocomplete(ev.key === 'ArrowDown' ? 1 : -1);
       return true;
     }
     if (ev.key === 'Tab' && !ev.shiftKey) {
@@ -6484,14 +6534,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        this.acUserNavigated = true;
-        const delta = e.key === 'ArrowDown' ? 1 : -1;
-        this.acSelectedIndex =
-          (this.acSelectedIndex + delta + this.acEntries.length) % this.acEntries.length;
-        const rows = this.autocompleteEl?.querySelectorAll('.rs-ac-item');
-        rows?.forEach((el, idx) =>
-          el.setAttribute('aria-selected', idx === this.acSelectedIndex ? 'true' : 'false'),
-        );
+        this.stepAutocomplete(e.key === 'ArrowDown' ? 1 : -1);
         return;
       }
       if (e.key === 'Tab' && !e.shiftKey) {
@@ -7449,8 +7492,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const maxTop = this.rootEl.clientHeight - menu.offsetHeight - 8;
       top = Math.max(8, Math.min(maxTop, point.y));
     }
-    menu.style.left = `${Math.max(8, Math.min(this.rootEl.clientWidth - menu.offsetWidth - 8, point.x))}px`;
+    const left = Math.max(8, Math.min(this.rootEl.clientWidth - menu.offsetWidth - 8, point.x));
+    menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
+    // It opens out of the point or button it belongs to, also where the window's edge pushed it aside.
+    menu.style.setProperty('--rs-origin', `${Math.round(point.x - left)}px ${Math.round(point.y - top)}px`);
     if (!this.inputController?.canPointModeAcceptReference()) {
       if ('x' in at) {
         // Like Excel, a menu opened on the grid highlights nothing until an arrow key or the pointer picks.

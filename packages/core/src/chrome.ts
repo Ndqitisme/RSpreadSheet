@@ -1778,6 +1778,10 @@ export function safeRenderIcon(iconNameOrText: string | undefined, size = 16): s
 }
 
 
+/** The logo's rust. Kept for brief signals (loading edge, unsaved dot), never for controls. */
+const EMBER_LIGHT = '#D75A21';
+const EMBER_DARK = '#F18D57';
+
 function emitStaticPeerTokenVars(): string {
   return PEER_PRESENCE_PALETTE.map(
     (p) => `--rs-peer-${p.slot}-tag:${p.tagFill};--rs-peer-${p.slot}-fill:${p.selectionFill};`,
@@ -1789,14 +1793,14 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     (p) => `--rs-peer-${p.slot}:${isDark ? p.borderDark : p.borderLight};`,
   ).join('');
   const shadowE1 = isDark
-    ? '0 1px 3px rgba(0,0,0,0.35),0 1px 2px rgba(0,0,0,0.2)'
-    : '0 1px 3px rgba(34,30,26,0.08),0 1px 2px rgba(34,30,26,0.04)';
+    ? '0 1px 2px rgba(0,0,0,0.32)'
+    : '0 1px 2px rgba(15,35,50,0.07)';
   const shadowE2 = isDark
-    ? '0 8px 24px rgba(0,0,0,0.45),0 1px 4px rgba(0,0,0,0.25)'
-    : '0 8px 24px rgba(34,30,26,0.14),0 1px 4px rgba(34,30,26,0.07)';
+    ? '0 10px 28px rgba(0,0,0,0.46),0 2px 6px rgba(0,0,0,0.26)'
+    : '0 10px 28px rgba(15,35,50,0.14),0 2px 6px rgba(15,35,50,0.07)';
   const shadowE3 = isDark
-    ? '0 16px 40px rgba(0,0,0,0.5),0 2px 8px rgba(0,0,0,0.3)'
-    : '0 16px 40px rgba(34,30,26,0.18),0 2px 8px rgba(34,30,26,0.08)';
+    ? '0 20px 48px rgba(0,0,0,0.52),0 4px 10px rgba(0,0,0,0.3)'
+    : '0 20px 48px rgba(15,35,50,0.18),0 4px 10px rgba(15,35,50,0.08)';
 
   return (
     `color-scheme:${tokens.mode};` +
@@ -1824,6 +1828,9 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `--rs-accent-indicator:${tokens.accentIndicator};` +
     `--rs-accent-soft:${tokens.selectedHeaderBg};` +
     `--rs-on-accent:${tokens.onAccent};` +
+    `--rs-ember:${isDark ? EMBER_DARK : EMBER_LIGHT};` +
+    `--rs-desk:${isDark ? '#101418' : '#DFE5EA'};` +
+    `--rs-scrim:${isDark ? 'rgba(4,8,12,0.56)' : 'rgba(18,32,44,0.36)'};` +
     `--rs-success:${tokens.success};` +
     `--rs-success-soft:${tokens.successSoft};` +
     `--rs-warning:${tokens.warning};` +
@@ -1870,12 +1877,15 @@ export function buildSpreadsheetShadowCss(): string {
   --rs-radius-md: 8px;
   --rs-radius-menu: 10px;
   --rs-radius-lg: 12px;
-  --rs-duration-press: 90ms;
-  --rs-duration-hover: 140ms;
-  --rs-duration-popup-in: 160ms;
-  --rs-duration-popup-out: 110ms;
+  --rs-duration-press: 80ms;
+  --rs-duration-hover: 120ms;
+  --rs-duration-glide: 160ms;
+  --rs-duration-popup-in: 150ms;
+  --rs-duration-popup-out: 100ms;
   --rs-duration-dialog-in: 220ms;
+  --rs-duration-dialog-out: 140ms;
   --rs-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --rs-ease-pop: cubic-bezier(0.34, 1.4, 0.64, 1);
   --rs-scrollbar-gutter: 14px;
   ${emitStaticPeerTokenVars()}
 }
@@ -2048,6 +2058,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-ribbon-tabs {
   position: relative;
+  isolation: isolate;
   display: flex;
   align-items: stretch;
   gap: 2px;
@@ -2078,8 +2089,23 @@ export function buildSpreadsheetShadowCss(): string {
               background-color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
+.rs-ribbon-tab::before {
+  content: "";
+  position: absolute;
+  inset: 5px 2px;
+  z-index: -1;
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-hover);
+  opacity: 0;
+  transition: opacity var(--rs-duration-hover) var(--rs-ease-out);
+}
+
 .rs-ribbon-tab:hover {
   color: var(--rs-text-primary);
+}
+
+.rs-ribbon-tab:hover::before {
+  opacity: 1;
 }
 
 .rs-ribbon-tab[aria-checked="true"],
@@ -2097,6 +2123,7 @@ export function buildSpreadsheetShadowCss(): string {
   height: 2px;
   border-radius: 2px 2px 0 0;
   background: var(--rs-accent);
+  transform-origin: left center;
 }
 
 .rs-ribbon-right {
@@ -2527,7 +2554,39 @@ export function buildSpreadsheetShadowCss(): string {
   line-height: 18px;
   cursor: pointer;
   transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              border-color var(--rs-duration-hover) var(--rs-ease-out),
               color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+/* Only the icon moves on a press, so a button held under the pointer keeps its size and its hit area. */
+.rs-btn svg {
+  transition: scale var(--rs-duration-press) var(--rs-ease-out),
+              rotate var(--rs-duration-glide) var(--rs-ease-pop),
+              translate var(--rs-duration-press) var(--rs-ease-out);
+}
+
+.rs-btn:active:not(:disabled) svg {
+  scale: 0.88;
+}
+
+.rs-btn[data-cmd="undo"]:active:not(:disabled) svg {
+  rotate: -28deg;
+}
+
+.rs-btn[data-cmd="redo"]:active:not(:disabled) svg {
+  rotate: 28deg;
+}
+
+.rs-btn:is([data-cmd="save-file"], [data-cmd="save-as"]):active:not(:disabled) svg {
+  translate: 0 1.5px;
+}
+
+.rs-add-sheet-btn:hover:not(:disabled) svg {
+  rotate: 90deg;
+}
+
+.rs-btn:hover:not(:disabled) .rs-rb-menu-pill-chev svg {
+  translate: 0 1px;
 }
 
 .rs-menu-btn {
@@ -2567,7 +2626,12 @@ export function buildSpreadsheetShadowCss(): string {
   background: var(--rs-accent-strong);
   color: var(--rs-on-accent);
   border-color: var(--rs-accent-strong);
+}
+
+:is(.rs-btn-primary, .rs-btn-secondary) {
   transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              border-color var(--rs-duration-hover) var(--rs-ease-out),
+              color var(--rs-duration-hover) var(--rs-ease-out),
               transform var(--rs-duration-press) var(--rs-ease-out);
 }
 
@@ -2576,7 +2640,7 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-on-accent);
 }
 
-.rs-btn-primary:active:not(:disabled) {
+:is(.rs-btn-primary, .rs-btn-secondary):active:not(:disabled) {
   transform: scale(0.97);
 }
 
@@ -2586,13 +2650,41 @@ export function buildSpreadsheetShadowCss(): string {
   border: 1px solid var(--rs-border-strong);
 }
 
+.rs-btn-secondary:hover:not(:disabled) {
+  border-color: var(--rs-border-control);
+}
+
+/* Fields: the border answers the pointer, a soft halo marks the one being typed in. */
+:is(.rs-select, .rs-input, .rs-name-box) {
+  transition: border-color var(--rs-duration-hover) var(--rs-ease-out),
+              box-shadow var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+:is(.rs-select, .rs-input, .rs-name-box, .rs-formula-capsule):hover:not(:disabled, :focus-within) {
+  border-color: var(--rs-text-secondary);
+}
+
+.rs-root :is(.rs-select, .rs-input, .rs-name-box):focus-visible {
+  border-color: var(--rs-accent);
+  outline: 1px solid var(--rs-accent);
+  outline-offset: 0;
+  box-shadow: 0 0 0 4px var(--rs-accent-soft);
+}
+
+/* These strips clip what leaves them. */
+.rs-root :is(.rs-toolbar, .rs-footer) :is(.rs-select, .rs-input):focus-visible {
+  outline-width: 2px;
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
 .rs-select {
   height: 28px;
   padding: 0 22px 0 8px;
   border: 1px solid var(--rs-border-control);
   border-radius: var(--rs-radius-sm);
   background-color: var(--rs-bg-surface);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236B7280' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%234E5A64' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 6px center;
   background-size: 12px 12px;
@@ -2612,7 +2704,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 :host([theme="dark"]) .rs-select,
 .rs-root[data-rs-theme="dark"] .rs-select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23A3AEB7' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
 
 .rs-zoom-select {
@@ -2639,6 +2731,7 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 12px;
   font-weight: 600;
   line-height: 18px;
+  animation: rs-rise-in var(--rs-duration-dialog-in) var(--rs-ease-out);
 }
 
 .rs-error-banner-text {
@@ -2663,8 +2756,8 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: color-mix(in srgb, var(--rs-grid-bg, var(--rs-surface)) 78%, transparent);
-  backdrop-filter: blur(2px);
+  background: color-mix(in srgb, var(--rs-grid-bg, var(--rs-surface)) 82%, transparent);
+  animation: rs-fade-in var(--rs-duration-popup-in) linear;
 }
 .rs-loading-card {
   width: min(360px, 100%);
@@ -2673,7 +2766,8 @@ export function buildSpreadsheetShadowCss(): string {
   border: 1px solid var(--rs-border-strong);
   background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+  box-shadow: var(--rs-shadow-e2);
+  animation: rs-rise-in var(--rs-duration-dialog-in) var(--rs-ease-out);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2705,19 +2799,19 @@ export function buildSpreadsheetShadowCss(): string {
   height: 6px;
   width: 100%;
   border-radius: 999px;
-  background: var(--rs-bg-subtle, rgba(128, 120, 110, 0.18));
+  background: var(--rs-bg-active);
   overflow: hidden;
 }
 .rs-loading-bar {
   height: 100%;
   width: 0%;
   border-radius: 999px;
-  background: var(--rs-accent-strong, #2e7de0);
-  transition: width 80ms linear;
+  background: linear-gradient(90deg, var(--rs-accent-strong), var(--rs-accent) 62%, var(--rs-ember));
+  transition: width 180ms var(--rs-ease-out);
 }
 .rs-loading-bar[data-indeterminate="true"] {
   width: 36%;
-  animation: rs-loading-slide 1.1s ease-in-out infinite;
+  animation: rs-loading-slide 1.2s cubic-bezier(0.5, 0, 0.3, 1) infinite;
 }
 @keyframes rs-loading-slide {
   0% { transform: translateX(-110%); }
@@ -2867,7 +2961,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-formula-capsule:focus-within {
   border-color: var(--rs-accent);
-  box-shadow: 0 0 0 2px var(--rs-accent-soft);
+  box-shadow: 0 0 0 1px var(--rs-accent), 0 0 0 4px var(--rs-accent-soft);
 }
 
 .rs-fx-badge {
@@ -2883,6 +2977,11 @@ export function buildSpreadsheetShadowCss(): string {
   font-style: italic;
   font-weight: 600;
   flex: 0 0 auto;
+  transition: color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-formula-capsule:focus-within .rs-fx-badge {
+  color: var(--rs-accent-text);
 }
 
 .rs-formula-input-wrap {
@@ -2939,10 +3038,12 @@ export function buildSpreadsheetShadowCss(): string {
   max-height: 240px;
   overflow-y: auto;
   padding: 4px;
+  isolation: isolate;
   transform-origin: top left;
 }
 
 .rs-ac-item {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -2951,8 +3052,23 @@ export function buildSpreadsheetShadowCss(): string {
   cursor: pointer;
 }
 
-.rs-ac-item:hover,
-.rs-ac-item[aria-selected="true"] {
+/*
+ * One highlight per list, drawn under the rows' text. motion.ts slides it from the row it leaves to the
+ * row it reaches; without motion it is simply there.
+ */
+:is(.rs-ac-item, .rs-menu-item, .rs-list-option, .rs-view-mode-btn)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+}
+
+.rs-ac-item:hover::before {
+  background: var(--rs-bg-hover);
+}
+
+.rs-ac-item[aria-selected="true"]::before {
   background: var(--rs-accent-soft);
 }
 
@@ -3046,9 +3162,9 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   align-items: center;
   border-radius: 4px;
-  border: 1px solid #d97706;
-  background: rgba(245, 158, 11, 0.12);
-  color: #92400e;
+  border: 1px solid color-mix(in srgb, var(--rs-warning) 45%, transparent);
+  background: var(--rs-warning-soft);
+  color: var(--rs-warning);
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
@@ -3070,15 +3186,6 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0 7px;
 }
 
-:host([theme="dark"]) .rs-formula-status-badge,
-.rs-root[data-rs-theme="dark"] .rs-formula-status-badge,
-:host([theme="dark"]) .rs-stale-chip,
-.rs-root[data-rs-theme="dark"] .rs-stale-chip {
-  border-color: #f59e0b;
-  background: rgba(245, 158, 11, 0.18);
-  color: #fcd34d;
-}
-
 .rs-formula-ref-chip {
   display: inline-flex;
   align-items: center;
@@ -3093,6 +3200,7 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
 .rs-formula-ref-chip:hover {
@@ -3251,12 +3359,7 @@ export function buildSpreadsheetShadowCss(): string {
   inset: 0;
   z-index: 12;
   overflow: auto;
-  background: #E7E3DC;
-}
-
-:host([theme="dark"]) .rs-page-layout-stage,
-.rs-root[data-rs-theme="dark"] .rs-page-layout-stage {
-  background: #201E1B;
+  background: var(--rs-desk);
 }
 
 .rs-page-layout-track {
@@ -3270,9 +3373,9 @@ export function buildSpreadsheetShadowCss(): string {
   left: 50%;
   transform: translateX(-50%);
   background: #FFFFFF;
-  border: 1px solid #CFC9BF;
+  border: 1px solid #C9D0D6;
   border-radius: 3px;
-  box-shadow: 0 8px 24px rgba(24, 22, 19, 0.16), 0 1px 4px rgba(24, 22, 19, 0.08);
+  box-shadow: 0 8px 24px rgba(15, 35, 50, 0.16), 0 1px 4px rgba(15, 35, 50, 0.08);
   overflow: hidden;
 }
 
@@ -3371,6 +3474,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-sheet-tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
@@ -3388,10 +3492,15 @@ export function buildSpreadsheetShadowCss(): string {
   font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-tab-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
-  transition: background-color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
 .rs-sheet-tab:hover {
@@ -3404,7 +3513,18 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-accent-text);
   font-weight: 600;
   border-color: var(--rs-border);
-  border-bottom-color: var(--rs-accent);
+  border-bottom-color: transparent;
+}
+
+.rs-sheet-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  bottom: -2px;
+  height: 2px;
+  background: var(--rs-accent);
+  transform-origin: left center;
 }
 
 .rs-tab-colored {
@@ -3417,7 +3537,9 @@ export function buildSpreadsheetShadowCss(): string {
   width: 2px;
   height: 22px;
   margin: 0 -3px;
+  border-radius: 1px;
   background: var(--rs-accent);
+  animation: rs-fade-in var(--rs-duration-hover) linear;
 }
 
 .rs-fill-options {
@@ -3426,6 +3548,18 @@ export function buildSpreadsheetShadowCss(): string {
   background: var(--rs-bg-surface);
   border-color: var(--rs-border);
   box-shadow: var(--rs-shadow-e2);
+  transform-origin: top left;
+  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
+/* Shows where a fill landed. Drawn over the canvas, so the grid is not repainted for it. */
+.rs-range-flash {
+  position: absolute;
+  z-index: 11;
+  border-radius: 2px;
+  background: var(--rs-accent);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .rs-note {
@@ -3558,6 +3692,10 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-warning);
 }
 
+.rs-sync-chip:is([data-state="connecting"], [data-state="reconnecting"]) {
+  animation: rs-breathe 1.4s ease-in-out infinite;
+}
+
 .rs-sync-chip[data-state="error"] {
   background: var(--rs-error-soft);
   color: var(--rs-error);
@@ -3580,10 +3718,20 @@ export function buildSpreadsheetShadowCss(): string {
   border: 1px solid var(--rs-border);
   border-radius: var(--rs-radius-sm);
   background: var(--rs-bg-surface);
+  isolation: isolate;
   flex: 0 0 auto;
 }
 
+.rs-btn.rs-view-mode-btn[aria-pressed="true"] {
+  background: transparent;
+}
+
+.rs-view-mode-btn[aria-pressed="true"]::before {
+  background: var(--rs-accent-soft);
+}
+
 .rs-btn.rs-view-mode-btn {
+  position: relative;
   width: 24px;
   min-width: 24px;
   height: 22px;
@@ -3600,7 +3748,8 @@ export function buildSpreadsheetShadowCss(): string {
   overflow-y: auto;
   padding: 4px;
   border-radius: var(--rs-radius-menu);
-  transform-origin: top left;
+  isolation: isolate;
+  transform-origin: var(--rs-origin, top left);
 }
 
 .rs-menu-check {
@@ -3614,6 +3763,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-menu-item {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3632,8 +3782,29 @@ export function buildSpreadsheetShadowCss(): string {
   cursor: pointer;
 }
 
-.rs-menu-item:hover:not(:disabled) {
+.rs-menu-item:is(:hover, :focus-visible):not(:disabled)::before {
   background: var(--rs-bg-hover);
+}
+
+.rs-menu-item[data-danger="true"]:is(:hover, :focus-visible):not(:disabled)::before {
+  background: var(--rs-error-soft);
+}
+
+.rs-menu-item:active:not(:disabled)::before {
+  background: var(--rs-bg-active);
+}
+
+.rs-root .rs-menu-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.rs-menu-item svg {
+  color: var(--rs-text-secondary);
+}
+
+.rs-menu-item[data-danger="true"] svg,
+.rs-menu-item .rs-menu-check svg {
+  color: inherit;
 }
 
 .rs-menu-item:disabled {
@@ -3700,6 +3871,7 @@ export function buildSpreadsheetShadowCss(): string {
   min-height: 0;
   overflow-y: auto;
   padding: 4px;
+  isolation: isolate;
   border-bottom: 1px solid var(--rs-separator);
 }
 
@@ -3884,6 +4056,7 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0 4px;
   border-radius: var(--rs-radius-sm);
   cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
 .rs-filter-row:hover {
@@ -3898,10 +4071,64 @@ export function buildSpreadsheetShadowCss(): string {
   overflow: hidden;
 }
 
-.rs-filter-checkbox {
+/* Ticks and radio dots pop in from the middle of the box. */
+:is(.rs-filter-checkbox, .rs-check > input) {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-content: center;
   width: 16px;
   height: 16px;
-  accent-color: var(--rs-accent-strong);
+  margin: 0;
+  border: 1.5px solid var(--rs-border-control);
+  border-radius: 4px;
+  background: var(--rs-bg-surface);
+  cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
+              border-color var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+.rs-check > input[type="radio"] {
+  border-radius: 50%;
+}
+
+:is(.rs-filter-checkbox, .rs-check > input)::before {
+  content: "";
+  width: 11px;
+  height: 11px;
+  background: var(--rs-on-accent);
+  clip-path: polygon(12% 50%, 24% 38%, 41% 55%, 77% 17%, 89% 29%, 41% 79%);
+  scale: 0;
+  transition: scale var(--rs-duration-glide) var(--rs-ease-pop);
+}
+
+.rs-check > input[type="radio"]::before {
+  clip-path: circle(32%);
+}
+
+:is(.rs-filter-checkbox, .rs-check > input):hover:not(:disabled) {
+  border-color: var(--rs-accent);
+}
+
+:is(.rs-filter-checkbox, .rs-check > input):is(:checked, :indeterminate) {
+  border-color: var(--rs-accent);
+  background: var(--rs-accent-strong);
+}
+
+:is(.rs-filter-checkbox, .rs-check > input):is(:checked, :indeterminate)::before {
+  scale: 1;
+}
+
+:is(.rs-filter-checkbox, .rs-check > input[type="checkbox"]):indeterminate::before {
+  clip-path: inset(41% 12%);
+}
+
+@media (forced-colors: active) {
+  :is(.rs-filter-checkbox, .rs-check > input) {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
 }
 
 .rs-filter-foot {
@@ -3963,10 +4190,10 @@ export function buildSpreadsheetShadowCss(): string {
   width: 18px;
   height: 18px;
   padding: 0;
-  border: 1px solid rgba(120, 113, 108, 0.38);
+  border: 1px solid rgba(96, 112, 124, 0.38);
   border-radius: 3px;
   cursor: pointer;
-  transition: transform 90ms var(--rs-ease-out);
+  transition: transform var(--rs-duration-press) var(--rs-ease-out);
 }
 
 .rs-swatch-cell:hover {
@@ -4024,8 +4251,9 @@ export function buildSpreadsheetShadowCss(): string {
   border-radius: 4px;
   background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--rs-shadow-e1);
   cursor: pointer;
+  transition: background-color var(--rs-duration-hover) var(--rs-ease-out);
 }
 
 .rs-list-arrow:hover {
@@ -4113,9 +4341,11 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 2px;
   overflow-y: auto;
   max-height: 224px;
+  isolation: isolate;
 }
 
 .rs-list-option {
+  position: relative;
   display: flex;
   align-items: center;
   min-height: 28px;
@@ -4126,12 +4356,11 @@ export function buildSpreadsheetShadowCss(): string {
   user-select: none;
 }
 
-.rs-list-option:hover,
-.rs-list-option-active {
+.rs-list-option:is(:hover, .rs-list-option-active)::before {
   background: var(--rs-bg-hover);
 }
 
-.rs-list-option[aria-selected="true"] {
+.rs-list-option[aria-selected="true"]::before {
   background: var(--rs-accent-soft);
 }
 
@@ -4379,6 +4608,8 @@ export function buildSpreadsheetShadowCss(): string {
   height: 100%;
   border-radius: 999px;
   background: var(--rs-accent-strong);
+  transform-origin: left center;
+  animation: rs-grow-x 420ms var(--rs-ease-out);
 }
 
 .rs-stats-bar-metric {
@@ -4396,11 +4627,12 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: rgba(20, 18, 16, 0.42);
+  background: var(--rs-scrim);
+  animation: rs-fade-in var(--rs-duration-popup-in) linear;
 }
 
 .rs-modal-scrim[data-ref-picking="true"] {
-  background: rgba(20, 18, 16, 0.06);
+  background: rgba(18, 32, 44, 0.05);
   pointer-events: none;
 }
 
@@ -4478,7 +4710,20 @@ export function buildSpreadsheetShadowCss(): string {
   border-radius: var(--rs-radius-lg);
   box-shadow: var(--rs-shadow-e3);
   overflow: hidden;
-  animation: rs-popup-in var(--rs-duration-dialog-in) var(--rs-ease-out);
+  animation: rs-dialog-in var(--rs-duration-dialog-in) var(--rs-ease-out);
+}
+
+.rs-modal-scrim[data-dock="right"] > .rs-dialog {
+  animation-name: rs-dock-in;
+}
+
+/* One dialog opening the next keeps the backdrop as it is. */
+.rs-modal-scrim[data-chained] {
+  animation: none;
+}
+
+.rs-dialog-error:not([hidden]) {
+  animation: rs-rise-in var(--rs-duration-popup-in) var(--rs-ease-out);
 }
 
 .rs-dialog-head {
@@ -4553,8 +4798,8 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-print-warn {
   padding: 6px 8px;
   border-radius: var(--rs-radius-sm);
-  border: 1px solid var(--rs-warning, #B45309);
-  background: rgba(180, 83, 9, 0.08);
+  border: 1px solid color-mix(in srgb, var(--rs-warning) 45%, transparent);
+  background: var(--rs-warning-soft);
   color: var(--rs-text-primary);
   font-size: 11.5px;
   line-height: 1.45;
@@ -4572,17 +4817,12 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 1 1 360px;
   min-width: 0;
   min-height: 280px;
-  background: #ECE8E1;
+  background: var(--rs-desk);
   padding: 12px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   overflow: hidden;
-}
-
-:host([theme='dark']) .rs-print-preview-pane,
-.rs-root[data-rs-theme='dark'] .rs-print-preview-pane {
-  background: #23211E;
 }
 
 .rs-print-pager {
@@ -4624,9 +4864,9 @@ export function buildSpreadsheetShadowCss(): string {
   max-width: 100%;
   max-height: 100%;
   background: #FFFFFF;
-  border: 1px solid #CFC9BF;
+  border: 1px solid #C9D0D6;
   border-radius: 3px;
-  box-shadow: 0 6px 20px rgba(24, 22, 19, 0.16), 0 1px 3px rgba(24, 22, 19, 0.08);
+  box-shadow: 0 6px 20px rgba(15, 35, 50, 0.16), 0 1px 3px rgba(15, 35, 50, 0.08);
   overflow: hidden;
 }
 
@@ -4696,11 +4936,6 @@ export function buildSpreadsheetShadowCss(): string {
   min-height: 24px;
   font-size: 13px;
   line-height: 20px;
-}
-
-.rs-check > input {
-  margin: 0;
-  accent-color: var(--rs-accent);
 }
 
 .rs-dialog-section {
@@ -4963,6 +5198,23 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 13px;
   line-height: 20px;
   pointer-events: none;
+  animation: rs-notice-in var(--rs-duration-dialog-in) var(--rs-ease-out);
+}
+
+.rs-notice::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 9px;
+  border-radius: 50%;
+  background: var(--rs-accent);
+  vertical-align: 1px;
+  animation: rs-pop-in 320ms var(--rs-ease-pop) both 60ms;
+}
+
+.rs-notice[data-tone="error"]::before {
+  background: var(--rs-error);
 }
 
 .rs-error-banner:not([hidden]) ~ .rs-notice {
@@ -4989,15 +5241,47 @@ export function buildSpreadsheetShadowCss(): string {
   border-top: 1px solid var(--rs-border);
 }
 
+@keyframes rs-fade-in {
+  from { opacity: 0; }
+}
 @keyframes rs-popup-in {
   from {
     opacity: 0;
-    transform: scale(0.96);
+    transform: translateY(-3px) scale(0.97);
   }
-  to {
-    opacity: 1;
-    transform: scale(1);
+}
+@keyframes rs-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
   }
+}
+@keyframes rs-dock-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+@keyframes rs-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes rs-notice-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+}
+@keyframes rs-pop-in {
+  from { scale: 0; }
+}
+@keyframes rs-grow-x {
+  from { transform: scaleX(0); }
+}
+@keyframes rs-breathe {
+  50% { opacity: 0.55; }
 }
 
 /* 1280px..1360px compact density preserving exact Row 1 == Row 2 matrix parity (220px == 220px) */
@@ -5185,8 +5469,8 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-save-warning-list {
   padding: 10px 14px 10px 28px;
   border-radius: 8px;
-  border: 1px solid rgba(180,83,9,.28);
-  background: rgba(245,158,11,.08);
+  border: 1px solid color-mix(in srgb, var(--rs-warning) 45%, transparent);
+  background: var(--rs-warning-soft);
 }
 .rs-save-warning-list li + li {
   margin-top: 6px;
@@ -5198,18 +5482,40 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-secondary);
 }
 
-/* Reduced motion compliance (docs/DESIGN.md §5) */
+/* Reduced motion (docs/DESIGN.md §5): nothing slides, scales or loops; what appears only fades, briefly. */
 @media (prefers-reduced-motion: reduce) {
   :host {
     --rs-duration-press: 0ms;
     --rs-duration-hover: 0ms;
+    --rs-duration-glide: 0ms;
     --rs-duration-popup-in: 110ms;
     --rs-duration-popup-out: 90ms;
     --rs-duration-dialog-in: 110ms;
+    --rs-duration-dialog-out: 90ms;
   }
-  @keyframes rs-popup-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
+  @keyframes rs-popup-in { from { opacity: 0; } }
+  @keyframes rs-dialog-in { from { opacity: 0; } }
+  @keyframes rs-dock-in { from { opacity: 0; } }
+  @keyframes rs-rise-in { from { opacity: 0; } }
+  @keyframes rs-notice-in { from { opacity: 0; } }
+  .rs-notice::before,
+  .rs-stats-bar-fill,
+  .rs-sync-chip {
+    animation: none;
+  }
+  .rs-loading-bar[data-indeterminate="true"] {
+    width: 100%;
+    animation: none;
+    opacity: 0.5;
+  }
+  .rs-btn svg {
+    scale: none !important;
+    rotate: none !important;
+    translate: none !important;
+  }
+  .rs-btn:is(.rs-btn-primary, .rs-btn-secondary):active:not(:disabled),
+  .rs-swatch-cell:hover {
+    transform: none;
   }
 }
 `;
