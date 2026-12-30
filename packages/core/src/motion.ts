@@ -203,6 +203,9 @@ export function bindOverlayMotion(root: HTMLElement, layer: HTMLElement): () => 
     const space = stageForGhosts();
     if (root.dataset['rsTheme']) space.stage.dataset['rsTheme'] = root.dataset['rsTheme'];
     space.stage.append(copy);
+    // Inserting the copy starts the opening animations of everything in it again: without this, a dialog that
+    // closes would vanish for a frame and come back before it fades.
+    for (const replay of copy.getAnimations?.({ subtree: true }) ?? []) replay.cancel();
     space.live += 1;
     const duration = isDialog ? DIALOG_OUT_MS : POPUP_OUT_MS;
     const fade = copy.animate([{ opacity: 1 }, { opacity: 0 }], { duration, easing: 'ease-in', fill: 'forwards' });

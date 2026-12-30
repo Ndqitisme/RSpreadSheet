@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  bindOverlayMotion,
   flashBlock,
   glideIndicator,
   indicatorBox,
@@ -117,4 +118,50 @@ test('a filled block flashes only where it is on screen, and leaves nothing behi
 
   flashBlock(stage, { left: 0, top: 700, right: 100, bottom: 900 });
   assert.equal(stage.children.length, 0);
+});
+
+test('A closing dialog fades from its open state: its copy does not play the opening again', () => {
+  const steps = [];
+  let report;
+  const observer = globalThis.MutationObserver;
+  globalThis.MutationObserver = class {
+    constructor(callback) {
+      report = callback;
+    }
+    observe() {}
+    disconnect() {}
+  };
+  const node = (over = {}) => ({
+    style: {},
+    dataset: {},
+    classList: { contains: (name) => name === 'rs-modal-scrim' },
+    setAttribute() {},
+    removeAttribute() {},
+    append() {},
+    remove() {},
+    getElementsByTagName: () => [],
+    querySelectorAll: () => [],
+    ...over,
+  });
+  try {
+    const copy = node({
+      getAnimations: () => [{ cancel: () => steps.push('opening stopped') }],
+      animate: () => (steps.push('fade'), {}),
+    });
+    const root = node({
+      isConnected: true,
+      attachShadow() {},
+      getRootNode: () => node({ adoptedStyleSheets: [{}] }),
+      ownerDocument: {
+        defaultView: { matchMedia: () => ({ matches: false }) },
+        createElement: () => node({ isConnected: true, attachShadow: () => node() }),
+      },
+      animate() {},
+    });
+    bindOverlayMotion(root, node());
+    report([{ addedNodes: [], removedNodes: [node({ cloneNode: () => copy })] }]);
+    assert.deepEqual(steps, ['opening stopped', 'fade']);
+  } finally {
+    globalThis.MutationObserver = observer;
+  }
 });

@@ -128,7 +128,7 @@ export const LIGHT_CANVAS_TOKENS: Readonly<CanvasThemeTokens> = Object.freeze({
   accentStrongHover: '#00547E',
   accentText: '#005D8C',
   accentIndicator: '#107EB7',
-  selectedHeaderBg: '#C7E9FD',
+  selectedHeaderBg: '#CFEAFA',
   onAccent: '#FFFFFF',
   success: '#1F6B41',
   successSoft: '#E0F7E9',

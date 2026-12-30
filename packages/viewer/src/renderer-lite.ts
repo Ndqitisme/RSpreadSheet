@@ -284,7 +284,7 @@ export const LIGHT_PALETTE: ViewerPalette = {
   accent: '#107EB7',
   accentStrong: '#026392',
   accentText: '#005D8C',
-  selectedHeaderBg: '#C7E9FD',
+  selectedHeaderBg: '#CFEAFA',
   selectionFill: 'rgba(16, 126, 183, 0.10)',
   findWash: 'rgba(232, 164, 40, 0.22)',
   findActiveWash: 'rgba(232, 164, 40, 0.42)',

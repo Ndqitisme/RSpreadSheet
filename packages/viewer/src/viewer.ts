@@ -86,7 +86,7 @@ const VIEWER_CSS = `
 .rsv-root[data-theme="dark"] .rsv-find-input{border-color:#808B95}
 .rsv-find-count{min-width:34px;text-align:center;color:#3E4751;font-variant-numeric:tabular-nums}
 .rsv-root[data-theme="dark"] .rsv-find-count{color:#BCC3CB}
-.rsv-find-case[data-on="true"]{background:#C7E9FD;color:#005D8C;border-color:#107EB7}
+.rsv-find-case[data-on="true"]{background:#CFEAFA;color:#005D8C;border-color:#107EB7}
 .rsv-root[data-theme="dark"] .rsv-find-case[data-on="true"]{background:#1C3A4E;color:#7EC8F2;border-color:#44A2D9}
 .rsv-menu{position:absolute;z-index:30;display:none;min-width:144px;padding:4px;border:1px solid #B2BCC4;border-radius:6px;background:#FFFFFF;box-shadow:0 6px 20px rgba(0,0,0,.14)}
 .rsv-root[data-theme="dark"] .rsv-menu{border-color:#454E58;background:#1A1F23;box-shadow:0 6px 20px rgba(0,0,0,.45)}
