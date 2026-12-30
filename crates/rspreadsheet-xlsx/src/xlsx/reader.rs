@@ -230,6 +230,7 @@ const REL_TYPE_HYPERLINK: &str =
 #[derive(Clone, Debug)]
 pub(super) struct SharedStringEntry {
     pub(super) plain: String,
+    #[allow(dead_code)]
     runs: Option<Vec<RichTextRun>>,
 }
 
@@ -1528,8 +1529,69 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
+/// Where a part's XML comes from. One type for both ways of loading, so that the parser below is
+/// compiled once: the editor's download has a size limit.
+enum XmlSource<'a> {
+    Part(Box<BufReader<OpcEntryStream<SharedBytes>>>),
+    Borrowed(&'a mut dyn BufRead),
+}
+
+impl XmlSource<'_> {
+    fn part(stream: OpcEntryStream<SharedBytes>) -> Self {
+        Self::Part(Box::new(BufReader::with_capacity(64 * 1024, stream)))
+    }
+
+    fn part_ref(&self) -> Option<&OpcEntryStream<SharedBytes>> {
+        match self {
+            Self::Part(part) => Some(part.get_ref()),
+            Self::Borrowed(_) => None,
+        }
+    }
+
+    fn into_part(self) -> Option<OpcEntryStream<SharedBytes>> {
+        match self {
+            Self::Part(part) => Some(part.into_inner()),
+            Self::Borrowed(_) => None,
+        }
+    }
+
+    fn take_part_error(&mut self) -> Option<OpcError> {
+        match self {
+            Self::Part(part) => part.get_mut().take_error(),
+            Self::Borrowed(_) => None,
+        }
+    }
+}
+
+impl std::io::Read for XmlSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Part(part) => part.read(buf),
+            Self::Borrowed(part) => part.read(buf),
+        }
+    }
+}
+
+impl BufRead for XmlSource<'_> {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match self {
+            Self::Part(part) => part.fill_buf(),
+            Self::Borrowed(part) => part.fill_buf(),
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, amount: usize) {
+        match self {
+            Self::Part(part) => part.consume(amount),
+            Self::Borrowed(part) => part.consume(amount),
+        }
+    }
+}
+
 struct SstStreamState {
-    reader: Reader<BufReader<OpcEntryStream<SharedBytes>>>,
+    reader: Reader<XmlSource<'static>>,
     buf: Vec<u8>,
     item_buf: Vec<u8>,
     val_buf: Vec<u8>,
@@ -1538,7 +1600,7 @@ struct SstStreamState {
 }
 
 struct SheetStreamState {
-    reader: Reader<BufReader<OpcEntryStream<SharedBytes>>>,
+    reader: Reader<XmlSource<'static>>,
     sheet_id: SheetId,
     target_path: String,
     sheet_rels: Vec<OpcRelationship>,
@@ -1787,8 +1849,7 @@ impl XlsxStreamLoader {
 
         let stage = match pkg.stream_entry(&sst_path, &budget).map_err(map_opc_err)? {
             Some(stream) => {
-                let buf_reader = BufReader::with_capacity(64 * 1024, stream);
-                let mut reader = Reader::from_reader(buf_reader);
+                let mut reader = Reader::from_reader(XmlSource::part(stream));
                 reader.config_mut().trim_text(false);
                 StreamLoaderStage::SharedStrings(Box::new(SstStreamState {
                     reader,
@@ -1834,12 +1895,18 @@ impl XlsxStreamLoader {
     pub fn progress(&self) -> (u64, u64, XlsxLoadPhase) {
         let (in_flight, phase) = match &self.stage {
             StreamLoaderStage::SharedStrings(st) => (
-                st.reader.get_ref().get_ref().emitted_bytes(),
+                st.reader
+                    .get_ref()
+                    .part_ref()
+                    .map_or(0, OpcEntryStream::emitted_bytes),
                 XlsxLoadPhase::SharedStrings,
             ),
             StreamLoaderStage::NextSheet => (0, XlsxLoadPhase::Worksheets),
             StreamLoaderStage::SheetStream(st) => (
-                st.reader.get_ref().get_ref().emitted_bytes(),
+                st.reader
+                    .get_ref()
+                    .part_ref()
+                    .map_or(0, OpcEntryStream::emitted_bytes),
                 XlsxLoadPhase::Worksheets,
             ),
             StreamLoaderStage::Finalize => (0, XlsxLoadPhase::Finalizing),
@@ -1914,7 +1981,9 @@ impl XlsxStreamLoader {
                     if reached_eof {
                         let prev = std::mem::replace(&mut self.stage, StreamLoaderStage::NextSheet);
                         if let StreamLoaderStage::SharedStrings(st_owned) = prev {
-                            let mut stream = st_owned.reader.into_inner().into_inner();
+                            let Some(mut stream) = st_owned.reader.into_inner().into_part() else {
+                                unreachable!("the loader reads package parts");
+                            };
                             if let Some(opc_err) = stream.take_error() {
                                 return Err(map_opc_err(opc_err));
                             }
@@ -1924,9 +1993,7 @@ impl XlsxStreamLoader {
                             self.completed_streamed_bytes =
                                 self.completed_streamed_bytes.saturating_add(uncomp);
                         }
-                    } else if let Some(opc_err) =
-                        st.reader.get_mut().get_mut().take_error()
-                    {
+                    } else if let Some(opc_err) = st.reader.get_mut().take_part_error() {
                         return Err(map_opc_err(opc_err));
                     }
                 }
@@ -2043,8 +2110,7 @@ impl XlsxStreamLoader {
                     else {
                         return Err(IoError::MissingRequiredPart(target_path));
                     };
-                    let buf_reader = BufReader::with_capacity(64 * 1024, sheet_stream);
-                    let mut reader = Reader::from_reader(buf_reader);
+                    let mut reader = Reader::from_reader(XmlSource::part(sheet_stream));
                     reader.config_mut().trim_text(false);
                     let hyperlink_targets: HashMap<String, String> = sheet_rels
                         .iter()
@@ -2365,7 +2431,9 @@ impl XlsxStreamLoader {
                     if reached_eof {
                         let prev = std::mem::replace(&mut self.stage, StreamLoaderStage::NextSheet);
                         if let StreamLoaderStage::SheetStream(st_owned) = prev {
-                            let mut stream = st_owned.reader.into_inner().into_inner();
+                            let Some(mut stream) = st_owned.reader.into_inner().into_part() else {
+                                unreachable!("the loader reads package parts");
+                            };
                             if let Some(opc_err) = stream.take_error() {
                                 return Err(map_opc_err(opc_err));
                             }
@@ -2403,9 +2471,7 @@ impl XlsxStreamLoader {
                             )?;
                             self.wb_decl_idx_to_sheet_id.push(Some(st_owned.sheet_id));
                         }
-                    } else if let Some(opc_err) =
-                        st.reader.get_mut().get_mut().take_error()
-                    {
+                    } else if let Some(opc_err) = st.reader.get_mut().take_part_error() {
                         return Err(map_opc_err(opc_err));
                     }
                 }
@@ -2755,12 +2821,12 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
 /// - Leaves `font_size_pt: None` when `<sz>` is omitted in `<rPr>`.
 /// - Skips `<rPh>` (phonetic furigana) and `<phoneticPr>`.
 /// - Interns each `<si>` once into `strings` so `t="s"` cells resolve in `O(1)`.
-fn parse_shared_strings_xml_reader<R: BufRead>(
-    src: R,
+fn parse_shared_strings_xml_reader(
+    src: &mut dyn BufRead,
     palette: &ColorPalette,
     wb: &mut Workbook,
 ) -> Result<Vec<InternedSharedString>, IoError> {
-    let mut reader = Reader::from_reader(src);
+    let mut reader = Reader::from_reader(XmlSource::Borrowed(src));
     reader.config_mut().trim_text(false);
 
     let mut items = Vec::new();
@@ -2953,8 +3019,8 @@ struct ParsedRowCell {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_worksheet_xml_reader<R: BufRead>(
-    src: R,
+fn parse_worksheet_xml_reader(
+    src: &mut dyn BufRead,
     sheet_rels: &[OpcRelationship],
     _sheet_dir: &str,
     wb: &mut Workbook,
@@ -2969,7 +3035,7 @@ fn parse_worksheet_xml_reader<R: BufRead>(
     sheet_protections: &mut Vec<(SheetId, String)>,
     unsupported: &mut UnsupportedContentReport,
 ) -> Result<(), IoError> {
-    let mut reader = Reader::from_reader(src);
+    let mut reader = Reader::from_reader(XmlSource::Borrowed(src));
     reader.config_mut().trim_text(false);
 
     let hyperlink_targets: HashMap<&str, &str> = sheet_rels
@@ -3710,7 +3776,11 @@ struct SheetParseScratch {
     cell_buf: Vec<u8>,
     val_buf: Vec<u8>,
     inner_buf: Vec<u8>,
+    is_buf1: Vec<u8>,
+    is_buf2: Vec<u8>,
     v_text: String,
+    is_plain: String,
+    is_raw_t: String,
     row_cells: Vec<ParsedRowCell>,
     dense_nums: Vec<f64>,
     opt_dense_nums: Vec<Option<f64>>,
@@ -3725,12 +3795,279 @@ impl SheetParseScratch {
             cell_buf: Vec::with_capacity(256),
             val_buf: Vec::with_capacity(256),
             inner_buf: Vec::with_capacity(256),
+            is_buf1: Vec::with_capacity(256),
+            is_buf2: Vec::with_capacity(256),
             v_text: String::with_capacity(64),
+            is_plain: String::with_capacity(128),
+            is_raw_t: String::with_capacity(128),
             row_cells: Vec::with_capacity(128),
             dense_nums: Vec::with_capacity(64),
             opt_dense_nums: Vec::with_capacity(64),
             dense_styles: Vec::with_capacity(64),
             bulk_cells: Vec::with_capacity(128),
+        }
+    }
+}
+
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Clinger fast-path IEEE-754 decimal parser directly on ASCII `&[u8]` for numbers with `<= 15`
+/// significant digits and `0..=22` fractional digits (both operands exact in 53-bit `f64`).
+/// Returns `None` for scientific notation, `> 15` significant digits, `> 22` fractional digits,
+/// or non-numeric strings so callers fall back to `str::parse::<f64>()` with bit-for-bit fidelity.
+#[inline]
+fn parse_fast_ascii_f64(bytes: &[u8]) -> Option<f64> {
+    let b = trim_ascii_bytes(bytes);
+    if b.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match b[0] {
+        b'-' => (true, &b[1..]),
+        b'+' => (false, &b[1..]),
+        _ => (false, b),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut mantissa: u64 = 0;
+    let mut sig_digits: u32 = 0;
+    let mut frac_digits: usize = 0;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+
+    for &ch in rest {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            let d = (ch - b'0') as u64;
+            if mantissa != 0 || d != 0 {
+                sig_digits += 1;
+                if sig_digits > 15 {
+                    return None;
+                }
+                mantissa = mantissa * 10 + d;
+            }
+            if seen_dot {
+                frac_digits += 1;
+                if frac_digits > 22 {
+                    return None;
+                }
+            }
+        } else if ch == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return None;
+        }
+    }
+
+    if !seen_digit {
+        return None;
+    }
+    let val = if frac_digits == 0 {
+        mantissa as f64
+    } else {
+        (mantissa as f64) / POW10_F64[frac_digits]
+    };
+    Some(if neg { -val } else { val })
+}
+
+#[derive(Clone, Copy)]
+enum FastVParsed {
+    None,
+    SstIndex(usize),
+    Number(f64),
+    BufferedText,
+}
+
+#[inline]
+fn push_xml10_text_event(t: &quick_xml::events::BytesText<'_>, out: &mut String) {
+    let raw_str: &str = t.as_ref();
+    let raw = raw_str.as_bytes();
+    if !raw.contains(&b'\r')
+        && raw
+            .iter()
+            .all(|&b| (0x20..0x80).contains(&b) || matches!(b, b'\t' | b'\n'))
+    {
+        out.push_str(raw_str);
+        return;
+    }
+    let s = t.xml10_content();
+    if s.chars().all(crate::xlsx::xml_util::is_valid_xml10_char) {
+        out.push_str(&s);
+    } else {
+        out.extend(
+            s.chars()
+                .filter(|&ch| crate::xlsx::xml_util::is_valid_xml10_char(ch)),
+        );
+    }
+}
+
+fn drain_v_element_remaining<R: BufRead>(
+    reader: &mut Reader<R>,
+    end_name: quick_xml::name::QName<'_>,
+    mut depth: usize,
+    buf: &mut Vec<u8>,
+    out: &mut String,
+) -> Result<(), IoError> {
+    while depth > 0 {
+        buf.clear();
+        match reader
+            .read_event_into(buf)
+            .map_err(|e| IoError::Xml(e.to_string()))?
+        {
+            Event::Start(e) => {
+                if e.name() == end_name {
+                    depth += 1;
+                }
+            }
+            Event::End(e) => {
+                if e.name() == end_name {
+                    depth -= 1;
+                }
+            }
+            Event::Text(t) => push_xml10_text_event(&t, out),
+            Event::CData(c) => {
+                let s = c.xml10_content();
+                if s.chars().all(crate::xlsx::xml_util::is_valid_xml10_char) {
+                    out.push_str(&s);
+                } else {
+                    out.extend(
+                        s.chars()
+                            .filter(|&ch| crate::xlsx::xml_util::is_valid_xml10_char(ch)),
+                    );
+                }
+            }
+            Event::GeneralRef(r) => {
+                crate::xlsx::xml_util::push_general_ref(&r, out)?;
+            }
+            Event::Eof => {
+                return Err(IoError::Xml(format!(
+                    "unexpected EOF inside <{}>",
+                    end_name.as_ref()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn read_v_tag_fast<R: BufRead>(
+    reader: &mut Reader<R>,
+    start: &BytesStart<'_>,
+    cell_type: CellTypeAttr,
+    buf1: &mut Vec<u8>,
+    buf2: &mut Vec<u8>,
+    v_text: &mut String,
+) -> Result<FastVParsed, IoError> {
+    let end_name = start.name();
+    v_text.clear();
+    buf1.clear();
+    match reader
+        .read_event_into(buf1)
+        .map_err(|e| IoError::Xml(e.to_string()))?
+    {
+        Event::End(e) if e.name() == end_name => Ok(FastVParsed::BufferedText),
+        Event::Text(t) => {
+            let raw_str: &str = t.as_ref();
+            let raw = raw_str.as_bytes();
+            let fast_candidate = match cell_type {
+                CellTypeAttr::SharedString => parse_ascii_usize(raw).map(FastVParsed::SstIndex),
+                CellTypeAttr::Number | CellTypeAttr::None => parse_fast_ascii_f64(raw)
+                    .or_else(|| {
+                        if !raw.contains(&b'\r')
+                            && raw
+                                .iter()
+                                .all(|&b| (0x20..0x80).contains(&b) || matches!(b, b'\t' | b'\n'))
+                        {
+                            raw_str.trim().parse::<f64>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .map(FastVParsed::Number),
+                _ => None,
+            };
+
+            buf2.clear();
+            match reader
+                .read_event_into(buf2)
+                .map_err(|e| IoError::Xml(e.to_string()))?
+            {
+                Event::End(e2) if e2.name() == end_name => {
+                    if let Some(fast) = fast_candidate {
+                        return Ok(fast);
+                    }
+                    push_xml10_text_event(&t, v_text);
+                    Ok(FastVParsed::BufferedText)
+                }
+                other => {
+                    push_xml10_text_event(&t, v_text);
+                    let mut depth = 1usize;
+                    match other {
+                        Event::Start(e2) if e2.name() == end_name => depth += 1,
+                        Event::End(e2) if e2.name() == end_name => depth -= 1,
+                        Event::Text(t2) => push_xml10_text_event(&t2, v_text),
+                        Event::CData(c2) => {
+                            let s = c2.xml10_content();
+                            if s.chars().all(crate::xlsx::xml_util::is_valid_xml10_char) {
+                                v_text.push_str(&s);
+                            } else {
+                                v_text.extend(
+                                    s.chars().filter(|&ch| {
+                                        crate::xlsx::xml_util::is_valid_xml10_char(ch)
+                                    }),
+                                );
+                            }
+                        }
+                        Event::GeneralRef(r2) => {
+                            crate::xlsx::xml_util::push_general_ref(&r2, v_text)?;
+                        }
+                        Event::Eof => {
+                            return Err(IoError::Xml(format!(
+                                "unexpected EOF inside <{}>",
+                                end_name.as_ref()
+                            )));
+                        }
+                        _ => {}
+                    }
+                    drain_v_element_remaining(reader, end_name, depth, buf2, v_text)?;
+                    Ok(FastVParsed::BufferedText)
+                }
+            }
+        }
+        other => {
+            let mut depth = 1usize;
+            match other {
+                Event::Start(e) if e.name() == end_name => depth += 1,
+                Event::End(e) if e.name() == end_name => depth -= 1,
+                Event::CData(c) => {
+                    let s = c.xml10_content();
+                    if s.chars().all(crate::xlsx::xml_util::is_valid_xml10_char) {
+                        v_text.push_str(&s);
+                    } else {
+                        v_text.extend(
+                            s.chars()
+                                .filter(|&ch| crate::xlsx::xml_util::is_valid_xml10_char(ch)),
+                        );
+                    }
+                }
+                Event::GeneralRef(r) => {
+                    crate::xlsx::xml_util::push_general_ref(&r, v_text)?;
+                }
+                Event::Eof => {
+                    return Err(IoError::Xml(format!(
+                        "unexpected EOF inside <{}>",
+                        end_name.as_ref()
+                    )));
+                }
+                _ => {}
+            }
+            drain_v_element_remaining(reader, end_name, depth, buf2, v_text)?;
+            Ok(FastVParsed::BufferedText)
         }
     }
 }
@@ -4058,7 +4395,11 @@ fn parse_row_cells<R: BufRead>(
                     meta_info,
                     &mut scratch.val_buf,
                     &mut scratch.inner_buf,
+                    &mut scratch.is_buf1,
+                    &mut scratch.is_buf2,
                     &mut scratch.v_text,
+                    &mut scratch.is_plain,
+                    &mut scratch.is_raw_t,
                 )?;
                 scratch.row_cells.push(cell);
             }
@@ -4075,7 +4416,11 @@ fn parse_row_cells<R: BufRead>(
                     meta_info,
                     &mut scratch.val_buf,
                     &mut scratch.inner_buf,
+                    &mut scratch.is_buf1,
+                    &mut scratch.is_buf2,
                     &mut scratch.v_text,
+                    &mut scratch.is_plain,
+                    &mut scratch.is_raw_t,
                 )?;
                 scratch.row_cells.push(cell);
             }
@@ -4100,7 +4445,11 @@ fn parse_single_cell<R: BufRead>(
     meta_info: &ParsedMetadataInfo,
     val_buf: &mut Vec<u8>,
     inner_buf: &mut Vec<u8>,
+    is_buf1: &mut Vec<u8>,
+    is_buf2: &mut Vec<u8>,
     v_text: &mut String,
+    is_plain: &mut String,
+    is_raw_t: &mut String,
 ) -> Result<ParsedRowCell, IoError> {
     let _ = v_row;
     let default_xf_style = stylesheet
@@ -4205,7 +4554,9 @@ fn parse_single_cell<R: BufRead>(
     }
 
     let mut has_v = false;
-    let mut inline_str: Option<SharedStringEntry> = None;
+    let mut fast_v = FastVParsed::None;
+    let mut has_inline_str = false;
+    let mut inline_runs: Option<Vec<RichTextRun>> = None;
     let mut formula: Option<ParsedCellFormula> = None;
 
     loop {
@@ -4216,30 +4567,39 @@ fn parse_single_cell<R: BufRead>(
         {
             Event::Start(e) => match e.local_name().as_ref() {
                 "v" => {
-                    read_element_text_into(reader, &e, inner_buf, v_text)?;
+                    fast_v = read_v_tag_fast(reader, &e, cell_type, inner_buf, is_buf1, v_text)?;
                     has_v = true;
                 }
                 "f" => {
                     formula = parse_f_tag(reader, &e, false)?;
                 }
                 "is" => {
-                    inline_str = Some(parse_string_item(reader, &stylesheet.palette, "is")?);
+                    inline_runs = parse_string_item_into(
+                        reader,
+                        &stylesheet.palette,
+                        "is",
+                        is_buf1,
+                        is_buf2,
+                        is_plain,
+                        is_raw_t,
+                    )?;
+                    has_inline_str = true;
                 }
                 _ => skip_element_with_buf(reader, &e, inner_buf)?,
             },
             Event::Empty(e) => match e.local_name().as_ref() {
                 "v" => {
                     v_text.clear();
+                    fast_v = FastVParsed::BufferedText;
                     has_v = true;
                 }
                 "f" => {
                     formula = parse_f_tag(reader, &e, true)?;
                 }
                 "is" => {
-                    inline_str = Some(SharedStringEntry {
-                        plain: String::new(),
-                        runs: None,
-                    });
+                    is_plain.clear();
+                    inline_runs = None;
+                    has_inline_str = true;
                 }
                 _ => {}
             },
@@ -4256,7 +4616,19 @@ fn parse_single_cell<R: BufRead>(
 
     let value = match cell_type {
         CellTypeAttr::SharedString => {
-            if has_v && !v_text.trim().is_empty() {
+            if let FastVParsed::SstIndex(idx) = fast_v {
+                let entry = sst.get(idx).ok_or_else(|| {
+                    IoError::InvalidSpreadsheetStructure(format!(
+                        "SST index {idx} out of bounds (len={})",
+                        sst.len()
+                    ))
+                })?;
+                had_cached_value = true;
+                if entry.runs.is_some() {
+                    rich_runs = entry.runs.clone();
+                }
+                CellValue::Text(entry.sid)
+            } else if has_v && !v_text.trim().is_empty() {
                 let idx = parse_ascii_usize(v_text.as_bytes()).ok_or_else(|| {
                     IoError::InvalidSpreadsheetStructure(format!("invalid SST index {v_text:?}"))
                 })?;
@@ -4276,12 +4648,12 @@ fn parse_single_cell<R: BufRead>(
             }
         }
         CellTypeAttr::InlineStr => {
-            if let Some(entry) = inline_str {
+            if has_inline_str {
                 had_cached_value = true;
-                rich_runs = entry.runs;
+                rich_runs = inline_runs;
                 let sid = wb
                     .strings
-                    .try_intern(&entry.plain)
+                    .try_intern(is_plain.as_str())
                     .map_err(|e| IoError::Model(e.to_string()))?;
                 CellValue::Text(sid)
             } else if has_v {
@@ -4355,7 +4727,10 @@ fn parse_single_cell<R: BufRead>(
             }
         }
         CellTypeAttr::Number | CellTypeAttr::None => {
-            if has_v && !v_text.trim().is_empty() {
+            if let FastVParsed::Number(num) = fast_v {
+                had_cached_value = true;
+                CellValue::from_f64(num)
+            } else if has_v && !v_text.trim().is_empty() {
                 had_cached_value = true;
                 let trimmed = v_text.trim();
                 if let Ok(num) = trimmed.parse::<f64>() {
@@ -5183,9 +5558,10 @@ fn take_ext_data_validations(
     let mut rest = Vec::with_capacity(raw.len());
     let mut kept_from = 0usize;
     let mut has_other = false;
-    let mut reader = Reader::from_reader(raw.as_slice());
+    let mut src = raw.as_slice();
+    let mut reader = Reader::from_reader(XmlSource::Borrowed(&mut src));
     let mut ext_start = 0usize;
-    let mut buf = Vec::new();
+    let (mut buf, mut end) = (Vec::new(), Vec::new());
     loop {
         buf.clear();
         let start = reader.buffer_position() as usize;
@@ -5199,7 +5575,9 @@ fn take_ext_data_validations(
                 rest.extend_from_slice(&raw[kept_from..ext_start]);
                 // The rest of this `<ext>` holds nothing but its end tag.
                 while !matches!(
-                    reader.read_event().map_err(|e| IoError::Xml(e.to_string()))?,
+                    reader
+                        .read_event_into(&mut end)
+                        .map_err(|e| IoError::Xml(e.to_string()))?,
                     Event::End(_) | Event::Eof
                 ) {}
                 kept_from = reader.buffer_position() as usize;
@@ -5207,7 +5585,9 @@ fn take_ext_data_validations(
             Event::Empty(e) if e.local_name().as_ref() == "dataValidations" => {
                 rest.extend_from_slice(&raw[kept_from..ext_start]);
                 while !matches!(
-                    reader.read_event().map_err(|e| IoError::Xml(e.to_string()))?,
+                    reader
+                        .read_event_into(&mut end)
+                        .map_err(|e| IoError::Xml(e.to_string()))?,
                     Event::End(_) | Event::Eof
                 ) {}
                 kept_from = reader.buffer_position() as usize;
@@ -6135,4 +6515,170 @@ fn apply_print_titles_defined_name(
     let _ = RowId::INVALID;
     let _ = ColId::INVALID;
     applied_any
+}
+
+#[cfg(test)]
+mod fast_reader_and_opc_tests {
+    use super::*;
+    use crate::opc::{OpcWriter, ZipCompression};
+    use crate::{LoadOptions, read_xlsx_bytes};
+
+    #[test]
+    fn parse_fast_ascii_f64_matches_std_parse_bit_for_bit() {
+        let exact_samples = [
+            "0",
+            "-0",
+            "0.0",
+            "-0.0",
+            "42",
+            "-42",
+            "+19.95",
+            ".5",
+            "5.",
+            "0.000123",
+            "123456789012345",
+            "-123456789012345",
+            "12345.678901234",
+            "0.1",
+            "0.2",
+            "0.3",
+            "999999999999999",
+            "  3.14159265358979  ",
+        ];
+        for s in exact_samples {
+            let fast = parse_fast_ascii_f64(s.as_bytes())
+                .unwrap_or_else(|| panic!("expected fast path to handle {s:?}"));
+            let std_val: f64 = s.trim().parse().unwrap();
+            assert_eq!(
+                fast.to_bits(),
+                std_val.to_bits(),
+                "bit mismatch on {s:?}: fast={fast} std={std_val}"
+            );
+        }
+
+        // Fallback cases must return None rather than approximate
+        for fallback in [
+            "",
+            "   ",
+            "-",
+            "+",
+            ".",
+            "1e5",
+            "1.5E-9",
+            "1234567890123456",
+            "0.33333333333333331",
+            "0.00000000000000000000001",
+            "#DIV/0!",
+            "abc",
+        ] {
+            assert!(
+                parse_fast_ascii_f64(fallback.as_bytes()).is_none(),
+                "expected None fallback for {fallback:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_v_tag_and_inline_str_scratch_preserve_entities_rich_runs_and_zlib_stream() {
+        let mut opc = OpcWriter::new();
+        opc.add_auto(
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        opc.add_auto(
+            "xl/sharedStrings.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+  <si><t>MaDon-001</t></si>
+  <si><t>MaDon-002</t></si>
+</sst>"#,
+        )
+        .unwrap();
+
+        {
+            use std::io::Write;
+            let mut stream = opc
+                .begin_stream_entry("xl/worksheets/sheet1.xml", ZipCompression::Deflate)
+                .unwrap();
+            stream
+                .write_all(
+                    br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="B1" t="s"><v>&#49;</v></c>
+      <c r="C1"><v>1234.56</v></c>
+      <c r="D1"><v>1.25e-9</v></c>
+      <c r="E1"><v>&#50;5.5</v></c>
+      <c r="F1" t="inlineStr"><is><t>0518431563</t></is></c>
+      <c r="G1" t="inlineStr"><is><r><rPr><b/></rPr><t>Bold</t></r><r><t>Plain</t></r></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+                )
+                .unwrap();
+            stream.finish().unwrap();
+        }
+
+        let bytes = opc.finish();
+        let (workbook, _) = read_xlsx_bytes(&bytes, &LoadOptions::default()).unwrap();
+        let sh = &workbook.sheets[0];
+        let text_at = |c: u32| -> String {
+            let (rid, cid) = sh.cell_ids_at(0, c).unwrap();
+            match sh.get_cell(rid, cid).value {
+                CellValue::Text(sid) => workbook.strings.resolve(sid).unwrap().to_string(),
+                other => panic!("expected Text at col {c}, got {other:?}"),
+            }
+        };
+        let num_at = |c: u32| -> f64 {
+            let (rid, cid) = sh.cell_ids_at(0, c).unwrap();
+            match sh.get_cell(rid, cid).value {
+                CellValue::Number(n) => n,
+                other => panic!("expected Number at col {c}, got {other:?}"),
+            }
+        };
+        assert_eq!(text_at(0), "MaDon-001");
+        assert_eq!(text_at(1), "MaDon-002");
+        assert_eq!(num_at(2), 1234.56);
+        assert_eq!(num_at(3), 1.25e-9);
+        assert_eq!(num_at(4), 25.5);
+        assert_eq!(text_at(5), "0518431563");
+        assert_eq!(text_at(6), "BoldPlain");
+        let (r0, c6) = sh.cell_ids_at(0, 6).unwrap();
+        assert_eq!(sh.get_rich_text(r0, c6).unwrap().len(), 2);
+    }
 }

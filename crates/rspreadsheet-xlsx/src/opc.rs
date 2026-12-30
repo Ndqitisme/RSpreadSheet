@@ -16,8 +16,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::deflate::compress_to_vec;
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::deflate::stream::deflate as stream_deflate;
 #[cfg(target_arch = "wasm32")]
 use miniz_oxide::inflate::stream::{InflateState, inflate as stream_inflate};
@@ -25,7 +28,53 @@ use miniz_oxide::inflate::stream::{InflateState, inflate as stream_inflate};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_with_limit};
 #[cfg(target_arch = "wasm32")]
 use miniz_oxide::DataFormat;
+#[cfg(target_arch = "wasm32")]
 use miniz_oxide::{MZFlush, MZStatus};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_raw_deflate_to_vec(data: &[u8], level: u8) -> Option<Vec<u8>> {
+    let mut comp = flate2::Compress::new(flate2::Compression::new(u32::from(level).min(9)), false);
+    let mut out = Vec::with_capacity((data.len() / 2).max(64));
+    let mut pos = 0usize;
+    let mut stalled = false;
+    loop {
+        if out.capacity() - out.len() < 16 * 1024 {
+            out.reserve(32 * 1024);
+        }
+        let in_before = comp.total_in();
+        let out_before = comp.total_out();
+        let flush = if pos >= data.len() {
+            flate2::FlushCompress::Finish
+        } else {
+            flate2::FlushCompress::None
+        };
+        match comp.compress_vec(&data[pos..], &mut out, flush) {
+            Ok(flate2::Status::StreamEnd) => return Some(out),
+            Ok(flate2::Status::Ok | flate2::Status::BufError) => {
+                let consumed = (comp.total_in() - in_before) as usize;
+                let written = (comp.total_out() - out_before) as usize;
+                pos += consumed;
+                if consumed == 0 && written == 0 {
+                    if stalled {
+                        return None;
+                    }
+                    stalled = true;
+                    let extra = (out.capacity() - out.len()).saturating_add(32 * 1024);
+                    out.reserve(extra);
+                } else {
+                    stalled = false;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+fn compress_raw_deflate_to_vec(data: &[u8], level: u8) -> Option<Vec<u8>> {
+    Some(compress_to_vec(data, level))
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct RawInflateEngine(flate2::Decompress);
@@ -1738,13 +1787,16 @@ impl OpcWriter {
                 data
             }
             ZipCompression::Deflate => {
-                compressed_buf = compress_to_vec(data, self.deflate_level);
-                if compressed_buf.len() < data.len() {
-                    method = METHOD_DEFLATE;
-                    compressed_buf.as_slice()
-                } else {
-                    method = METHOD_STORED;
-                    data
+                compressed_buf = compress_raw_deflate_to_vec(data, self.deflate_level);
+                match &compressed_buf {
+                    Some(packed) if packed.len() < data.len() => {
+                        method = METHOD_DEFLATE;
+                        packed.as_slice()
+                    }
+                    _ => {
+                        method = METHOD_STORED;
+                        data
+                    }
                 }
             }
         };
@@ -1936,6 +1988,14 @@ impl OpcWriter {
 
         let mode = match compression {
             ZipCompression::Stored => StreamWriteMode::Stored,
+            #[cfg(not(target_arch = "wasm32"))]
+            ZipCompression::Deflate => StreamWriteMode::Deflate {
+                compressor: flate2::Compress::new(
+                    flate2::Compression::new(u32::from(self.deflate_level).min(9)),
+                    false,
+                ),
+            },
+            #[cfg(target_arch = "wasm32")]
             ZipCompression::Deflate => {
                 // `window_bits = -15` emits raw DEFLATE (RFC 1951) with no zlib wrapper header.
                 let comp_flags =
@@ -2093,6 +2153,11 @@ impl OpcWriter {
 
 enum StreamWriteMode {
     Stored,
+    #[cfg(not(target_arch = "wasm32"))]
+    Deflate {
+        compressor: flate2::Compress,
+    },
+    #[cfg(target_arch = "wasm32")]
     Deflate {
         compressor: Box<CompressorOxide>,
         scratch: Vec<u8>,
@@ -2128,6 +2193,45 @@ impl OpcEntryWriter<'_> {
         }
         self.finished = true;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let StreamWriteMode::Deflate { compressor } = &mut self.mode {
+            let mut stalled = false;
+            loop {
+                if self.opc.buf.capacity() - self.opc.buf.len() < 16 * 1024 {
+                    self.opc.buf.reserve(32 * 1024);
+                }
+                let out_before = compressor.total_out();
+                match compressor.compress_vec(&[], &mut self.opc.buf, flate2::FlushCompress::Finish)
+                {
+                    Ok(flate2::Status::StreamEnd) => break,
+                    Ok(flate2::Status::Ok | flate2::Status::BufError) => {
+                        let written = (compressor.total_out() - out_before) as usize;
+                        if written == 0 {
+                            if stalled {
+                                return Err(OpcError::DecompressionFailed {
+                                    entry: self.name.clone(),
+                                    detail: "streaming DEFLATE finish stalled".to_string(),
+                                });
+                            }
+                            stalled = true;
+                            let extra = (self.opc.buf.capacity() - self.opc.buf.len())
+                                .saturating_add(32 * 1024);
+                            self.opc.buf.reserve(extra);
+                        } else {
+                            stalled = false;
+                        }
+                    }
+                    Err(err) => {
+                        return Err(OpcError::DecompressionFailed {
+                            entry: self.name.clone(),
+                            detail: format!("streaming DEFLATE finish failed: {err}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
         if let StreamWriteMode::Deflate {
             compressor,
             scratch,
@@ -2202,6 +2306,45 @@ impl Write for OpcEntryWriter<'_> {
             StreamWriteMode::Stored => {
                 self.opc.buf.extend_from_slice(buf);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamWriteMode::Deflate { compressor } => {
+                let mut pos = 0usize;
+                let mut stalled = false;
+                while pos < buf.len() {
+                    if self.opc.buf.capacity() - self.opc.buf.len() < 32 * 1024 {
+                        self.opc.buf.reserve(64 * 1024);
+                    }
+                    let in_before = compressor.total_in();
+                    let out_before = compressor.total_out();
+                    let status = compressor
+                        .compress_vec(&buf[pos..], &mut self.opc.buf, flate2::FlushCompress::None)
+                        .map_err(|err| {
+                            io::Error::other(format!("streaming DEFLATE failed: {err}"))
+                        })?;
+                    let consumed = (compressor.total_in() - in_before) as usize;
+                    let written = (compressor.total_out() - out_before) as usize;
+                    pos += consumed;
+                    match status {
+                        flate2::Status::Ok | flate2::Status::BufError => {
+                            if consumed == 0 && written == 0 {
+                                if stalled {
+                                    return Err(io::Error::other(
+                                        "streaming DEFLATE made no progress",
+                                    ));
+                                }
+                                stalled = true;
+                                let extra = (self.opc.buf.capacity() - self.opc.buf.len())
+                                    .saturating_add(64 * 1024);
+                                self.opc.buf.reserve(extra);
+                            } else {
+                                stalled = false;
+                            }
+                        }
+                        flate2::Status::StreamEnd => break,
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
             StreamWriteMode::Deflate {
                 compressor,
                 scratch,
