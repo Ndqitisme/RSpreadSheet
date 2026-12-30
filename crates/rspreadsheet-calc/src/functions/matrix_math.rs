@@ -240,6 +240,7 @@ fn fn_sum_xy_pair(
     }
 
     let mut acc = 0.0f64;
+    let mut pairs = 0usize;
     for (sx, sy) in ax.values.iter().zip(ay.values.iter()) {
         if let Some(e) = sx.as_error() {
             return EvalValue::error(e);
@@ -257,7 +258,11 @@ fn fn_sum_xy_pair(
                 }
             };
             acc = excel_snap_add(acc, term);
+            pairs += 1;
         }
+    }
+    if pairs == 0 {
+        return EvalValue::error(CellError::Div0);
     }
     EvalValue::Scalar(EvalScalar::from_f64(acc))
 }

@@ -5071,7 +5071,8 @@ fn eval_scalar_binary_op(
 /// Evaluates Excel power `x ^ y`:
 /// - `0 ^ 0` -> `#NUM!`
 /// - `0 ^ (y < 0)` -> `#DIV/0!`
-/// - `(x < 0) ^ (p / q)` for reduced odd denominator `q` (e.g. `(-8)^(1/3) = -2`, `(-8)^(2/3) = 4`)
+/// - `(x < 0) ^ (1 / q)` for odd `q` (e.g. `(-8)^(1/3) = -2`); any other fraction is `#NUM!`, even
+///   where a real root exists (`(-2)^0.8`)
 /// - Overflow with `y < 0` (e.g. `0.5^-2000`) -> `#DIV/0!`, otherwise `#NUM!`
 pub(crate) fn eval_excel_pow(x: f64, y: f64) -> EvalScalar {
     if excel_float_eq(x, 0.0) {
@@ -5084,11 +5085,8 @@ pub(crate) fn eval_excel_pow(x: f64, y: f64) -> EvalScalar {
         return EvalScalar::Number(0.0);
     }
     let res = if x < 0.0 && y.fract() != 0.0 {
-        if let Some((num, den)) = approx_odd_denom_rational(y) {
-            let mag = (-x).powf(y);
-            let sign = if num % 2 == 0 { 1.0 } else { -1.0 };
-            let _ = den;
-            sign * mag
+        if let Some((1 | -1, _)) = approx_odd_denom_rational(y) {
+            -(-x).powf(y)
         } else {
             return EvalScalar::Error(CellError::Num);
         }
