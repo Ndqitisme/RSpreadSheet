@@ -27,6 +27,10 @@ pub const fn is_valid_xml10_char(ch: char) -> bool {
 /// `U+FFFE` and `U+FFFF`), returning `Cow::Borrowed(s)` with zero allocation when `s` is already clean.
 #[inline]
 pub fn strip_illegal_xml10_chars(s: &str) -> Cow<'_, str> {
+    // Every character XML 1.0 leaves out is a control character or starts with 0xEF in UTF-8.
+    if s.bytes().all(|b| b >= 0x20 && b != 0xef) {
+        return Cow::Borrowed(s);
+    }
     if s.chars().all(is_valid_xml10_char) {
         return Cow::Borrowed(s);
     }
@@ -692,6 +696,10 @@ pub fn unescape_openxml_xstring(s: &str) -> Cow<'_, str> {
 /// and literal `_xHHHH_` sequences) using OpenXML `ST_Xstring` `_xHHHH_` notation.
 pub fn escape_openxml_xstring(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
+    // Every character to escape is a control character, or starts with 0xEF in UTF-8, or follows `_`.
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'_' && b != 0xef) {
+        return Cow::Borrowed(s);
+    }
     let needs_escape = s.chars().any(|ch| {
         let code = ch as u32;
         (code < 0x20 && ch != '\t' && ch != '\n') || ch == '\u{FFFE}' || ch == '\u{FFFF}'
@@ -751,8 +759,6 @@ fn has_literal_xstring_pattern(bytes: &[u8]) -> bool {
 pub fn needs_xml_space_preserve(s: &str) -> bool {
     s.starts_with(|c: char| c.is_whitespace())
         || s.ends_with(|c: char| c.is_whitespace())
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.contains('\t')
-        || s.contains("  ")
+        || s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t'))
+        || s.as_bytes().windows(2).any(|pair| pair == b"  ")
 }
