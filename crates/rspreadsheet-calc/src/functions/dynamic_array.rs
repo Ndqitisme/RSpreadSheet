@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use rspreadsheet_model::CompactSort;
-use rspreadsheet_model::{CellError, VisualRect};
+use rspreadsheet_model::{CellError, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, VisualRect};
 
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::functions::lambda_agg::{label_functions, stack_functions};
@@ -456,7 +456,7 @@ fn fn_sequence(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         },
     };
-    if rows < 0 || cols < 0 {
+    if !(0..=i64::from(EXCEL_MAX_ROWS)).contains(&rows) || !(0..=i64::from(EXCEL_MAX_COLS)).contains(&cols) {
         return EvalValue::error(CellError::Value);
     }
     if rows == 0 || cols == 0 {
@@ -510,7 +510,7 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
             Err(e) => return EvalValue::error(e),
         },
     };
-    if rows < 0 || cols < 0 {
+    if !(0..=i64::from(EXCEL_MAX_ROWS)).contains(&rows) || !(0..=i64::from(EXCEL_MAX_COLS)).contains(&cols) {
         return EvalValue::error(CellError::Value);
     }
     if rows == 0 || cols == 0 {

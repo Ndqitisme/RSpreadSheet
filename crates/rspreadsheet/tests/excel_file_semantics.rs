@@ -95,3 +95,28 @@ fn a_formula_without_dynamic_array_metadata_does_not_spill() {
     assert_eq!(wb.get_value_a1("C2").unwrap(), CellData::Number(10.0));
     assert_eq!(wb.get_value_a1("C3").unwrap(), CellData::Empty);
 }
+
+/// A Ctrl+Shift+Enter formula owns the cells of its area, so calculating it again fills them instead of
+/// finding its own saved results in the way.
+#[test]
+fn a_ctrl_shift_enter_formula_fills_its_area_again() {
+    let sheet = r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="C1"><f t="array" ref="C1:C3">A1:A2*10</f><v>7</v></c></row><row r="2"><c r="A2"><v>2</v></c><c r="C2"><v>7</v></c></row><row r="3"><c r="C3"><v>7</v></c></row></sheetData>"#;
+    let mut wb = open_and_recalculate(&build_xlsx(sheet, ""));
+    let shown = |wb: &Spreadsheet| (0..3).map(|r| wb.get_formatted(0, r, 2).unwrap()).collect::<Vec<_>>();
+    assert_eq!(shown(&wb), ["10", "20", "#N/A"]);
+    wb.set_value(0, 1, 0, 5.0).unwrap();
+    assert_eq!(shown(&wb), ["10", "50", "#N/A"]);
+}
+
+#[test]
+fn a_typed_formula_brings_the_format_of_what_it_reads() {
+    let mut wb = Spreadsheet::with_locale(LocaleId::EnUs);
+    wb.set_input_a1("A1", "3/5/2026").unwrap();
+    wb.set_input_a1("A2", "10%").unwrap();
+    wb.set_input_a1("B1", "=A1+7").unwrap();
+    wb.set_input_a1("B2", "=DATE(2026,1,31)").unwrap();
+    wb.set_input_a1("B3", "=B1-A1").unwrap();
+    wb.set_input_a1("B4", "=MAX(A2:A3)").unwrap();
+    let shown = ["B1", "B2", "B3", "B4"].map(|at| wb.get_formatted_a1(at).unwrap());
+    assert_eq!(shown, ["03/12/2026", "01/31/2026", "7", "10%"]);
+}

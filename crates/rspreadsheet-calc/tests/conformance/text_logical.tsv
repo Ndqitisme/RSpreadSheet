@@ -832,6 +832,9 @@ NUMBERVALUE	=NUMBERVALUE(NA())	#N/A	LO
 [cases]
 NUMBERVALUE	=NUMBERVALUE("2.500,27")	2500.27	MS	separators default to those of the locale
 NUMBERVALUE	=NUMBERVALUE("2,500.27",".",",")	2500.27	MS	given separators win over the locale
+[grid]
+[cases]
+NUMBERVALUE	=NUMBERVALUE(0.5,",",".")	5	DEF	the number is read as the text 0.5
 
 # REGEXEXTRACT
 [grid]

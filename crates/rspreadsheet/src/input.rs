@@ -112,12 +112,7 @@ fn try_parse_date(
     if serial < 0.0 {
         return None;
     }
-    let format = match (day_first, serial.fract() != 0.0) {
-        (true, false) => (14, None),
-        (true, true) => (164, Some("dd/mm/yyyy hh:mm")),
-        (false, false) => (164, Some("mm/dd/yyyy")),
-        (false, true) => (164, Some("mm/dd/yyyy hh:mm")),
-    };
+    let format = rspreadsheet_calc::typed_date_format(culture, serial.fract() != 0.0);
     Some((serial, Some(format)))
 }
 

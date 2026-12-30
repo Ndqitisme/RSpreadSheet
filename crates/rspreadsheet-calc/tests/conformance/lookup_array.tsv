@@ -28,6 +28,9 @@ ADDRESS	=ADDRESS(A16,B16,C16,0)	#VALUE!	XL:ADDRESS.xlsx!Sheet1!G16
 ADDRESS	=ADDRESS(1,1,1,1,"A Wird One$")	"'A Wird One$'!$A$1"	XL:ADDRESS.xlsx!Sheet1!B33
 ADDRESS	=ADDRESS(2,3,1,1,"Me lo invente")	"'Me lo invente'!$C$2"	XL:ADDRESS.xlsx!Sheet1!B38
 ADDRESS	=ADDRESS(2,3,5)	#VALUE!	XL:ADDRESS.xlsx!Sheet1!B40
+[grid]
+[cases]
+ADDRESS	=ADDRESS(1,1,1,TRUE,"")	"!$A$1"	DEF	an empty sheet name still gets its mark
 
 # ANCHORARRAY
 [grid]
@@ -204,7 +207,11 @@ CHOOSE	=CHOOSE(1, A4)	"1st"	XL:CHOOSE.xlsx!CHOOSE!B18
 CHOOSE	=CHOOSE("test", A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B20
 CHOOSE	=CHOOSE(FALSE, A4)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B21
 CHOOSE	=CHOOSE(TRUE, A4)	"1st"	XL:CHOOSE.xlsx!CHOOSE!B22
-CHOOSE	=CHOOSE(A25:A27,A4,A5,A6)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B23
+CHOOSE	=INDEX(CHOOSE(A25:A27,A4,A5,A6),1)	#VALUE!	XL:CHOOSE.xlsx!CHOOSE!B23
+[grid]
+[cases]
+CHOOSE	=CHOOSE({1;5},7,8)	{7;#VALUE!}	DEF	an index that picks nothing is an error in its own cell only
+CHOOSE	=SUM(CHOOSE({1,2},7,8))	15	DEF
 
 # CHOOSECOLS
 [grid]
@@ -1720,6 +1727,13 @@ MATCH	=MATCH(A1,B1:B4,0)	4	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B1
 MATCH	=MATCH(A1,B1:B3,0)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B12
 MATCH	=MATCH(A1,B4,0)	1	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B13
 MATCH	=MATCH(A1,B1,0)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B14
+[grid]
+D1	10
+D2	20
+D3	30
+[cases]
+MATCH	=MATCH(25,D:D,1)	2	MS
+MATCH	=MATCH(25,D:D,-1)	#N/A	DEF	the search halves the whole column, blanks included
 
 # OFFSET
 [grid]
@@ -2251,6 +2265,10 @@ SEQUENCE	=SUM(POWER(SEQUENCE(4), 2))	30	XL:POWER.xlsx!array_inside_other_functio
 SEQUENCE	=CONCAT(CHAR(SEQUENCE(26,1,65)))	"ABCDEFGHIJKLMNOPQRSTUVWXYZ"	XL:CHAR_issue_1663.xlsx!Sheet1!B68
 SEQUENCE	=LEN(CONCAT(CHAR(SEQUENCE(255))))	255	XL:CHAR_issue_1663.xlsx!Sheet1!B79
 SEQUENCE	=AND(CODE(CHAR(SEQUENCE(255)))=SEQUENCE(255))	TRUE	XL:CHAR_issue_1663.xlsx!Sheet1!B80
+[grid]
+[cases]
+SEQUENCE	=SEQUENCE(1048577)	#VALUE!	DEF	more rows than a sheet has
+SEQUENCE	=SEQUENCE(1,16385)	#VALUE!	DEF
 
 # SINGLE
 [grid]
@@ -2285,6 +2303,13 @@ A5	"100"
 A6	=""
 [cases]
 SINGLE	=MAX(SINGLE(A1:A6))	-2	XL:MAX_MIN.xlsx!Sheet1!H1
+[grid]
+A1	5
+A2	6
+A3	7
+[cases]
+SINGLE,OFFSET	=OFFSET(@A1:A3,1,0)	6	DEF	@ keeps the reference, so a function that needs one takes it
+SINGLE	=SUM(@A1:A3,1)	6	DEF
 
 # SORT
 [grid]
