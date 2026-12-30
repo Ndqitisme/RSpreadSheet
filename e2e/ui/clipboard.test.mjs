@@ -58,7 +58,7 @@ test.describe('clipboard', { concurrency: false }, () => {
     assert.equal((await s.cell(1, 1)).style.bold, true);
     assert.equal(await s.show(2, 1), '123456789012345678', 'an 18 digit code must keep every digit');
     await s.call('setCellInput', 0, 5, 0, '=D3*2');
-    assert.equal(await s.show(5, 0), '2469');
+    assert.equal(await s.show(5, 0), '2.469,0', 'the pasted number calculates, and its format comes along');
   });
 
   test('plain text and the context menu paste what another program copied', async (t) => {
@@ -140,7 +140,7 @@ test.describe('clipboard', { concurrency: false }, () => {
     assert.equal(money.valueKind, 'number');
     assert.equal(money.rawValue, 1250.5);
     await s.call('setCellInput', 0, 3, 2, '=C1*2');
-    assert.equal(await s.show(3, 2), '2501');
+    assert.equal(await s.show(3, 2), '$2,501.00');
 
     const multi = await s.cell(0, 3);
     assert.equal(multi.displayText, 'Dòng 1\nDòng 2');
