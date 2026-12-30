@@ -16,6 +16,13 @@ const portableExe = fileURLToPath(
   new URL('../../dist/RSpreadsheet-Desktop/rspreadsheet.exe', import.meta.url),
 );
 
+/** The tab bar updates before the tab's engine is attached to the grid. */
+const tabMounted = (page) =>
+  page.waitForFunction(() => {
+    const d = window.__rsGetMultiTabDiagnostics();
+    return d.mountedTabId !== null && d.mountedTabId === d.selectedTabId && !d.isHydrating;
+  });
+
 test('an edit marks the workbook as unsaved and survives a crash', async (t) => {
   assert.ok(existsSync(exe), 'run `cargo build -p rspreadsheet-desktop` first (expects target/debug/rspreadsheet.exe)');
   const data = dataDir('desktop');
@@ -188,6 +195,7 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   assert.ok(expectedTab1ScrollY > 5_000);
   await s.page.locator('#btn-new-tab').click();
   await s.page.waitForFunction(() => document.querySelectorAll('.rs-doc-tab').length === 2);
+  await tabMounted(s.page);
   const newTabSelEvents = await s.page.evaluate(() => window.__rsTestSelectionEvents);
   assert.deepEqual(
     newTabSelEvents,
@@ -208,6 +216,7 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   await s.page.waitForFunction(
     () => document.querySelectorAll('.rs-doc-tab')[0]?.getAttribute('aria-selected') === 'true',
   );
+  await tabMounted(s.page);
   const switchMs = Date.now() - t0;
   const switchBackSelEvents = await s.page.evaluate(() => window.__rsTestSelectionEvents);
   assert.deepEqual(
