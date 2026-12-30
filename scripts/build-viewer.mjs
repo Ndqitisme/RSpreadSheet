@@ -268,7 +268,7 @@ async function buildViewerJs() {
     platform: 'browser',
   });
 
-  // 5. Lazy `.xls` loader & lazy uncached-formula full loader (ONLY fetched on demand!)
+  // 5. Lazy `.xls` loader, chart painter & lazy uncached-formula full loader (ONLY fetched on demand!)
   const xlsGlue = path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls.js');
   if (fs.existsSync(xlsGlue)) {
     await esbuild.build({
@@ -279,6 +279,13 @@ async function buildViewerJs() {
       platform: 'browser',
     });
   }
+  await esbuild.build({
+    ...common,
+    entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'charts-loader.ts')],
+    outfile: path.join(VIEWER_DIST_DIR, 'rspreadsheet-charts.js'),
+    format: 'esm',
+    platform: 'browser',
+  });
   const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
   if (fs.existsSync(fullGlue)) {
     await esbuild.build({

@@ -67,6 +67,8 @@ import { iconFilterPanel } from './features/filter-icons.js';
 import { conditionEntry, openCondition } from './features/filter.js';
 import { FILL_OPTIONS } from './features/fill.js';
 import { canFollow, findPlace, type Place } from './features/links.js';
+import { whenChartsCanPrint, withCharts } from './charts/print.js';
+import { DELETE_CHART, EDIT_CHART, editChart } from './features/on-demand.js';
 import { quickSort } from './features/sort.js';
 import { validationAlertDialog } from './features/validation-alert.js';
 import {
@@ -519,13 +521,14 @@ export class RSpreadsheetController {
       ...override,
     };
     if (typeof this._backend.renderPrintPagesHtml === 'function') {
-      return this._backend.renderPrintPagesHtml(
+      const html = this._backend.renderPrintPagesHtml(
         sheetIdx,
         startPage,
         endPage,
         workbookTitle,
         mergedOverride,
       );
+      return withCharts(html, this._backend);
     }
     return '';
   }
@@ -2466,7 +2469,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   openPrintPreview(): void {
     this.ensureActiveEditCommittedOrThrow();
-    this.showPrintPreviewDialog();
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog());
   }
 
   setTheme(pref: ThemePreference): void {
@@ -2522,7 +2525,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.hideAppActions && !triggerBtn) {
       return false;
     }
-    this.showPrintPreviewDialog(triggerBtn);
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog(triggerBtn));
     return true;
   }
 
@@ -3261,15 +3264,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const pos = this.stageToRootCoords(info.clientX, info.clientY);
           this.showContextMenu(info.target, pos.x, pos.y, info.row, info.col);
         },
-        onRequestDrawingMenu: ({ clientX, clientY }) => {
+        onRequestChartEdit: (id) => editChart(this.featureHost(), id),
+        onRequestDrawingMenu: ({ clientX, clientY }, item) => {
+          const host = this.featureHost();
+          const change: MenuItem = { icon: 'chart', label: host.say(EDIT_CHART), run: () => editChart(host, item.id) };
           const remove: MenuItem = {
             icon: 'delete',
-            label: this.controller.messages.deleteDrawing,
+            label: item.chart ? host.say(DELETE_CHART) : this.controller.messages.deleteDrawing,
             shortcut: 'Delete',
             danger: true,
             run: () => this.inputController?.deleteSelectedDrawing(),
           };
-          this.openMenu([remove], this.stageToRootCoords(clientX, clientY));
+          this.openMenu(item.chart ? [change, remove] : [remove], this.stageToRootCoords(clientX, clientY));
         },
         onRequestCommand: (id) => {
           if (id === 'quick-sum') {
@@ -8384,7 +8390,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.pageLayoutHudPrintBtnEl.textContent = msg.tilePrintSetup;
       this.pageLayoutHudPrintBtnEl.title = msg.printPdf;
     }
-    this.renderVisiblePageLayoutCards();
+    whenChartsCanPrint(this.backend, () => this.renderVisiblePageLayoutCards());
   }
 
   private renderVisiblePageLayoutCards(): void {
@@ -8785,6 +8791,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         return done as ReturnType<typeof change> | undefined;
       },
       select: (range) => element.inputController?.selectRange(range),
+      visibleArea: () => element.renderer?.visibleSheetArea() ?? { x: 0, y: 0, w: 800, h: 500 },
+      selectDrawing: (id) => element.inputController?.selectDrawing(id),
       paste: (options) => element.pasteFromMenu(options),
       openDialog: (spec) => element.openDialog(spec),
       openTabColorPopover: (sheetIndex) => element.openSheetTabColorPopover(sheetIndex),

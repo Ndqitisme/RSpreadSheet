@@ -72,6 +72,21 @@ export class WorkbookEngine {
      */
     change_case(sheet: number, r1: number, c1: number, r2: number, c2: number, mode: string): string;
     /**
+     * The chart `id` as `{xml, theme, refs}`, or nothing when that drawing is none. `theme` holds
+     * (The drawing 0, which no file has, stands for a chart still to be made.) `theme` holds
+     * the colours in the order of a cell colour's `theme` index, and `refs` what
+     * [`Self::chart_values`] tells of every formula in the XML, in document order.
+     */
+    chart_json(sheet: number, id: number): string;
+    /**
+     * What each of `formulas` points at: `{f, v, rows, cols, at, fmt, hidden}`. `v` lists the values
+     * row by row, an error as `[text]`; it is missing where the formula leads out of the workbook or
+     * nowhere. `at` is the sheet index and the first and last row and column of a single range,
+     * `fmt` the number format of the first filled cell and `hidden` the stretches of `v` in hidden
+     * rows or columns, each as first and last index.
+     */
+    chart_values(sheet: number, formulas: string[]): string;
+    /**
      * Fails when inserting `count` rows (`cols` false) or columns before `at` would push cells with
      * contents off the sheet.
      */
@@ -339,6 +354,9 @@ export class WorkbookEngine {
      * in the first of them. Empty when no formula does.
      */
     formula_area(sheet: number, row: number, col: number): Uint32Array;
+     * `values` in the number format `code`.
+     */
+    format_values(code: string, values: Float64Array | number[]): string[];
     /**
      * Returns the formatted display string of cell `(sheet, row, col)` according to its Excel SSF
      * format and the active `NumberCulture` (`"vi-VN"` or `"en-US"`).
@@ -638,6 +656,11 @@ export class WorkbookEngine {
      * and incrementally recalculates the dirty DAG subgraph.
      */
     set_cell_input(sheet: number, row: number, col: number, input: string, now_ms: number): void;
+    /**
+     * Makes the chart of the drawing `id` read `xml`, or puts a new one at `[x, y, w, h]` in sheet
+     * pixels when there is no such drawing. Returns the id of the drawing.
+     */
+    set_chart(sheet: number, id: number, rect: Float64Array | number[], xml: string, now_ms: number): number;
     /**
      * Seeds the physical Unix epoch clock (in milliseconds) used by `NOW()`, `TODAY()`, and
      * `TimePeriod` conditional formatting rules, recalculating any live/uncached volatile
@@ -949,6 +972,8 @@ export interface InitOutput {
     readonly workbookengine_begin_edit_group: (a: number) => void;
     readonly workbookengine_cell_snapshot: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_change_case: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly workbookengine_chart_json: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_chart_values: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_check_insert: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
@@ -1003,6 +1028,7 @@ export interface InitOutput {
     readonly workbookengine_format_like: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_format_number: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_formula_area: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_format_values: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
@@ -1066,6 +1092,7 @@ export interface InitOutput {
     readonly workbookengine_set_axis_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_cell_coord_tags: (a: number, b: number) => void;
     readonly workbookengine_set_cell_input: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_chart: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly workbookengine_set_clock_unix_ms: (a: number, b: number) => void;
     readonly workbookengine_set_col_width: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_collab_peer_id: (a: number, b: number) => void;

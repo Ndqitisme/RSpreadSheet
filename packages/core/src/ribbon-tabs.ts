@@ -186,6 +186,7 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
   return [
     h.group([
       h.edits(h.tileBtn({ icon: 'table', caption: msg.tilePivot, ariaLabel: msg.tilePivot, onClick: () => ctx.onRunFeature('pivot') })),
+      h.edits(h.tileBtn({ icon: 'chart', caption: msg.tileChart, ariaLabel: msg.tileChart, cmdId: 'chart', onClick: () => ctx.onRunFeature('chart') })),
       h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
     ]),
     h.group([

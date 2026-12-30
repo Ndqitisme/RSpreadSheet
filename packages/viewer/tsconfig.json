@@ -11,5 +11,5 @@
     }
   },
   "include": ["src/**/*.ts", "src/**/*.d.ts"],
-  "exclude": ["src/xls-loader.ts", "src/full-loader.ts"]
+  "exclude": ["src/charts-loader.ts", "src/xls-loader.ts", "src/full-loader.ts"]
 }

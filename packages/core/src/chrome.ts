@@ -258,6 +258,7 @@ export interface ChromeMessages {
   readonly clearAll: string;
   readonly clearFormats: string;
   readonly tilePivot: string;
+  readonly tileChart: string;
   readonly tileCheckbox: string;
   readonly tileInsertRow: string;
   readonly tileInsertCol: string;
@@ -646,6 +647,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: 'Xóa tất cả',
   clearFormats: 'Xóa định dạng',
   tilePivot: 'Bảng tổng hợp',
+  tileChart: 'Biểu đồ',
   tileCheckbox: 'Hộp kiểm',
   tileInsertRow: 'Chèn dòng',
   tileInsertCol: 'Chèn cột',
@@ -1036,6 +1038,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: 'Clear All',
   clearFormats: 'Clear Formats',
   tilePivot: 'Pivot Table',
+  tileChart: 'Chart',
   tileCheckbox: 'Checkbox',
   tileInsertRow: 'Insert Row',
   tileInsertCol: 'Insert Column',
@@ -1427,6 +1430,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: '全部清除',
   clearFormats: '清除格式',
   tilePivot: '数据透视表',
+  tileChart: '图表',
   tileCheckbox: '复选框',
   tileInsertRow: '插入行',
   tileInsertCol: '插入列',

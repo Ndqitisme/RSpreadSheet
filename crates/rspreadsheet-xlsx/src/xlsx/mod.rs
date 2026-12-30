@@ -1,6 +1,7 @@
 //! OpenXML (`.xlsx` / `.xlsm`) reader, writer, formula prefix normalizer, shared-formula translator,
 //! stylesheet codec, and `xl/metadata.xml` (`XLDAPR`) merger.
 
+pub mod chart;
 mod comments;
 pub mod drawing;
 pub mod external_links;

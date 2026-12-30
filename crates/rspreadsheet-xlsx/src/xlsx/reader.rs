@@ -965,6 +965,10 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
                 }
             }
 
+            fn part_name(&self, part_path: &str) -> String {
+                self.pkg.resolve_key(part_path).unwrap_or(part_path).to_string()
+            }
+
             fn read_part(&mut self, part_path: &str) -> Result<Option<Vec<u8>>, IoError> {
                 let Some(canon) = self.pkg.resolve_key(part_path) else {
                     return Ok(None);

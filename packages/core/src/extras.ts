@@ -7,5 +7,7 @@ export { openFilterViewsDialog } from './features/filter-views.js';
 export { openGoalSeek } from './features/goal-seek.js';
 export { openSubtotal } from './features/subtotal.js';
 export { openPivot, openPivotEdit } from './features/pivot.js';
+export { drawChart, printCharts } from './charts/index.js';
+export { insertChart, openChart } from './charts/dialog.js';
 export { openCleanupSuggestionsDialog, runTrimWhitespace, runConvertTextToNumbers, openChangeCaseDialog, runRemoveBlankRows, runRandomizeRange } from './features/data-cleanup.js';
 export { OutlineGutter, changeOutline } from './outline-gutter.js';

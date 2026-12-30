@@ -331,7 +331,8 @@ Key pattern used in `examples/iframe-vue2-preview/`:
 ### Drawings, Embedded Images & Hidden Sheets
 - Renders embedded PNG, JPEG, BMP, GIF, and WebP pictures (including extensionless media identified by magic bytes, `srcRect` crops, rotation, flip, freeze panes, and z-order) via a viewport-bounded LRU `ImageBitmap` cache (auto-closing bitmaps when offscreen, on sheet switch, and on `destroy()`).
 - Renders DrawingML shapes, textboxes, and connectors.
-- Renders crisp labeled placeholder frames for EMF, WMF, and Charts instead of leaving silent blank gaps.
+- Draws column, bar, line, area, pie, doughnut, scatter, and combined charts from the cells. `rspreadsheet-charts.js` is loaded only when a file has a chart.
+- Renders crisp labeled placeholder frames for EMF, WMF, and the kinds of charts that are not drawn (radar, bubble, stock, surface) instead of leaving silent blank gaps.
 - Hidden worksheets (`state="hidden"` / `veryHidden`) stay hidden in the tab bar, matching Excel.
 
 ### Content Security Policy (CSP) & Browser Requirements

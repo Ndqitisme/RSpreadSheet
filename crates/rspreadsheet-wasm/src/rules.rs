@@ -148,7 +148,7 @@ pub(crate) struct CalcRuleFormulas<'a> {
 impl CalcRuleFormulas<'_> {
     /// Runs `read` on the value of `formula`, written for the cell `base`, at the cell `at`. Cells
     /// in `typed` have the value given there.
-    fn with_value<T>(
+    pub(crate) fn with_value<T>(
         &self,
         formula: &str,
         base: CellPos,

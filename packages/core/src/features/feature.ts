@@ -8,6 +8,7 @@ import type { IconName } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 import type { PasteOptions, SheetBackend } from '../backend.js';
 import type { ChromeMessages } from '../chrome.js';
+import type { DrawingRect } from '../drawing-geometry.js';
 import type { SupportedLocaleId } from '../clipboard.js';
 import type { HyperlinkTarget } from '../rules.js';
 import type { DialogSpec } from './dialog.js';
@@ -47,6 +48,10 @@ export interface FeatureHost {
   openDialog(spec: DialogSpec): void;
   /** Follows a link of the cell `at`. */
   openLink(link: HyperlinkTarget, at: CellCoord): void;
+  /** The part of the open sheet that is on show, in pixels of the sheet. */
+  visibleArea?(): DrawingRect;
+  /** Selects a picture or chart of the open sheet. */
+  selectDrawing?(id: number): void;
   /** Tells the user the outcome of a command that leaves nothing to see. */
   notify(text: string): void;
   /** Whether the Focus Cell Crosshair overlay is enabled. */

@@ -17,7 +17,7 @@ use crate::json::push_json_str;
 /// Cap copied cells so accidental full-sheet `Ctrl+A -> Ctrl+C` stays fast and memory-safe.
 const MAX_COPY_CELLS: u64 = 250_000;
 
-fn effective_num_fmt_code(style: &CellStyle) -> Option<&str> {
+pub(crate) fn effective_num_fmt_code(style: &CellStyle) -> Option<&str> {
     style
         .num_fmt_code
         .as_deref()

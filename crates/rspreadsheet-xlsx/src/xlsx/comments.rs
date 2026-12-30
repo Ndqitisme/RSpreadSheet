@@ -117,15 +117,13 @@ pub(super) fn plan_sheet_comments<'a>(
     part: impl Fn(&str) -> Option<&'a [u8]>,
     taken: &mut HashSet<String>,
 ) -> Result<CommentParts, IoError> {
-    let live: SheetComments = sheet
-        .iter_comments()
-        .filter_map(|(row, col, comment)| {
-            Some((
-                (sheet.rows.index_of(row)?, sheet.cols.index_of(col)?),
-                comment.clone(),
-            ))
-        })
-        .collect();
+    // One by one: collecting them would bring a sort of its own into the program.
+    let mut live = SheetComments::new();
+    for (row, col, comment) in sheet.iter_comments() {
+        if let (Some(row), Some(col)) = (sheet.rows.index_of(row), sheet.cols.index_of(col)) {
+            live.insert((row, col), comment.clone());
+        }
+    }
     if live == read_sheet_comments(sheet_dir, sheet_rels, &part)? {
         return Ok(CommentParts::default());
     }

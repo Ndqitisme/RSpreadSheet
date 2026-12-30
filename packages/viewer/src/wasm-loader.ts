@@ -4,6 +4,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
+import type { DrawChart } from './charts-lite.js';
 import type { WasmBinaryInput } from './types.js';
 import { CodedViewerError } from './sniff.js';
 import {
@@ -26,6 +27,7 @@ declare const __RS_VIEWER_WASM_GZ__: string | undefined;
 declare const __RS_VIEWER_WASM_RAW__: string | undefined;
 declare const __RS_XLS_LOADER_JS__: string | undefined;
 declare const __RS_FULL_LOADER_JS__: string | undefined;
+declare const __RS_CHARTS_JS__: string | undefined;
 
 const VIEWER_WASM_GZ_NAME =
   typeof __RS_VIEWER_WASM_GZ__ === 'string' && __RS_VIEWER_WASM_GZ__.length > 0
@@ -39,6 +41,8 @@ const XLS_LOADER_JS_NAME =
   typeof __RS_XLS_LOADER_JS__ === 'string' && __RS_XLS_LOADER_JS__.length > 0
     ? __RS_XLS_LOADER_JS__
     : 'rspreadsheet-xls-loader.js';
+const CHARTS_JS_NAME =
+  typeof __RS_CHARTS_JS__ === 'string' && __RS_CHARTS_JS__.length > 0 ? __RS_CHARTS_JS__ : 'rspreadsheet-charts.js';
 const FULL_LOADER_JS_NAME =
   typeof __RS_FULL_LOADER_JS__ === 'string' && __RS_FULL_LOADER_JS__.length > 0
     ? __RS_FULL_LOADER_JS__
@@ -91,6 +95,8 @@ export interface RawViewerEngine {
   find_matches_json(sheet: number, query: string, matchCase: boolean): string;
   get_sheet_drawings_json(sheet: number): string;
   get_media_bytes(mediaId: number): Uint8Array | undefined;
+  chart_json?(sheet: number, id: number): string;
+  format_values?(code: string, values: Float64Array): string[];
   set_timezone_offset_minutes?(offsetMinutes: number): void;
   get_timezone_offset_minutes?(): number;
   set_clock_unix_ms?(nowMs: number): void;
@@ -361,6 +367,15 @@ export async function lazyConvertXlsToXlsx(
       failed: (msg, cause) => new CodedViewerError('XLS_CONVERSION_FAILED', msg, cause),
     },
   });
+}
+
+/** Loads the chart painter, when the first chart comes into view. */
+export async function lazyLoadChartPainter(options: { readonly baseUrl?: string; readonly chartsUrl?: string } = {}): Promise<DrawChart> {
+  const url = options.chartsUrl
+    ? resolveUrlAgainstPage(options.chartsUrl)
+    : `${resolveAssetBaseUrl(options.baseUrl)}${CHARTS_JS_NAME}`;
+  const mod = (await dynamicImportRuntime([url])) as { drawChart: DrawChart };
+  return mod.drawChart;
 }
 
 /**

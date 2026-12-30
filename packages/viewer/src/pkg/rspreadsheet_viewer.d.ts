@@ -16,6 +16,10 @@ export class ViewerEngine {
      */
     cell_rect(sheet: number, row: number, col: number): Float64Array;
     /**
+     * The chart `id` as JSON of its XML, the theme colours and the values of its formulas.
+     */
+    chart_json(sheet: number, id: number): string;
+    /**
      * Serializes range `(r1, c1)..=(r2, c2)` on `sheet` into `{"tsv":"...","html":"..."}` for HTTP clipboard copy.
      */
     copy_range_tsv_html(sheet: number, r1: number, c1: number, r2: number, c2: number): string;
@@ -29,6 +33,10 @@ export class ViewerEngine {
      * `[{"row":r,"col":c,"text":"..."},...]`.
      */
     find_matches_json(sheet: number, query: string, match_case: boolean): string;
+    /**
+     * `values` in the number format `code`.
+     */
+    format_values(code: string, values: Float64Array | number[]): string[];
     /**
      * Returns the formatted display text of cell `(sheet, row, col)`.
      */
@@ -140,9 +148,11 @@ export interface InitOutput {
     readonly __wbg_viewerengine_free: (a: number, b: number) => void;
     readonly viewerengine_active_sheet_index: (a: number) => number;
     readonly viewerengine_cell_rect: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly viewerengine_chart_json: (a: number, b: number, c: number, d: number) => void;
     readonly viewerengine_copy_range_tsv_html: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly viewerengine_ensure_grid: (a: number, b: number, c: number, d: number) => number;
     readonly viewerengine_find_matches_json: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
+    readonly viewerengine_format_values: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly viewerengine_get_cell_display: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly viewerengine_get_locale: (a: number, b: number) => void;
     readonly viewerengine_get_media_bytes: (a: number, b: number, c: number) => void;
@@ -171,7 +181,8 @@ export interface InitOutput {
     readonly __wbindgen_export: (a: number, b: number, c: number) => void;
     readonly __wbindgen_export2: (a: number, b: number) => number;
     readonly __wbindgen_export3: (a: number, b: number, c: number, d: number) => number;
-    readonly __wbindgen_export4: (a: number) => void;
+    readonly __wbindgen_export4: (a: number, b: number) => void;
+    readonly __wbindgen_export5: (a: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

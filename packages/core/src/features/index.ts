@@ -12,12 +12,14 @@ import { nameManager } from './names.js';
 import { outlineFeatures } from './outline.js';
 import { noteFeatures } from './notes.js';
 import {
+  chart,
   columnStatsFeature,
   dataCleanupFeatures,
   filterViewsFeature,
   goalSeek,
   pivot,
   pivotEdit,
+  quickChart,
   subtotal,
   textToColumns,
 } from './on-demand.js';
@@ -32,7 +34,7 @@ import { viewFeatures } from './view.js';
 const GROUPS: readonly (readonly Feature[])[] = [
   [pasteSpecial, ...fillFeatures],
   [...noteFeatures, ...linkFeatures],
-  [nameManager, pivot, pivotEdit],
+  [nameManager, pivot, pivotEdit, chart, quickChart],
   rowFeatures,
   columnFeatures,
   [newFormatRule, manageRules, clearFormatRules],

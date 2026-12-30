@@ -5,7 +5,7 @@
 
 import type { SheetBackend } from '../backend.js';
 import { withExtras, type Extras } from '../lazy-extras.js';
-import type { Feature } from './feature.js';
+import type { Feature, FeatureHost, Localized } from './feature.js';
 
 /** Names of the exports of `extras.ts` that run a command. */
 type Command = {
@@ -91,6 +91,34 @@ export const pivotEdit: Feature = {
   isSupported: (backend) => Boolean(backend.evaluate),
   run: onDemand('openPivotEdit'),
 };
+
+const chartsSupported = (backend: SheetBackend): boolean => Boolean(backend.setChart && backend.chartValues && backend.getCurrentRegion);
+
+export const chart: Feature = {
+  id: 'chart',
+  label: { vi: 'Biểu đồ…', en: 'Chart…', zh: '图表…' },
+  icon: 'chart',
+  menu: 'insert',
+  edits: true,
+  isSupported: chartsSupported,
+  run: onDemand('openChart'),
+};
+
+/** Alt+F1 as in Excel; the menus show the command that asks. */
+export const quickChart: Feature = {
+  id: 'quick-chart',
+  label: chart.label,
+  icon: 'chart',
+  edits: true,
+  isSupported: chartsSupported,
+  run: onDemand('insertChart'),
+};
+
+/** What the menu of a chart offers. */
+export const editChart = (host: FeatureHost, id: number): void => withExtras(host, (extras) => extras.openChart(host, id));
+
+export const EDIT_CHART: Localized = { vi: 'Sửa biểu đồ…', en: 'Edit Chart…', zh: '编辑图表…' };
+export const DELETE_CHART: Localized = { vi: 'Xóa biểu đồ', en: 'Delete Chart', zh: '删除图表' };
 
 export const cleanupSuggestions: Feature = {
   id: 'cleanup-suggestions',

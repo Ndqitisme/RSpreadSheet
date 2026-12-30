@@ -28,7 +28,7 @@ pub use axis::{
 };
 pub use compact_sort::CompactSort;
 pub use drawing::{
-    AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
+    AnchorPoint, DrawingAnchor, DrawingChart, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
     DrawingPlacement, DrawingVAlign,
     EMU_PER_PX, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore,
     SheetDrawing,

@@ -36,6 +36,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Mặt tiền Rust headless & CLI hàng loạt | `crates/rspreadsheet/src/`, `apps/cli/src/` | Facade cấp cao `#![forbid(unsafe_code)]` (địa chỉ A1, kiểu hóa, `SaveWarnings`) và `rspreadsheet-cli` (`inspect`, `eval`, `convert`, `recalc`) |
 | Ràng buộc C-ABI, Python & .NET Headless | `bindings/ffi/` (`include/rspreadsheet.h`), `bindings/python/`, `bindings/dotnet-headless/` | Thư viện chia sẻ C-ABI chống panic (`bindings/ffi` tách khỏi `crates/` để giữ `#![forbid(unsafe_code)]` tuyệt đối trong `crates/`), SDK Python `ctypes` và .NET P/Invoke |
 | Host Desktop: Hybrid I/O (`RSWB\x01` + `SharedBuffer`), Nhật ký khôi phục sự cố, Tệp mở gần đây, VietQR NAPAS 247 ngoại tuyến, Thu hồi RAM & Hộp thoại COM | `apps/desktop/src/{document_manager.rs, webview_host.rs, win_webview2.rs, ipc_router.rs, lan_server.rs}` | Parse/lưu `.xlsx` Native x64 nền (`/__ipc/stage-payload`, tự dọn payload mồ côi `STAGED_PAYLOAD_TTL = 60s`), nhật ký `.recovery.journal` + CRC-32, lưu bền vững 15 tệp gần đây `recent-files.json`, sinh SVG VietQR NAPAS 247 ngoại tuyến (`generate_author_vietqr_svg`, CRC-16/CCITT-FALSE `0x1021`), khởi động `0`-tab không cấp phát WASM sớm, `SharedBufferRegistry` TTL `30s`, `app.reclaimMemory`, `DialogLocaleStrings` |
+| Biểu đồ: công thức, giá trị và lưu tệp | `crates/rspreadsheet-model/src/drawing.rs` (`DrawingChart`), `crates/rspreadsheet-xlsx/src/xlsx/chart.rs`, `crates/rspreadsheet-wasm/src/charts.rs`, `crates/rspreadsheet-viewer-wasm/src/charts.rs` | Tham chiếu dịch theo dòng cột và tên trang tính; `chart_json`, `chart_values`, `set_chart`; biểu đồ chưa sửa lưu nguyên từng byte |
 | Dọn thư mục tạm trong kiểm thử máy chủ | `crates/rspreadsheet-server/tests/common/mod.rs` (`TempDirGuard`) | Đảm bảo 0 thư mục tạm sót lại trong `%TEMP%` sau mọi ca kiểm thử |
 
 ### 1.2 TypeScript / Web / Build Scripts / .NET
@@ -56,6 +57,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Bảng tổng hợp: công thức `GROUPBY`/`PIVOTBY` là nơi duy nhất lưu thiết lập | `packages/core/src/features/pivot-formula.ts` (ghi và đọc lại công thức), `packages/core/src/features/pivot.ts` (hộp thoại, định dạng kết quả) | `writePivot`, `readPivot`, `localize`, `canonical`; công thức nào ghi lại không trùng nguyên văn thì không được sửa |
 | Hỏi lõi mà không ghi gì (`evaluate`, `tables`, `formula_area`, `format_number`) | `crates/rspreadsheet-wasm/src/ask.rs` | Dùng cho xem trước và danh sách giá trị trong hộp thoại |
 | Chuyển động của giao diện quanh lưới (vệt chọn trượt, popup mờ dần khi đóng, vùng vừa điền) | `packages/core/src/motion.ts` | `glideIndicator`, `indicatorBox`, `slideInFrom`, `settleTabs`, `flashBlock`, `bindOverlayMotion`; luật chuyển động ở `docs/DESIGN.md` §5 |
+| Vẽ và sửa biểu đồ | `packages/core/src/charts/` | `spec.ts` đọc XML, `scale.ts` thang trục, `paint.ts` + `pen.ts` vẽ lên canvas hoặc SVG, `edit.ts` sửa XML, `ranges.ts` vùng dữ liệu ↔ chuỗi, `dialog.ts` hộp thoại; bundle chính chỉ có `pictures.ts` và `print.ts`. Trình xem dùng lại qua `packages/viewer/src/charts-loader.ts` |
 | Chuỗi giao diện 3 ngôn ngữ & định dạng cảnh báo lưu/cộng tác | `packages/core/src/chrome.ts` | `VI_VN_MESSAGES`, `EN_US_MESSAGES`, `ZH_CN_MESSAGES`, `formatUnsupportedContentItems`, `formatCollabProtocolMismatchError`, `formatCollabRejectedOpError` |
 | Thoát ký tự HTML dùng cho Clipboard & In ấn | `packages/core/src/html-escape.ts` | Dùng chung bởi `clipboard.ts` và `print.ts` |
 | Hợp đồng mở rộng Plugin SDK | `packages/plugin-sdk/src/types.ts` | Hợp đồng chuẩn 0 phụ thuộc ngoài |
@@ -110,6 +112,9 @@ Một đối tượng nghiệp vụ dùng **đúng một tên nhất quán** tr�
 | Công thức tệp ngoài | External workbook formula | 外部工作簿公式 | `externalFormula` | Công thức liên kết ngoài |
 | Giá trị cũ | Outdated / Stale value | 过时值 | `staleExternalFormula` / `stale_cached_value` | Giá trị hết hạn |
 | Tham chiếu bảng có cấu trúc | Structured table reference | 结构化表引用 | `TableDef` / `StructuredRef` | — |
+| Biểu đồ | Chart | 图表 | `DrawingChart` / `setChart` | Đồ thị |
+| Chuỗi dữ liệu *(của biểu đồ)* | Series | 数据系列 | `SeriesForm` | Dãy số liệu |
+| Chú giải *(của biểu đồ)* | Legend | 图例 | `legend` | Ghi chú |
 | Phòng cộng tác | Collaboration room | 协作房间 | `room` / `roomId` | Nhóm chat |
 | Người tham gia | Participant / Collaborator | 协作成员 | `peer` / `SyncPeerPresence` | Bạn bè |
 | Múi giờ phòng | Room time zone | 房间时区 | `roomTimezoneOffsetMinutes` / `--timezone` | — |

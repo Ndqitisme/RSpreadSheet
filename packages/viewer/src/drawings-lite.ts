@@ -9,6 +9,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
+import type { ViewerCharts } from './charts-lite.js';
 import type { SheetDrawingItem, SheetDrawingShape, SheetMetrics, ViewerTheme } from './types.js';
 import { Rsf1Pane } from './rsf1-lite.js';
 
@@ -37,6 +38,8 @@ export class ViewerDrawingLayer {
   private generation = 0;
   private getMediaBytes: ((mediaId: number) => Uint8Array | null) | null = null;
   private onDecoded: (() => void) | null = null;
+  private charts: ViewerCharts | null = null;
+  private sheetIndex = 0;
 
   configure(
     getMediaBytes: (mediaId: number) => Uint8Array | null,
@@ -46,8 +49,18 @@ export class ViewerDrawingLayer {
     this.onDecoded = onDecoded;
   }
 
+  setCharts(charts: ViewerCharts): void {
+    this.charts = charts;
+  }
+
+  /** The sheet that the drawings of the next frames belong to. */
+  setSheet(sheetIndex: number): void {
+    this.sheetIndex = sheetIndex;
+  }
+
   clear(): void {
     this.generation += 1;
+    this.charts?.clear();
     this.queue.length = 0;
     this.inFlight.clear();
     for (const entry of this.cache.values()) {
@@ -383,6 +396,13 @@ export class ViewerDrawingLayer {
       ctx.lineTo(x + w, y + h);
       ctx.stroke();
       return;
+    }
+
+    if (item.chart && this.charts) {
+      const scale = typeof ctx.getTransform === 'function' ? Math.abs(ctx.getTransform().a) || 1 : 1;
+      const picture = this.charts.show(this.sheetIndex, item.id, w, h, scale, theme === 'dark');
+      if (picture) ctx.drawImage(picture, x, y, w, h);
+      if (picture !== null) return;
     }
 
     const label = item.label && item.label.trim().length > 0 ? item.label : chartFallbackLabel;
