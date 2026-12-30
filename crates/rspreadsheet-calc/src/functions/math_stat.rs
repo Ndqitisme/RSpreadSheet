@@ -79,6 +79,7 @@ pub fn try_eval_eager(
 
         // Linear Regression & Correlation
         "CORREL" => Some(fn_xy_stat(session, args, XyStat::Correl)),
+        "PEARSON" => Some(fn_xy_stat(session, args, XyStat::Pearson)),
         "COVARIANCE.P" => Some(fn_xy_stat(session, args, XyStat::CovP)),
         "COVARIANCE.S" => Some(fn_xy_stat(session, args, XyStat::CovS)),
         "SLOPE" => Some(fn_xy_stat(session, args, XyStat::Slope)),
@@ -88,10 +89,10 @@ pub fn try_eval_eager(
         "FORECAST" | "FORECAST.LINEAR" => Some(fn_forecast_linear(session, args)),
 
         // Normal Distribution (Pure-Rust Rational Approximation, 0 `statrs` bloat)
-        "NORM.S.DIST" => Some(fn_norm_s_dist(session, args)),
+        "NORM.S.DIST" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_s_dist)),
         "NORM.S.INV" => Some(fn_norm_s_inv(session, args)),
-        "NORM.DIST" => Some(fn_norm_dist(session, args)),
-        "NORM.INV" => Some(fn_norm_inv(session, args)),
+        "NORM.DIST" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_dist)),
+        "NORM.INV" => Some(lift_single_value_args(session, args, &|_| true, fn_norm_inv)),
 
         // Rounding, Modulo & Sign
         "ABS" => Some(lift_num_1(session, args, |x| Ok(x.abs()))),
@@ -3675,21 +3676,15 @@ fn fn_rank(session: &mut EvalSession<'_>, args: &[EvalValue], avg_ties: bool) ->
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let sorted = match get_sorted_numbers_for_arg(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let order = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(o) => o,
-            Err(e) => return EvalValue::error(e),
-        },
-    };
-    let ascending = order != 0;
-    session.lift_unary(&args[0], |num_sc| match num_sc.to_number(date1904) {
-        Ok(target) => rank_in_sorted(&sorted, target, ascending, avg_ties),
-        Err(e) => EvalScalar::Error(e),
+    let sorted = get_sorted_numbers_for_arg(session, &args[1]);
+    let sorted = sorted.as_ref().map_err(|e| *e);
+    let descending = EvalValue::number(0.0);
+    let order = args.get(2).filter(|v| !v.is_omitted()).unwrap_or(&descending);
+    session.lift_binary(&args[0], order, |number, order| {
+        match (number.to_number(date1904), sorted, order.to_i64_trunc(date1904)) {
+            (Ok(target), Ok(sorted), Ok(order)) => rank_in_sorted(sorted, target, order != 0, avg_ties),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => EvalScalar::Error(e),
+        }
     })
 }
 
@@ -3733,7 +3728,7 @@ fn fn_devsq(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Err(e) => return EvalValue::error(e),
     };
     if nums.is_empty() {
-        return EvalValue::number(0.0);
+        return EvalValue::error(CellError::Num);
     }
     let mean: f64 = nums.iter().sum::<f64>() / (nums.len() as f64);
     let dsq: f64 = nums.iter().map(|&x| (x - mean).powi(2)).sum();
@@ -3778,26 +3773,28 @@ fn fn_trimmean(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(v) => v,
         Err(e) => return EvalValue::error(e),
     };
-    let pct = match session.to_scalar(&args[1]).to_number(session.date1904()) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    if nums.is_empty() || !(0.0..1.0).contains(&pct) {
-        return EvalValue::error(CellError::Num);
-    }
     crate::eval::sort_numbers(&mut nums);
-    let k_each = (((nums.len() as f64) * pct) / 2.0).floor() as usize;
-    let slice = &nums[k_each..(nums.len() - k_each)];
-    if slice.is_empty() {
-        return EvalValue::error(CellError::Num);
-    }
-    let sum: f64 = slice.iter().sum();
-    EvalValue::Scalar(EvalScalar::from_f64(sum / (slice.len() as f64)))
+    let n = nums.len();
+    let date1904 = session.date1904();
+    session.lift_unary(&args[1], |percent| {
+        let pct = match percent.to_number(date1904) {
+            Ok(p) => p,
+            Err(e) => return EvalScalar::Error(e),
+        };
+        if n == 0 || !(0.0..1.0).contains(&pct) {
+            return EvalScalar::Error(CellError::Num);
+        }
+        let per_end = round_15_significant((n as f64) * pct / 2.0).floor() as usize;
+        let per_end = per_end.min((n - 1) / 2);
+        let kept = &nums[per_end..n - per_end];
+        EvalScalar::from_f64(kept.iter().sum::<f64>() / (kept.len() as f64))
+    })
 }
 
 #[derive(Clone, Copy)]
 enum XyStat {
     Correl,
+    Pearson,
     CovP,
     CovS,
     Slope,
@@ -3841,7 +3838,14 @@ fn fn_xy_stat(session: &mut EvalSession<'_>, args: &[EvalValue], kind: XyStat) -
         Err(e) => return EvalValue::error(e),
     };
     let n = pairs.len();
-    if n == 0 || (matches!(kind, XyStat::CovS) && n < 2) || (matches!(kind, XyStat::Steyx) && n < 3) {
+    if n == 0 {
+        // As documented for each function; they do not agree with each other.
+        return EvalValue::error(match kind {
+            XyStat::Pearson | XyStat::Slope | XyStat::Intercept | XyStat::Rsq => CellError::NA,
+            XyStat::Correl | XyStat::CovP | XyStat::CovS | XyStat::Steyx => CellError::Div0,
+        });
+    }
+    if (matches!(kind, XyStat::CovS) && n < 2) || (matches!(kind, XyStat::Steyx) && n < 3) {
         return EvalValue::error(CellError::Div0);
     }
     let nf = n as f64;
@@ -3862,7 +3866,7 @@ fn fn_xy_stat(session: &mut EvalSession<'_>, args: &[EvalValue], kind: XyStat) -
     match kind {
         XyStat::CovP => EvalValue::Scalar(EvalScalar::from_f64(sxy / nf)),
         XyStat::CovS => EvalValue::Scalar(EvalScalar::from_f64(sxy / ((n - 1) as f64))),
-        XyStat::Correl => {
+        XyStat::Correl | XyStat::Pearson => {
             let denom = (sxx * syy).sqrt();
             if excel_float_eq(denom, 0.0) {
                 EvalValue::error(CellError::Div0)
@@ -3908,35 +3912,34 @@ fn fn_forecast_linear(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eval
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x_target = match session.to_scalar(&args[0]).to_number(session.date1904()) {
-        Ok(x) => x,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pairs = match collect_paired_yx(session, &args[1], &args[2]) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
-    if pairs.is_empty() {
-        return EvalValue::error(CellError::NA);
-    }
-    let nf = pairs.len() as f64;
-    let mean_y = pairs.iter().map(|&(y, _)| y).sum::<f64>() / nf;
-    let mean_x = pairs.iter().map(|&(_, x)| x).sum::<f64>() / nf;
-    let mut sxx = 0.0f64;
-    let mut sxy = 0.0f64;
-    for &(y, x) in &pairs {
-        sxx += (x - mean_x).powi(2);
-        sxy += (x - mean_x) * (y - mean_y);
-    }
-    if excel_float_eq(sxx, 0.0) {
-        return EvalValue::error(CellError::Div0);
-    }
-    let slope = sxy / sxx;
-    let intercept = mean_y - slope * mean_x;
-    EvalValue::Scalar(EvalScalar::from_f64(intercept + slope * x_target))
+    let line = collect_paired_yx(session, &args[1], &args[2]).and_then(|pairs| {
+        if pairs.is_empty() {
+            return Err(CellError::NA);
+        }
+        let nf = pairs.len() as f64;
+        let mean_y = pairs.iter().map(|&(y, _)| y).sum::<f64>() / nf;
+        let mean_x = pairs.iter().map(|&(_, x)| x).sum::<f64>() / nf;
+        let mut sxx = 0.0f64;
+        let mut sxy = 0.0f64;
+        for &(y, x) in &pairs {
+            sxx += (x - mean_x).powi(2);
+            sxy += (x - mean_x) * (y - mean_y);
+        }
+        if excel_float_eq(sxx, 0.0) {
+            return Err(CellError::Div0);
+        }
+        let slope = sxy / sxx;
+        Ok((slope, mean_y - slope * mean_x))
+    });
+    let date1904 = session.date1904();
+    session.lift_unary(&args[0], |x| match (x.to_number(date1904), line) {
+        (Ok(x), Ok((slope, intercept))) => EvalScalar::from_f64(intercept + slope * x),
+        (Err(e), _) | (_, Err(e)) => EvalScalar::Error(e),
+    })
 }
 
 use super::special_math::{std_norm_cdf, std_norm_inv, std_norm_pdf};
+use super::stat_dist::lift_single_value_args;
 
 fn fn_norm_s_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {

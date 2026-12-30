@@ -1,25 +1,29 @@
 //! Probability distributions, hypothesis tests, descriptive statistics & Excel compatibility
 //! wrappers (`BETA.*`, `BINOM.*`, `CHISQ.*`, `CONFIDENCE.*`, `EXPON.DIST`, `F.*`, `FISHER*`,
-//! `GAMMA*`, `GAUSS`, `HYPGEOM.DIST`, `KURT`, `LOGNORM.*`, `NEGBINOM.DIST`, `PEARSON`,
+//! `GAMMA*`, `GAUSS`, `HYPGEOM.DIST`, `KURT`, `LOGNORM.*`, `NEGBINOM.DIST`,
 //! `PERCENTRANK.*`, `PHI`, `POISSON.DIST`, `PROB`, `SKEW*`, `STANDARDIZE`, `STDEVA`, `STDEVPA`,
 //! `T.*`, `VARA`, `VARPA`, `WEIBULL.DIST`, `Z.TEST`, and all 30 legacy compatibility functions).
 
-use rspreadsheet_locale::excel_float_eq;
+use std::f64::consts::SQRT_2;
+
+use rspreadsheet_locale::{excel_float_eq, round_15_significant};
 use rspreadsheet_model::CellError;
 
-use crate::eval::EvalSession;
+use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
 use crate::functions::math_stat;
 use crate::functions::{arg_num, arg_num_no_bool, finite_or_num};
 use crate::functions::special_math::{
-    beta_density, binomial_cdf, binomial_pmf, cauchy_upper_quantile, f_cdf, f_density, f_inverse,
+    beta_density, binomial_cdf, binomial_pmf, cauchy_upper_quantile, erf, f_cdf, f_density, f_inverse,
     gamma_density, hypergeometric_cdf, hypergeometric_pmf, incomplete_beta, incomplete_gamma,
     inverse_incomplete_beta, inverse_incomplete_gamma, ln_gamma, std_norm_cdf, std_norm_inv,
     std_norm_pdf, student_t_cdf, student_t_density, student_t_two_tailed_inverse, tgamma,
 };
-use crate::value::{EvalScalar, EvalValue};
+use crate::value::{Array2D, EvalScalar, EvalValue};
 
 const MAX_CHISQ_DF: f64 = 10_000_000_000.0;
 const MAX_BINOM_TRIALS: f64 = 2_147_483_647.0;
+
+pub(super) type StatFn = fn(&mut EvalSession<'_>, &[EvalValue]) -> EvalValue;
 
 #[inline(never)]
 pub fn try_eval_eager(
@@ -27,94 +31,142 @@ pub fn try_eval_eager(
     upper_name: &str,
     args: &[EvalValue],
 ) -> Option<EvalValue> {
-    match upper_name {
+    /// Every argument is a sample, or the function goes through arrays of single values itself.
+    const NO_LIFT: usize = usize::MAX;
+
+    // Position of the first argument that takes a single value, and the function itself.
+    let (first_single, eval): (usize, StatFn) = match upper_name {
         // Beta
-        "BETA.DIST" => Some(fn_beta_dist(session, args)),
-        "BETADIST" => Some(fn_betadist_compat(session, args)),
-        "BETA.INV" | "BETAINV" => Some(fn_beta_inv(session, args)),
+        "BETA.DIST" => (0, fn_beta_dist),
+        "BETADIST" => (0, fn_betadist_compat),
+        "BETA.INV" | "BETAINV" => (0, fn_beta_inv),
 
         // Binomial & Negative Binomial
-        "BINOM.DIST" | "BINOMDIST" => Some(fn_binom_dist(session, args)),
-        "BINOM.DIST.RANGE" => Some(fn_binom_dist_range(session, args)),
-        "BINOM.INV" | "CRITBINOM" => Some(fn_binom_inv(session, args)),
-        "NEGBINOM.DIST" => Some(fn_negbinom_dist(session, args)),
-        "NEGBINOMDIST" => Some(fn_negbinomdist_compat(session, args)),
+        "BINOM.DIST" | "BINOMDIST" => (0, fn_binom_dist),
+        "BINOM.DIST.RANGE" => (0, fn_binom_dist_range),
+        "BINOM.INV" | "CRITBINOM" => (0, fn_binom_inv),
+        "NEGBINOM.DIST" => (0, fn_negbinom_dist),
+        "NEGBINOMDIST" => (0, fn_negbinomdist_compat),
 
         // Chi-Squared
-        "CHISQ.DIST" => Some(fn_chisq_dist(session, args)),
-        "CHISQ.DIST.RT" | "CHIDIST" => Some(fn_chisq_dist_rt(session, args)),
-        "CHISQ.INV" => Some(fn_chisq_inv(session, args)),
-        "CHISQ.INV.RT" | "CHIINV" => Some(fn_chisq_inv_rt(session, args)),
-        "CHISQ.TEST" | "CHITEST" => Some(fn_chisq_test(session, args)),
+        "CHISQ.DIST" => (0, fn_chisq_dist),
+        "CHISQ.DIST.RT" | "CHIDIST" => (0, fn_chisq_dist_rt),
+        "CHISQ.INV" => (0, fn_chisq_inv),
+        "CHISQ.INV.RT" | "CHIINV" => (0, fn_chisq_inv_rt),
+        "CHISQ.TEST" | "CHITEST" => (NO_LIFT, fn_chisq_test),
 
         // Confidence Intervals
-        "CONFIDENCE.NORM" | "CONFIDENCE" => Some(fn_confidence_norm(session, args)),
-        "CONFIDENCE.T" => Some(fn_confidence_t(session, args)),
+        "CONFIDENCE.NORM" | "CONFIDENCE" => (0, fn_confidence_norm),
+        "CONFIDENCE.T" => (0, fn_confidence_t),
 
         // Exponential & Weibull
-        "EXPON.DIST" | "EXPONDIST" => Some(fn_expon_dist(session, args)),
-        "WEIBULL.DIST" | "WEIBULL" => Some(fn_weibull_dist(session, args)),
+        "EXPON.DIST" | "EXPONDIST" => (0, fn_expon_dist),
+        "WEIBULL.DIST" | "WEIBULL" => (0, fn_weibull_dist),
 
         // Fisher & F Distribution
-        "FISHER" => Some(fn_fisher(session, args)),
-        "FISHERINV" => Some(fn_fisher_inv(session, args)),
-        "F.DIST" => Some(fn_f_dist(session, args)),
-        "F.DIST.RT" | "FDIST" => Some(fn_f_dist_rt(session, args)),
-        "F.INV" => Some(fn_f_inv(session, args)),
-        "F.INV.RT" | "FINV" => Some(fn_f_inv_rt(session, args)),
-        "F.TEST" | "FTEST" => Some(fn_f_test(session, args)),
+        "FISHER" => (0, fn_fisher),
+        "FISHERINV" => (0, fn_fisher_inv),
+        "F.DIST" => (0, fn_f_dist),
+        "F.DIST.RT" | "FDIST" => (0, fn_f_dist_rt),
+        "F.INV" => (0, fn_f_inv),
+        "F.INV.RT" | "FINV" => (0, fn_f_inv_rt),
+        "F.TEST" | "FTEST" => (NO_LIFT, fn_f_test),
 
         // Gamma
-        "GAMMA" => Some(fn_gamma(session, args)),
-        "GAMMA.DIST" | "GAMMADIST" => Some(fn_gamma_dist(session, args)),
-        "GAMMA.INV" | "GAMMAINV" => Some(fn_gamma_inv(session, args)),
-        "GAMMALN" | "GAMMALN.PRECISE" => Some(fn_gammaln(session, args)),
+        "GAMMA" => (0, fn_gamma),
+        "GAMMA.DIST" | "GAMMADIST" => (0, fn_gamma_dist),
+        "GAMMA.INV" | "GAMMAINV" => (0, fn_gamma_inv),
+        "GAMMALN" | "GAMMALN.PRECISE" => (0, fn_gammaln),
 
         // Normal Helpers & Compatibility Aliases/Wrappers
-        "GAUSS" => Some(fn_gauss(session, args)),
-        "PHI" => Some(fn_phi(session, args)),
-        "STANDARDIZE" => Some(fn_standardize(session, args)),
-        "NORMDIST" => math_stat::try_eval_eager(session, "NORM.DIST", args),
-        "NORMINV" => math_stat::try_eval_eager(session, "NORM.INV", args),
-        "NORMSINV" => math_stat::try_eval_eager(session, "NORM.S.INV", args),
-        "NORMSDIST" => Some(fn_normsdist_compat(session, args)),
-        "LOGNORM.DIST" => Some(fn_lognorm_dist(session, args)),
-        "LOGNORMDIST" => Some(fn_lognormdist_compat(session, args)),
-        "LOGNORM.INV" | "LOGINV" => Some(fn_lognorm_inv(session, args)),
+        "GAUSS" => (0, fn_gauss),
+        "PHI" => (0, fn_phi),
+        "STANDARDIZE" => (0, fn_standardize),
+        "NORMDIST" => return math_stat::try_eval_eager(session, "NORM.DIST", args),
+        "NORMINV" => return math_stat::try_eval_eager(session, "NORM.INV", args),
+        "NORMSINV" => return math_stat::try_eval_eager(session, "NORM.S.INV", args),
+        "NORMSDIST" => (0, fn_normsdist_compat),
+        "LOGNORM.DIST" => (0, fn_lognorm_dist),
+        "LOGNORMDIST" => (0, fn_lognormdist_compat),
+        "LOGNORM.INV" | "LOGINV" => (0, fn_lognorm_inv),
 
         // Hypergeometric & Poisson
-        "HYPGEOM.DIST" => Some(fn_hypgeom_dist(session, args)),
-        "HYPGEOMDIST" => Some(fn_hypgeomdist_compat(session, args)),
-        "POISSON.DIST" | "POISSON" => Some(fn_poisson_dist(session, args)),
+        "HYPGEOM.DIST" => (0, fn_hypgeom_dist),
+        "HYPGEOMDIST" => (0, fn_hypgeomdist_compat),
+        "POISSON.DIST" | "POISSON" => (0, fn_poisson_dist),
 
         // Student's t
-        "T.DIST" => Some(fn_t_dist(session, args)),
-        "T.DIST.2T" => Some(fn_t_dist_2t(session, args)),
-        "T.DIST.RT" => Some(fn_t_dist_rt(session, args)),
-        "TDIST" => Some(fn_tdist_compat(session, args)),
-        "T.INV" => Some(fn_t_inv(session, args)),
-        "T.INV.2T" | "TINV" => Some(fn_t_inv_2t(session, args)),
-        "T.TEST" | "TTEST" => Some(fn_t_test(session, args)),
+        "T.DIST" => (0, fn_t_dist),
+        "T.DIST.2T" => (0, fn_t_dist_2t),
+        "T.DIST.RT" => (0, fn_t_dist_rt),
+        "TDIST" => (0, fn_tdist_compat),
+        "T.INV" => (0, fn_t_inv),
+        "T.INV.2T" | "TINV" => (0, fn_t_inv_2t),
+        "T.TEST" | "TTEST" => (2, fn_t_test),
 
         // Z-Test & Discrete Probability
-        "Z.TEST" | "ZTEST" => Some(fn_z_test(session, args)),
-        "PROB" => Some(fn_prob(session, args)),
+        "Z.TEST" | "ZTEST" => (1, fn_z_test),
+        "PROB" => (2, fn_prob),
 
         // Descriptive Stats & Aliases
-        "PEARSON" => math_stat::try_eval_eager(session, "CORREL", args),
-        "COVAR" => math_stat::try_eval_eager(session, "COVARIANCE.P", args),
-        "PERCENTRANK" | "PERCENTRANK.INC" => Some(fn_percentrank(session, args, false)),
-        "PERCENTRANK.EXC" => Some(fn_percentrank(session, args, true)),
-        "SKEW" => Some(fn_skew(session, args, false)),
-        "SKEW.P" => Some(fn_skew(session, args, true)),
-        "KURT" => Some(fn_kurt(session, args)),
-        "STDEVA" => Some(fn_var_or_stdev_a(session, args, true, true)),
-        "STDEVPA" => Some(fn_var_or_stdev_a(session, args, false, true)),
-        "VARA" => Some(fn_var_or_stdev_a(session, args, true, false)),
-        "VARPA" => Some(fn_var_or_stdev_a(session, args, false, false)),
+        "COVAR" => return math_stat::try_eval_eager(session, "COVARIANCE.P", args),
+        "PERCENTRANK" | "PERCENTRANK.INC" => (NO_LIFT, |s, a| fn_percentrank(s, a, false)),
+        "PERCENTRANK.EXC" => (NO_LIFT, |s, a| fn_percentrank(s, a, true)),
+        "SKEW" => (NO_LIFT, |s, a| fn_skew(s, a, false)),
+        "SKEW.P" => (NO_LIFT, |s, a| fn_skew(s, a, true)),
+        "KURT" => (NO_LIFT, fn_kurt),
+        "STDEVA" => (NO_LIFT, |s, a| fn_var_or_stdev_a(s, a, true, true)),
+        "STDEVPA" => (NO_LIFT, |s, a| fn_var_or_stdev_a(s, a, false, true)),
+        "VARA" => (NO_LIFT, |s, a| fn_var_or_stdev_a(s, a, true, false)),
+        "VARPA" => (NO_LIFT, |s, a| fn_var_or_stdev_a(s, a, false, false)),
 
-        _ => None,
+        _ => return None,
+    };
+    Some(lift_single_value_args(session, args, &|i| i >= first_single, eval))
+}
+
+/// Calls `eval` once per element when an argument that takes a single value is given an array or a
+/// range, as in `NORM.DIST(A1:A9, 0, 1, TRUE)`. Several such arguments broadcast against each other.
+/// An element that itself evaluates to an array contributes its first value.
+pub(super) fn lift_single_value_args(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+    takes_single_value: &dyn Fn(usize) -> bool,
+    eval: StatFn,
+) -> EvalValue {
+    let mut arrays: Vec<(usize, Array2D)> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if !takes_single_value(i)
+            || matches!(arg, EvalValue::Omitted | EvalValue::Scalar(_) | EvalValue::Callable(_))
+            || session.try_as_legacy_or_fast_scalar(arg).is_some()
+        {
+            continue;
+        }
+        match session.to_array(arg) {
+            Ok(arr) => arrays.push((i, arr)),
+            Err(e) => return EvalValue::error(e),
+        }
     }
+    let rows = arrays.iter().map(|(_, arr)| arr.rows).max().unwrap_or(1);
+    let cols = arrays.iter().map(|(_, arr)| arr.cols).max().unwrap_or(1);
+    if rows == 1 && cols == 1 {
+        return eval(session, args);
+    }
+    if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+        return EvalValue::error(CellError::Num);
+    }
+    let mut call_args = args.to_vec();
+    let mut values = Vec::with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            for (i, arr) in &arrays {
+                call_args[*i] = EvalValue::Scalar(arr.get_broadcast(r, c));
+            }
+            let result = eval(session, &call_args);
+            values.push(session.to_scalar(&result));
+        }
+    }
+    EvalValue::Array(Array2D::new(rows, cols, values))
 }
 
 // Common Scalar / Sample Helpers
@@ -740,7 +792,7 @@ fn fn_fisher(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let date1904 = session.date1904();
     session.lift_unary(&args[0], |sc| match sc.to_number(date1904) {
-        Ok(x) if x > -1.0 && x < 1.0 => EvalScalar::from_f64(0.5 * ((1.0 + x) / (1.0 - x)).ln()),
+        Ok(x) if x > -1.0 && x < 1.0 => EvalScalar::from_f64(x.abs().atanh().copysign(x)),
         Ok(_) => EvalScalar::Error(CellError::Num),
         Err(e) => EvalScalar::Error(e),
     })
@@ -876,15 +928,10 @@ fn fn_f_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if var1 <= 0.0 || var2 <= 0.0 {
         return EvalValue::error(CellError::Div0);
     }
-    let mut f = var1 / var2;
-    let mut df1 = (xs1.len() - 1) as f64;
-    let mut df2 = (xs2.len() - 1) as f64;
-    if f < 1.0 {
-        f = 1.0 / f;
-        std::mem::swap(&mut df1, &mut df2);
-    }
-    let p = (2.0 * f_cdf(f, df1, df2).1).clamp(0.0, 1.0);
-    finite_or_num(p)
+    let df1 = (xs1.len() - 1) as f64;
+    let df2 = (xs2.len() - 1) as f64;
+    let (below, above) = f_cdf(var1 / var2, df1, df2);
+    finite_or_num(2.0 * below.min(above))
 }
 
 // Gamma, Normal Helpers, Log-Normal, Hypergeometric, Poisson
@@ -977,7 +1024,7 @@ fn fn_gauss(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let date1904 = session.date1904();
     session.lift_unary(&args[0], |sc| match sc.to_number(date1904) {
-        Ok(z) => EvalScalar::from_f64(std_norm_cdf(z) - 0.5),
+        Ok(z) => EvalScalar::from_f64(0.5 * erf(z / SQRT_2)),
         Err(e) => EvalScalar::Error(e),
     })
 }
@@ -1509,7 +1556,7 @@ fn fn_prob(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let mut prob_sum = 0.0f64;
     for &p in &ps {
-        if !(0.0..=1.0).contains(&p) {
+        if !(p > 0.0 && p <= 1.0) {
             return EvalValue::error(CellError::Num);
         }
         prob_sum += p;
@@ -1550,53 +1597,49 @@ fn fn_percentrank(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: 
     };
     let mut sorted: Vec<f64> = vals.into_iter().flatten().collect();
     if sorted.is_empty() {
-        return EvalValue::error(CellError::NA);
+        return EvalValue::error(CellError::Num);
     }
     crate::eval::sort_numbers(&mut sorted);
 
-    let x = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sig: i32 = match args.get(2) {
-        None | Some(EvalValue::Omitted) => 3,
-        Some(v) => match arg_num(session, v) {
-            Ok(s) if s.floor() >= 1.0 => (s.floor() as i64).clamp(1, 308) as i32,
-            Ok(_) => return EvalValue::error(CellError::Num),
-            Err(e) => return EvalValue::error(e),
-        },
-    };
+    let default_digits = EvalValue::number(3.0);
+    let digits = args.get(2).filter(|v| !v.is_omitted()).unwrap_or(&default_digits);
+    let date1904 = session.date1904();
+    session.lift_binary(&args[1], digits, |x, digits| {
+        match (x.to_number(date1904), digits.to_number(date1904)) {
+            (Ok(x), Ok(digits)) => percentrank_of(&sorted, x, digits, exclusive),
+            (Err(e), _) | (_, Err(e)) => EvalScalar::Error(e),
+        }
+    })
+}
 
+/// Rank of `x` in ascending non-empty `sorted` as a fraction, truncated to `digits` decimals.
+fn percentrank_of(sorted: &[f64], x: f64, digits: f64, exclusive: bool) -> EvalScalar {
+    if digits < 1.0 {
+        return EvalScalar::Error(CellError::Num);
+    }
+    let digits = digits.min(308.0) as i32;
     let n = sorted.len();
     if x < sorted[0] || x > sorted[n - 1] {
-        return EvalValue::error(CellError::NA);
+        return EvalScalar::Error(CellError::NA);
     }
     if n == 1 {
         // Single-element array matching x yields 1.0 in both PERCENTRANK.INC and PERCENTRANK.EXC.
-        return EvalValue::number(1.0);
+        return EvalScalar::Number(1.0);
     }
-
     let k = sorted.partition_point(|&v| v < x);
-    let rank = if !exclusive {
-        if k == n || (k < n && sorted[k] == x) {
-            (k as f64) / ((n - 1) as f64)
-        } else {
-            let frac = (x - sorted[k - 1]) / (sorted[k] - sorted[k - 1]);
-            ((k as f64) - 1.0 + frac) / ((n - 1) as f64)
-        }
+    let position = if sorted[k] == x {
+        k as f64
     } else {
-        let vpos = if k < n && sorted[k] == x {
-            k as f64
-        } else if k > 0 && k < n {
-            let frac = (x - sorted[k - 1]) / (sorted[k] - sorted[k - 1]);
-            (k as f64) - 1.0 + frac
-        } else {
-            k as f64
-        };
-        (vpos + 1.0) / ((n + 1) as f64)
+        (k - 1) as f64 + (x - sorted[k - 1]) / (sorted[k] - sorted[k - 1])
     };
-    let factor = 10f64.powi(sig);
-    finite_or_num((rank * factor).floor() / factor)
+    let rank = if exclusive {
+        (position + 1.0) / ((n + 1) as f64)
+    } else {
+        position / ((n - 1) as f64)
+    };
+    // Snapped to 15 digits first: 29/100 must stay 0.29, not become 0.28.
+    let factor = 10f64.powi(digits);
+    EvalScalar::from_f64(round_15_significant(rank * factor).floor() / factor)
 }
 
 fn fn_skew(session: &mut EvalSession<'_>, args: &[EvalValue], population: bool) -> EvalValue {
