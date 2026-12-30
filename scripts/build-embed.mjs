@@ -16,6 +16,7 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
@@ -503,7 +504,7 @@ function assertNoMapFiles(dir) {
   }
 }
 
-function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = false) {
+async function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = false) {
   if (!fs.existsSync(srcPath)) {
     throw new Error(
       `Missing required WASM binary: ${path.relative(REPO_ROOT, srcPath)}. Build WASM crates first.`,
@@ -522,7 +523,9 @@ function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyOpt = f
   const rawDest = path.join(outDir, rawName);
   const gzDest = path.join(outDir, gzName);
   fs.renameSync(tmpRaw, rawDest);
-  const gzBuf = zlib.gzipSync(rawBuf, { level: 9, memLevel: 9 });
+  // Plain gzip to the browser, about 5% smaller than level 9.
+  const { gzipAsync } = createRequire(path.join(EMBED_PKG_DIR, 'package.json'))('@gfx/zopfli');
+  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 1 }));
   fs.writeFileSync(gzDest, gzBuf);
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }
@@ -570,7 +573,7 @@ async function emitEmbedEsmAndDeclarations(esbuild, common) {
   }
 }
 
-function prepareAndVerifyEmbedWasms() {
+async function prepareAndVerifyEmbedWasms() {
   const viewerGlue = path.join(VIEWER_PKG_DIR, 'src', 'pkg', 'rspreadsheet_viewer.js');
   const fullGlue = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm.js');
   const xlsGlue = path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls.js');
@@ -585,21 +588,21 @@ function prepareAndVerifyEmbedWasms() {
   }
 
   const wasmOpt = findWasmOpt();
-  const viewerWasm = prepareOptimizedWasm(
+  const viewerWasm = await prepareOptimizedWasm(
     path.join(VIEWER_PKG_DIR, 'dist', 'rspreadsheet_viewer_bg.wasm'),
     EMBED_DIST_DIR,
     'rspreadsheet_viewer_bg',
     wasmOpt,
     true,
   );
-  const editorWasm = prepareOptimizedWasm(
+  const editorWasm = await prepareOptimizedWasm(
     path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
     EMBED_DIST_DIR,
     'rspreadsheet_wasm_bg',
     wasmOpt,
     false,
   );
-  const xlsWasm = prepareOptimizedWasm(
+  const xlsWasm = await prepareOptimizedWasm(
     path.join(REPO_ROOT, 'packages', 'wasm-xls', 'dist', 'pkg', 'rspreadsheet_xls_bg.wasm'),
     EMBED_DIST_DIR,
     'rspreadsheet_xls_bg',
@@ -802,7 +805,7 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
   };
 
   await emitEmbedEsmAndDeclarations(esbuild, common);
-  const wasms = prepareAndVerifyEmbedWasms();
+  const wasms = await prepareAndVerifyEmbedWasms();
   const loaders = await bundleEmbedLoadersAndIifes(esbuild, common, wasms);
   const runtimeFiles = writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme });
 
