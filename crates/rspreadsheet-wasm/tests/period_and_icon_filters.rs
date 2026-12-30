@@ -97,6 +97,7 @@ fn every_period_shows_its_dates_and_survives_the_file() {
     for (period, expected, window) in cases {
         by(&mut e, period, NOW);
         assert_eq!(shown(&e), expected, "{period}");
+        assert_eq!(ticked(&e), expected.len(), "{period}");
         assert!(e.filter_condition(0, 0).contains(&format!(r#"[{{"op":"{period}","value":""}}]"#)));
         let element = format!(r#"<filterColumn colId="0"><dynamicFilter type="{period}"{window}/>"#);
         assert!(sheet_xml(&e).contains(&element), "{element} in {}", sheet_xml(&e));
@@ -253,6 +254,11 @@ fn with_icons() -> WorkbookEngine {
     e
 }
 
+/// How many values of the column are ticked in the popup.
+fn ticked(e: &WorkbookEngine) -> usize {
+    e.column_values(0, 0).matches(r#""selected":true"#).count()
+}
+
 fn numbers(e: &WorkbookEngine) -> Vec<u32> {
     (1..9).filter(|r| !e.is_row_hidden(0, *r)).collect()
 }
@@ -274,6 +280,7 @@ fn icon_filters_apply_and_survive_the_file() {
         assert!(sheet_xml(&e).contains(element), "{element}");
         let first = icon.map_or(String::new(), |i| i.to_string());
         assert!(e.column_icons(0, 0).starts_with(&format!("!3Flags:{first},3Flags:0")));
+        assert_eq!(ticked(&e), expected.len(), "{icon:?}");
         let mut again = reload(&e);
         assert_eq!(numbers(&again), expected);
         assert_eq!(again.column_icons(0, 0), e.column_icons(0, 0));
@@ -304,12 +311,25 @@ fn icon_filters_as_newer_excel_wraps_them_are_read() {
     let bytes = e.save_xlsx_native().unwrap();
     let plain = r#"<iconFilter iconSet="3Flags" iconId="1"/>"#;
     for wrapped in [
-        r#"<extLst><ext uri="{x}"><x14:iconFilter xmlns:x14="urn:x" iconSet="3Flags" iconId="1"/></ext></extLst>"#,
+        r#"<mc:AlternateContent xmlns:mc="urn:mc" xmlns:x14="urn:x"><mc:Choice Requires="x14"><x14:iconFilter iconSet="3Flags" iconId="1"/></mc:Choice></mc:AlternateContent>"#,
         r#"<iconFilter iconSet="3Flags" iconId="1"></iconFilter>"#,
     ] {
         let again = WorkbookEngine::load_bytes_native(&edited(&bytes, plain, wrapped), false).unwrap();
         assert!(sheet_xml(&again).contains(plain), "{wrapped}");
     }
+    // Icons of Excel 2010 are not shown here, so the rows stay as saved until the filter goes.
+    let stars = r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><mc:Choice Requires="x14"><x14:iconFilter iconSet="3Stars" iconId="1"/></mc:Choice>"#;
+    let fallback = format!(r#"{stars}<mc:Fallback><customFilters><customFilter val="x"/></customFilters></mc:Fallback></mc:AlternateContent>"#);
+    let mut again = WorkbookEngine::load_bytes_native(&edited(&bytes, plain, &fallback), false).unwrap();
+    assert_eq!(numbers(&again), [3, 4]);
+    again.refresh_filter_native(0, false, NOW).unwrap();
+    assert_eq!(numbers(&again), [3, 4]);
+    assert!(sheet_xml(&reload(&again)).contains(&format!("{stars}</mc:AlternateContent>")));
+    let (wb, ..) = decode_hydrated_xlsx_bundle(&again.export_rswb_native()).unwrap();
+    let kind = &wb.sheets[0].auto_filter.as_ref().unwrap().column_filters[0].kind;
+    assert_eq!(*kind, ColumnFilterKind::ForeignIcon { set: "3Stars".into(), icon: Some(1) });
+    again.refresh_filter_native(0, true, NOW).unwrap();
+    assert_eq!(numbers(&again).len(), 8);
 }
 
 #[test]

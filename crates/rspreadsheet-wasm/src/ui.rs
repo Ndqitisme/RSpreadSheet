@@ -934,7 +934,7 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
         // which rows the filter let through: the reader has marked them all as hidden by it.
         let is_open = |f: &ColumnFilter| match &f.kind {
             ColumnFilterKind::Period { period, window } => window.is_none() && period.months().is_none(),
-            ColumnFilterKind::Icon { .. } => true,
+            ColumnFilterKind::Icon { .. } | ColumnFilterKind::ForeignIcon { .. } => true,
             _ => false,
         };
         let active_filter = store
@@ -2370,12 +2370,7 @@ impl WorkbookEngine {
             return "[]".to_string();
         }
         let row_range = r_start..=r_end;
-        let formulas = self.rule_formulas();
-        let rules = self.rule_context(&formulas);
-        let tests = store
-            .auto_filter
-            .as_ref()
-            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &row_range, Some(rules)));
+        let tests = self.filter_tests(store, store.auto_filter.as_ref(), &row_range);
         let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
         let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
             tests.iter().filter(|(c, _)| *c != col).collect();

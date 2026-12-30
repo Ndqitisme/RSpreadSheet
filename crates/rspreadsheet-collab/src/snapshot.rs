@@ -1797,6 +1797,21 @@ fn decode_icon_set(r: &mut VarReader<'_>) -> Result<IconSetKind, CollabError> {
     })
 }
 
+fn encode_icon(w: &mut VarWriter, icon: Option<u8>) {
+    w.write_bool(icon.is_some());
+    if let Some(icon) = icon {
+        w.write_u8(icon);
+    }
+}
+
+fn decode_icon(r: &mut VarReader<'_>) -> Result<Option<u8>, CollabError> {
+    Ok(if r.read_bool("ColumnFilter.icon_flag")? {
+        Some(r.read_u8("ColumnFilter.icon")?)
+    } else {
+        None
+    })
+}
+
 pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
     match opt {
         None => w.write_u8(0),
@@ -1879,10 +1894,12 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                     ColumnFilterKind::Icon { set, icon } => {
                         w.write_u8(9);
                         w.write_u8(*set as u8);
-                        w.write_bool(icon.is_some());
-                        if let Some(icon) = icon {
-                            w.write_u8(*icon);
-                        }
+                        encode_icon(w, *icon);
+                    }
+                    ColumnFilterKind::ForeignIcon { set, icon } => {
+                        w.write_u8(10);
+                        w.write_str(set);
+                        encode_icon(w, *icon);
                     }
                 }
             }
@@ -2019,15 +2036,14 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
                         };
                         ColumnFilterKind::Period { period, window }
                     }
-                    9 => {
-                        let set = decode_icon_set(r)?;
-                        let icon = if r.read_bool("ColumnFilter.icon_flag")? {
-                            Some(r.read_u8("ColumnFilter.icon")?)
-                        } else {
-                            None
-                        };
-                        ColumnFilterKind::Icon { set, icon }
-                    }
+                    9 => ColumnFilterKind::Icon {
+                        set: decode_icon_set(r)?,
+                        icon: decode_icon(r)?,
+                    },
+                    10 => ColumnFilterKind::ForeignIcon {
+                        set: r.read_str("ColumnFilter.icon_set")?,
+                        icon: decode_icon(r)?,
+                    },
                     _ => {
                         return Err(CollabError::CorruptedPayload {
                             context: "ColumnFilter.kind",

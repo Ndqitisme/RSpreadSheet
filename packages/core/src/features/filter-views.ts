@@ -7,6 +7,7 @@
 import { colIndexToLetters, formatRangeAddress } from '../clipboard.js';
 import { resolveDataTargetRange } from './data-cleanup.js';
 import type { FeatureHost } from './feature.js';
+import { FILTER_PERIODS } from './period-names.js';
 
 export function openFilterViewsDialog(host: FeatureHost): void {
   const { backend, sheet, locale } = host;
@@ -62,10 +63,20 @@ export function openFilterViewsDialog(host: FeatureHost): void {
             ['lessThan', t('Nhỏ hơn', 'Less than', '小于')],
             ['notBlank', t('Không trống', 'Not blank', '非空')],
             ['blank', t('Trống', 'Blank', '空白')],
+            ...FILTER_PERIODS.map(([period, name]) => [period, host.say(name)] as const),
           ],
           'contains',
         );
       });
+      // Periods are for columns of dates.
+      const periods = Array.from(opSelect.options).slice(-FILTER_PERIODS.length);
+      const isPeriod = (): boolean => periods.some((option) => option.value === opSelect.value);
+      const dataColumns = backend.describeData?.(sheet, targetRange).columns;
+      const offerPeriods = (): void => {
+        const dated = dataColumns?.[Number(colSelect.value) - targetRange.startCol]?.kind === 'date';
+        if (!dated && isPeriod()) opSelect.value = 'contains';
+        for (const option of periods) option.hidden = option.disabled = !dated;
+      };
 
       valueInput = createForm.form.text(
         t(
@@ -75,10 +86,15 @@ export function openFilterViewsDialog(host: FeatureHost): void {
         ),
         '',
       );
-      opSelect.addEventListener('change', () => {
-        const needsVal = opSelect.value !== 'blank' && opSelect.value !== 'notBlank';
-        valueInput.disabled = !needsVal;
+      const syncValue = (): void => {
+        valueInput.disabled = opSelect.value === 'blank' || opSelect.value === 'notBlank' || isPeriod();
+      };
+      opSelect.addEventListener('change', syncValue);
+      colSelect.addEventListener('change', () => {
+        offerPeriods();
+        syncValue();
       });
+      offerPeriods();
 
       const rangeHint = document.createElement('div');
       rangeHint.className = 'rs-fv-range-hint rs-tabular-nums';
@@ -99,9 +115,11 @@ export function openFilterViewsDialog(host: FeatureHost): void {
             ? [{ col, values: [] as string[], includeBlanks: true }]
             : op === 'notBlank'
               ? [{ col, op: 'notEqual', value: '' }]
-              : val.length > 0
-                ? [{ col, op, value: val }]
-                : [];
+              : isPeriod()
+                ? [{ col, op }]
+                : val.length > 0
+                  ? [{ col, op, value: val }]
+                  : [];
         const saved = backend.saveLocalFilterView!(
           sheet,
           viewName,

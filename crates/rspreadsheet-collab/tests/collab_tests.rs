@@ -3053,6 +3053,13 @@ fn regression_r1_color_filter_hidden_by_filter_copy_defined_names_and_compact_bo
                     icon: None,
                 },
             },
+            ColumnFilter {
+                col: c1,
+                kind: ColumnFilterKind::ForeignIcon {
+                    set: "5Boxes".to_string(),
+                    icon: Some(3),
+                },
+            },
         ],
         sort_specs: Vec::new(),
     };

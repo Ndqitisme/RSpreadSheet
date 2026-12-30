@@ -759,6 +759,9 @@ pub enum ColumnFilterKind {
     },
     /// Cells that a conditional format gives icon number `icon` of `set`, or no icon at all.
     Icon { set: IconSetKind, icon: Option<u8> },
+    /// The same for a set of Excel 2010 that is not shown here, such as `3Stars`: the filter is kept as
+    /// it came, together with the rows it hides.
+    ForeignIcon { set: String, icon: Option<u8> },
 }
 
 /// Active filter attached to a specific [`ColId`].

@@ -67,8 +67,16 @@ pub(crate) enum ColumnTest<'a> {
     },
     /// Dates from the first to the last of these months, in any year.
     Months(u32, u32),
-    /// Rows that pass, from row `first` on, one bit each.
-    Rows { first: u32, bits: Vec<u64> },
+    /// Cells by the icon next to them, which only numbers have.
+    Icon {
+        /// Rows that pass, from row `first` on, one bit each.
+        bits: Vec<u64>,
+        first: u32,
+        /// The numbers in these rows, ascending, to tick in the list of values.
+        numbers: Vec<f64>,
+        /// Whether cells without an icon pass.
+        plain: bool,
+    },
 }
 
 pub(crate) struct CellTest {
@@ -262,7 +270,7 @@ impl ColumnTest<'_> {
             };
             return actual.map(|c| c & 0x00FF_FFFF) == *color_rgb;
         }
-        if let Self::Rows { first, bits } = self {
+        if let Self::Icon { first, bits, .. } = self {
             let idx = row.wrapping_sub(*first) as usize;
             return bits.get(idx >> 6).is_some_and(|w| ((w >> (idx & 63)) & 1) != 0);
         }
@@ -391,14 +399,21 @@ impl ColumnTest<'_> {
                     .is_some_and(|(_, month, ..)| (*from..=*to).contains(&month)),
                 _ => false,
             },
-            Self::Rows { .. } => false,
+            Self::Icon { numbers, plain, .. } => match value {
+                CellValue::Number(n) => numbers.binary_search_by(|m| m.total_cmp(n)).is_ok(),
+                _ => *plain,
+            },
         }
     }
 }
 
+fn sort_numbers(numbers: &mut [f64], ascending: bool) {
+    numbers.compact_sort_by(|a, b| if ascending { a.total_cmp(b) } else { b.total_cmp(a) });
+}
+
 /// The number that the `count` largest (or smallest) values reach.
 fn top_bound(mut numbers: Vec<f64>, count: f64, percent: bool, bottom: bool) -> Option<f64> {
-    numbers.compact_sort_by(|a, b| if bottom { a.total_cmp(b) } else { b.total_cmp(a) });
+    sort_numbers(&mut numbers, bottom);
     let wanted = if percent {
         numbers.len() as f64 * count / 100.0
     } else {
@@ -507,16 +522,39 @@ pub(crate) fn build_column_test<'a>(
                 icon_index,
             });
             let looks = SheetConditionalLookEvaluator::new(wb, store, rules);
-            let first = *rows.start();
-            let mut bits = vec![0u64; rows.clone().count().div_ceil(64)];
-            for row in rows.clone() {
-                if icon_at(&looks, row, col) == wanted {
-                    let idx = (row - first) as usize;
-                    bits[idx >> 6] |= 1u64 << (idx & 63);
-                }
-            }
-            ColumnTest::Rows { first, bits }
+            icon_test(store, rows, col, icon.is_none(), &|row| icon_at(&looks, row, col) == wanted)
         }
+        // Which cells have such an icon is not known: what the filter hid stays hidden.
+        ColumnFilterKind::ForeignIcon { .. } => icon_test(store, rows, col, true, &|row| {
+            let id = store.rows.id_at(row);
+            !id.is_some_and(|id| store.rows.metric_of(id).hidden_by_filter)
+        }),
+    }
+}
+
+fn icon_test<'a>(
+    store: &SheetStore,
+    rows: &std::ops::RangeInclusive<u32>,
+    col: u32,
+    plain: bool,
+    passes: &dyn Fn(u32) -> bool,
+) -> ColumnTest<'a> {
+    let first = *rows.start();
+    let mut bits = vec![0u64; rows.clone().count().div_ceil(64)];
+    let mut numbers = Vec::new();
+    for row in rows.clone().filter(|row| passes(*row)) {
+        let idx = (row - first) as usize;
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+        if let CellValue::Number(n) = store.get_value_at(row, col) {
+            numbers.push(n);
+        }
+    }
+    sort_numbers(&mut numbers, true);
+    ColumnTest::Icon {
+        bits,
+        first,
+        numbers,
+        plain,
     }
 }
 
@@ -585,7 +623,7 @@ pub(crate) fn evaluate_column_test_refs_mask(
     let mut col_mask = vec![0u64; words];
 
     for &&(col, ref test) in tests {
-        if let ColumnTest::Rows { .. } = test {
+        if let ColumnTest::Icon { .. } = test {
             for row in start_row..=end_row {
                 if !test.passes_cell(wb, culture, store, row, col) {
                     let idx = (row - start_row) as usize;
@@ -690,7 +728,8 @@ impl WorkbookEngine {
             Some(
                 ColumnFilterKind::Values { .. }
                 | ColumnFilterKind::Color { .. }
-                | ColumnFilterKind::Icon { .. },
+                | ColumnFilterKind::Icon { .. }
+                | ColumnFilterKind::ForeignIcon { .. },
             )
             | None => {
                 return String::new();
@@ -755,18 +794,15 @@ impl WorkbookEngine {
         if !store.conditional_formats.iter().any(has_icons) {
             return out;
         }
-        let formulas = self.rule_formulas();
-        let rules = self.rule_context(&formulas);
-        let mut tests = store
-            .auto_filter
-            .as_ref()
-            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &rows, Some(rules)));
+        let mut tests = self.filter_tests(store, store.auto_filter.as_ref(), &rows);
         tests.retain(|(c, _)| *c != col);
-        let looks = SheetConditionalLookEvaluator::new(&self.wb, store, Some(rules));
-        let mut found: Vec<(u8, u8)> = Vec::new();
+        let formulas = self.rule_formulas();
+        let looks = SheetConditionalLookEvaluator::new(&self.wb, store, Some(self.rule_context(&formulas)));
+        // The set in the high byte, the icon in the low one.
+        let mut found: Vec<u32> = Vec::new();
         let mut plain = false;
         for row in rows {
-            let icon = icon_at(&looks, row, col).map(|b| (b.kind as u8, b.icon_index));
+            let icon = icon_at(&looks, row, col).map(|b| (b.kind as u32) << 8 | u32::from(b.icon_index));
             let known = icon.map_or(plain, |icon| found.contains(&icon));
             if known || !row_passes(&self.wb, &self.culture, store, &tests, row) {
                 continue;
@@ -777,13 +813,14 @@ impl WorkbookEngine {
             }
         }
         found.compact_sort();
-        for &(set, icon) in &found {
-            if let Some(set) = IconSetKind::from_code(set) {
-                push("", set, Some(icon));
+        // Cells without an icon come last, under the set of the last icon.
+        for (i, code) in found.iter().enumerate() {
+            if let Some(set) = IconSetKind::from_code((code >> 8) as u8) {
+                push("", set, Some(*code as u8));
+                if plain && i + 1 == found.len() {
+                    push("", set, None);
+                }
             }
-        }
-        if let (true, Some(set)) = (plain, found.first().and_then(|f| IconSetKind::from_code(f.0))) {
-            push("", set, None);
         }
         out
     }
@@ -814,12 +851,7 @@ impl WorkbookEngine {
             self.data_rows(sheet),
             self.wb.sheets.get(sheet as usize),
         ) {
-            let formulas = self.rule_formulas();
-            let rules = self.rule_context(&formulas);
-            let tests = store
-                .auto_filter
-                .as_ref()
-                .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &rows, Some(rules)));
+            let tests = self.filter_tests(store, store.auto_filter.as_ref(), &rows);
             let other_tests: Vec<&(u32, ColumnTest<'_>)> =
                 tests.iter().filter(|(c, _)| *c != col).collect();
             for r in rows {
@@ -955,6 +987,18 @@ impl WorkbookEngine {
             clock_unix_ms: self.calc.clock_unix_ms(),
             tz_offset_minutes: self.calc.timezone_offset_minutes(),
         }
+    }
+
+    /// [`column_tests`] with all that icons may depend on.
+    pub(crate) fn filter_tests<'a>(
+        &'a self,
+        store: &SheetStore,
+        state: Option<&'a AutoFilterState>,
+        rows: &std::ops::RangeInclusive<u32>,
+    ) -> Vec<(u32, ColumnTest<'a>)> {
+        let formulas = self.rule_formulas();
+        let rules = self.rule_context(&formulas);
+        state.map_or_else(Vec::new, |state| column_tests(&self.wb, store, state, rows, Some(rules)))
     }
 
     /// Moves a filter by period to the dates that today gives it.
@@ -1165,9 +1209,7 @@ impl WorkbookEngine {
             let r_end = rect.bottom_row.min(store.rows.len().saturating_sub(1));
             if r_start <= r_end {
                 let rows = r_start..=r_end;
-                let formulas = self.rule_formulas();
-                let rules = self.rule_context(&formulas);
-                let tests = column_tests(&self.wb, store, &state, &rows, Some(rules));
+                let tests = self.filter_tests(store, Some(&state), &rows);
                 let test_refs: Vec<&(u32, ColumnTest<'_>)> = tests.iter().collect();
                 let pass_mask = evaluate_column_test_refs_mask(
                     &self.wb,

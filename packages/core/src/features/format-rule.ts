@@ -9,6 +9,7 @@ import type {
   RuleStyle,
 } from '../rules.js';
 import { ruleIconsPicture } from '../rule-icons.js';
+import { NEAR_PERIODS } from './period-names.js';
 import type { DialogForm } from './dialog.js';
 import { editOrThrow, type FeatureHost, type Localized } from './feature.js';
 import { OPERATORS, takesTwoValues } from './operators.js';
@@ -47,16 +48,9 @@ const TEXT_OPERATORS: Options<RuleOf<'text'>['operator']> = [
 ];
 
 const PERIODS: Options = [
-  ['yesterday', { vi: 'Hôm qua', en: 'Yesterday', zh: '昨天' }],
-  ['today', { vi: 'Hôm nay', en: 'Today', zh: '今天' }],
-  ['tomorrow', { vi: 'Ngày mai', en: 'Tomorrow', zh: '明天' }],
+  ...NEAR_PERIODS.slice(0, 3),
   ['last7Days', { vi: '7 ngày qua', en: 'In the last 7 days', zh: '最近 7 天' }],
-  ['lastWeek', { vi: 'Tuần trước', en: 'Last week', zh: '上周' }],
-  ['thisWeek', { vi: 'Tuần này', en: 'This week', zh: '本周' }],
-  ['nextWeek', { vi: 'Tuần sau', en: 'Next week', zh: '下周' }],
-  ['lastMonth', { vi: 'Tháng trước', en: 'Last month', zh: '上月' }],
-  ['thisMonth', { vi: 'Tháng này', en: 'This month', zh: '本月' }],
-  ['nextMonth', { vi: 'Tháng sau', en: 'Next month', zh: '下月' }],
+  ...NEAR_PERIODS.slice(3),
 ];
 
 /** `below,orEqual,stdDev` */

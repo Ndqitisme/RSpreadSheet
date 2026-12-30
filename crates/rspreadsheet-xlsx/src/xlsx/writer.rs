@@ -3341,6 +3341,31 @@ fn write_column_filter<W: Write>(
                 .write_event(Event::Empty(item))
                 .map_err(|e| IoError::Xml(e.to_string()));
         }
+        // Only the namespace of Excel 2010 knows these sets.
+        ColumnFilterKind::ForeignIcon { set, icon } => {
+            let mut outer = BytesStart::new("mc:AlternateContent");
+            outer.push_attribute(("xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"));
+            outer.push_attribute(("xmlns:x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"));
+            let mut choice = BytesStart::new("mc:Choice");
+            choice.push_attribute(("Requires", "x14"));
+            let mut item = BytesStart::new("x14:iconFilter");
+            item.push_attribute(("iconSet", set.as_str()));
+            if let Some(icon) = icon {
+                item.push_attribute(("iconId", icon.to_string().as_str()));
+            }
+            for event in [
+                Event::Start(outer),
+                Event::Start(choice),
+                Event::Empty(item),
+                Event::End(BytesEnd::new("mc:Choice")),
+                Event::End(BytesEnd::new("mc:AlternateContent")),
+            ] {
+                writer
+                    .write_event(event)
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+            return Ok(());
+        }
         ColumnFilterKind::Color { cell_color, .. } => {
             let mut item = BytesStart::new("colorFilter");
             if let Some(dxf_id) = color_dxf_id {

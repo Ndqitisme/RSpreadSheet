@@ -133,6 +133,13 @@ export class WorkbookEngine {
      */
     column_colors(sheet: number, col: number): string;
     /**
+     * Icons that conditional formats show in a filter column, as `set:icon` with the lowest icon
+     * `0`, separated by commas; the icon is left out for cells that show none. Rows hidden by other
+     * columns do not count. The icon of the filter in force comes first, after `!`. `""` when the
+     * column has no icon.
+     */
+    column_icons(sheet: number, col: number): string;
+    /**
      * `1` ascending, `-1` descending, `0` when the filter column is not sorted.
      */
     column_sort_order(sheet: number, col: number): number;
@@ -649,6 +656,10 @@ export class WorkbookEngine {
      */
     set_filter_condition(sheet: number, col: number, rules: string[], any: boolean, now_ms: number): void;
     /**
+     * Shows only the cells with icon number `icon` of the icon set called `set`, or with no icon.
+     */
+    set_filter_icon(sheet: number, col: number, set: string, icon: number | null | undefined, now_ms: number): void;
+    /**
      * Highlights search results given as `[row, col, ...]`; `current` is the index of the active one.
      */
     set_find_matches(cells: Uint32Array | number[], current: number): void;
@@ -923,6 +934,7 @@ export interface InitOutput {
     readonly workbookengine_collab_peer_id: (a: number) => number;
     readonly workbookengine_collab_state_vector: (a: number) => [number, number];
     readonly workbookengine_column_colors: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_column_icons: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_column_sort_order: (a: number, b: number, c: number) => number;
     readonly workbookengine_column_stats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_column_values: (a: number, b: number, c: number) => [number, number];
@@ -1028,6 +1040,7 @@ export interface InitOutput {
     readonly workbookengine_set_defined_name: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly workbookengine_set_filter_color: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_filter_condition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_filter_icon: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_find_matches: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_set_freeze: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_hidden: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];

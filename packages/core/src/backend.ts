@@ -63,9 +63,11 @@ import {
   type DataValidationRule,
   type DefinedName,
   type HyperlinkTarget,
+  type RuleIcons,
   type ValidationAlert,
   type ValidationListItem,
 } from './rules.js';
+import type { FilterPeriod } from './features/period-names.js';
 import { splitExcelFormatSections } from './number-format-step.js';
 import { skipFormulaQuotedOrBracketed } from './formula-refs.js';
 import {
@@ -538,7 +540,8 @@ export type FilterOperator =
   | 'topPercent'
   | 'bottomPercent'
   | 'aboveAverage'
-  | 'belowAverage';
+  | 'belowAverage'
+  | FilterPeriod;
 
 /**
  * `value` is written as typed into a cell. In text, `*` and `?` are wildcards and `~` makes the next
@@ -547,6 +550,18 @@ export type FilterOperator =
 export interface FilterRule {
   readonly op: FilterOperator;
   readonly value: string;
+}
+
+/** Cells next to which a conditional format shows icon number `icon` of `set`, or no icon for `null`. */
+export interface IconFilter {
+  readonly set: RuleIcons;
+  /** From 0 for the icon of the lowest values. */
+  readonly icon: number | null;
+}
+
+export interface ColumnIconOptions {
+  readonly icons: readonly IconFilter[];
+  readonly active: IconFilter | null;
 }
 
 /** One rule, or two comparisons joined by "and" (`any: false`) or "or" (`any: true`). */
@@ -1169,6 +1184,9 @@ export interface SheetBackend {
     cellColor: boolean,
     color: string | null,
   ): void;
+  /** Icons that conditional formats show in a filter column, and the one it is filtered by. */
+  getColumnIcons?(sheet: number, col: number): ColumnIconOptions;
+  setFilterIcon?(sheet: number, col: number, filter: IconFilter): void;
   isColumnFiltered(sheet: number, col: number): boolean;
   getColumnSortOrder(sheet: number, col: number): 'asc' | 'desc' | null;
   sortColumn(sheet: number, col: number, direction: 'asc' | 'desc'): void;
@@ -1454,6 +1472,7 @@ const EDIT_METHODS: EditMethods = {
   setAutoFilterRange: editOf('filter'),
   applyColumnFilter: editOf('filter'),
   setFilterColor: editOf('filter'),
+  setFilterIcon: editOf('filter'),
   setFilterCondition: editOf('filter'),
   clearFilters: editOf('filter'),
   reapplyFilters: editOf('filter'),
@@ -1795,6 +1814,8 @@ export interface WasmWorkbookEngineInstance {
     color: string | null | undefined,
     nowMs: number,
   ): void;
+  column_icons?(sheet: number, col: number): string;
+  set_filter_icon?(sheet: number, col: number, set: string, icon: number | undefined, nowMs: number): void;
   is_column_filtered(sheet: number, col: number): boolean;
   column_sort_order(sheet: number, col: number): number;
   filter_column_kind(sheet: number, col: number): string;
@@ -2293,6 +2314,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'set_auto_filter',
   'filter_column',
   'set_filter_color',
+  'set_filter_icon',
   'set_filter_condition',
   'clear_filters',
   'reapply_filter',
@@ -4400,6 +4422,28 @@ export class WasmBackendAdapter implements SheetBackend {
       (e) => e.set_filter_color?.(sheet, col, cellColor, color ?? undefined, Date.now()),
       undefined,
     );
+  }
+
+  getColumnIcons(sheet: number, col: number): ColumnIconOptions {
+    const icons: IconFilter[] = [];
+    let active: IconFilter | null = null;
+    // `set:icon` for each, with `!` before the one in force.
+    for (const item of this.engine?.column_icons?.(sheet, col)?.split(',') ?? []) {
+      const [set, icon] = item.replace('!', '').split(':') as [RuleIcons, string?];
+      if (!set) continue;
+      const filter = { set, icon: icon ? Number(icon) : null };
+      if (item.startsWith('!')) active = filter;
+      else icons.push(filter);
+    }
+    const chosen = active;
+    if (chosen && !icons.some((i) => i.icon === chosen.icon && (i.icon === null || i.set === chosen.set))) {
+      icons.push(chosen);
+    }
+    return { icons, active };
+  }
+
+  setFilterIcon(sheet: number, col: number, { set, icon }: IconFilter): void {
+    this.edit((e) => e.set_filter_icon?.(sheet, col, set, icon ?? undefined, Date.now()), undefined);
   }
 
   isColumnFiltered(sheet: number, col: number): boolean {

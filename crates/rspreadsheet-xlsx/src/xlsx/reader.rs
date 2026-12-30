@@ -5407,7 +5407,7 @@ fn parse_filter_column_inner<R: BufRead>(
                 "customFilters" => {
                     any = !attr_local(&e, "and")?.is_some_and(|v| parse_xml_bool(&v));
                 }
-                // Excel 2010 and later wrap filters by their newer icon sets.
+                // Filters by the icon sets of Excel 2010 come wrapped.
                 "extLst" | "ext" | "AlternateContent" | "Choice" => {}
                 _ => {
                     kind = kind.or(parse_whole_filter(&e, dxfs)?);
@@ -5514,13 +5514,19 @@ fn parse_whole_filter(
                 }
             }
         },
-        "iconFilter" => match attr_local(e, "iconSet")?.as_deref() {
-            Some("NoIcons") => return Ok(None),
-            set => ColumnFilterKind::Icon {
-                set: icon_set_kind(set),
-                icon: attr_local(e, "iconId")?.and_then(|v| v.trim().parse().ok()),
-            },
-        },
+        "iconFilter" => {
+            let icon = attr_local(e, "iconId")?.and_then(|v| v.trim().parse().ok());
+            match attr_local(e, "iconSet")?.unwrap_or_default() {
+                set if set == "NoIcons" => return Ok(None),
+                set if matches!(set.as_str(), "3Stars" | "3Triangles" | "5Boxes") => {
+                    ColumnFilterKind::ForeignIcon { set, icon }
+                }
+                set => ColumnFilterKind::Icon {
+                    set: icon_set_kind(Some(&set)),
+                    icon,
+                },
+            }
+        }
         _ => return Ok(None),
     }))
 }

@@ -2906,6 +2906,11 @@ fn encode_opt_auto_filter(w: &mut Writer, af: Option<&AutoFilterState>) {
                         w.write_u8(*set as u8);
                         w.write_opt_u32(icon.map(u32::from));
                     }
+                    ColumnFilterKind::ForeignIcon { set, icon } => {
+                        w.write_u8(7);
+                        w.write_str(set);
+                        w.write_opt_u32(icon.map(u32::from));
+                    }
                 }
             }
             w.write_u32(f.sort_specs.len() as u32);
@@ -2995,6 +3000,10 @@ fn decode_opt_auto_filter(r: &mut Reader<'_>) -> Result<Option<AutoFilterState>,
                     },
                     6 => ColumnFilterKind::Icon {
                         set: decode_icon_set(r)?,
+                        icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
+                    },
+                    7 => ColumnFilterKind::ForeignIcon {
+                        set: r.read_string("ColumnFilter.Icon.set")?,
                         icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
                     },
                     _ => return Err(r.err("RSWB invalid ColumnFilterKind")),
