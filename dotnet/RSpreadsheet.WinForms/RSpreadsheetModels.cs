@@ -193,6 +193,18 @@ public sealed class RSpreadsheetPrintOptions
     public string? WorkbookTitle { get; set; }
 
     /// <summary>
+    /// Internal Portrait paper width override in millimeters (populated from the worksheet's own
+    /// <c>PageSetup</c>, including <c>CustomMm</c>, when <c>PrintToPdfAsync</c> is called with <c>options == null</c>).
+    /// </summary>
+    internal double? CustomBaseWidthMm { get; set; }
+
+    /// <summary>
+    /// Internal Portrait paper height override in millimeters (populated from the worksheet's own
+    /// <c>PageSetup</c>, including <c>CustomMm</c>, when <c>PrintToPdfAsync</c> is called with <c>options == null</c>).
+    /// </summary>
+    internal double? CustomBaseHeightMm { get; set; }
+
+    /// <summary>
     /// Validates all numeric bounds and throws <see cref="ArgumentOutOfRangeException"/> when invalid.
     /// </summary>
     public void Validate()
@@ -238,19 +250,29 @@ public sealed class RSpreadsheetPrintOptions
         }
     }
 
-    /// <summary>
-    /// Resolves effective paper dimensions in millimeters accounting for <see cref="Orientation"/>.
-    /// </summary>
-    public (double WidthMm, double HeightMm) ResolvePaperSizeMm()
+    internal (double BaseWidthMm, double BaseHeightMm) ResolveBasePaperSizeMm()
     {
-        (double w, double h) = PaperSize switch
+        if (CustomBaseWidthMm is double cw && cw >= 25.0 &&
+            CustomBaseHeightMm is double ch && ch >= 25.0)
+        {
+            return (cw, ch);
+        }
+
+        return PaperSize switch
         {
             RSpreadsheetPaperSize.Letter => (215.9, 279.4),
             RSpreadsheetPaperSize.A3 => (297.0, 420.0),
             RSpreadsheetPaperSize.Legal => (215.9, 355.6),
             _ => (210.0, 297.0),
         };
+    }
 
+    /// <summary>
+    /// Resolves effective paper dimensions in millimeters accounting for <see cref="Orientation"/>.
+    /// </summary>
+    public (double WidthMm, double HeightMm) ResolvePaperSizeMm()
+    {
+        (double w, double h) = ResolveBasePaperSizeMm();
         return Orientation == RSpreadsheetPrintOrientation.Landscape ? (h, w) : (w, h);
     }
 

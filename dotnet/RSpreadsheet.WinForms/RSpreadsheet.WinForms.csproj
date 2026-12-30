@@ -143,7 +143,7 @@
            Text="Missing built @rspreadsheet/plugin-sdk assets under '$(RSpreadsheetPackagesDir)\plugin-sdk\dist'. Run 'pnpm build' at the repository root first." />
     <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\collab\dist\index.js')"
            Text="Missing built @rspreadsheet/collab assets under '$(RSpreadsheetPackagesDir)\collab\dist'. Run 'pnpm build' at the repository root first." />
-    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\core\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\core\dist\element.js')"
+    <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\core\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\core\dist\element.js') Or !Exists('$(RSpreadsheetPackagesDir)\core\dist\print-dialog.js')"
            Text="Missing built @rspreadsheet/core assets under '$(RSpreadsheetPackagesDir)\core\dist'. Run 'pnpm build' at the repository root first." />
     <Error Condition="!Exists('$(RSpreadsheetPackagesDir)\wasm\dist\index.js') Or !Exists('$(RSpreadsheetPackagesDir)\wasm\dist\pkg\rspreadsheet_wasm_bg.wasm')"
            Text="Missing built @rspreadsheet/wasm assets under '$(RSpreadsheetPackagesDir)\wasm\dist'. Run 'pnpm build' at the repository root first." />

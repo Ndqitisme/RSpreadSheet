@@ -826,8 +826,7 @@ public class RSpreadsheetControl : UserControl
             throw new ArgumentException("Output PDF path must not be empty.", nameof(outputPdfPath));
         }
 
-        RSpreadsheetPrintOptions effectiveOptions = options ?? new RSpreadsheetPrintOptions();
-        effectiveOptions.Validate();
+        options?.Validate();
 
         string fullPdfPath = Path.GetFullPath(outputPdfPath);
         string? outputDir = Path.GetDirectoryName(fullPdfPath);
@@ -842,16 +841,23 @@ public class RSpreadsheetControl : UserControl
         try
         {
             ThrowIfDisposed();
-            await RequireChannel().SendRequestRawAsync(
+            object prepPayload = options is not null
+                ? BuildPrintPayload(options, autoCleanupAfterPrint: false, hideAppShellOnScreen: true)
+                : BuildSheetDefaultPrintPayload(autoCleanupAfterPrint: false, hideAppShellOnScreen: true);
+
+            JsonElement? prepResult = await RequireChannel().SendRequestRawAsync(
                 "preparePrintDocument",
-                BuildPrintPayload(effectiveOptions, autoCleanupAfterPrint: false, hideAppShellOnScreen: true),
+                prepPayload,
                 _bridgeTimeout,
                 cancellationToken);
+
+            RSpreadsheetPrintOptions runtimeOptions = options
+                ?? BuildRuntimePrintOptionsFromPreparedSheet(prepResult);
 
             try
             {
                 return await InvokeOnUiThreadAsync(() =>
-                    _runtime.PrintToPdfAsync(fullPdfPath, effectiveOptions, cancellationToken));
+                    _runtime.PrintToPdfAsync(fullPdfPath, runtimeOptions, cancellationToken));
             }
             finally
             {
@@ -873,8 +879,7 @@ public class RSpreadsheetControl : UserControl
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
-        RSpreadsheetPrintOptions effectiveOptions = options ?? new RSpreadsheetPrintOptions();
-        effectiveOptions.Validate();
+        options?.Validate();
 
         await EnsureInitializedAsync(cancellationToken);
 
@@ -882,9 +887,13 @@ public class RSpreadsheetControl : UserControl
         try
         {
             ThrowIfDisposed();
+            object prepPayload = options is not null
+                ? BuildPrintPayload(options, autoCleanupAfterPrint: true, hideAppShellOnScreen: false)
+                : BuildSheetDefaultPrintPayload(autoCleanupAfterPrint: true, hideAppShellOnScreen: false);
+
             await RequireChannel().SendRequestRawAsync(
                 "preparePrintDocument",
-                BuildPrintPayload(effectiveOptions, autoCleanupAfterPrint: true, hideAppShellOnScreen: false),
+                prepPayload,
                 _bridgeTimeout,
                 cancellationToken);
 
@@ -1192,16 +1201,69 @@ public class RSpreadsheetControl : UserControl
         workbookTitle = opts.WorkbookTitle,
     };
 
+    private static object BuildSheetDefaultPrintPayload(
+        bool autoCleanupAfterPrint,
+        bool hideAppShellOnScreen) => new
+    {
+        forceLightTheme = true,
+        autoCleanupAfterPrint,
+        hideAppShellOnScreen,
+    };
+
+    private static RSpreadsheetPrintOptions BuildRuntimePrintOptionsFromPreparedSheet(JsonElement? prepResult)
+    {
+        var opts = new RSpreadsheetPrintOptions();
+        if (prepResult is not JsonElement root || root.ValueKind != JsonValueKind.Object)
+        {
+            return opts;
+        }
+
+        if (root.TryGetProperty("orientation", out JsonElement orientProp) &&
+            orientProp.ValueKind == JsonValueKind.String &&
+            string.Equals(orientProp.GetString(), "landscape", StringComparison.OrdinalIgnoreCase))
+        {
+            opts.Orientation = RSpreadsheetPrintOrientation.Landscape;
+        }
+
+        if (root.TryGetProperty("paperSize", out JsonElement paperProp) &&
+            paperProp.ValueKind == JsonValueKind.String)
+        {
+            opts.PaperSize = paperProp.GetString() switch
+            {
+                "Letter" => RSpreadsheetPaperSize.Letter,
+                "A3" => RSpreadsheetPaperSize.A3,
+                "Legal" => RSpreadsheetPaperSize.Legal,
+                _ => RSpreadsheetPaperSize.A4,
+            };
+        }
+
+        if (root.TryGetProperty("basePaperWidthMm", out JsonElement bwProp) &&
+            bwProp.TryGetDouble(out double bw) &&
+            double.IsFinite(bw) &&
+            bw >= 25.0 &&
+            root.TryGetProperty("basePaperHeightMm", out JsonElement bhProp) &&
+            bhProp.TryGetDouble(out double bh) &&
+            double.IsFinite(bh) &&
+            bh >= 25.0)
+        {
+            opts.CustomBaseWidthMm = bw;
+            opts.CustomBaseHeightMm = bh;
+        }
+
+        return opts;
+    }
+
     private static CoreWebView2PrintSettings BuildWebView2PrintSettings(CoreWebView2 core, RSpreadsheetPrintOptions opts)
     {
         CoreWebView2PrintSettings settings = core.Environment.CreatePrintSettings();
-        (double widthMm, double heightMm) = opts.ResolvePaperSizeMm();
+        // CoreWebView2PrintSettings expects Portrait (unrotated) PageWidth/PageHeight in inches and rotates automatically when Orientation == Landscape.
+        (double baseWidthMm, double baseHeightMm) = opts.ResolveBasePaperSizeMm();
 
         settings.Orientation = opts.Orientation == RSpreadsheetPrintOrientation.Landscape
             ? CoreWebView2PrintOrientation.Landscape
             : CoreWebView2PrintOrientation.Portrait;
-        settings.PageWidth = widthMm / MillimetersPerInch;
-        settings.PageHeight = heightMm / MillimetersPerInch;
+        settings.PageWidth = baseWidthMm / MillimetersPerInch;
+        settings.PageHeight = baseHeightMm / MillimetersPerInch;
         // Margins and scaling are controlled precisely in millimeters by @page CSS and whole-cell pagination.
         settings.MarginTop = 0;
         settings.MarginRight = 0;

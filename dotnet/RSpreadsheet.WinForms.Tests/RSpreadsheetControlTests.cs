@@ -1156,4 +1156,75 @@ public sealed class RSpreadsheetControlTests
             Assert.True(await deferredTcs.Task.WaitAsync(TimeSpan.FromSeconds(3)));
         });
     }
+
+    [Fact]
+    public async Task Bug4a_PrintToPdfAndShowPrintDialog_WithNullOptions_PreserveWorkbookSheetPageSetup()
+    {
+        await RunOnWinFormsStaAsync(async form =>
+        {
+            var runtime = new FakeBridgeRuntime();
+            var preparePayloads = new List<JsonElement>();
+            RSpreadsheetPrintOptions? capturedRuntimePdfOptions = null;
+
+            runtime.OnRequestAsync = (reqId, method, parameters) =>
+            {
+                if (method == "preparePrintDocument")
+                {
+                    preparePayloads.Add(parameters.Clone());
+                    runtime.RespondOk(reqId, new
+                    {
+                        ready = true,
+                        paperSize = "A3",
+                        orientation = "landscape",
+                        basePaperWidthMm = 297.0,
+                        basePaperHeightMm = 420.0,
+                    });
+                    return Task.CompletedTask;
+                }
+
+                if (method == "cleanupPrintDocument")
+                {
+                    runtime.RespondOk(reqId, new { cleaned = true });
+                    return Task.CompletedTask;
+                }
+
+                runtime.RespondOk(reqId, new { activeSheetIndex = 0 });
+                return Task.CompletedTask;
+            };
+            runtime.OnPrintToPdfAsync = (_, opts, _) =>
+            {
+                capturedRuntimePdfOptions = opts;
+                return Task.FromResult(true);
+            };
+
+            using var control = new RSpreadsheetControl(runtime);
+            form.Controls.Add(control);
+            await control.EnsureInitializedAsync();
+
+            string tempPdf = Path.Combine(Path.GetTempPath(), $"rs-bug4a-{Guid.NewGuid():N}.pdf");
+            bool ok = await control.PrintToPdfAsync(tempPdf, options: null);
+            Assert.True(ok);
+            Assert.Single(preparePayloads);
+
+            // `options: null` MUST NOT send paperSize="A4", orientation="portrait", fitMode="actual", or repeatHeaderRows=0!
+            JsonElement nullPdfPayload = preparePayloads[0];
+            Assert.False(nullPdfPayload.TryGetProperty("paperSize", out _));
+            Assert.False(nullPdfPayload.TryGetProperty("orientation", out _));
+            Assert.False(nullPdfPayload.TryGetProperty("fitMode", out _));
+            Assert.False(nullPdfPayload.TryGetProperty("repeatHeaderRows", out _));
+            Assert.True(nullPdfPayload.GetProperty("forceLightTheme").GetBoolean());
+
+            // Runtime PrintToPdf settings MUST adopt the sheet's effective A3 Landscape geometry returned by preparePrintDocument!
+            Assert.NotNull(capturedRuntimePdfOptions);
+            Assert.Equal(RSpreadsheetPaperSize.A3, capturedRuntimePdfOptions!.PaperSize);
+            Assert.Equal(RSpreadsheetPrintOrientation.Landscape, capturedRuntimePdfOptions.Orientation);
+            Assert.Equal((420.0, 297.0), capturedRuntimePdfOptions.ResolvePaperSizeMm());
+
+            // ShowPrintDialogAsync(options: null) must likewise omit override keys
+            await control.ShowPrintDialogAsync(options: null);
+            Assert.Equal(2, preparePayloads.Count);
+            Assert.False(preparePayloads[1].TryGetProperty("paperSize", out _));
+            Assert.False(preparePayloads[1].TryGetProperty("orientation", out _));
+        });
+    }
 }

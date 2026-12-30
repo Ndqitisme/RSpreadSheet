@@ -74,6 +74,7 @@ public static class RSpreadsheetAssetResolver
         "assets/collab/index.js",
         "assets/core/index.js",
         "assets/core/element.js",
+        "assets/core/print-dialog.js",
     ];
 
     /// <summary>Optional Wave 4 drop-in WASM asset entry points detected automatically at runtime.</summary>

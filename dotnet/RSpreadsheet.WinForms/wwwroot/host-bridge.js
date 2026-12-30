@@ -622,26 +622,100 @@ async function bootstrap() {
     }
   }
 
+  const PRINT_OVERRIDE_KEYS = [
+    'paperSize',
+    'orientation',
+    'fitMode',
+    'scalePercent',
+    'marginTopMm',
+    'marginRightMm',
+    'marginBottomMm',
+    'marginLeftMm',
+    'marginHeaderMm',
+    'marginFooterMm',
+    'repeatHeaderRows',
+    'repeatHeaderCols',
+    'showGridlines',
+    'showHeadings',
+    'headerTemplate',
+    'footerTemplate',
+  ];
+
+  function ensureActiveEditCommitted(operation) {
+    if (typeof el.commitActiveEdit === 'function') {
+      if (el.commitActiveEdit({ keepEditing: true }) === false) {
+        const err = new Error(
+          `Cannot ${operation} while the active cell edit contains a formula error or fails data validation.`,
+        );
+        err.code = 'ACTIVE_EDIT_INVALID';
+        throw err;
+      }
+      return;
+    }
+    const ic = el.inputController;
+    if (ic?.isEditing) {
+      ic.commitEdit?.();
+      if (ic.isEditing) {
+        const err = new Error(
+          `Cannot ${operation} while the active cell edit contains a formula error or fails data validation.`,
+        );
+        err.code = 'ACTIVE_EDIT_INVALID';
+        throw err;
+      }
+    }
+  }
+
   function buildPrintSetupOverride(params) {
     if (!params || typeof params !== 'object') return undefined;
-    const override = {
-      paperSize: params.paperSize || 'A4',
-      orientation: params.orientation || 'portrait',
-      fitMode: params.fitMode || 'actual',
-      scalePercent: typeof params.scalePercent === 'number' ? params.scalePercent : 100,
-      marginsMm: {
-        top: params.marginTopMm ?? 12.7,
-        right: params.marginRightMm ?? 12.7,
-        bottom: params.marginBottomMm ?? 12.7,
-        left: params.marginLeftMm ?? 12.7,
-        header: params.marginHeaderMm ?? 8.0,
-        footer: params.marginFooterMm ?? 8.0,
-      },
-      repeatHeaderRows: params.repeatHeaderRows ?? 0,
-      repeatHeaderCols: params.repeatHeaderCols ?? 0,
-      showGridlines: params.showGridlines ?? true,
-      showHeadings: params.showHeadings ?? false,
-    };
+    const hasExplicitOverride = PRINT_OVERRIDE_KEYS.some(
+      (k) => params[k] !== undefined && params[k] !== null,
+    );
+    if (!hasExplicitOverride) {
+      return undefined;
+    }
+    const override = {};
+    if (params.paperSize !== undefined && params.paperSize !== null) {
+      override.paperSize = params.paperSize;
+    }
+    if (params.orientation !== undefined && params.orientation !== null) {
+      override.orientation = params.orientation;
+    }
+    if (params.fitMode !== undefined && params.fitMode !== null) {
+      override.fitMode = params.fitMode;
+    }
+    if (typeof params.scalePercent === 'number') {
+      override.scalePercent = params.scalePercent;
+    }
+    const hasAnyMargin =
+      params.marginTopMm !== undefined ||
+      params.marginRightMm !== undefined ||
+      params.marginBottomMm !== undefined ||
+      params.marginLeftMm !== undefined ||
+      params.marginHeaderMm !== undefined ||
+      params.marginFooterMm !== undefined;
+    if (hasAnyMargin) {
+      const curM = el.controller?.printSetup?.marginsMm;
+      override.marginsMm = {
+        top: params.marginTopMm ?? curM?.top ?? 19.05,
+        right: params.marginRightMm ?? curM?.right ?? 17.78,
+        bottom: params.marginBottomMm ?? curM?.bottom ?? 19.05,
+        left: params.marginLeftMm ?? curM?.left ?? 17.78,
+        header: params.marginHeaderMm ?? curM?.header ?? 7.62,
+        footer: params.marginFooterMm ?? curM?.footer ?? 7.62,
+      };
+    }
+    if (params.repeatHeaderRows !== undefined && params.repeatHeaderRows !== null) {
+      override.repeatHeaderRows = params.repeatHeaderRows;
+    }
+    if (params.repeatHeaderCols !== undefined && params.repeatHeaderCols !== null) {
+      override.repeatHeaderCols = params.repeatHeaderCols;
+    }
+    if (params.showGridlines !== undefined && params.showGridlines !== null) {
+      override.showGridlines = params.showGridlines;
+    }
+    if (params.showHeadings !== undefined && params.showHeadings !== null) {
+      override.showHeadings = params.showHeadings;
+    }
     if (params.headerTemplate !== null && params.headerTemplate !== undefined) {
       override.headerTemplate = params.headerTemplate;
     }
@@ -665,7 +739,41 @@ async function bootstrap() {
     }
   }
 
+  function resolveBasePaperMmFromSheetSetup(ps, setupOverride) {
+    const paperSize = setupOverride?.paperSize ?? ps?.paperSize ?? 'A4';
+    const orientation =
+      (setupOverride?.orientation ?? ps?.orientation) === 'landscape'
+        ? 'landscape'
+        : 'portrait';
+    let baseW = 210.0;
+    let baseH = 297.0;
+    if (paperSize === 'Letter') {
+      baseW = 215.9;
+      baseH = 279.4;
+    } else if (paperSize === 'A3') {
+      baseW = 297.0;
+      baseH = 420.0;
+    } else if (paperSize === 'Legal') {
+      baseW = 215.9;
+      baseH = 355.6;
+    } else if (paperSize === 'Custom') {
+      const cw = Number(ps?.customPaperWidthMm ?? ps?.customWidthMm);
+      const ch = Number(ps?.customPaperHeightMm ?? ps?.customHeightMm);
+      if (Number.isFinite(cw) && cw >= 25 && Number.isFinite(ch) && ch >= 25) {
+        baseW = cw;
+        baseH = ch;
+      }
+    }
+    return {
+      paperSize,
+      orientation,
+      basePaperWidthMm: baseW,
+      basePaperHeightMm: baseH,
+    };
+  }
+
   function preparePrintDocument(params) {
+    ensureActiveEditCommitted('prepare print document');
     const setupOverride = buildPrintSetupOverride(params);
     const title = params?.workbookTitle || el.getAttribute('title') || 'RSpreadsheet';
     const html = el.controller.generatePrintHtml(title, setupOverride);
@@ -710,7 +818,11 @@ async function bootstrap() {
         cleanupPrintDocument();
       }, { once: true });
     }
-    return { ready: true };
+    const geometry = resolveBasePaperMmFromSheetSetup(el.controller?.printSetup, setupOverride);
+    return {
+      ready: true,
+      ...geometry,
+    };
   }
 
   function cleanupPrintDocument() {
@@ -773,6 +885,7 @@ async function bootstrap() {
         }
 
         case 'exportXlsx': {
+          ensureActiveEditCommitted('export .xlsx');
           const bytes = await el.saveXlsx();
           assertWithinTransferLimit(bytes.byteLength, 'exportXlsx');
           postResponseOk(requestId, {
@@ -806,6 +919,7 @@ async function bootstrap() {
         }
 
         case 'exportCsv': {
+          ensureActiveEditCommitted('export .csv');
           const sheetIdx =
             typeof params?.sheetIndex === 'number'
               ? params.sheetIndex
