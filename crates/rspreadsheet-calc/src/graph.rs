@@ -4194,6 +4194,18 @@ impl CalcGraph {
         };
         let raw_val = session.eval_expr(owner.sheet, ast, &self.empty_env);
         let val = session.finalize_top_level(raw_val);
+        if track_uneval_reads {
+            // Lookups and conditional sums look only at the cells they need, but the formula depends
+            // on the whole range: a cell in there that reads this formula closes a circle.
+            let entry = self.cell_to_fid.get(&owner).and_then(|fid| self.formulas.get(fid));
+            for (sid, range) in entry.map_or(&[][..], |e| e.uncond_static_ranges()) {
+                if let Some(sheet) = wb.sheet(*sid) {
+                    if let Some(rect) = range.resolve(sheet) {
+                        session.record_formula_reads_in_rect(sheet, rect);
+                    }
+                }
+            }
+        }
         let external_cache_miss = session.external_cache_miss.get();
         let unparseable_dep_miss = session.unparseable_dep_miss.get();
         SingleEvalResult {

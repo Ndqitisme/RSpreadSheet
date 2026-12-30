@@ -193,3 +193,44 @@ fn a_cycle_through_a_counted_range_stays_a_cycle_after_other_edits() {
         assert_eq!(sheet.value(0, 4), CellValue::Error(CellError::Calc));
     }
 }
+
+/// `D30` reads `E1`, and `E1` reads column `D` without ever looking at `D30`: a circle in Excel. It
+/// stays one when only `E1` is calculated again, as when everything is.
+#[test]
+fn a_circle_through_a_cell_the_formula_never_looks_at_survives_an_edit() {
+    for text in [
+        "=SUMIFS(D1:D200,A1:A200,1)",
+        "=SUMIF(A1:A200,1,D1:D200)",
+        "=AVERAGEIFS(D1:D200,A1:A200,\"none\")",
+        "=VLOOKUP(3,A1:D200,2,FALSE)",
+        "=VLOOKUP(3,A1:D200,2,TRUE)",
+        "=XLOOKUP(3,A1:A200,D1:D200)",
+        "=INDEX(D1:D200,MATCH(3,A1:A200,0))",
+    ] {
+        let mut sheet = Sheet::new();
+        for r in 0..ROWS {
+            // Row 30 holds none of the keys that are looked for.
+            sheet.input(r, 0, if r == 29 { 9.0 } else { f64::from(r % 5) });
+            sheet.input(r, 3, 1.0);
+        }
+        sheet.formula(29, 3, "=E1");
+        sheet.formula(0, FIRST, text);
+        sheet.calc.recalculate_all(&mut sheet.wb);
+        let circle = CellValue::Error(CellError::Calc);
+        assert_eq!(sheet.value(0, FIRST), circle, "{text}");
+
+        for (r, key) in [(5, 4), (6, 1), (29, 8)] {
+            sheet.edit(r, key, 2.0);
+            assert_eq!(sheet.value(0, FIRST), circle, "{text} after row {r}");
+            assert_eq!(sheet.value(29, 3), circle, "{text} after row {r}");
+        }
+        // Breaking the circle gives a result again.
+        sheet.input(29, 3, 1.0);
+        let (row, col) = sheet.wb.sheets[0].cell_ids_at(29, 3).unwrap();
+        let cell = (SheetId(0), row, col);
+        sheet.calc.remove_formula(&mut sheet.wb, cell);
+        sheet.input(29, 3, 1.0);
+        sheet.calc.recalculate_dirty(&mut sheet.wb, &[cell]);
+        assert_ne!(sheet.value(0, FIRST), circle, "{text}");
+    }
+}
