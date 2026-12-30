@@ -611,7 +611,7 @@ fn round2_defined_name_persistent_ast_cache_invalidation() {
 }
 
 #[test]
-fn round3_cumipmt_cumprinc_start_period_truncation() {
+fn round3_cumipmt_cumprinc_fractional_periods() {
     let check_close = |formula: &str, expected: f64, tol: f64| match eval_single(formula) {
         CellValue::Number(got) => assert!(
             (got - expected).abs() <= tol,
@@ -621,26 +621,30 @@ fn round3_cumipmt_cumprinc_start_period_truncation() {
         other => panic!("{formula}: expected number {expected}, got {other:?}"),
     };
 
-    // Excel truncates both `start_period` and `end_period`:
-    // 1.5 -> 1, 1.9 -> 1 => period 1 interest = -125000 * (0.09 / 12) = -937.50.
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 0)", -937.50, 1e-9);
-
-    let ppmt1 = match eval_single("=PPMT(0.09/12, 1, 360, 125000, 0, 0)") {
+    // Excel counts only the whole periods between a fractional start and end: 1.9..2.9 is period 2
+    // and 1.5..1.9 is none (IronCalc's Excel workbook CUMPRINC_CUMIPMT.xlsx, rows 6, 7, 10, 12, 18).
+    let second_period = |name: &str| match eval_single(&format!("={name}(0.09/12, 2, 360, 125000)")) {
         CellValue::Number(v) => v,
-        other => panic!("expected number for PPMT, got {other:?}"),
+        other => panic!("expected number for {name}, got {other:?}"),
     };
-    check_close("=CUMPRINC(0.09/12, 360, 125000, 1.5, 1.9, 0)", ppmt1, 1e-9);
+    check_close(
+        "=CUMIPMT(0.09/12, 360, 125000, 1.9, 2.9, 0)",
+        second_period("IPMT"),
+        1e-9,
+    );
+    check_close(
+        "=CUMPRINC(0.09/12, 360, 125000, 1.9, 2.9, 0)",
+        second_period("PPMT"),
+        1e-9,
+    );
+    for formula in [
+        "=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 0)",
+        "=CUMPRINC(0.09/12, 360, 125000, 1.5, 1.9, 1)",
+    ] {
+        assert_eq!(eval_single(formula), CellValue::Error(CellError::Num));
+    }
 
-    let cum_1_2 = match eval_single("=CUMIPMT(0.09/12, 360, 125000, 1, 2, 0)") {
-        CellValue::Number(v) => v,
-        other => panic!("expected number for CUMIPMT(1,2), got {other:?}"),
-    };
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.9, 2.9, 0)", cum_1_2, 1e-9);
-
-    // Payment at beginning of period (`type = 1`): period 1 interest is 0.
-    check_close("=CUMIPMT(0.09/12, 360, 125000, 1.5, 1.9, 1)", 0.0, 1e-12);
-
-    // `start_period = 0.9` truncates to `0 < 1` -> `#NUM!` (matches Excel, not `.ceil()`!).
+    // A start below 1 is out of range, not rounded up to 1.
     assert_eq!(
         eval_single("=CUMIPMT(0.09/12, 360, 125000, 0.9, 1.9, 0)"),
         CellValue::Error(CellError::Num)
