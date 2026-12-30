@@ -3282,10 +3282,9 @@ fn compute_mode_mult(nums: &[f64]) -> EvalValue {
 }
 
 fn compute_kth(nums: &mut [f64], k_f: f64, largest: bool) -> EvalValue {
-    if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > (nums.len() as f64) {
+    let Some(k) = kth_offset(k_f, nums.len(), largest) else {
         return EvalValue::error(CellError::Num);
-    }
-    let k = (k_f.trunc() as usize) - 1;
+    };
     let (_, nth, _) = nums.select_nth_unstable_by(k, |a, b| {
         if largest {
             excel_float_cmp(*b, *a)
@@ -3517,6 +3516,15 @@ fn fn_frequency(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     EvalValue::Array(Array2D::new(out_len, 1, out))
 }
 
+/// Zero-based offset of the `k`-th largest or smallest of `n` numbers. Excel rounds a fractional `k`
+/// up for `LARGE` and down for `SMALL`.
+fn kth_offset(k: f64, n: usize, largest: bool) -> Option<usize> {
+    if !(1.0..=n as f64).contains(&k) {
+        return None;
+    }
+    Some(if largest { k.ceil() } else { k.floor() } as usize - 1)
+}
+
 /// Attempts to fetch a per-pass cached sorted ascending `Arc<Vec<f64>>` for a single local
 /// reference area, returning `None` for non-local/multi-area/uncached arguments.
 fn try_cached_sorted_numbers_for_arg(
@@ -3561,17 +3569,11 @@ fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest:
             Err(e) => return EvalValue::error(e),
         };
         let n = sorted.len();
-        let n_f64 = n as f64;
         return session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
-            Ok(k_f) => {
-                if n == 0 || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
-                    EvalScalar::Error(CellError::Num)
-                } else {
-                    let k = (k_f.trunc() as usize) - 1;
-                    let idx = if largest { n - 1 - k } else { k };
-                    EvalScalar::from_f64(sorted[idx])
-                }
-            }
+            Ok(k_f) => match kth_offset(k_f, n, largest) {
+                Some(k) => EvalScalar::from_f64(sorted[if largest { n - 1 - k } else { k }]),
+                None => EvalScalar::Error(CellError::Num),
+            },
             Err(e) => EvalScalar::Error(e),
         });
     }
@@ -3593,16 +3595,11 @@ fn fn_large_or_small(session: &mut EvalSession<'_>, args: &[EvalValue], largest:
             excel_float_cmp(*a, *b)
         }
     });
-    let n_f64 = nums.len() as f64;
     session.lift_unary(&args[1], |k_sc| match k_sc.to_number(date1904) {
-        Ok(k_f) => {
-            if nums.is_empty() || !k_f.is_finite() || k_f < 1.0 || k_f > n_f64 {
-                EvalScalar::Error(CellError::Num)
-            } else {
-                let idx = (k_f.trunc() as usize) - 1;
-                EvalScalar::from_f64(nums[idx])
-            }
-        }
+        Ok(k_f) => match kth_offset(k_f, nums.len(), largest) {
+            Some(k) => EvalScalar::from_f64(nums[k]),
+            None => EvalScalar::Error(CellError::Num),
+        },
         Err(e) => EvalScalar::Error(e),
     })
 }

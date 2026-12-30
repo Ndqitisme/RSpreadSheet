@@ -171,7 +171,9 @@ fn financial_functions_closed_form_avoid_dos_and_match_iterative_reference() {
 
 #[test]
 fn large_small_fractional_k_mode_and_mmult_regressions() {
-    assert_eq!(eval_single("=LARGE({10,20}, 1.5)"), CellValue::Number(20.0));
+    // Excel rounds a fractional k up for LARGE and down for SMALL (IronCalc's
+    // SMALL_LARGE_issue_1815.xlsx, computed by Excel: LARGE({8,1,5,3},1.5) is 5).
+    assert_eq!(eval_single("=LARGE({10,20}, 1.5)"), CellValue::Number(10.0));
     assert_eq!(eval_single("=SMALL({10,20}, 1.5)"), CellValue::Number(10.0));
     assert_eq!(
         eval_single("=LARGE({10,20}, 2.5)"),
