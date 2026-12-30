@@ -5743,6 +5743,19 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 @media (max-width: 480px) {
+  .rs-root .rs-footer {
+    gap: 6px;
+    padding: 0 6px;
+  }
+
+  .rs-tabs-strip {
+    min-width: 124px;
+  }
+
+  .rs-status-right {
+    gap: 6px;
+  }
+
   .rs-status-right .rs-sync-chip[data-state="disconnected"],
   .rs-status-right .rs-sync-chip[data-state="disconnected"] ~ .rs-status-divider {
     display: none;
