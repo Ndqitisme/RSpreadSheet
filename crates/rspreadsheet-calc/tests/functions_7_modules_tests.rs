@@ -442,7 +442,8 @@ fn module6_math_stat_wildcards_subtotal_aggregate_and_mmult() {
     assert_eq!(wb.sheet(s0).unwrap().get_value_at(5, 3), CellValue::Number(160.0));
 
     // AGGREGATE ignoring errors (`options = 6`), MOD(-3, 2) == 1, MMULT, CORREL/SLOPE/INTERCEPT, NORM.S.INV
-    assert_eq!(eval_num("=AGGREGATE(9, 6, {10, #DIV/0!, 25})"), 35.0);
+    // (`AGGREGATE` 1-13 take references only, so the errors go through `LARGE`, which takes an array.)
+    assert_eq!(eval_num("=AGGREGATE(14, 6, {10, #DIV/0!, 25}, 1)"), 25.0);
     assert_eq!(eval_num("=MOD(-3, 2)"), 1.0);
     assert_eq!(eval_num("=MROUND(13, 5)"), 15.0);
     assert_eq!(eval_num("=CEILING.MATH(-5.5, 2, 1)"), -6.0);
