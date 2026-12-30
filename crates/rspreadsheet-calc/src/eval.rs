@@ -1323,7 +1323,7 @@ impl<'a> EvalSession<'a> {
         if let Some(e) = first_err {
             return Some(Err(e));
         }
-        nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+        sort_numbers(&mut nums);
         let arc = Arc::new(nums);
         if !(self.track_uneval_reads && has_formula_or_spill) {
             caches_cell.borrow_mut().sorted_numeric.insert(
@@ -4758,12 +4758,21 @@ impl<'a> EvalSession<'a> {
     where
         F: FnMut(&EvalScalar) -> EvalScalar,
     {
+        self.lift_unary_dyn(arg, &mut f)
+    }
+
+    // Compiled once instead of once per spreadsheet function: the editor's download has a size limit.
+    fn lift_unary_dyn(
+        &mut self,
+        arg: &EvalValue,
+        f: &mut dyn FnMut(&EvalScalar) -> EvalScalar,
+    ) -> EvalValue {
         if let Some(sc) = self.try_as_legacy_or_fast_scalar(arg) {
             return EvalValue::Scalar(f(&sc));
         }
         match self.to_array(arg) {
             Ok(arr) => {
-                let values: Vec<EvalScalar> = arr.values.iter().map(&mut f).collect();
+                let values: Vec<EvalScalar> = arr.values.iter().map(f).collect();
                 if arr.is_single() {
                     EvalValue::Scalar(values.into_iter().next().unwrap())
                 } else {
@@ -4779,6 +4788,15 @@ impl<'a> EvalSession<'a> {
     where
         F: FnMut(&EvalScalar, &EvalScalar) -> EvalScalar,
     {
+        self.lift_binary_dyn(a, b, &mut f)
+    }
+
+    fn lift_binary_dyn(
+        &mut self,
+        a: &EvalValue,
+        b: &EvalValue,
+        f: &mut dyn FnMut(&EvalScalar, &EvalScalar) -> EvalScalar,
+    ) -> EvalValue {
         if let (Some(sa), Some(sb)) = (
             self.try_as_legacy_or_fast_scalar(a),
             self.try_as_legacy_or_fast_scalar(b),
@@ -5161,4 +5179,9 @@ const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     (year as i32, m as u32, d as u32)
+}
+
+/// Ascending. One function, so the sort is compiled once instead of at every caller.
+pub(crate) fn sort_numbers(nums: &mut [f64]) {
+    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
 }

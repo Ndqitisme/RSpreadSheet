@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
-    CellCoord, CellError, CellValue, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
-    EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, VisualRect, Workbook, format_a1,
+    format_a1, surviving_span, CellCoord, CellError, CellValue, ColId, CoordHashMap, CoordHashSet,
+    FormulaId, IndexRun, RowId, SheetId, VisualRect, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
 };
 
 use crate::ast::{
@@ -1676,19 +1676,31 @@ impl CalcGraph {
         start_visual_row: u32,
         count: u32,
     ) {
-        if count == 0 {
-            return;
+        let run = (start_visual_row, start_visual_row.saturating_add(count));
+        let _ = self.on_before_remove_rows_capturing(wb, target_sheet, &[run]);
+    }
+
+    /// Like [`Self::on_before_remove_rows`], returning `(owner_coord, pre_shrink_ast)` ONLY for
+    /// formulas whose AST was modified so lightweight single-user Undo can restore exact ranges in
+    /// `O(|affected_formulas|)` without cloning the workbook or bootstrapping CRDT.
+    pub fn on_before_remove_rows_capturing(
+        &mut self,
+        wb: &Workbook,
+        target_sheet: SheetId,
+        runs: &[IndexRun],
+    ) -> Vec<(CellCoord, Arc<ExprAst>)> {
+        let mut captured = Vec::new();
+        if runs.iter().all(|(start, end)| start >= end) {
+            return captured;
         }
         let Some(sheet) = wb.sheet(target_sheet) else {
-            return;
+            return captured;
         };
-        let del_start = start_visual_row;
-        let del_end = start_visual_row.saturating_add(count - 1);
-
         let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
         for fid in fids {
             let owner = self.formulas[&fid].owner;
-            let mut ast_clone = (*self.formulas[&fid].ast).clone();
+            let orig_arc = Arc::clone(&self.formulas[&fid].ast);
+            let mut ast_clone = (*orig_arc).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
                 wb,
@@ -1704,15 +1716,16 @@ impl CalcGraph {
                 owner.sheet,
                 target_sheet,
                 sheet,
-                del_start,
-                del_end,
+                runs,
                 &mut ast_clone,
                 &mut changed,
             );
             if changed {
+                captured.push((owner, orig_arc));
                 self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
             }
         }
+        captured
     }
 
     /// Pre-removal hook shrinking any bound range endpoints intersecting `[start_visual_col .. start_visual_col + count)`
@@ -1725,19 +1738,30 @@ impl CalcGraph {
         start_visual_col: u32,
         count: u32,
     ) {
-        if count == 0 {
-            return;
+        let run = (start_visual_col, start_visual_col.saturating_add(count));
+        let _ = self.on_before_remove_cols_capturing(wb, target_sheet, &[run]);
+    }
+
+    /// Like [`Self::on_before_remove_cols`], returning `(owner_coord, pre_shrink_ast)` ONLY for
+    /// formulas whose AST was modified.
+    pub fn on_before_remove_cols_capturing(
+        &mut self,
+        wb: &Workbook,
+        target_sheet: SheetId,
+        runs: &[IndexRun],
+    ) -> Vec<(CellCoord, Arc<ExprAst>)> {
+        let mut captured = Vec::new();
+        if runs.iter().all(|(start, end)| start >= end) {
+            return captured;
         }
         let Some(sheet) = wb.sheet(target_sheet) else {
-            return;
+            return captured;
         };
-        let del_start = start_visual_col;
-        let del_end = start_visual_col.saturating_add(count - 1);
-
         let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
         for fid in fids {
             let owner = self.formulas[&fid].owner;
-            let mut ast_clone = (*self.formulas[&fid].ast).clone();
+            let orig_arc = Arc::clone(&self.formulas[&fid].ast);
+            let mut ast_clone = (*orig_arc).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
                 wb,
@@ -1753,15 +1777,35 @@ impl CalcGraph {
                 owner.sheet,
                 target_sheet,
                 sheet,
-                del_start,
-                del_end,
+                runs,
                 &mut ast_clone,
                 &mut changed,
             );
             if changed {
+                captured.push((owner, orig_arc));
                 self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
             }
         }
+        captured
+    }
+
+    /// Restores pre-shrink [`ExprAst`]s captured by [`Self::on_before_remove_rows_capturing`] or
+    /// [`Self::on_before_remove_cols_capturing`], returning the previous ASTs for Redo.
+    pub fn swap_captured_formula_asts(
+        &mut self,
+        wb: &Workbook,
+        saved: Vec<(CellCoord, Arc<ExprAst>)>,
+    ) -> Vec<(CellCoord, Arc<ExprAst>)> {
+        let mut inverse = Vec::with_capacity(saved.len());
+        for (coord, target_ast) in saved {
+            if let Some(&fid) = self.cell_to_fid.get(&coord) {
+                if let Some(entry) = self.formulas.get(&fid) {
+                    inverse.push((coord, Arc::clone(&entry.ast)));
+                }
+                self.replace_entry_ast_and_static_edges(wb, fid, (*target_ast).clone());
+            }
+        }
+        inverse
     }
 
     /// Convenience helper invoking [`Self::on_before_remove_rows`] and removing `count` rows at `start_visual_row` on `wb`.
@@ -6249,14 +6293,25 @@ fn shrink_ast_ranges_before_row_removal(
     owner_sheet: SheetId,
     target_sheet: SheetId,
     st: &rspreadsheet_model::SheetStore,
-    del_start: u32,
-    del_end: u32,
+    runs: &[IndexRun],
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
     let mut stack = vec![root_ast];
     while let Some(ast) = stack.pop() {
         match ast {
+            // The reference itself shows `#REF!` once its row is gone. Marking it changed has it captured
+            // for Undo: until then, other edits may write that `#REF!` into the formula.
+            ExprAst::CellRef(cr) => {
+                if resolve_local_sheet_id(wb, owner_sheet, &cr.sheet) == Some(target_sheet)
+                    && cr
+                        .row
+                        .resolve_index(Some(&st.rows), EXCEL_MAX_ROWS)
+                        .is_some_and(|(at, _)| surviving_span(runs, at, at).is_none())
+                {
+                    *changed = true;
+                }
+            }
             ExprAst::RangeRef(rr) => {
                 if resolve_local_sheet_id(wb, owner_sheet, &rr.sheet) != Some(target_sheet) {
                     continue;
@@ -6282,27 +6337,22 @@ fn shrink_ast_ranges_before_row_removal(
                 } else {
                     ((vr2, abs2), (vr1, abs1))
                 };
-                if del_end < top_r || del_start > bot_r {
-                    continue;
+                match surviving_span(runs, top_r, bot_r) {
+                    Some(left) if left == (top_r, bot_r) => continue,
+                    Some((first, last)) => {
+                        rr.r1 =
+                            BoundAxis::bind_on_axis(Some(&st.rows), first, top_abs, EXCEL_MAX_ROWS);
+                        rr.r2 =
+                            BoundAxis::bind_on_axis(Some(&st.rows), last, bot_abs, EXCEL_MAX_ROWS);
+                        rr.row_witness = AxisSpanWitness::capture(Some(&st.rows), first, last);
+                    }
+                    None => {
+                        rr.r1 = BoundAxis::Deleted;
+                        rr.r2 = BoundAxis::Deleted;
+                        rr.row_witness = AxisSpanWitness::default();
+                    }
                 }
-                if del_start <= top_r && del_end >= bot_r {
-                    rr.r1 = BoundAxis::Deleted;
-                    rr.r2 = BoundAxis::Deleted;
-                    rr.row_witness = AxisSpanWitness::default();
-                    *changed = true;
-                } else if del_start <= top_r && del_end < bot_r {
-                    let new_top = del_end + 1;
-                    rr.r1 = BoundAxis::bind_on_axis(Some(&st.rows), new_top, top_abs, EXCEL_MAX_ROWS);
-                    rr.r2 = BoundAxis::bind_on_axis(Some(&st.rows), bot_r, bot_abs, EXCEL_MAX_ROWS);
-                    rr.row_witness = AxisSpanWitness::capture(Some(&st.rows), new_top, bot_r);
-                    *changed = true;
-                } else if del_start > top_r && del_end >= bot_r {
-                    let new_bot = del_start - 1;
-                    rr.r1 = BoundAxis::bind_on_axis(Some(&st.rows), top_r, top_abs, EXCEL_MAX_ROWS);
-                    rr.r2 = BoundAxis::bind_on_axis(Some(&st.rows), new_bot, bot_abs, EXCEL_MAX_ROWS);
-                    rr.row_witness = AxisSpanWitness::capture(Some(&st.rows), top_r, new_bot);
-                    *changed = true;
-                }
+                *changed = true;
             }
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
             ExprAst::BinaryOp { lhs, rhs, .. } => {
@@ -6328,14 +6378,25 @@ fn shrink_ast_ranges_before_col_removal(
     owner_sheet: SheetId,
     target_sheet: SheetId,
     st: &rspreadsheet_model::SheetStore,
-    del_start: u32,
-    del_end: u32,
+    runs: &[IndexRun],
     root_ast: &mut ExprAst,
     changed: &mut bool,
 ) {
     let mut stack = vec![root_ast];
     while let Some(ast) = stack.pop() {
         match ast {
+            // The reference itself shows `#REF!` once its col is gone. Marking it changed has it captured
+            // for Undo: until then, other edits may write that `#REF!` into the formula.
+            ExprAst::CellRef(cr) => {
+                if resolve_local_sheet_id(wb, owner_sheet, &cr.sheet) == Some(target_sheet)
+                    && cr
+                        .col
+                        .resolve_index(Some(&st.cols), EXCEL_MAX_COLS)
+                        .is_some_and(|(at, _)| surviving_span(runs, at, at).is_none())
+                {
+                    *changed = true;
+                }
+            }
             ExprAst::RangeRef(rr) => {
                 if resolve_local_sheet_id(wb, owner_sheet, &rr.sheet) != Some(target_sheet) {
                     continue;
@@ -6361,39 +6422,30 @@ fn shrink_ast_ranges_before_col_removal(
                 } else {
                     ((vc2, abs2), (vc1, abs1))
                 };
-                if del_end < left_c || del_start > right_c {
-                    continue;
+                match surviving_span(runs, left_c, right_c) {
+                    Some(left) if left == (left_c, right_c) => continue,
+                    Some((first, last)) => {
+                        rr.c1 = BoundAxis::bind_on_axis(
+                            Some(&st.cols),
+                            first,
+                            left_abs,
+                            EXCEL_MAX_COLS,
+                        );
+                        rr.c2 = BoundAxis::bind_on_axis(
+                            Some(&st.cols),
+                            last,
+                            right_abs,
+                            EXCEL_MAX_COLS,
+                        );
+                        rr.col_witness = AxisSpanWitness::capture(Some(&st.cols), first, last);
+                    }
+                    None => {
+                        rr.c1 = BoundAxis::Deleted;
+                        rr.c2 = BoundAxis::Deleted;
+                        rr.col_witness = AxisSpanWitness::default();
+                    }
                 }
-                if del_start <= left_c && del_end >= right_c {
-                    rr.c1 = BoundAxis::Deleted;
-                    rr.c2 = BoundAxis::Deleted;
-                    rr.col_witness = AxisSpanWitness::default();
-                    *changed = true;
-                } else if del_start <= left_c && del_end < right_c {
-                    let new_left = del_end + 1;
-                    rr.c1 =
-                        BoundAxis::bind_on_axis(Some(&st.cols), new_left, left_abs, EXCEL_MAX_COLS);
-                    rr.c2 = BoundAxis::bind_on_axis(
-                        Some(&st.cols),
-                        right_c,
-                        right_abs,
-                        EXCEL_MAX_COLS,
-                    );
-                    rr.col_witness = AxisSpanWitness::capture(Some(&st.cols), new_left, right_c);
-                    *changed = true;
-                } else if del_start > left_c && del_end >= right_c {
-                    let new_right = del_start - 1;
-                    rr.c1 =
-                        BoundAxis::bind_on_axis(Some(&st.cols), left_c, left_abs, EXCEL_MAX_COLS);
-                    rr.c2 = BoundAxis::bind_on_axis(
-                        Some(&st.cols),
-                        new_right,
-                        right_abs,
-                        EXCEL_MAX_COLS,
-                    );
-                    rr.col_witness = AxisSpanWitness::capture(Some(&st.cols), left_c, new_right);
-                    *changed = true;
-                }
+                *changed = true;
             }
             ExprAst::UnaryOp { expr, .. } => stack.push(expr),
             ExprAst::BinaryOp { lhs, rhs, .. } => {

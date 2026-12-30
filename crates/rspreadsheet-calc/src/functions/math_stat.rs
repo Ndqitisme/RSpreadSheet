@@ -3189,7 +3189,7 @@ fn compute_median(nums: &mut [f64]) -> EvalValue {
     if nums.is_empty() {
         return EvalValue::error(CellError::Num);
     }
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(nums);
     let mid = nums.len() / 2;
     let med = if nums.len() % 2 == 1 {
         nums[mid]
@@ -3349,7 +3349,7 @@ fn compute_percentile(nums: &mut [f64], k: f64, exclusive: bool) -> EvalValue {
     if nums.is_empty() {
         return EvalValue::error(CellError::Num);
     }
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(nums);
     EvalValue::Scalar(compute_percentile_sorted_scalar(nums, k, exclusive))
 }
 
@@ -3357,7 +3357,7 @@ fn compute_quartile(nums: &mut [f64], q_f: f64, exclusive: bool) -> EvalValue {
     if nums.is_empty() {
         return EvalValue::error(CellError::Num);
     }
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(nums);
     EvalValue::Scalar(compute_quartile_sorted_scalar(nums, q_f, exclusive))
 }
 
@@ -3546,7 +3546,7 @@ fn get_sorted_numbers_for_arg(
         return res;
     }
     let mut nums = collect_numbers_vec(session, std::slice::from_ref(arg))?;
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(&mut nums);
     Ok(std::sync::Arc::new(nums))
 }
 
@@ -3769,7 +3769,7 @@ fn fn_trimmean(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if nums.is_empty() || !(0.0..1.0).contains(&pct) {
         return EvalValue::error(CellError::Num);
     }
-    nums.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(&mut nums);
     let k_each = (((nums.len() as f64) * pct) / 2.0).floor() as usize;
     let slice = &nums[k_each..(nums.len() - k_each)];
     if slice.is_empty() {

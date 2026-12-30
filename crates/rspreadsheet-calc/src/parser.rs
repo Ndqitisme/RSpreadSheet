@@ -110,6 +110,11 @@ struct Lexer<'a> {
     pos: usize,
     culture: NumberCulture,
     brace_depth: u32,
+    prev_ends_expr: bool,
+    prev_was_comma_sep: bool,
+    in_range_rhs_after_colon: bool,
+    comma_arg_paren_stack: Vec<bool>,
+    comma_arg_by_lparen: Vec<(usize, bool)>,
 }
 
 impl<'a> Lexer<'a> {
@@ -123,12 +128,22 @@ impl<'a> Lexer<'a> {
         if pos < bytes.len() && bytes[pos] == b'=' {
             pos += 1;
         }
+        let comma_arg_by_lparen = if culture.decimal_sep == ',' && src[pos..].contains(',') {
+            precompute_vi_comma_arg_parens(src, pos)
+        } else {
+            Vec::new()
+        };
         Self {
             src,
             bytes,
             pos,
             culture,
             brace_depth: 0,
+            prev_ends_expr: false,
+            prev_was_comma_sep: false,
+            in_range_rhs_after_colon: false,
+            comma_arg_paren_stack: Vec::new(),
+            comma_arg_by_lparen,
         }
     }
 
@@ -137,6 +152,44 @@ impl<'a> Lexer<'a> {
         loop {
             let tok = self.next_token()?;
             let is_eof = tok.kind == TokenKind::Eof;
+            self.prev_was_comma_sep = matches!(
+                tok.kind,
+                TokenKind::ArgSep | TokenKind::ArrayColSep
+            ) && self.bytes.get(tok.offset) == Some(&b',');
+            self.prev_ends_expr = matches!(
+                tok.kind,
+                TokenKind::Number(_)
+                    | TokenKind::String(_)
+                    | TokenKind::Error(_)
+                    | TokenKind::Ident(_)
+                    | TokenKind::StructuredBracket(_)
+                    | TokenKind::RParen
+                    | TokenKind::RBrace
+                    | TokenKind::Percent
+                    | TokenKind::Hash
+            );
+            if matches!(
+                tok.kind,
+                TokenKind::Colon | TokenKind::TrimColon { .. }
+            ) {
+                self.in_range_rhs_after_colon = true;
+            } else if self.in_range_rhs_after_colon {
+                // Keep `in_range_rhs_after_colon` active across optional sheet qualification
+                // (`Sheet1!1:Sheet1!10,2` or `'Kho'!1:'Kho'!10,2`), clearing once the RHS
+                // endpoint token itself has been consumed.
+                let next_is_bang = matches!(tok.kind, TokenKind::Ident(_))
+                    && self.pos < self.bytes.len()
+                    && self.bytes[self.pos] == b'!';
+                let keep = matches!(
+                    tok.kind,
+                    TokenKind::QuotedSheetPrefix(_)
+                        | TokenKind::ExternalSheetPrefix(_)
+                        | TokenKind::Bang
+                ) || next_is_bang;
+                if !keep {
+                    self.in_range_rhs_after_colon = false;
+                }
+            }
             tokens.push(tok);
             if is_eof {
                 break;
@@ -484,6 +537,14 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'(' => {
+                if self.brace_depth == 0 && self.culture.decimal_sep == ',' {
+                    let treat_as_arg_sep = self
+                        .comma_arg_by_lparen
+                        .binary_search_by_key(&start, |&(off, _)| off)
+                        .ok()
+                        .is_some_and(|idx| self.comma_arg_by_lparen[idx].1);
+                    self.comma_arg_paren_stack.push(treat_as_arg_sep);
+                }
                 self.pos += 1;
                 Ok(Token {
                     kind: TokenKind::LParen,
@@ -492,6 +553,9 @@ impl<'a> Lexer<'a> {
                 })
             }
             b')' => {
+                if self.brace_depth == 0 && self.culture.decimal_sep == ',' {
+                    let _ = self.comma_arg_paren_stack.pop();
+                }
                 self.pos += 1;
                 Ok(Token {
                     kind: TokenKind::RParen,
@@ -554,13 +618,24 @@ impl<'a> Lexer<'a> {
                 })
             }
             b',' if self.culture.decimal_sep == ',' => {
-                if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1].is_ascii_digit() {
+                if !self.prev_ends_expr
+                    && !self.prev_was_comma_sep
+                    && self.pos + 1 < self.bytes.len()
+                    && self.bytes[self.pos + 1].is_ascii_digit()
+                {
                     self.lex_number(start, had_leading_space)
                 } else {
-                    Err(ParseError::new(
-                        start,
-                        "unexpected ',' in vi-VN formula mode (use ';' to separate arguments)",
-                    ))
+                    self.pos += 1;
+                    let kind = if self.brace_depth > 0 {
+                        TokenKind::ArrayColSep
+                    } else {
+                        TokenKind::ArgSep
+                    };
+                    Ok(Token {
+                        kind,
+                        offset: start,
+                        had_leading_space,
+                    })
                 }
             }
             b'.' if self.culture.decimal_sep == '.'
@@ -627,15 +702,38 @@ impl<'a> Lexer<'a> {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
-        if self.pos < self.bytes.len()
+        let comma_splits_args_here = dec == b','
+            && start < self.pos
+            && (self.in_range_rhs_after_colon
+                || (self.brace_depth == 0
+                    && self
+                        .comma_arg_paren_stack
+                        .last()
+                        .copied()
+                        .unwrap_or(false)));
+        if !comma_splits_args_here
+            && self.pos < self.bytes.len()
             && self.bytes[self.pos] == dec
             && !(dec == b'.'
                 && self.pos + 1 < self.bytes.len()
                 && self.bytes[self.pos + 1] == b':')
+            && (dec != b','
+                || (self.pos + 1 < self.bytes.len()
+                    && self.bytes[self.pos + 1].is_ascii_digit()))
         {
             self.pos += 1;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if dec == b','
+                && self.pos + 1 < self.bytes.len()
+                && self.bytes[self.pos] == b','
+                && self.bytes[self.pos + 1].is_ascii_digit()
+            {
+                return Err(ParseError::new(
+                    self.pos,
+                    "ambiguous unspaced comma-separated digit list in vi-VN formula mode",
+                ));
             }
         }
         if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
@@ -682,6 +780,211 @@ fn is_ident_start(ch: char) -> bool {
 
 fn is_ident_continue(ch: char) -> bool {
     ch == '$' || ch == '_' || ch == '.' || ch == '\\' || ch.is_alphanumeric()
+}
+
+/// Finds the calls of a `vi-VN` formula whose `,` separates arguments although Vietnamese writes `;`
+/// (`=VLOOKUP(A1,B1:C3,2,0)`), by the byte offset of their `(`.
+///
+/// `digits,digits` alone is a decimal, always: the app itself shows `1.5` as `1,5`, so `=SUM(A1*0,08)`
+/// must keep its value when it is entered again. A call is read with `,` separators only when one of
+/// its commas cannot be a decimal one.
+fn precompute_vi_comma_arg_parens(src: &str, start_pos: usize) -> Vec<(usize, bool)> {
+    #[derive(Clone, Copy)]
+    struct ScanFrame {
+        open_offset: usize,
+        is_call_paren: bool,
+        has_decimal_then_spaced_comma: bool,
+        has_spaced_arg_sep: bool,
+        has_unspaced_arg_sep: bool,
+    }
+
+    let bytes = src.as_bytes();
+    let mut i = start_pos;
+    let mut brace_depth = 0u32;
+    let mut has_top_semicolon = false;
+    // Whether a `(` here opens a call.
+    let mut follows_callee = false;
+    let mut stack: Vec<ScanFrame> = Vec::new();
+    let mut closed: Vec<ScanFrame> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            follows_callee = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                follows_callee = false;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                follows_callee = false;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                follows_callee = false;
+                i += 1;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'\''
+                        && i + 1 < bytes.len()
+                        && matches!(bytes[i + 1], b'\'' | b'[' | b']' | b'#' | b'@')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'[' {
+                        depth += 1;
+                    } else if bytes[i] == b']' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => {
+                follows_callee = false;
+                brace_depth = brace_depth.saturating_add(1);
+                i += 1;
+            }
+            b'}' => {
+                follows_callee = false;
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' => {
+                follows_callee = false;
+                if brace_depth == 0 {
+                    has_top_semicolon = true;
+                }
+                i += 1;
+            }
+            b'(' if brace_depth == 0 => {
+                stack.push(ScanFrame {
+                    open_offset: i,
+                    is_call_paren: follows_callee,
+                    has_decimal_then_spaced_comma: false,
+                    has_spaced_arg_sep: false,
+                    has_unspaced_arg_sep: false,
+                });
+                follows_callee = false;
+                i += 1;
+            }
+            b')' if brace_depth == 0 => {
+                if let Some(frame) = stack.pop() {
+                    closed.push(frame);
+                }
+                follows_callee = true;
+                i += 1;
+            }
+            b',' if brace_depth == 0 => {
+                follows_callee = false;
+                if let Some(top) = stack.last_mut() {
+                    let prev_digit = i > start_pos && bytes[i - 1].is_ascii_digit();
+                    let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+                    let next_space = i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace();
+                    if prev_digit && next_digit {
+                        let mut k = i - 1;
+                        while k > start_pos && bytes[k - 1].is_ascii_digit() {
+                            k -= 1;
+                        }
+                        let attached_prefix = k > start_pos
+                            && (bytes[k - 1].is_ascii_alphabetic()
+                                || matches!(bytes[k - 1], b'_' | b'$' | b'.' | b':'));
+                        let prev_chained = k >= start_pos + 2
+                            && bytes[k - 1] == b','
+                            && bytes[k - 2].is_ascii_digit();
+                        let mut m = i + 1;
+                        while m < bytes.len() && bytes[m].is_ascii_digit() {
+                            m += 1;
+                        }
+                        let next_unspaced_comma = m < bytes.len()
+                            && bytes[m] == b','
+                            && (m + 1 >= bytes.len() || !bytes[m + 1].is_ascii_whitespace());
+                        if attached_prefix || prev_chained || next_unspaced_comma {
+                            top.has_unspaced_arg_sep = true;
+                        } else if m < bytes.len() && bytes[m] == b',' {
+                            top.has_decimal_then_spaced_comma = true;
+                        }
+                    } else if next_space {
+                        top.has_spaced_arg_sep = true;
+                    } else {
+                        // Ignore leading unary decimal `,<digits>` (e.g. `=,5`, `+,5`, `(,5`).
+                        let is_leading_decimal = next_digit
+                            && (i == start_pos
+                                || matches!(
+                                    bytes[i - 1],
+                                    b'(' | b'+' | b'-' | b'*' | b'/' | b'^' | b'=' | b'<' | b'>' | b'&'
+                                ));
+                        if !is_leading_decimal {
+                            top.has_unspaced_arg_sep = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                if is_ident_start(ch) {
+                    i += ch.len_utf8();
+                    while i < src.len() {
+                        let c = src[i..].chars().next().unwrap_or('\0');
+                        if c == '.' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                            break;
+                        }
+                        if is_ident_continue(c) {
+                            i += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    follows_callee = true;
+                } else {
+                    follows_callee = false;
+                    i += ch.len_utf8().max(1);
+                }
+            }
+        }
+    }
+
+    closed.extend(stack);
+    let mut out: Vec<(usize, bool)> = closed
+        .into_iter()
+        .map(|f| {
+            let treat_as_arg_sep = !has_top_semicolon
+                && f.is_call_paren
+                && (f.has_unspaced_arg_sep
+                    || (f.has_spaced_arg_sep && !f.has_decimal_then_spaced_comma));
+            (f.open_offset, treat_as_arg_sep)
+        })
+        .collect();
+    out.sort_unstable_by_key(|&(off, _)| off);
+    out
 }
 
 fn try_lex_error_literal(s: &str) -> Option<(CellError, usize)> {

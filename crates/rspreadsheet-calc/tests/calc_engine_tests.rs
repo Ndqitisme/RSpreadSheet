@@ -775,3 +775,145 @@ fn regression_b2_circular_and_conditional_if_formulas_are_100_percent_entry_orde
         assert!(rep.circular_cells.is_empty());
     }
 }
+
+#[test]
+fn bug2_vi_vn_comma_arg_separator_never_silently_drops_args_or_miscalculates() {
+    use rspreadsheet_locale::NumberCulture;
+
+    let mut wb = Workbook::new();
+    let s0 = wb.active_sheet;
+    wb.sheet_mut(s0).unwrap().ensure_grid_size(20, 20).unwrap();
+    let mut calc = CalcGraph::with_culture(NumberCulture::VI_VN_PINNED);
+
+    // Setup unsorted lookup table B1:C3 = [10->100, 30->300, 20->200], A1 = 20
+    set_num(&mut wb, s0, 0, 0, 20.0);
+    for (r, (k, v)) in [(10.0, 100.0), (30.0, 300.0), (20.0, 200.0)]
+        .into_iter()
+        .enumerate()
+    {
+        set_num(&mut wb, s0, r as u32, 1, k);
+        set_num(&mut wb, s0, r as u32, 2, v);
+    }
+    // D1 = "NO", E1 = 5, F1 = 99, A2 = -5
+    let no_sid = wb.strings.intern("NO");
+    let (r0, c_d) = wb.sheet_mut(s0).unwrap().ensure_cell_ids(0, 3).unwrap();
+    wb.sheet_mut(s0)
+        .unwrap()
+        .set_value(r0, c_d, CellValue::Text(no_sid));
+    set_num(&mut wb, s0, 0, 4, 5.0);
+    set_num(&mut wb, s0, 0, 5, 99.0);
+    set_num(&mut wb, s0, 1, 0, -5.0);
+
+    let bind_vi = |wb: &mut Workbook, calc: &mut CalcGraph, r: u32, c: u32, src: &str| {
+        let (rid, cid) = wb.sheet_mut(s0).unwrap().ensure_cell_ids(r, c).unwrap();
+        let fid = calc
+            .parse_and_bind_localized(wb, (s0, rid, cid), src, &NumberCulture::VI_VN_PINNED)
+            .unwrap_or_else(|e| panic!("failed to parse {src}: {e}"));
+        wb.sheet_mut(s0).unwrap().set_formula(rid, cid, Some(fid));
+    };
+
+    // 1. All #76 BUG-2 miscalculation cases:
+    bind_vi(&mut wb, &mut calc, 4, 0, "=VLOOKUP(A1,B1:C3,2,0)");
+    bind_vi(&mut wb, &mut calc, 4, 1, "=VLOOKUP(A1, B1:C3, 2,0)");
+    bind_vi(&mut wb, &mut calc, 4, 2, "=IF(D1=\"OK\",1,0)");
+    bind_vi(&mut wb, &mut calc, 4, 3, "=IF(D1=\"OK\", 1,0)");
+    bind_vi(&mut wb, &mut calc, 4, 4, "=IF(E1>0,10,F1)");
+    bind_vi(&mut wb, &mut calc, 4, 5, "=SUM(10,20,A2)");
+    bind_vi(&mut wb, &mut calc, 4, 6, "=LOG(100;2)");
+    bind_vi(&mut wb, &mut calc, 4, 7, "=INDEX(1:10,2,2)"); // row 2, col 2 -> B2 = 30
+    bind_vi(&mut wb, &mut calc, 5, 0, "=SEQUENCE(5;2)"); // spills A6:B10 (5x2)
+    bind_vi(&mut wb, &mut calc, 5, 3, "=SEQUENCE(3,1,10,5)"); // spills D6:D8 = 10, 15, 20
+
+    // 2. Preserve 100% of vi-VN `;` + `,` decimal formulas and mixed `10,5, 2` / omitted args:
+    bind_vi(&mut wb, &mut calc, 12, 0, "=SUM(10,5; 2)");
+    bind_vi(&mut wb, &mut calc, 12, 1, "=IF(A1>0; 1,5; 0,5)");
+    bind_vi(&mut wb, &mut calc, 12, 2, "=IF(A2>0; 1,5; 0,5)");
+    bind_vi(&mut wb, &mut calc, 12, 3, "=,5+,5");
+    bind_vi(&mut wb, &mut calc, 12, 4, "=10,5+2,5");
+    bind_vi(&mut wb, &mut calc, 12, 5, "=ABS(-10,5)");
+    bind_vi(&mut wb, &mut calc, 12, 6, "=SUM(10,5, 2)");
+    bind_vi(&mut wb, &mut calc, 12, 7, "=INDEX(B1:C1,,2)"); // C1 = 100
+    bind_vi(&mut wb, &mut calc, 12, 8, "=OFFSET(B1,,1)"); // C1 = 100
+    bind_vi(&mut wb, &mut calc, 12, 9, "=IF(A2>0,,5)"); // 5
+
+    // 3. `digits,digits` alone is always a decimal, as the app shows it (A1 = 20, E1 = 5):
+    for (col, src) in [
+        "=SUM(A1*0,08)",
+        "=SUM((A1+E1)*0,08)",
+        "=MAX(0,5)",
+        "=AVERAGE(1,5)",
+        "=SUM(10,20)",
+        "=AND(E1>4,5)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bind_vi(&mut wb, &mut calc, 14, col as u32, src);
+    }
+
+    calc.recalculate_all(&mut wb);
+
+    assert_eq!(
+        val_at(&wb, s0, 4, 0),
+        CellValue::Number(200.0),
+        "VLOOKUP exact match 2,0"
+    );
+    assert_eq!(
+        val_at(&wb, s0, 4, 1),
+        CellValue::Number(200.0),
+        "VLOOKUP exact match spaced + 2,0"
+    );
+    assert_eq!(
+        val_at(&wb, s0, 4, 2),
+        CellValue::Number(0.0),
+        "IF(...,1,0) false branch must be 0"
+    );
+    assert_eq!(
+        val_at(&wb, s0, 4, 3),
+        CellValue::Number(0.0),
+        "IF(..., 1,0) false branch must be 0"
+    );
+    assert_eq!(
+        val_at(&wb, s0, 4, 4),
+        CellValue::Number(10.0),
+        "IF(E1>0,10,F1) true branch must be 10"
+    );
+    assert_eq!(
+        val_at(&wb, s0, 4, 5),
+        CellValue::Number(25.0),
+        "SUM(10,20,A2) must be 25"
+    );
+    match val_at(&wb, s0, 4, 6) {
+        CellValue::Number(v) => assert!((v - 100.0_f64.log2()).abs() < 1e-12, "LOG(100,2) got {v}"),
+        other => panic!("LOG(100,2) expected number, got {other:?}"),
+    }
+    assert_eq!(val_at(&wb, s0, 4, 7), CellValue::Number(30.0), "INDEX(1:10,2,2) after ':' must treat ',' as ArgSep");
+    // SEQUENCE(5,2) -> 5 rows x 2 cols (A6:B10 -> row 9 col 1 = 10)
+    assert_eq!(val_at(&wb, s0, 5, 0), CellValue::Number(1.0));
+    assert_eq!(val_at(&wb, s0, 5, 1), CellValue::Number(2.0));
+    assert_eq!(val_at(&wb, s0, 9, 1), CellValue::Number(10.0), "SEQUENCE(5,2) must be 5x2");
+    // SEQUENCE(3,1,10,5) -> 10, 15, 20
+    assert_eq!(val_at(&wb, s0, 5, 3), CellValue::Number(10.0));
+    assert_eq!(val_at(&wb, s0, 6, 3), CellValue::Number(15.0));
+    assert_eq!(val_at(&wb, s0, 7, 3), CellValue::Number(20.0));
+
+    // Preserved vi-VN decimal & mixed cases:
+    assert_eq!(val_at(&wb, s0, 12, 0), CellValue::Number(12.5));
+    assert_eq!(val_at(&wb, s0, 12, 1), CellValue::Number(1.5));
+    assert_eq!(val_at(&wb, s0, 12, 2), CellValue::Number(0.5));
+    assert_eq!(val_at(&wb, s0, 12, 3), CellValue::Number(1.0));
+    assert_eq!(val_at(&wb, s0, 12, 4), CellValue::Number(13.0));
+    assert_eq!(val_at(&wb, s0, 12, 5), CellValue::Number(10.5));
+    assert_eq!(val_at(&wb, s0, 12, 6), CellValue::Number(12.5));
+    assert_eq!(val_at(&wb, s0, 12, 7), CellValue::Number(100.0));
+    assert_eq!(val_at(&wb, s0, 12, 8), CellValue::Number(100.0));
+    assert_eq!(val_at(&wb, s0, 12, 9), CellValue::Number(5.0));
+
+    for (col, want) in [1.6, 2.0, 0.5, 1.5, 10.2].into_iter().enumerate() {
+        match val_at(&wb, s0, 14, col as u32) {
+            CellValue::Number(v) => assert!((v - want).abs() < 1e-9, "column {col}: {v} != {want}"),
+            other => panic!("column {col}: {other:?}"),
+        }
+    }
+    assert_eq!(val_at(&wb, s0, 14, 5), CellValue::Bool(true));
+}

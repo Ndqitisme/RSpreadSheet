@@ -4,7 +4,7 @@
 //! `PERCENTRANK.*`, `PHI`, `POISSON.DIST`, `PROB`, `SKEW*`, `STANDARDIZE`, `STDEVA`, `STDEVPA`,
 //! `T.*`, `VARA`, `VARPA`, `WEIBULL.DIST`, `Z.TEST`, and all 30 legacy compatibility functions).
 
-use rspreadsheet_locale::{excel_float_cmp, excel_float_eq};
+use rspreadsheet_locale::excel_float_eq;
 use rspreadsheet_model::CellError;
 
 use crate::eval::EvalSession;
@@ -1552,7 +1552,7 @@ fn fn_percentrank(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: 
     if sorted.is_empty() {
         return EvalValue::error(CellError::NA);
     }
-    sorted.sort_by(|a, b| excel_float_cmp(*a, *b));
+    crate::eval::sort_numbers(&mut sorted);
 
     let x = match arg_num(session, &args[1]) {
         Ok(v) => v,
