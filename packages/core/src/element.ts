@@ -1378,6 +1378,23 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.renderer?.renderNow();
   }
 
+  /** A whole column spans every row, so row commands there would act on the entire sheet. */
+  private get axisCommands(): { readonly rows: boolean; readonly cols: boolean } {
+    const scope = this.inputController?.currentScope ?? 'cells';
+    return {
+      rows: scope === 'cells' || scope === 'whole-rows',
+      cols: scope === 'cells' || scope === 'whole-cols',
+    };
+  }
+
+  private syncAxisButtons(): void {
+    const { rows, cols } = this.axisCommands;
+    for (const [cmd, allowed] of [['insert-row', rows], ['insert-col', cols]] as const) {
+      const btn = this.toolbarCmdButtons.get(cmd);
+      if (btn) btn.disabled = this.readOnly || !allowed;
+    }
+  }
+
   private syncReadOnly(): void {
     this.controller.readOnly = this.hasAttribute('readonly') || this.isViewerMode;
     // The page layout view covers the grid: a key there would change a cell the user cannot see.
@@ -1385,6 +1402,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.inputController?.setReadOnly(cellsLocked);
     if (this.formulaInputEl) this.formulaInputEl.readOnly = cellsLocked;
     for (const control of this.editControls) control.disabled = this.readOnly;
+    this.syncAxisButtons();
     if (this.readOnly) {
       this.closeFloatingMenus(false);
       if (this.activeTabRename) {
@@ -4737,12 +4755,14 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       startCol: ac.col,
       endCol: ac.col,
     };
+    const { rows, cols } = this.axisCommands;
     this.openMenu(
       [
         {
           icon: 'delete',
           label: msg.deleteRow,
           danger: true,
+          disabled: !rows,
           run: () =>
             this.deleteShownRows(r),
         },
@@ -4750,6 +4770,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           icon: 'delete',
           label: msg.deleteCol,
           danger: true,
+          disabled: !cols,
           run: () =>
             this.edit((b) =>
               b.deleteCols(b.getActiveSheetIndex(), r.startCol, r.endCol - r.startCol + 1, Date.now()),
@@ -4965,7 +4986,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       : '';
     const st = snap.style;
     const stateKey =
-      `${sheetIdx}|${st.fontFamily ?? ''}|${st.fontSizePt ?? 11}|` +
+      `${sheetIdx}|${this.inputController?.currentScope ?? ''}|${st.fontFamily ?? ''}|${st.fontSizePt ?? 11}|` +
       `${st.bold ? 1 : 0}${st.italic ? 1 : 0}${st.underline ? 1 : 0}${st.strike ? 1 : 0}${st.wrap ? 1 : 0}${st.checkbox ? 1 : 0}|` +
       `${st.hAlign ?? ''}|${st.vAlign ?? ''}|${st.numberFormat ?? ''}|${st.numberFormatCode ?? ''}|` +
       `${isMerged ? 1 : 0}|${hasFilter ? 1 : 0}|${isPainting ? 1 : 0}${isPainterLocked ? 1 : 0}|` +
@@ -4978,6 +4999,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return;
     }
     this.lastRibbonStateKey = stateKey;
+    this.syncAxisButtons();
 
     const setPressed = (cmd: string, active: boolean): void => {
       const btn = this.toolbarCmdButtons.get(cmd);
@@ -7516,10 +7538,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const rowCount = selected ? Math.abs(selected.endRow - selected.startRow) + 1 : 1;
     const colFirst = selected ? Math.min(selected.startCol, selected.endCol) : col;
     const colCount = selected ? Math.abs(selected.endCol - selected.startCol) + 1 : 1;
-    // A whole column spans every row, so row commands there would act on the entire sheet.
-    const scope = this.inputController?.currentScope ?? 'cells';
-    const rowCommands = scope === 'cells' || scope === 'whole-rows';
-    const colCommands = scope === 'cells' || scope === 'whole-cols';
+    const { rows: rowCommands, cols: colCommands } = this.axisCommands;
     items.push('separator');
     if (rowCommands) {
       items.push(
@@ -9374,7 +9393,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private runStructuralInsertOrDelete(isInsert: boolean): void {
     const ic = this.inputController;
     const pr = ic?.currentPrimaryRange;
-    if (!ic || !pr || this.readOnly) return;
+    if (!ic || !pr || this.readOnly || ic.currentScope === 'all') return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const applyAxis = (axis: 'row' | 'col'): void => {
       const now = Date.now();

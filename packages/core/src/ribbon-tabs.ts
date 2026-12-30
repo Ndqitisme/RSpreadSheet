@@ -188,8 +188,8 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
       h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
     ]),
     h.group([
-      h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, onClick: () => ctx.onInsertRows() })),
-      h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, onClick: () => ctx.onInsertCols() })),
+      h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, cmdId: 'insert-row', onClick: () => ctx.onInsertRows() })),
+      h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, cmdId: 'insert-col', onClick: () => ctx.onInsertCols() })),
     ]),
     h.group([
       h.edits(h.tileBtn({ icon: 'link', caption: msg.tileLink, ariaLabel: msg.tileLink, onClick: () => ctx.onRunFeature('edit-link') })),

@@ -420,3 +420,23 @@ test('long text runs over the blank cells beside it, up to the next filled one',
   assert.equal(await hasInk(s, 2, 1), true);
 });
 
+test('only rows can be inserted at selected rows, and only columns at selected columns', async (t) => {
+  const s = await open(t);
+  await s.fill([['a', 'b']]);
+  await s.host.locator('.rs-ribbon-tab', { hasText: 'Chèn' }).click();
+  const enabled = () =>
+    Promise.all(['row', 'col'].map((axis) => s.host.locator(`[data-cmd="insert-${axis}"]`).isEnabled()));
+  const cell = await s.box(0, 1);
+  await s.page.mouse.click(cell.x + 20, cell.y - 12);
+  await s.settle();
+  assert.deepEqual(await enabled(), [false, true]);
+  await s.host.locator('[data-cmd="insert-col"]').click();
+  await s.settle();
+  assert.deepEqual([await s.show(0, 0), await s.show(0, 1), await s.show(0, 2)], ['a', '', 'b']);
+  await s.page.mouse.click((await s.box(0, 0)).x - 15, cell.y + 10);
+  await s.settle();
+  assert.deepEqual(await enabled(), [true, false]);
+  await s.click(0, 0);
+  await s.settle();
+  assert.deepEqual(await enabled(), [true, true]);
+});
