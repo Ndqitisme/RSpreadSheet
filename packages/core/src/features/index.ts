@@ -11,11 +11,13 @@ import { linkFeatures } from './links.js';
 import { nameManager } from './names.js';
 import { noteFeatures } from './notes.js';
 import {
+  chart,
   columnStatsFeature,
   dataCleanupFeatures,
   filterViewsFeature,
   goalSeek,
   pivot,
+  quickChart,
   subtotal,
   textToColumns,
 } from './on-demand.js';
@@ -30,7 +32,7 @@ import { viewFeatures } from './view.js';
 const GROUPS: readonly (readonly Feature[])[] = [
   [pasteSpecial, ...fillFeatures],
   [...noteFeatures, ...linkFeatures],
-  [nameManager, pivot],
+  [nameManager, pivot, chart, quickChart],
   rowFeatures,
   columnFeatures,
   [newFormatRule, manageRules, clearFormatRules],

@@ -774,6 +774,8 @@ export interface SheetDrawingItem {
   readonly flipV?: boolean;
   readonly shape?: SheetDrawingShape | null;
   readonly label?: string | null;
+  /** The drawing is a chart: `getChart` tells what it shows. */
+  readonly chart?: boolean;
 }
 
 export interface MediaAsset {
@@ -1248,6 +1250,14 @@ export interface SheetBackend {
   getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
   /** Moves and resizes a drawing, together with its group, or deletes it with `null`. */
   placeDrawing?(sheet: number, id: number, rect: DrawingRect | null, nowMs?: number): void;
+  /** A chart as JSON of its XML, the theme colours and the values of its formulas; empty for none. */
+  getChart?(sheet: number, id: number): string;
+  /** What formulas of a chart on `sheet` point at, as JSON in the form `getChart` has. */
+  chartValues?(sheet: number, formulas: readonly string[]): string;
+  /** Numbers written in an Excel number format. */
+  formatValues?(code: string, values: readonly number[]): readonly string[];
+  /** Changes the XML of the chart `id`, or puts a new chart at `rect`. Returns the id of the drawing. */
+  setChart?(sheet: number, id: number | null, xml: string, rect?: DrawingRect | null, nowMs?: number): number;
   getMediaAsset?(mediaId: number): MediaAsset | null;
   hasUncachedFormulas?(): boolean;
   /** Reports unsupported `.xlsx` content that would be dropped when saving back to `.xlsx`. */
@@ -1480,6 +1490,7 @@ const EDIT_METHODS: EditMethods = {
   setSheetTabColor: editOf('sheet'),
   setSheetPageSetup: editOf('sheet'),
   placeDrawing: editOf('drawing'),
+  setChart: editOf('drawing'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
   flashFill: ([sheetIndex, range], res) =>
     res.filled > 0 ? { kind: 'fill', sheetIndex, range: res.appliedRange ?? range } : null,
@@ -1974,6 +1985,10 @@ export interface WasmWorkbookEngineInstance {
   get_sheet_page_setup_json?(sheet: number): string;
   set_sheet_page_setup_json?(sheet: number, json: string, nowMs: number): void;
   place_drawing?(sheet: number, id: number, rect: Float64Array, nowMs: number): void;
+  chart_json?(sheet: number, id: number): string;
+  chart_values?(sheet: number, formulas: string[]): string;
+  format_values?(code: string, values: Float64Array): string[];
+  set_chart?(sheet: number, id: number, rect: Float64Array, xml: string, nowMs: number): number;
   compute_print_plan_json?(sheet: number, overrideJson: string): string;
   render_print_pages_html?(
     sheet: number,
@@ -2260,6 +2275,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'set_sheet_tab_color',
   'set_sheet_page_setup_json',
   'place_drawing',
+  'set_chart',
   'set_row_height',
   'set_col_width',
   'auto_fit_col',
@@ -4966,6 +4982,24 @@ export class WasmBackendAdapter implements SheetBackend {
   placeDrawing(sheet: number, id: number, rect: DrawingRect | null, nowMs = Date.now()): void {
     const to = Float64Array.from(rect ? [rect.x, rect.y, rect.w, rect.h] : []);
     this.edit((e) => e.place_drawing?.(sheet, id, to, nowMs), undefined);
+  }
+
+  getChart(sheet: number, id: number): string {
+    const engine = this.liveEngine();
+    return this.cached(`chart:${sheet}:${id}`, () => engine?.chart_json?.(sheet, id) ?? '');
+  }
+
+  chartValues(sheet: number, formulas: readonly string[]): string {
+    return this.liveEngine()?.chart_values?.(sheet, [...formulas]) ?? '[]';
+  }
+
+  formatValues(code: string, values: readonly number[]): readonly string[] {
+    return this.liveEngine()?.format_values?.(code, Float64Array.from(values)) ?? values.map(String);
+  }
+
+  setChart(sheet: number, id: number | null, xml: string, rect: DrawingRect | null = null, nowMs = Date.now()): number {
+    const at = Float64Array.from(rect ? [rect.x, rect.y, rect.w, rect.h] : []);
+    return this.edit((e) => e.set_chart?.(sheet, id ?? 0, at, xml, nowMs) ?? -1, -1);
   }
 
   getMediaAsset(mediaId: number): MediaAsset | null {

@@ -594,6 +594,11 @@ export class CanvasViewportRenderer {
     }
 
     this.drawingLayer = new DrawingLayer({
+      charts: {
+        read: (id) => this.backend.getChart?.(this.lastDrawingSheetIdx, id) ?? '',
+        format: (code, values) => this.backend.formatValues?.(code, values) ?? values.map(String),
+        createCanvas: (width, height) => this.offscreenFactory?.(width, height) ?? null,
+      },
       ...options.drawingLayerOptions,
       onImageDecoded: () => {
         this.invalidateOverlay();
@@ -847,6 +852,18 @@ export class CanvasViewportRenderer {
     if (!this.gridHasSpills) return;
     this.invalidateGridLayerCache();
     this.invalidate();
+  }
+
+  /** The part of the sheet on show that scrolls, in sheet pixels. */
+  visibleSheetArea(): DrawingRect {
+    const m = this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const [left, top] = [m.rowHeaderWidthPx + m.frozenWidthPx, m.colHeaderHeightPx + m.frozenHeightPx];
+    return {
+      x: this.scrollX + m.frozenWidthPx,
+      y: this.scrollY + m.frozenHeightPx,
+      w: Math.max(0, (this.viewportWidth - SCROLLBAR_GUTTER_PX) / this.zoom - left),
+      h: Math.max(0, (this.viewportHeight - SCROLLBAR_GUTTER_PX) / this.zoom - top),
+    };
   }
 
   /** Marks the selected drawing, and shows it at `placement` while it is dragged. */

@@ -62,7 +62,28 @@ export const blockText = ({ rows, cols }: Block): string => areas(rows, cols, ''
 
 export const blockFormula = ({ sheet, rows, cols }: Block): string => formula(sheet, rows, cols);
 
-export const blockShape = ({ rows, cols }: Block): { readonly rows: number; readonly cols: number } => ({ rows: count(rows), cols: count(cols) });
+/** The values of a block as one table. `valuesOf` tells what formulas point at. */
+export function blockTable({ sheet, rows, cols }: Block, valuesOf: (formulas: readonly string[]) => readonly ChartRef[]): ChartTable {
+  const width = count(cols);
+  const v = new Array<ChartCell>(count(rows) * width).fill(null);
+  const parts = rows.flatMap((row) => cols.map((col) => [row, col] as const));
+  const refs = valuesOf(parts.map(([row, col]) => formula(sheet, [row], [col])));
+  let top = 0;
+  let left = 0;
+  parts.forEach(([row, col], i) => {
+    const wide = count([col]);
+    refs[i]?.v?.forEach((cell, at) => (v[(top + Math.floor(at / wide)) * width + left + (at % wide)] = cell));
+    left += wide;
+    if (left === width) [top, left] = [top + count([row]), 0];
+  });
+  return { v, rows: count(rows), cols: width };
+}
+
+interface ChartTable {
+  readonly v: readonly ChartCell[];
+  readonly rows: number;
+  readonly cols: number;
+}
 
 const AREA = /^(?:((?:'(?:[^']|'')+'|[^'!,()]+))!)?\$?([a-z]{1,3})\$?(\d{1,7})(?::\$?([a-z]{1,3})\$?(\d{1,7}))?$/i;
 const PARTS = /(?:'(?:[^']|'')*'|[^',;])+/g;
@@ -130,8 +151,8 @@ export function joinSeries(series: readonly SeriesForm[]): { readonly block: Blo
   return null;
 }
 
-/** Guesses, as Excel does, how the cells are meant. `ref` holds the values of the block. */
-export function guessSplit({ v = [], rows = 1, cols = 1 }: ChartRef, dates: { readonly column: boolean; readonly row: boolean }): Split {
+/** Guesses, as Excel does, how the cells are meant. */
+export function guessSplit({ v, rows, cols }: ChartTable, dates: { readonly column: boolean; readonly row: boolean }): Split {
   const at = (row: number, col: number): ChartCell => v[row * cols + col] ?? null;
   const line = (length: number, cell: (i: number) => ChartCell): ChartCell[] => Array.from({ length: Math.min(length, 200) }, (_, i) => cell(i));
   const blank = (cell: ChartCell): boolean => cell === null || cell === '';

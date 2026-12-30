@@ -73,6 +73,7 @@ export class WorkbookEngine {
     change_case(sheet: number, r1: number, c1: number, r2: number, c2: number, mode: string): string;
     /**
      * The chart `id` as `{xml, theme, refs}`, or nothing when that drawing is none. `theme` holds
+     * (The drawing 0, which no file has, stands for a chart still to be made.) `theme` holds
      * the colours in the order of a cell colour's `theme` index, and `refs` what
      * [`Self::chart_values`] tells of every formula in the XML, in document order.
      */

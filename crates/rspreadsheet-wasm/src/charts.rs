@@ -24,18 +24,20 @@ const MAX_CHART_CELLS: usize = 1 << 20;
 #[wasm_bindgen]
 impl WorkbookEngine {
     /// The chart `id` as `{xml, theme, refs}`, or nothing when that drawing is none. `theme` holds
+    /// (The drawing 0, which no file has, stands for a chart still to be made.) `theme` holds
     /// the colours in the order of a cell colour's `theme` index, and `refs` what
     /// [`Self::chart_values`] tells of every formula in the XML, in document order.
     #[must_use]
     pub fn chart_json(&self, sheet: u16, id: u32) -> String {
         let mut out = String::new();
         let drawing = self.wb.sheets.get(sheet as usize).and_then(|s| s.drawings.iter().find(|d| d.id == id));
-        let Some((drawing, xml)) = drawing.and_then(|d| Some((d, chart_source(d, &self.wb.unknown_parts)?))) else {
+        let xml = drawing.and_then(|d| chart_source(d, &self.wb.unknown_parts));
+        if xml.is_none() && id != 0 {
             return out;
-        };
-        let formulas = drawing.chart.as_ref().map_or(&[][..], |c| &c.formulas);
+        }
+        let formulas = drawing.and_then(|d| d.chart.as_ref()).map_or(&[][..], |c| &c.formulas);
         let mut json = JsonFields::open(&mut out);
-        push_json_str(json.key("xml"), xml);
+        push_json_str(json.key("xml"), xml.unwrap_or_default());
         let theme = self.wb.unknown_parts.raw_zip_entries.get("xl/theme/theme1.xml");
         let palette = theme.map_or_else(ColorPalette::default, |raw| ColorPalette::from_theme_xml(raw));
         for (i, argb) in palette.theme.into_iter().enumerate() {

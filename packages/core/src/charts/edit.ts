@@ -68,8 +68,8 @@ const SERIES_PARTS: Readonly<Record<string, string>> = {
 
 const isAxis = (node: XmlNode): boolean => localName(node).endsWith('Ax');
 const isPlot = (node: XmlNode): boolean => localName(node).endsWith('Chart');
-const isRound = (kind: string): boolean => kind === 'pie' || kind === 'doughnut';
-export const isScatter = (kind: string): boolean => kind.startsWith('scatter');
+export const isRound = (kind: string): boolean => kind === 'pie' || kind === 'doughnut';
+const isScatter = (kind: string): boolean => kind.startsWith('scatter');
 
 const INK = '<a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr>';
 const HAIR = '<c:spPr><a:ln w="9525"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr></a:solidFill></a:ln></c:spPr>';
@@ -167,6 +167,11 @@ export function readForm(source: ChartSource): ChartForm | null {
   };
 }
 
+export const formulasIn = (xml: string): string[] => {
+  const file = parseXml(xml);
+  return file ? formulaNodes(file.root).map(textOf) : [];
+};
+
 /** The formulas in the XML may be older than those of the workbook. */
 function currentFormulas(root: XmlNode, source: ChartSource): void {
   formulaNodes(root).forEach((node, i) => {
@@ -174,9 +179,6 @@ function currentFormulas(root: XmlNode, source: ChartSource): void {
     if (now !== undefined && now !== textOf(node)) node.kids = [escapeXml(now)];
   });
 }
-
-/** The text a chart of one series has as its title when it is given none. */
-export const automaticTitle = (names: readonly string[]): string => (names.length === 1 ? names[0]! : '');
 
 class Editor {
   private readonly chartPrefix: string;
