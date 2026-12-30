@@ -977,19 +977,18 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
     }
     // Rows of a group the file marks as shut stay hidden when the filter lets them through.
     for i in 0..wb.sheets.len() {
-        let store = &wb.sheets[i];
-        let above = wb.unknown_parts.outline_flags(store.id) & OUTLINE_SUMMARY_ABOVE != 0;
-        let shut: Vec<_> = outline_groups(&store.rows, above)
-            .into_iter()
-            .filter(|g| g.collapsed)
-            .flat_map(|g| g.first..=g.last)
-            .filter_map(|row| store.rows.id_at(row))
-            .filter(|&rid| !store.rows.metric_of(rid).hidden_by_hand)
-            .collect();
-        for rid in shut {
-            let rows = &mut wb.sheets[i].rows;
-            let metric = rows.metric_of(rid);
-            rows.set_metric(rid, AxisMetric { hidden_by_hand: true, ..metric });
+        let above = wb.unknown_parts.outline_flags(wb.sheets[i].id) & OUTLINE_SUMMARY_ABOVE != 0;
+        let rows = &mut wb.sheets[i].rows;
+        for g in outline_groups(rows, above) {
+            if !g.collapsed {
+                continue;
+            }
+            for row in g.first..=g.last {
+                if let Some(rid) = rows.id_at(row) {
+                    let metric = rows.metric_of(rid);
+                    rows.set_metric(rid, AxisMetric { hidden_by_hand: true, ..metric });
+                }
+            }
         }
     }
 }

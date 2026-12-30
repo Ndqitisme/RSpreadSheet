@@ -19,7 +19,9 @@ type Group = (u32, u32, u32, u32, bool);
 
 fn groups(e: &WorkbookEngine, cols: bool) -> Vec<Group> {
     e.outline(0, cols)[1..]
-        .chunks_exact(5)
+        .as_chunks::<5>()
+        .0
+        .iter()
         .map(|g| (g[0], g[1], g[2], g[3], g[4] == 1))
         .collect()
 }
@@ -49,6 +51,17 @@ fn nested(mut e: WorkbookEngine) -> WorkbookEngine {
         [(2, 1, 2, 3, false), (2, 4, 5, 6, false), (1, 1, 6, 7, false)]
     );
     e
+}
+
+/// Known only to builds that can share a workbook.
+fn depth(e: &WorkbookEngine) -> Option<u32> {
+    #[cfg(feature = "collab")]
+    return Some(e.undo_depth());
+    #[cfg(not(feature = "collab"))]
+    {
+        let _ = e;
+        None
+    }
 }
 
 fn toggle(e: &mut WorkbookEngine, level: u8, first: u32, shut: bool) {
@@ -99,14 +112,14 @@ fn an_inner_group_stays_shut_when_the_outer_one_opens() {
 fn every_command_is_one_undo_step() {
     for e in both() {
         let mut e = nested(e);
-        let depth = e.undo_depth();
+        let before = depth(&e);
         toggle(&mut e, 2, 4, true);
         assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 1, NOW).unwrap());
         assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 2, NOW).unwrap());
         assert_eq!((hidden(&e, 9), shut(&e)), (vec![1, 2, 4, 5], vec![(2, 1), (2, 4)]));
         assert!(e.edit_outline_native(0, &[0, 20], &[0, 5], CLEAR, 0, NOW).unwrap());
         assert_eq!((hidden(&e, 9), groups(&e, false)), (vec![], vec![]));
-        assert_eq!(e.undo_depth(), depth + 4);
+        assert_eq!(depth(&e), before.map(|d| d + 4));
 
         let states = [(vec![1, 2, 4, 5], 2), (vec![1, 2, 3, 4, 5, 6], 3), (vec![4, 5], 1), (vec![], 0)];
         for (rows, count) in &states {
@@ -164,7 +177,9 @@ fn unhiding_opens_and_ungrouping_shows() {
         assert!(e.edit_outline_native(0, &[1, 6], &[], UNGROUP, 0, NOW).unwrap());
         assert_eq!(groups(&e, false), [(1, 1, 2, 3, false), (1, 4, 5, 6, false)]);
         assert_eq!(hidden(&e, 9), [] as [u32; 0]);
+        let before = depth(&e);
         assert!(!e.edit_outline_native(0, &[10, 12], &[], UNGROUP, 0, NOW).unwrap());
+        assert_eq!(depth(&e), before, "nothing done, nothing to undo");
     }
 }
 
@@ -221,9 +236,9 @@ fn inserted_and_deleted_rows_keep_groups_whole() {
     for e in both() {
         let mut e = nested(e);
         e.set_cell_input_native(0, 7, 0, "total", NOW).unwrap();
-        let depth = e.undo_depth();
+        let before = depth(&e);
         e.insert_rows(0, 2, 3, NOW);
-        assert_eq!(e.undo_depth(), depth + 1);
+        assert_eq!(depth(&e), before.map(|d| d + 1));
         let grown = [(2, 1, 5, 6, false), (2, 7, 8, 9, false), (1, 1, 9, 10, false)];
         assert_eq!(groups(&e, false), grown);
         e.undo(NOW);

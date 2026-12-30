@@ -51,6 +51,7 @@ function createCanvas2dStub(canvas) {
     fillText() {},
     setLineDash() {},
     drawImage() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
     measureText: (t) => ({ width: String(t).length * 7 }),
   };
 }
@@ -264,6 +265,9 @@ export class MiniEl {
   }
   getBoundingClientRect() {
     return { left: 0, top: 0, width: 1280, height: 720, right: 1280, bottom: 720 };
+  }
+  getRootNode() {
+    return this.parentElement ? this.parentElement.getRootNode() : this;
   }
   getContext() {
     return createCanvas2dStub(this);

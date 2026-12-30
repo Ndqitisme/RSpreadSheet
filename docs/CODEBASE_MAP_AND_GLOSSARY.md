@@ -20,6 +20,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Lưu trữ dòng hỗn hợp nén `DenseMixedRow` (`4 B/slot` & `8 B` pool) | `crates/rspreadsheet-model/src/sheet.rs` | Hàng chữ/số/công thức mật độ cao dùng chung `Arc<[ColId]>` + đa số Boyer-Moore `default_style`/`other_styles`; nạp trực tiếp qua `try_bulk_load_row_cells` và `try_bulk_load_row_mixed_raw` |
 | Bảng chuỗi nội trú `StringInterner` (byte-arena + `OnceLock` + `SeededStrBuildHasher`) | `crates/rspreadsheet-model/src/intern.rs` | `StringInterner::from_entries` khởi tạo lười `O(1)` không băm lúc mở tệp; dùng chung toàn bộ `Workbook` & `CollabReplica` |
 | Nhận diện số có số 0 đứng đầu có nghĩa (`has_significant_leading_zero`) | `crates/rspreadsheet-locale/src/culture.rs` | Xuất lại tại `rspreadsheet-locale::has_significant_leading_zero`; nguồn duy nhất cho `rspreadsheet-viewer-wasm` & `rspreadsheet` |
+| Nhóm dòng và cột (outline): tìm nhóm, luật nhóm đang đóng, cờ `<outlinePr>`, bit truyền cho bản cũ | `crates/rspreadsheet-model/src/outline.rs`, `crates/rspreadsheet-wasm/src/ui/outline.rs` (lệnh) | Nhóm đóng khi mọi dòng của nó đều ẩn và dòng tổng có `AxisMetric.collapsed`, hoặc có dòng ẩn bằng tay (nhiều phần mềm bỏ trống thuộc tính này); dòng chỉ do bộ lọc ẩn không tính. Bộ ghi `.xlsx` và rãnh nút đều hỏi `outline_groups` |
 | Cắt chuỗi an toàn UTF-8 (`strip_ascii_*`, `prefix_at_most_bytes`) | `crates/rspreadsheet-model/src/utf8.rs` | MSRV `1.75`, 0 phụ thuộc; mọi thao tác cắt chuỗi đầu vào đều đi qua đây |
 | Bảng hàm OpenXML `_xlfn.` / `_xlfn._xlws.` (`153 + 3` hàm) & `strip_openxml_prefix` | `crates/rspreadsheet-model/src/xlfn.rs` | Nguồn duy nhất cho `rspreadsheet-calc::xlfn` và `rspreadsheet-xlsx::xlsx::prefix` |
 | Trait giải tham chiếu sheet/link ngoài (`SheetReferenceResolver`) | `crates/rspreadsheet-model/src/lib.rs` | Re-export từ `rspreadsheet-calc::ast`; cài trực tiếp trên `ExternalLinkCache` |
@@ -43,6 +44,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 |---|---|---|
 | Hình học & hit-test rãnh thanh cuộn neo cố định `14 CSS px` | `packages/core/src/scrollbar.ts` | Nguồn duy nhất cho `SCROLLBAR_GUTTER_PX = 14`, con trượt viên thuốc (`8 px -> 10 px`, tối thiểu `40 px` dọc / `48 px` ngang), ánh xạ kéo tuyến tính và cuộn nhảy trang |
 | Bộ vẽ Canvas đơn lớp đục (`alpha: false` ClearType) & chuẩn hóa font hiển thị | `packages/core/src/canvas-renderer.ts`, `packages/viewer/src/renderer-lite.ts` | Vẽ nền/lưới/chữ lên 1 `baseLayerCanvas` đục cho ClearType RGB Subpixel AA; hòa trộn `multiply` cho vùng chọn Light Mode; lọc font bitmap CJK cũ (`宋体`/`SimSun*`/`PMingLiU*`/`FangSong`/`KaiTi`) chỉ ở tầng hiển thị, giữ nguyên `CellStyle.font_name` trong dữ liệu gốc |
+| Rãnh nút nhóm dòng/cột cạnh lưới | `packages/core/src/outline-gutter.ts` (tải khi cần qua `extras.ts`), `packages/core/src/outline.ts` | Rãnh lấy chỗ bằng `margin` của `.rs-canvas-stage`, nên mọi toạ độ trong canvas giữ nguyên; chỉ dựng phần đang hiện trên màn hình |
 | Quản lý Đa Tab tức thì Desktop (`tabSessions`, `captureViewState`, `attachBackend`) | `apps/desktop/ui/desktop-bridge.js`, `packages/core/src/element.ts` | Hoán đổi `WasmBackendAdapter` sống `< 5 ms` (`0` tải lại từ đĩa), thu hồi `WorkbookEngine` qua `attachElementToBackend` khi đóng tab |
 | Token màu, chuẩn hóa font CJK & làm tròn điểm ảnh (`normalizeDisplayFontFamily`, `LEGACY_CJK_BITMAP_FONT_RE`, `snapTextCoord`, `crispLine`), Lucide SVG & logo | `packages/theme/src/{palette.ts, icons.ts, tokens.css}` | Nguồn duy nhất cho Light (`#FFFFFF`/`#F4F7F9`/`#1A2026`/`#DCE0E4`/`#107EB7`), Dark (`#1A1F23`/`#22282D`/`#EEF0F3`/`#2D3339`/`#44A2D9`), chuẩn hóa font cho cả `@rspreadsheet/core` & `@rspreadsheet/viewer`, và `BRAND_LOGO_SVG` |
 | Tiện ích nạp WASM / `.wasm.gz` / `DecompressionStream` / trap | `packages/viewer/src/wasm-utils.ts` (`@rspreadsheet/viewer/wasm-utils`) | Nguồn dùng chung cho `@rspreadsheet/viewer` và `@rspreadsheet/embed` |
@@ -96,6 +98,8 @@ Một đối tượng nghiệp vụ dùng **đúng một tên nhất quán** tr�
 | Xóa | Delete / Clear | 删除 / 清除 | `delete` / `clear` | Xoá *(chính tả dấu cũ)* |
 | Điền nhanh | Flash Fill | 快速填充 | `flash_fill` / `RecentFlashSeeds` | Tự điền thông minh |
 | Lọc tự động | AutoFilter | 自动筛选 | `AutoFilterState` / `set_auto_filter` | Bộ lọc nhanh |
+| Nhóm / Bỏ nhóm | Group / Ungroup | 组合 / 取消组合 | `outline` / `OutlineGroup` | Gộp dòng *(dễ nhầm với gộp ô)* |
+| Hiện chi tiết / Ẩn chi tiết | Show Detail / Hide Detail | 显示明细数据 / 隐藏明细数据 | `editOutline` | Mở rộng, Thu gọn |
 | Định dạng có điều kiện | Conditional formatting | 条件格式 | `ConditionalFormatRule` | Tô màu tự động |
 | Xác thực dữ liệu | Data validation | 数据验证 | `DataValidationRule` | Kiểm tra nhập liệu |
 | Cố định vùng hiển thị | Freeze panes | 冻结窗格 | `FreezePanes` / `set_freeze` | Khóa cuộn |

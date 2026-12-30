@@ -373,10 +373,11 @@ export class OutlineGutter {
     const edge = (line: number): number =>
       toPx(isRow ? backend.getRowOffsetPx(sheet, line) : backend.getColOffsetPx(sheet, line));
     const { summaryFirst } = strip.outline!;
-    // The line runs into the button, or a little short of the group's end when there is none.
-    const button = group.summary === NO_LINE ? 0 : size / 2;
-    const from = edge(group.first) + (summaryFirst ? -button : 4);
-    const to = edge(group.last + 1) + (summaryFirst ? -4 : button);
+    // The line runs into the button in the middle of the summary line.
+    const { summary } = group;
+    const middleOfSummary = summary === NO_LINE ? null : (edge(summary) + edge(summary + 1)) / 2;
+    const from = (summaryFirst ? middleOfSummary : null) ?? edge(group.first) + (summaryFirst ? 0 : 4);
+    const to = (summaryFirst ? null : middleOfSummary) ?? edge(group.last + 1) - (summaryFirst ? 4 : 0);
     const near = snap(Math.max(-9, from));
     const key = `${pane === strip.panes[0] ? 'f' : 's'}${group.level}:${group.first}`;
     let bracket = strip.parts.get(key);

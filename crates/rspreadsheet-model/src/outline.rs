@@ -85,8 +85,8 @@ pub fn groups_of_lines(
                 Some(last + 1).filter(|&index| index < len)
             };
             let metric = summary.and_then(metric_at);
-            let marked = metric.map_or(false, |m| m.collapsed);
-            let enclosed = metric.map_or(false, |m| m.hidden && m.outline_level > 0);
+            let marked = metric.is_some_and(|m| m.collapsed);
+            let enclosed = metric.is_some_and(|m| m.hidden && m.outline_level > 0);
             groups.push(OutlineGroup {
                 level,
                 first: group.first,
