@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use rspreadsheet_layout::{
     append_print_plan_sections_html, compute_print_plan, render_print_plan_to_html,
     wrap_print_document_html, MediaBytesResolver, PrintHtmlRenderOptions, PrintPlan,
-    PrintPlanOptions, RuleContext,
+    PrintPlanOptions,
 };
 use rspreadsheet_locale::LocaleId;
 use rspreadsheet_model::CompactSort;
@@ -21,7 +21,6 @@ use rspreadsheet_xlsx::inflate_media_asset;
 use wasm_bindgen::prelude::*;
 
 use super::error::WasmEngineError;
-use super::rules;
 use super::smart_data::{parse_json_str, JsonVal};
 use super::ui::{push_json_str, JsonFields, SheetEdit};
 use super::WorkbookEngine;
@@ -247,18 +246,8 @@ impl WorkbookEngine {
             end_page.max(lo)
         };
 
-        let formulas = rules::CalcRuleFormulas {
-            wb: &self.wb,
-            calc: &self.calc,
-            verbatim_formulas: &self.verbatim_formulas,
-            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
-        };
-        let rule_ctx = RuleContext {
-            formulas: &formulas,
-            cache: &self.rule_cache,
-            clock_unix_ms: self.calc.clock_unix_ms(),
-            tz_offset_minutes: self.calc.timezone_offset_minutes(),
-        };
+        let formulas = self.rule_formulas();
+        let rule_ctx = self.rule_context(&formulas);
         let wb_media = &self.wb.media;
         let resolver = |mid| {
             let asset = wb_media.get(mid)?;
@@ -494,12 +483,7 @@ impl WorkbookEngine {
             }
         }
 
-        let formulas = rules::CalcRuleFormulas {
-            wb: &self.wb,
-            calc: &self.calc,
-            verbatim_formulas: &self.verbatim_formulas,
-            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
-        };
+        let formulas = self.rule_formulas();
         let wb_media = &self.wb.media;
         let resolver = |mid| {
             let asset = wb_media.get(mid)?;
@@ -556,12 +540,7 @@ impl WorkbookEngine {
         for (seg_i, (idx, plan, offset, local_lo, local_hi)) in
             matching_segments.into_iter().enumerate()
         {
-            let rule_ctx = RuleContext {
-                formulas: &formulas,
-                cache: &self.rule_cache,
-                clock_unix_ms: self.calc.clock_unix_ms(),
-                tz_offset_minutes: self.calc.timezone_offset_minutes(),
-            };
+            let rule_ctx = self.rule_context(&formulas);
             let opts = PrintHtmlRenderOptions {
                 html_lang,
                 workbook_title: wb_title,

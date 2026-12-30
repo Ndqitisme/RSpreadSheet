@@ -2,6 +2,7 @@
 
 export { openColumnStatsDialog } from './features/column-stats.js';
 export { openTextToColumns } from './features/text-to-columns.js';
+export { openFilterCondition } from './features/filter-condition.js';
 export { openFilterViewsDialog } from './features/filter-views.js';
 export { openGoalSeek } from './features/goal-seek.js';
 export { openSubtotal } from './features/subtotal.js';

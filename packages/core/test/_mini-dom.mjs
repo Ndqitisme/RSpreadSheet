@@ -34,6 +34,7 @@ function createCanvas2dStub(canvas) {
     save() {},
     restore() {},
     scale() {},
+    translate() {},
     setTransform() {},
     clearRect() {},
     fillRect() {},
@@ -202,6 +203,11 @@ export class MiniEl {
   }
   append(...nodes) {
     nodes.forEach((n) => this.appendChild(n));
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentElement = null;
+    this.children = [];
+    this.append(...nodes);
   }
   prepend(...nodes) {
     for (const n of [...nodes].reverse()) {

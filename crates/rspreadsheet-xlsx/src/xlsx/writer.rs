@@ -3380,6 +3380,52 @@ fn write_column_filter<W: Write>(
                 .write_event(Event::Empty(item))
                 .map_err(|e| IoError::Xml(e.to_string()));
         }
+        ColumnFilterKind::Period { period, window } => {
+            let mut item = BytesStart::new("dynamicFilter");
+            item.push_attribute(("type", period.name()));
+            if let Some((first, end)) = window {
+                item.push_attribute(("val", first.to_string().as_str()));
+                item.push_attribute(("maxVal", end.to_string().as_str()));
+            }
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+        ColumnFilterKind::Icon { set, icon } => {
+            let mut item = BytesStart::new("iconFilter");
+            item.push_attribute(("iconSet", set.name()));
+            if let Some(icon) = icon {
+                item.push_attribute(("iconId", icon.to_string().as_str()));
+            }
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+        // Only the namespace of Excel 2010 knows these sets.
+        ColumnFilterKind::ForeignIcon { set, icon } => {
+            let mut outer = BytesStart::new("mc:AlternateContent");
+            outer.push_attribute(("xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"));
+            outer.push_attribute(("xmlns:x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"));
+            let mut choice = BytesStart::new("mc:Choice");
+            choice.push_attribute(("Requires", "x14"));
+            let mut item = BytesStart::new("x14:iconFilter");
+            item.push_attribute(("iconSet", set.as_str()));
+            if let Some(icon) = icon {
+                item.push_attribute(("iconId", icon.to_string().as_str()));
+            }
+            for event in [
+                Event::Start(outer),
+                Event::Start(choice),
+                Event::Empty(item),
+                Event::End(BytesEnd::new("mc:Choice")),
+                Event::End(BytesEnd::new("mc:AlternateContent")),
+            ] {
+                writer
+                    .write_event(event)
+                    .map_err(|e| IoError::Xml(e.to_string()))?;
+            }
+            return Ok(());
+        }
         ColumnFilterKind::Color { cell_color, .. } => {
             let mut item = BytesStart::new("colorFilter");
             if let Some(dxf_id) = color_dxf_id {
@@ -3733,19 +3779,7 @@ fn write_conditional_format_rule<W: Write>(
                 .write_event(Event::Start(r_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
             let mut is_elem = BytesStart::new("iconSet");
-            let name = match kind {
-                IconSetKind::Arrows3 => "3Arrows",
-                IconSetKind::TrafficLights3 => "3TrafficLights1",
-                IconSetKind::Flags3 => "3Flags",
-                IconSetKind::Symbols3 => "3Symbols",
-                IconSetKind::Arrows4 => "4Arrows",
-                IconSetKind::Ratings4 => "4Rating",
-                IconSetKind::TrafficLights4 => "4TrafficLights",
-                IconSetKind::Arrows5 => "5Arrows",
-                IconSetKind::Quarters5 => "5Quarters",
-                IconSetKind::Ratings5 => "5Rating",
-            };
-            is_elem.push_attribute(("iconSet", name));
+            is_elem.push_attribute(("iconSet", kind.name()));
             if !*show_value {
                 is_elem.push_attribute(("showValue", "0"));
             }

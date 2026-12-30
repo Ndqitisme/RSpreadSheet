@@ -4,11 +4,14 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use rspreadsheet_calc::WildcardMatcher;
+use rspreadsheet_layout::{
+    CellLookProvider, IconSetBadge, RuleContext, SheetConditionalLookEvaluator, Today,
+};
 use rspreadsheet_locale::serial_to_ymdhms;
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
-    AutoFilterState, CellView, ColumnFilterKind, ComparisonOperator, FilterCondition, StringId,
-    StyleId,
+    AutoFilterState, CellView, ColumnFilterKind, ComparisonOperator, FilterCondition, FilterPeriod,
+    IconSetKind, StringId, StyleId,
 };
 
 use super::ui::{
@@ -61,6 +64,18 @@ pub(crate) enum ColumnTest<'a> {
     Color {
         cell_color: bool,
         color_rgb: Option<u32>,
+    },
+    /// Dates from the first to the last of these months, in any year.
+    Months(u32, u32),
+    /// Cells by the icon next to them, which only numbers have.
+    Icon {
+        /// Rows that pass, from row `first` on, one bit each.
+        bits: Vec<u64>,
+        first: u32,
+        /// The numbers in these rows, ascending, to tick in the list of values.
+        numbers: Vec<f64>,
+        /// Whether cells without an icon pass.
+        plain: bool,
     },
 }
 
@@ -157,6 +172,9 @@ impl ColumnTest<'_> {
         }
 
         let style = wb.styles.get(view.style);
+        if let Self::Months(..) = self {
+            return self.passes(&view.value, style, "", wb.date_system_1904);
+        }
         let plain_style = view.style == StyleId::DEFAULT || is_plain_text_display_style(style);
 
         match (self, &view.value) {
@@ -251,6 +269,10 @@ impl ColumnTest<'_> {
                 style.fg_argb
             };
             return actual.map(|c| c & 0x00FF_FFFF) == *color_rgb;
+        }
+        if let Self::Icon { first, bits, .. } = self {
+            let idx = row.wrapping_sub(*first) as usize;
+            return bits.get(idx >> 6).is_some_and(|w| ((w >> (idx & 63)) & 1) != 0);
         }
 
         let Some((rid, cid)) = store.cell_ids_at(row, col) else {
@@ -372,13 +394,26 @@ impl ColumnTest<'_> {
                 };
                 actual.map(|c| c & 0x00FF_FFFF) == *color_rgb
             }
+            Self::Months(from, to) => match value {
+                CellValue::Number(n) => serial_to_ymdhms(n.floor(), date1904)
+                    .is_some_and(|(_, month, ..)| (*from..=*to).contains(&month)),
+                _ => false,
+            },
+            Self::Icon { numbers, plain, .. } => match value {
+                CellValue::Number(n) => numbers.binary_search_by(|m| m.total_cmp(n)).is_ok(),
+                _ => *plain,
+            },
         }
     }
 }
 
+fn sort_numbers(numbers: &mut [f64], ascending: bool) {
+    numbers.compact_sort_by(|a, b| if ascending { a.total_cmp(b) } else { b.total_cmp(a) });
+}
+
 /// The number that the `count` largest (or smallest) values reach.
 fn top_bound(mut numbers: Vec<f64>, count: f64, percent: bool, bottom: bool) -> Option<f64> {
-    numbers.compact_sort_by(|a, b| if bottom { a.total_cmp(b) } else { b.total_cmp(a) });
+    sort_numbers(&mut numbers, bottom);
     let wanted = if percent {
         numbers.len() as f64 * count / 100.0
     } else {
@@ -395,6 +430,7 @@ pub(crate) fn build_column_test<'a>(
     col: u32,
     kind: &'a ColumnFilterKind,
     rows: &std::ops::RangeInclusive<u32>,
+    rules: Option<RuleContext<'_>>,
 ) -> ColumnTest<'a> {
     let numbers = |col: u32| {
         let mut found = Vec::new();
@@ -468,7 +504,63 @@ pub(crate) fn build_column_test<'a>(
             cell_color,
             color_rgb: color_argb.map(|c| c & 0x00FF_FFFF),
         },
+        &ColumnFilterKind::Period { period, window } => match period.months() {
+            Some((from, to)) => ColumnTest::Months(from, to),
+            None => ColumnTest::Custom {
+                any: window.is_none(),
+                tests: window.map_or_else(Vec::new, |(first, end)| {
+                    vec![
+                        CellTest::bound(ComparisonOperator::GreaterOrEqual, first),
+                        CellTest::bound(ComparisonOperator::LessThan, end),
+                    ]
+                }),
+            },
+        },
+        &ColumnFilterKind::Icon { set, icon } => {
+            let wanted = icon.map(|icon_index| IconSetBadge {
+                kind: set,
+                icon_index,
+            });
+            let looks = SheetConditionalLookEvaluator::new(wb, store, rules);
+            icon_test(store, rows, col, icon.is_none(), &|row| icon_at(&looks, row, col) == wanted)
+        }
+        // Which cells have such an icon is not known: what the filter hid stays hidden.
+        ColumnFilterKind::ForeignIcon { .. } => icon_test(store, rows, col, true, &|row| {
+            let id = store.rows.id_at(row);
+            !id.is_some_and(|id| store.rows.metric_of(id).hidden_by_filter)
+        }),
     }
+}
+
+fn icon_test<'a>(
+    store: &SheetStore,
+    rows: &std::ops::RangeInclusive<u32>,
+    col: u32,
+    plain: bool,
+    passes: &dyn Fn(u32) -> bool,
+) -> ColumnTest<'a> {
+    let first = *rows.start();
+    let mut bits = vec![0u64; rows.clone().count().div_ceil(64)];
+    let mut numbers = Vec::new();
+    for row in rows.clone().filter(|row| passes(*row)) {
+        let idx = (row - first) as usize;
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+        if let CellValue::Number(n) = store.get_value_at(row, col) {
+            numbers.push(n);
+        }
+    }
+    sort_numbers(&mut numbers, true);
+    ColumnTest::Icon {
+        bits,
+        first,
+        numbers,
+        plain,
+    }
+}
+
+/// The icon that conditional formats show in a cell.
+fn icon_at(looks: &SheetConditionalLookEvaluator<'_>, row: u32, col: u32) -> Option<IconSetBadge> {
+    looks.try_get_look(row, col).and_then(|look| look.icon)
 }
 
 /// Prepares the filters of `state` for testing the data rows `rows`.
@@ -477,13 +569,14 @@ pub(crate) fn column_tests<'a>(
     store: &SheetStore,
     state: &'a AutoFilterState,
     rows: &std::ops::RangeInclusive<u32>,
+    rules: Option<RuleContext<'_>>,
 ) -> Vec<(u32, ColumnTest<'a>)> {
     let mut out = Vec::new();
     for filter in &state.column_filters {
         let Some(col) = store.cols.index_of(filter.col) else {
             continue;
         };
-        out.push((col, build_column_test(wb, store, col, &filter.kind, rows)));
+        out.push((col, build_column_test(wb, store, col, &filter.kind, rows, rules)));
     }
     out
 }
@@ -530,6 +623,15 @@ pub(crate) fn evaluate_column_test_refs_mask(
     let mut col_mask = vec![0u64; words];
 
     for &&(col, ref test) in tests {
+        if let ColumnTest::Icon { .. } = test {
+            for row in start_row..=end_row {
+                if !test.passes_cell(wb, culture, store, row, col) {
+                    let idx = (row - start_row) as usize;
+                    pass_mask[idx >> 6] &= !(1u64 << (idx & 63));
+                }
+            }
+            continue;
+        }
         let blank_passes = test.passes(
             &CellValue::Empty,
             wb.styles.get(StyleId::DEFAULT),
@@ -622,7 +724,14 @@ impl WorkbookEngine {
             }
             Some(ColumnFilterKind::Average { above: true }) => vec![("aboveAverage", String::new())],
             Some(ColumnFilterKind::Average { above: false }) => vec![("belowAverage", String::new())],
-            Some(ColumnFilterKind::Values { .. } | ColumnFilterKind::Color { .. }) | None => {
+            Some(ColumnFilterKind::Period { period, .. }) => vec![(period.name(), String::new())],
+            Some(
+                ColumnFilterKind::Values { .. }
+                | ColumnFilterKind::Color { .. }
+                | ColumnFilterKind::Icon { .. }
+                | ColumnFilterKind::ForeignIcon { .. },
+            )
+            | None => {
                 return String::new();
             }
         };
@@ -655,6 +764,80 @@ impl WorkbookEngine {
         self.filter_kind(sheet, col).name().to_string()
     }
 
+    /// Icons that conditional formats show in a filter column, as `set:icon` with the lowest icon
+    /// `0`, separated by commas; the icon is left out for cells that show none. Rows hidden by other
+    /// columns do not count. The icon of the filter in force comes first, after `!`. `""` when the
+    /// column has no icon.
+    #[must_use]
+    pub fn column_icons(&self, sheet: u16, col: u32) -> String {
+        let mut out = String::new();
+        let mut push = |mark: &str, set: IconSetKind, icon: Option<u8>| {
+            let comma = if out.is_empty() { "" } else { "," };
+            let _ = write!(out, "{comma}{mark}{}:", set.name());
+            if let Some(icon) = icon {
+                let _ = write!(out, "{icon}");
+            }
+        };
+        let active = match self.column_filter(sheet, col) {
+            Some(&ColumnFilterKind::Icon { set, icon }) => Some((set, icon)),
+            _ => None,
+        };
+        if let Some((set, icon)) = active {
+            push("!", set, icon);
+        }
+        let (Some(rows), Some(store)) = (self.data_rows(sheet), self.wb.sheets.get(sheet as usize)) else {
+            return out;
+        };
+        let has_icons = |rule: &rspreadsheet_model::ConditionalFormatRule| {
+            matches!(rule.kind, rspreadsheet_model::ConditionalFormatKind::IconSet { .. })
+        };
+        if !store.conditional_formats.iter().any(has_icons) {
+            return out;
+        }
+        let mut tests = self.filter_tests(store, store.auto_filter.as_ref(), &rows);
+        tests.retain(|(c, _)| *c != col);
+        let formulas = self.rule_formulas();
+        let looks = SheetConditionalLookEvaluator::new(&self.wb, store, Some(self.rule_context(&formulas)));
+        // The set in the high byte, the icon in the low one.
+        let mut found: Vec<u32> = Vec::new();
+        let mut plain = false;
+        for row in rows {
+            let icon = icon_at(&looks, row, col).map(|b| (b.kind as u32) << 8 | u32::from(b.icon_index));
+            let known = icon.map_or(plain, |icon| found.contains(&icon));
+            if known || !row_passes(&self.wb, &self.culture, store, &tests, row) {
+                continue;
+            }
+            match icon {
+                Some(icon) => found.push(icon),
+                None => plain = true,
+            }
+        }
+        found.compact_sort();
+        // Cells without an icon come last, under the set of the last icon.
+        for (i, code) in found.iter().enumerate() {
+            if let Some(set) = IconSetKind::from_code((code >> 8) as u8) {
+                push("", set, Some(*code as u8));
+                if plain && i + 1 == found.len() {
+                    push("", set, None);
+                }
+            }
+        }
+        out
+    }
+
+    /// Shows only the cells with icon number `icon` of the icon set called `set`, or with no icon.
+    pub fn set_filter_icon(
+        &mut self,
+        sheet: u16,
+        col: u32,
+        set: &str,
+        icon: Option<u8>,
+        now_ms: f64,
+    ) -> Result<(), JsValue> {
+        self.set_filter_icon_native(sheet, col, set, icon, now_ms)
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     /// Distinct fill and font colours present in a filter column (cascading across other active
     /// column filters) together with any active colour filter on `col`, returned as JSON:
     /// `{"fills":["#rrggbb",...],"hasNoFill":bool,"fonts":["#rrggbb",...],"hasAutoFont":bool,"active":null|{"cellColor":bool,"color":"#rrggbb"|null}}`.
@@ -668,10 +851,7 @@ impl WorkbookEngine {
             self.data_rows(sheet),
             self.wb.sheets.get(sheet as usize),
         ) {
-            let tests = store
-                .auto_filter
-                .as_ref()
-                .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &rows));
+            let tests = self.filter_tests(store, store.auto_filter.as_ref(), &rows);
             let other_tests: Vec<&(u32, ColumnTest<'_>)> =
                 tests.iter().filter(|(c, _)| *c != col).collect();
             for r in rows {
@@ -788,6 +968,63 @@ impl WorkbookEngine {
 }
 
 impl WorkbookEngine {
+    pub(crate) fn rule_formulas(&self) -> rules::CalcRuleFormulas<'_> {
+        rules::CalcRuleFormulas {
+            wb: &self.wb,
+            calc: &self.calc,
+            verbatim_formulas: &self.verbatim_formulas,
+            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
+        }
+    }
+
+    pub(crate) fn rule_context<'a>(
+        &'a self,
+        formulas: &'a rules::CalcRuleFormulas<'a>,
+    ) -> RuleContext<'a> {
+        RuleContext {
+            formulas,
+            cache: &self.rule_cache,
+            clock_unix_ms: self.calc.clock_unix_ms(),
+            tz_offset_minutes: self.calc.timezone_offset_minutes(),
+        }
+    }
+
+    /// [`column_tests`] with all that icons may depend on.
+    pub(crate) fn filter_tests<'a>(
+        &'a self,
+        store: &SheetStore,
+        state: Option<&'a AutoFilterState>,
+        rows: &std::ops::RangeInclusive<u32>,
+    ) -> Vec<(u32, ColumnTest<'a>)> {
+        let formulas = self.rule_formulas();
+        let rules = self.rule_context(&formulas);
+        state.map_or_else(Vec::new, |state| column_tests(&self.wb, store, state, rows, Some(rules)))
+    }
+
+    /// Moves a filter by period to the dates that today gives it.
+    pub(crate) fn update_filter_window(&self, kind: &mut ColumnFilterKind) {
+        if let ColumnFilterKind::Period { period, window } = kind {
+            *window = Today::new(
+                self.calc.clock_unix_ms(),
+                self.calc.timezone_offset_minutes(),
+                self.wb.date_system_1904,
+            )
+            .and_then(|today| today.filter_window(*period));
+        }
+    }
+
+    pub fn set_filter_icon_native(
+        &mut self,
+        sheet: u16,
+        col: u32,
+        set: &str,
+        icon: Option<u8>,
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let set = IconSetKind::from_name(set).ok_or(WasmEngineError::InvalidFilterValue)?;
+        self.set_column_filter(sheet, col, Some(ColumnFilterKind::Icon { set, icon }), now_ms)
+    }
+
     pub fn set_filter_color_native(
         &mut self,
         sheet: u16,
@@ -854,7 +1091,10 @@ impl WorkbookEngine {
                         bottom,
                     }
                 }
-                _ => return Err(WasmEngineError::InvalidFilterValue),
+                _ => ColumnFilterKind::Period {
+                    period: FilterPeriod::from_name(op).ok_or(WasmEngineError::InvalidFilterValue)?,
+                    window: None,
+                },
             });
         }
         let kind = kind.unwrap_or(ColumnFilterKind::Custom { conditions, any });
@@ -954,9 +1194,13 @@ impl WorkbookEngine {
     pub(crate) fn apply_filter_state(
         &mut self,
         sheet: u16,
-        state: AutoFilterState,
+        mut state: AutoFilterState,
         now_ms: f64,
     ) -> Result<(), WasmEngineError> {
+        self.update_calc_clock(now_ms);
+        for filter in &mut state.column_filters {
+            self.update_filter_window(&mut filter.kind);
+        }
         let store = &self.wb.sheets[sheet as usize];
         let sheet_id = store.id;
         let mut edits = Vec::new();
@@ -965,7 +1209,7 @@ impl WorkbookEngine {
             let r_end = rect.bottom_row.min(store.rows.len().saturating_sub(1));
             if r_start <= r_end {
                 let rows = r_start..=r_end;
-                let tests = column_tests(&self.wb, store, &state, &rows);
+                let tests = self.filter_tests(store, Some(&state), &rows);
                 let test_refs: Vec<&(u32, ColumnTest<'_>)> = tests.iter().collect();
                 let pass_mask = evaluate_column_test_refs_mask(
                     &self.wb,

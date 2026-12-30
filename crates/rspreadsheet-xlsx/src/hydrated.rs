@@ -22,7 +22,7 @@ use rspreadsheet_model::{
     DENSE_MIXED_WORD_PAYLOAD_MASK, DENSE_MIXED_WORD_TAG_SHIFT, DataBarAxisPosition,
     DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
-    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition, FormulaId, HeaderFooterSetup, HorizontalAlign,
+    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition, FilterPeriod, FormulaId, HeaderFooterSetup, HorizontalAlign,
     Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload,
     MediaStore, MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize,
     RichTextRun, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, SortOrder,
@@ -2586,19 +2586,7 @@ fn decode_conditional_format(r: &mut Reader<'_>) -> Result<ConditionalFormatRule
             show_value: r.read_bool("CF.DataBar.show_value")?,
         },
         11 => {
-            let kind = match r.read_u8("CF.IconSet.kind")? {
-                0 => IconSetKind::Arrows3,
-                1 => IconSetKind::TrafficLights3,
-                2 => IconSetKind::Flags3,
-                3 => IconSetKind::Symbols3,
-                4 => IconSetKind::Arrows4,
-                5 => IconSetKind::Ratings4,
-                6 => IconSetKind::TrafficLights4,
-                7 => IconSetKind::Arrows5,
-                8 => IconSetKind::Quarters5,
-                9 => IconSetKind::Ratings5,
-                _ => return Err(r.err("RSWB invalid IconSetKind")),
-            };
+            let kind = decode_icon_set(r)?;
             let t_count = r.read_u32("CF.IconSet.t_count")? as usize;
             r.check_min_remaining(t_count, 2, "CF.IconSet.thresholds")?;
             let mut thresholds = Vec::with_capacity(t_count);
@@ -2842,6 +2830,10 @@ fn decode_data_validation(r: &mut Reader<'_>) -> Result<DataValidationRule, IoEr
     })
 }
 
+fn decode_icon_set(r: &mut Reader<'_>) -> Result<IconSetKind, IoError> {
+    IconSetKind::from_code(r.read_u8("IconSetKind")?).ok_or_else(|| r.err("RSWB invalid IconSetKind"))
+}
+
 fn encode_opt_auto_filter(w: &mut Writer, af: Option<&AutoFilterState>) {
     match af {
         None => w.write_u8(0),
@@ -2901,6 +2893,25 @@ fn encode_opt_auto_filter(w: &mut Writer, af: Option<&AutoFilterState>) {
                         w.write_u8(4);
                         w.write_bool(*cell_color);
                         w.write_opt_u32(*color_argb);
+                    }
+                    ColumnFilterKind::Period { period, window } => {
+                        w.write_u8(5);
+                        w.write_u8(period.code());
+                        w.write_bool(window.is_some());
+                        if let Some((first, end)) = *window {
+                            w.write_f64(first);
+                            w.write_f64(end);
+                        }
+                    }
+                    ColumnFilterKind::Icon { set, icon } => {
+                        w.write_u8(6);
+                        w.write_u8(*set as u8);
+                        w.write_opt_u32(icon.map(u32::from));
+                    }
+                    ColumnFilterKind::ForeignIcon { set, icon } => {
+                        w.write_u8(7);
+                        w.write_str(set);
+                        w.write_opt_u32(icon.map(u32::from));
                     }
                 }
             }
@@ -2977,6 +2988,25 @@ fn decode_opt_auto_filter(r: &mut Reader<'_>) -> Result<Option<AutoFilterState>,
                     4 => ColumnFilterKind::Color {
                         cell_color: r.read_bool("ColumnFilter.Color.cell_color")?,
                         color_argb: r.read_opt_u32("ColumnFilter.Color.argb")?,
+                    },
+                    5 => ColumnFilterKind::Period {
+                        period: FilterPeriod::from_code(r.read_u8("ColumnFilter.Period")?)
+                            .ok_or_else(|| r.err("RSWB invalid FilterPeriod"))?,
+                        window: match r.read_bool("ColumnFilter.Period.window_flag")? {
+                            true => Some((
+                                r.read_f64("ColumnFilter.Period.first")?,
+                                r.read_f64("ColumnFilter.Period.end")?,
+                            )),
+                            false => None,
+                        },
+                    },
+                    6 => ColumnFilterKind::Icon {
+                        set: decode_icon_set(r)?,
+                        icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
+                    },
+                    7 => ColumnFilterKind::ForeignIcon {
+                        set: r.read_string("ColumnFilter.Icon.set")?,
+                        icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
                     },
                     _ => return Err(r.err("RSWB invalid ColumnFilterKind")),
                 };

@@ -200,6 +200,35 @@ pub enum IconSetKind {
     Ratings5,
 }
 
+impl IconSetKind {
+    /// OpenXML `ST_IconSetType` names, in the order of the variants.
+    const NAMES: [(Self, &'static str); 10] = [
+        (Self::Arrows3, "3Arrows"),
+        (Self::TrafficLights3, "3TrafficLights1"),
+        (Self::Flags3, "3Flags"),
+        (Self::Symbols3, "3Symbols"),
+        (Self::Arrows4, "4Arrows"),
+        (Self::Ratings4, "4Rating"),
+        (Self::TrafficLights4, "4TrafficLights"),
+        (Self::Arrows5, "5Arrows"),
+        (Self::Quarters5, "5Quarters"),
+        (Self::Ratings5, "5Rating"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize].1
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(_, n)| *n == name).map(|(kind, _)| *kind)
+    }
+
+    /// The variant that `kind as u8` came from.
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::NAMES.get(usize::from(code)).map(|(kind, _)| *kind)
+    }
+}
+
 /// How the text of a cell is compared by [`ConditionalFormatKind::Text`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum TextOperator {
@@ -626,6 +655,72 @@ pub struct FilterCondition {
     pub value: String,
 }
 
+/// Unit that periods relative to today are counted in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateUnit {
+    Day,
+    /// From Sunday to Saturday.
+    Week,
+    /// Months in groups that start with the year: 3 for a quarter, 12 for a year.
+    Months(i32),
+}
+
+/// Period of a dynamic date filter: OpenXML `ST_DynamicFilterType` without the averages.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FilterPeriod(u8);
+
+impl FilterPeriod {
+    const NAMES: [&'static str; 32] = [
+        "tomorrow", "today", "yesterday", "nextWeek", "thisWeek", "lastWeek", "nextMonth",
+        "thisMonth", "lastMonth", "nextQuarter", "thisQuarter", "lastQuarter", "nextYear",
+        "thisYear", "lastYear", "yearToDate", "Q1", "Q2", "Q3", "Q4", "M1", "M2", "M3", "M4", "M5",
+        "M6", "M7", "M8", "M9", "M10", "M11", "M12",
+    ];
+    /// From 1 January to the end of today.
+    pub const YEAR_TO_DATE: Self = Self(15);
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[usize::from(self.0)]
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let code = Self::NAMES.iter().position(|n| *n == name)?;
+        Some(Self(code as u8))
+    }
+
+    /// Number that stands for the period in binary formats.
+    pub const fn code(self) -> u8 {
+        self.0
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        (usize::from(code) < Self::NAMES.len()).then_some(Self(code))
+    }
+
+    /// Unit and distance from the current one, for the periods of one whole unit.
+    pub fn relative(self) -> Option<(DateUnit, i32)> {
+        let unit = match self.0 / 3 {
+            0 => DateUnit::Day,
+            1 => DateUnit::Week,
+            2 => DateUnit::Months(1),
+            3 => DateUnit::Months(3),
+            4 => DateUnit::Months(12),
+            _ => return None,
+        };
+        Some((unit, 1 - i32::from(self.0 % 3)))
+    }
+
+    /// First and last month, for the quarters and months of any year.
+    pub fn months(self) -> Option<(u32, u32)> {
+        let code = u32::from(self.0);
+        match code {
+            16..=19 => Some(((code - 16) * 3 + 1, (code - 16) * 3 + 3)),
+            20..=31 => Some((code - 19, code - 19)),
+            _ => None,
+        }
+    }
+}
+
 /// Filter criterion on one column.
 #[derive(Clone, PartialEq, Debug)]
 pub enum ColumnFilterKind {
@@ -655,6 +750,18 @@ pub enum ColumnFilterKind {
         cell_color: bool,
         color_argb: Option<u32>,
     },
+    /// Dates in a period such as this month. `window` holds the first day and the day after the last
+    /// one, as worked out when the filter was last applied: rows do not come and go at midnight.
+    /// Quarters and months of any year have none.
+    Period {
+        period: FilterPeriod,
+        window: Option<(f64, f64)>,
+    },
+    /// Cells that a conditional format gives icon number `icon` of `set`, or no icon at all.
+    Icon { set: IconSetKind, icon: Option<u8> },
+    /// The same for a set of Excel 2010 that is not shown here, such as `3Stars`: the filter is kept as
+    /// it came, together with the rows it hides.
+    ForeignIcon { set: String, icon: Option<u8> },
 }
 
 /// Active filter attached to a specific [`ColId`].

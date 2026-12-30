@@ -63,6 +63,7 @@ import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
 import { filterRange } from './features/data-range.js';
 import { showDialog, type DialogSpec } from './features/dialog.js';
+import { iconFilterPanel } from './features/filter-icons.js';
 import { conditionEntry, openCondition } from './features/filter.js';
 import { FILL_OPTIONS } from './features/fill.js';
 import { canFollow, findPlace, type Place } from './features/links.js';
@@ -7084,6 +7085,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
       top.append(toggleBtn, colorPanel);
     }
+    const iconPanel = iconFilterPanel(host, col, () => this.closeFloatingMenus(true));
+    if (iconPanel) top.append(iconPanel);
     popup.appendChild(top);
 
     // Search input (32px rounded 6px + 20x20 clear button)
