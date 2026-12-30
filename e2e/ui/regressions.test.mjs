@@ -43,7 +43,7 @@ test('#1 & #10 & #14: filter popup search-then-OK, >250 truncation notice, clear
   });
   assert.equal(visibleCount, 11);
 
-  // #1: >250 distinct values displays clear truncation notice
+  // #1: >250 distinct values renders via virtual scroll without artificial 250 truncation
   await s.host.evaluate((el) => {
     const b = el.backend;
     b.setAutoFilterRange(0, null);
@@ -56,8 +56,16 @@ test('#1 & #10 & #14: filter popup search-then-OK, >250 truncation notice, clear
   await s.keys.press('Alt+ArrowDown');
   await popup.waitFor();
   const trunc = popup.locator('.rs-filter-truncated');
-  assert.equal(await trunc.isVisible(), true);
-  assert.match(await trunc.textContent(), /250\s*\/\s*300/);
+  assert.equal(await trunc.isVisible(), false);
+  const mountedRows = await popup.locator('.rs-filter-list .rs-filter-row').count();
+  assert.ok(mountedRows <= 25, `Virtual filter list must mount <= 25 rows at once, got ${mountedRows}`);
+  await s.host.evaluate((el) => {
+    const list = el.shadowRoot.querySelector('.rs-filter-list');
+    list.scrollTop = list.scrollHeight;
+    list.dispatchEvent(new Event('scroll'));
+  });
+  // Natural order, as in Excel: the last entry is 300, not 99.
+  assert.equal(await popup.locator('.rs-filter-list label', { hasText: 'Mục 300' }).count(), 1);
   await s.keys.press('Escape');
 });
 
@@ -582,7 +590,7 @@ test('#48 #10: dynamic locale change re-translates visible .rs-error-banner cont
   const banner = s.host.locator('.rs-error-banner');
   await banner.waitFor({ state: 'visible' });
   const viText = await banner.locator('.rs-error-banner-text').textContent();
-  assert.match(viText, /Không thực hiện được thao tác/);
+  assert.match(viText, /^Thao tác trang tính không hợp lệ: /);
   assert.match(viText, /ký tự không hợp lệ/);
   assert.equal(await banner.locator('button').getAttribute('aria-label'), 'Đóng');
 
@@ -591,7 +599,7 @@ test('#48 #10: dynamic locale change re-translates visible .rs-error-banner cont
   await s.settle();
   assert.equal(await banner.isVisible(), true);
   const enText = await banner.locator('.rs-error-banner-text').textContent();
-  assert.match(enText, /The action could not be completed/i);
+  assert.match(enText, /^Workbook constraint error /);
   assert.match(enText, /forbidden character/i);
   assert.doesNotMatch(enText, /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i);
   assert.equal(await banner.locator('button').getAttribute('aria-label'), 'Close');
@@ -600,7 +608,460 @@ test('#48 #10: dynamic locale change re-translates visible .rs-error-banner cont
   await s.host.evaluate((el) => el.setAttribute('locale', 'vi-VN'));
   await s.settle();
   const viAgain = await banner.locator('.rs-error-banner-text').textContent();
-  assert.match(viAgain, /Không thực hiện được thao tác/);
+  assert.equal(viAgain, viText);
   assert.match(viAgain, /ký tự không hợp lệ/);
   assert.equal(await banner.locator('button').getAttribute('aria-label'), 'Đóng');
+});
+
+test('the home ribbon fits common window widths in every language, and never cuts a button in half', async (t) => {
+  const s = await open(t, { context: { viewport: { width: 1600, height: 700 } } });
+  const measure = (locale, width) =>
+    s.host.evaluate(
+      async (el, [loc, w]) => {
+        el.setAttribute('locale', loc);
+        for (let box = el; box && box !== document.body; box = box.parentElement) {
+          box.style.width = `${w}px`;
+          box.style.maxWidth = 'none';
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))));
+        const track = el.shadowRoot.querySelector('.rs-ribbon-track');
+        const view = track.getBoundingClientRect();
+        const [, right = 0, , left = 0] = (track.style.clipPath.match(/[\d.]+/g) ?? []).map(Number);
+        const cut = [...track.children].filter((group) => {
+          const r = group.getBoundingClientRect();
+          const [from, to] = [view.left + left, view.right - right];
+          const shown = Math.min(r.right, to) - Math.max(r.left, from);
+          return r.width > 2 && shown > 3 && shown < r.width - 3;
+        }).length;
+        return { hiddenPx: track.scrollWidth - track.clientWidth, cut };
+      },
+      [locale, width],
+    );
+  for (const locale of ['vi-VN', 'en-US', 'zh-CN']) {
+    for (const width of [1366, 1240, 1000]) {
+      const { hiddenPx } = await measure(locale, width);
+      assert.ok(hiddenPx <= 2, `${locale} at ${width}px hides ${hiddenPx}px of the ribbon`);
+    }
+    const narrow = await measure(locale, 800);
+    assert.equal(narrow.cut, 0, `${locale} at 800px cuts a group in half`);
+  }
+});
+
+const shown = (s, r, c) => s.host.evaluate((el, [r, c]) => el.backend.getCellSnapshot(0, r, c).displayText, [r, c]);
+
+test('merging moves the first value into a blank top-left cell instead of dropping it', async (t) => {
+  const s = await open(t);
+  await s.fill([['', 'abc'], ['', '']]);
+  await s.select(0, 0, 1, 1);
+  await s.click(0, 0, { button: 'right' });
+  await s.menu(/Gộp/).click();
+  await s.host.locator('.rs-dialog .rs-btn-primary').click();
+  await s.settle();
+  assert.equal(await shown(s, 0, 0), 'abc');
+  await s.keys.press('Control+z');
+  await s.settle();
+  assert.deepEqual([await shown(s, 0, 0), await shown(s, 0, 1)], ['', 'abc']);
+});
+
+test('the cell menu of a whole-column selection offers no row commands, which would hit every row', async (t) => {
+  const s = await open(t);
+  await s.fill([['a', 'b'], ['c', 'd']]);
+  const b = await s.box(0, 1);
+  await s.page.mouse.click(b.x + b.width / 2, b.y - 8);
+  await s.settle();
+  await s.click(0, 1, { button: 'right' });
+  await s.menu(/cột/).first().waitFor();
+  const labels = await s.host.locator('[role="menuitem"]').allInnerTexts();
+  assert.deepEqual(labels.filter((l) => /(Chèn|Xóa) dòng/.test(l)), []);
+  await s.menu(/Xóa cột/).click();
+  await s.settle();
+  assert.deepEqual([await shown(s, 0, 0), await shown(s, 0, 1), await shown(s, 1, 0)], ['a', '', 'c']);
+});
+
+test('AutoSum over a selection never overwrites the cells after it', async (t) => {
+  const s = await open(t);
+  await s.fill([['1', '2', 'KEEP'], ['2', '', ''], ['3', '', ''], ['QUAN TRONG', '', '']]);
+  await s.select(0, 0, 2, 0);
+  await s.keys.press('Alt+Equal');
+  await s.settle();
+  assert.deepEqual([await shown(s, 3, 0), await shown(s, 4, 0)], ['QUAN TRONG', '6']);
+  await s.select(0, 0, 0, 1);
+  await s.keys.press('Alt+Equal');
+  await s.settle();
+  assert.deepEqual([await shown(s, 0, 2), await shown(s, 0, 3)], ['KEEP', '3']);
+});
+
+test('a dialog that picks cells stays open while the grid is clicked, and column stats follow the column', async (t) => {
+  const s = await open(t);
+  await s.fill([['1', '=A1*2'], ['5', '7']]);
+  await s.click(0, 1);
+  await s.host.evaluate((el) => el.runFeatureCommand('goal-seek'));
+  const inputs = s.host.locator('.rs-dialog input');
+  await inputs.nth(1).fill('10');
+  await inputs.nth(2).fill('');
+  await inputs.nth(2).focus();
+  await s.click(0, 0);
+  await s.settle();
+  assert.equal(await inputs.nth(1).inputValue(), '10');
+  assert.match(await inputs.nth(2).inputValue(), /A\$?1/);
+  await s.keys.press('Escape');
+  await s.host.evaluate((el) => el.runFeatureCommand('column-stats'));
+  const dialog = s.host.locator('.rs-dialog');
+  const before = await dialog.innerText();
+  await s.click(1, 0);
+  await s.page.waitForTimeout(200);
+  assert.notEqual(await dialog.innerText(), before);
+});
+
+test('page layout follows edits and sheets, and its keys do not change cells hidden behind it', async (t) => {
+  const s = await open(t);
+  await s.fill([['CU', 'Y']]);
+  await s.click(0, 0);
+  const page = () =>
+    s.host.evaluate((el) => el.shadowRoot.querySelector('.rs-page-layout-card iframe')?.srcdoc ?? '');
+  await s.host.evaluate((el) => el.setViewMode('page-layout'));
+  await s.settle();
+  assert.match(await page(), /CU/);
+  await s.keys.press('Delete');
+  await s.keys.type('x');
+  await s.keys.press('Enter');
+  await s.settle();
+  assert.equal(await shown(s, 0, 0), 'CU');
+  await s.host.evaluate((el) => el.backend.setCellInput(0, 0, 0, 'MOI', Date.now()));
+  await s.page.waitForTimeout(200);
+  assert.match(await page(), /MOI/);
+  await s.host.evaluate((el) => el.backend.addSheet('Hai', Date.now()));
+  await s.page.waitForTimeout(200);
+  const active = await s.host.evaluate((el) => el.backend.getActiveSheetIndex());
+  assert.equal(/MOI/.test(await page()), active === 0);
+  await s.host.evaluate((el) => el.setViewMode('normal'));
+  await s.settle();
+  await s.click(2, 0);
+  await s.type('gõ được');
+  await s.settle();
+  assert.equal(await s.host.evaluate((el) => el.backend.getCellSnapshot(el.backend.getActiveSheetIndex(), 2, 0).displayText), 'gõ được');
+});
+
+test('a host that saves while the user is typing keeps the cell open, in the grid and in the formula bar', async (t) => {
+  const s = await open(t);
+  const save = () => s.host.evaluate(async (el) => (await el.saveXlsx()).byteLength);
+  await s.click(0, 0);
+  await s.keys.type('Nguyen');
+  await save();
+  assert.equal(await shown(s, 0, 0), 'Nguyen');
+  await s.keys.type(' Van A');
+  await s.keys.press('Enter');
+  await s.settle();
+  assert.equal(await shown(s, 0, 0), 'Nguyen Van A');
+  await s.click(1, 0);
+  await s.host.locator('.rs-formula-input').click();
+  await s.keys.type('Mot');
+  await save();
+  await s.keys.type(' hai');
+  await s.keys.press('Enter');
+  await s.settle();
+  assert.equal(await shown(s, 1, 0), 'Mot hai');
+});
+
+test('a drag the system cancels moves nothing, and page breaks survive re-attaching the element', async (t) => {
+  const s = await open(t);
+  await s.fill([['1', '2'], ['3', '4']]);
+  await s.select(0, 0, 1, 1);
+  const [from, to] = [await s.box(0, 0), await s.box(4, 3)];
+  await s.page.mouse.move(from.x + 30, from.y);
+  await s.page.mouse.down();
+  await s.page.mouse.move(to.x + 30, to.y + 4, { steps: 5 });
+  await s.host.evaluate((el) =>
+    el.shadowRoot.querySelector('canvas').dispatchEvent(new PointerEvent('pointercancel', { pointerId: 1, bubbles: true })),
+  );
+  await s.page.mouse.up();
+  await s.settle();
+  assert.deepEqual([await shown(s, 0, 0), await shown(s, 4, 3)], ['1', '']);
+
+  await s.host.evaluate((el) => el.setViewMode('page-break'));
+  const overlay = () => s.host.evaluate((el) => Boolean(el.renderer.pageBreakOverlay));
+  assert.equal(await overlay(), true);
+  await s.host.evaluate((el) => {
+    const parent = el.parentElement;
+    el.remove();
+    parent.append(el);
+  });
+  await s.settle();
+  await s.click(1, 1);
+  assert.equal(await overlay(), true);
+});
+
+test('dragging a row edge with every row selected previews only what is on screen', async (t) => {
+  const s = await open(t);
+  await s.host.evaluate((el) => {
+    el.backend.setCellInput(0, 199_999, 0, 'cuối', Date.now());
+    const preview = el.backend.previewRowHeight.bind(el.backend);
+    window.previews = 0;
+    el.backend.previewRowHeight = (...args) => ((window.previews += 1), preview(...args));
+  });
+  await s.click(0, 0);
+  await s.keys.press('Control+a');
+  await s.keys.press('Control+a');
+  const b = await s.box(2, 0);
+  await s.drag({ x: b.x - 20, y: b.y + b.height - 1 }, { x: b.x - 20, y: b.y + b.height + 11 });
+  await s.settle();
+  assert.ok((await s.page.evaluate(() => window.previews)) < 2000);
+  const heights = await s.host.evaluate((el) => [2, 150_000].map((r) => el.backend.getRowHeightPx(0, r)));
+  assert.equal(heights[0], heights[1]);
+  assert.ok(heights[0] > b.height);
+});
+
+/** Header, then "x" and "y" in turn with 1, 2, 3… beside them, filtered to "x". */
+async function filtered(t) {
+  const s = await open(t);
+  await s.fill([['Loại', 'Số'], ...Array.from({ length: 8 }, (_, i) => [i % 2 ? 'y' : 'x', String(i + 1)])]);
+  await s.host.evaluate((el) => {
+    el.backend.setAutoFilterRange(0, { startRow: 0, startCol: 0, endRow: 8, endCol: 1 });
+    el.backend.applyColumnFilter(0, 0, ['x']);
+  });
+  await s.settle();
+  return s;
+}
+const column = (s, col, last) =>
+  s.host.evaluate(
+    (el, [c, n]) => Array.from({ length: n + 1 }, (_, r) => el.backend.getCellSnapshot(0, r, c).displayText),
+    [col, last],
+  );
+
+test('on a filtered sheet, clearing, formatting, filling and deleting leave the hidden rows alone', async (t) => {
+  const s = await filtered(t);
+  await s.select(1, 1, 7, 1);
+  await s.keys.press('Control+b');
+  const bold = await s.host.evaluate((el) =>
+    [1, 2, 3, 4].map((r) => Boolean(el.backend.getCellSnapshot(0, r, 1).style.bold)),
+  );
+  assert.deepEqual(bold, [true, false, true, false]);
+  await s.keys.press('Delete');
+  assert.deepEqual(await column(s, 1, 8), ['Số', '', '2', '', '4', '', '6', '', '8']);
+  await s.keys.type('0');
+  await s.keys.press('Control+Enter');
+  assert.deepEqual(await column(s, 1, 8), ['Số', '0', '2', '0', '4', '0', '6', '0', '8']);
+
+  await s.keys.press('Control+-');
+  await s.settle();
+  const dialog = s.host.getByRole('dialog');
+  if (await dialog.count()) await dialog.locator('.rs-btn-primary').click();
+  await s.settle();
+  await s.host.evaluate((el) => el.backend.undo());
+  assert.deepEqual(await column(s, 1, 8), ['Số', '0', '2', '0', '4', '0', '6', '0', '8']);
+  await s.host.evaluate((el) => el.backend.redo());
+  await s.host.evaluate((el) => el.backend.clearFilters(0));
+  assert.deepEqual(await column(s, 1, 4), ['Số', '2', '4', '6', '8']);
+});
+
+test('a number too wide for its column is rounded or shown as ####, never cut', async (t) => {
+  const s = await open(t);
+  await s.fill([['1234,56789'], ['98765432109'], ['Tên khách hàng rất dài'], ["'123456789012"]]);
+  await s.host.evaluate((el) => el.backend.setColWidth(0, 0, 56));
+  await s.settle();
+  const drawn = await s.host.evaluate((el) =>
+    [...el.shadowRoot.querySelectorAll('canvas')].flatMap((c) => c.drawn ?? []).map((d) => d.text),
+  );
+  assert.ok(!drawn.includes('1234,56789') && drawn.some((d) => /^1234(,\d+)?$|^1235$/.test(d)), drawn.join('|'));
+  assert.ok(!drawn.includes('98765432109') && drawn.some((d) => /^#+$/.test(d)), drawn.join('|'));
+  assert.ok(drawn.includes('Tên khách hàng rất dài') && drawn.includes('123456789012'));
+});
+
+test('typing after a click on a column header goes to the first cell in view', async (t) => {
+  const s = await open(t);
+  await s.click(6, 3);
+  const b = await s.box(0, 1);
+  await s.page.mouse.click(b.x + b.width / 2, b.y - 8);
+  await s.keys.type('Tiêu đề');
+  await s.keys.press('Enter');
+  assert.equal(await shown(s, 0, 1), 'Tiêu đề');
+  assert.equal(await shown(s, 6, 1), '');
+});
+
+test('Ctrl+Home goes to the first cell below and right of the frozen panes', async (t) => {
+  const s = await open(t);
+  await s.host.evaluate((el) => el.backend.setFreezePanes(0, 2, 1));
+  await s.click(8, 4);
+  await s.keys.press('Control+Home');
+  assert.deepEqual(await s.host.evaluate((el) => el.inputController.currentActiveCell), { row: 2, col: 1 });
+});
+
+test('the ribbon commands of conditional formatting open their dialogs', async (t) => {
+  const s = await open(t);
+  await s.fill([['1'], ['2']]);
+  for (const id of ['conditional-format', 'conditional-format-rules']) {
+    await s.select(0, 0, 1, 0);
+    await s.host.evaluate((el, cmd) => el.runFeatureCommand(cmd), id);
+    await s.host.getByRole('dialog').waitFor();
+    await s.keys.press('Escape');
+  }
+});
+
+test('Replace All reports how many cells changed, and Ctrl+H keeps what Ctrl+F looked for', async (t) => {
+  const s = await open(t);
+  await s.fill([['táo'], ['cam'], ['táo xanh']]);
+  await s.click(0, 0);
+  await s.keys.press('Control+f');
+  await s.keys.type('táo');
+  await s.keys.press('Enter');
+  await s.keys.press('Control+h');
+  const find = s.host.locator('.rs-find-bar input').first();
+  assert.equal(await find.inputValue(), 'táo');
+  await s.host.locator('.rs-find-bar input').nth(1).fill('lê');
+  await s.host.locator('.rs-find-bar').getByRole('button', { name: /tất cả/i }).click();
+  await s.settle();
+  assert.deepEqual(await column(s, 0, 2), ['lê', 'cam', 'lê xanh']);
+  assert.match(await s.host.evaluate((el) => el.shadowRoot.textContent), /Đã thay thế 2 kết quả/);
+});
+
+test('a circular formula says why it shows an error', async (t) => {
+  const s = await open(t);
+  await s.fill([['=B1+1', '=A1+1']]);
+  await s.click(0, 0);
+  const badge = s.host.locator('.rs-formula-status-badge');
+  assert.match(await badge.textContent(), /^Tham chiếu vòng/);
+  await s.click(3, 3);
+  assert.equal(await badge.isVisible(), false);
+});
+
+test('a rejected sheet name stays in the box, and the message does not move the grid', async (t) => {
+  const s = await open(t);
+  const top = async () => (await s.host.locator('canvas').first().boundingBox()).y;
+  const before = await top();
+  await s.host.getByRole('tab').first().dblclick();
+  await s.keys.press('Control+a');
+  await s.keys.type('Quý 1/2027');
+  await s.keys.press('Enter');
+  await s.host.locator('.rs-error-banner').waitFor();
+  assert.equal(await s.host.locator('.rs-tab-rename-input').inputValue(), 'Quý 1/2027');
+  assert.equal(await top(), before);
+  await s.keys.press('Control+a');
+  await s.keys.type('Quý 1-2027');
+  await s.keys.press('Enter');
+  assert.match(await s.host.getByRole('tab').first().textContent(), /Quý 1-2027/);
+});
+
+const place = (s) =>
+  s.host.evaluate((el) => ({
+    sheet: el.backend.getActiveSheetIndex(),
+    cell: el.inputController.currentActiveCell,
+    scrollY: el.renderer.viewport.scrollY,
+  }));
+const wheel = async (s, dy) => {
+  await s.page.mouse.move(400, 400);
+  await s.page.mouse.wheel(0, dy);
+  await s.settle();
+};
+
+test('undo and redo show the cell they change, on another sheet and out of view', async (t) => {
+  const s = await open(t);
+  await s.host.evaluate((el) => (el.backend.addSheet('Hai'), el.backend.setActiveSheetIndex(0)));
+  await s.settle();
+  await s.click(4, 2);
+  await s.keys.type('999');
+  await s.keys.press('Enter');
+  await wheel(s, 1500);
+  await s.click(55, 1);
+  await s.keys.press('Control+z');
+  await s.settle();
+  let at = await place(s);
+  assert.deepEqual(at.cell, { row: 4, col: 2 });
+  assert.ok(at.scrollY < 5 * 30, `scrolled to ${at.scrollY}`);
+  await s.host.getByRole('tab', { name: 'Hai' }).click();
+  await s.keys.press('Control+y');
+  await s.settle();
+  at = await place(s);
+  assert.equal(at.sheet, 0);
+  assert.equal(await shown(s, 4, 2), '999');
+});
+
+test('every sheet keeps its own selection and scroll position', async (t) => {
+  const s = await open(t);
+  await s.click(5, 2);
+  await wheel(s, 600);
+  const first = await place(s);
+  assert.ok(first.scrollY > 0);
+  await s.host.getByRole('button', { name: 'Thêm trang tính' }).click();
+  await s.settle();
+  assert.deepEqual(await place(s), { sheet: 1, cell: { row: 0, col: 0 }, scrollY: 0 });
+  await s.host.getByRole('tab').first().click();
+  await s.settle();
+  assert.deepEqual(await place(s), first);
+});
+
+test('Cancel in the print dialog takes its changes back, Save Setup keeps them', async (t) => {
+  const s = await open(t);
+  // More edits than the undo history holds.
+  await s.host.evaluate((el) => {
+    for (let i = 0; i < 300; i++) el.backend.setCellInput(0, i, 0, String(i));
+  });
+  await s.click(0, 0);
+  const setup = () =>
+    s.host.evaluate((el) => {
+      const { orientation, fitMode } = el.backend.getSheetPageSetup(0);
+      return [orientation, fitMode];
+    });
+  const dialog = s.host.getByRole('dialog');
+  const change = async (button) => {
+    await s.keys.press('Control+p');
+    await dialog.waitFor();
+    await dialog.getByLabel('Hướng giấy').selectOption('landscape');
+    await dialog.getByLabel('Tỉ lệ trang').selectOption('fit-columns');
+    await dialog.getByRole('button', { name: button }).click();
+    await dialog.waitFor({ state: 'hidden' });
+  };
+  await change('Hủy');
+  assert.deepEqual(await setup(), ['portrait', 'actual']);
+  assert.equal(await shown(s, 299, 0), '299');
+  await change('Lưu thiết lập');
+  assert.deepEqual(await setup(), ['landscape', 'fit-columns']);
+});
+
+test('checkboxes are not put over data', async (t) => {
+  const s = await open(t);
+  await s.fill([['Giày', '29'], ['Dép', '36']]);
+  await s.select(0, 1, 1, 1);
+  await s.host.locator('.rs-ribbon-tab', { hasText: 'Chèn' }).click();
+  await s.host.locator('[data-cmd="checkbox"]').first().click();
+  await s.settle();
+  assert.deepEqual(await column(s, 1, 1), ['29', '36']);
+  assert.match(await s.host.locator('.rs-notice').textContent(), /Chọn ô trống/);
+});
+
+test('a pasted cell with several lines is shown with all of them', async (t) => {
+  const s = await open(t);
+  await s.click(2, 1);
+  await s.page.evaluate(() => navigator.clipboard.writeText('"Địa chỉ 1\r\nQuận 2"\tX'));
+  await s.keys.press('Control+v');
+  await s.settle();
+  const cell = await s.cell(2, 1);
+  assert.equal(cell.rawValue, 'Địa chỉ 1\nQuận 2');
+  assert.equal(cell.style.wrap, true);
+  assert.equal(await shown(s, 2, 2), 'X');
+  assert.ok((await s.box(2, 1)).height > (await s.box(3, 1)).height);
+});
+
+test('the status bar shows dates for a column of dates', async (t) => {
+  const s = await open(t);
+  await s.fill([['01/12/2026'], ['03/12/2026']]);
+  await s.select(0, 0, 1, 0);
+  const text = await s.host.locator('.rs-status-right').innerText();
+  assert.match(text, /02\/12\/2026[\s\S]*01\/12\/2026[\s\S]*03\/12\/2026/);
+  assert.doesNotMatch(text, /Tổng/);
+});
+
+test('the Find bar opened again counts what it looked for', async (t) => {
+  const s = await open(t);
+  await s.fill([['táo'], ['cam'], ['táo xanh']]);
+  await s.click(1, 0);
+  await s.keys.press('Control+f');
+  await s.keys.type('táo');
+  await s.keys.press('Enter');
+  await s.keys.press('Escape');
+  await s.keys.press('Control+f');
+  await s.settle();
+  assert.match(await s.host.locator('.rs-find-bar').innerText(), /0 \/ 2/);
+  await s.keys.press('Enter');
+  await s.settle();
+  assert.match(await s.host.locator('.rs-find-bar').innerText(), /1 \/ 2|2 \/ 2/);
 });

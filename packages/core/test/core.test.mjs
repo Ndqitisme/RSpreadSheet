@@ -4885,12 +4885,14 @@ test('R3 #49: <r-spreadsheet> Name Box & Formula Bar sync immediately on pre-pop
     assert.equal(formulaInput.value, 'Hạ tầng máy chủ Việt');
     el.inputController.selectCell(1, 0);
 
-    // 5. Clicking Sheet 2 tab immediately refreshes Formula Bar to Sheet 2's A2 value!
+    // 5. Clicking Sheet 2 tab immediately refreshes Name Box & Formula Bar!
     const sheetTabs = el.shadowRoot.querySelectorAll('.rs-sheet-tab');
     assert.equal(sheetTabs.length, 2);
     sheetTabs[1].dispatchEvent({ type: 'click', defaultPrevented: false });
     assert.equal(el.backend.getActiveSheetIndex(), 1);
-    assert.equal(nameBox.value, 'A2');
+    // Every sheet has a selection of its own, at first its first cell.
+    assert.equal(nameBox.value, 'A1');
+    el.inputController.selectCell(1, 0);
     assert.equal(formulaInput.value, 'Ô A2 trang 2');
 
     el.disconnectedCallback();
@@ -6219,7 +6221,7 @@ test('Phase 2 Smart Data Features & View Menu (vi-VN & en-US): Flash Fill, Clean
     const dataMenuBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Dữ liệu'));
     assert.ok(dataMenuBtn, 'Data menu button must exist');
     dataMenuBtn.click();
-    const cleanupItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Gợi ý dọn dẹp'));
+    const cleanupItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Làm sạch dữ liệu'));
     assert.ok(cleanupItem, 'Cleanup suggestions menu item must exist in vi-VN');
     cleanupItem.click();
 
@@ -6253,7 +6255,7 @@ test('Phase 2 Smart Data Features & View Menu (vi-VN & en-US): Flash Fill, Clean
     // 1d. Column Stats dialog: KPI grid + Top 10 horizontal frequency bar chart
     el.inputController.selectRange({ startRow: 0, startCol: 1, endRow: 3, endCol: 1 }, { row: 0, col: 1 });
     dataMenuBtn.click();
-    const colStatsItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê dạng cột'));
+    const colStatsItem = el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê cột'));
     assert.ok(colStatsItem, 'Column stats menu item must exist in vi-VN');
     colStatsItem.click();
     const statCards = el.shadowRoot.querySelectorAll('.rs-stats-card');
@@ -6337,7 +6339,7 @@ test('Phase 2 Smart Data Features & View Menu (vi-VN & en-US): Flash Fill, Clean
     const enDataLabels = elEn.shadowRoot.querySelectorAll('.rs-menu-item').map((b) => b.textContent);
     for (const expected of [
       'Flash Fill',
-      'Cleanup suggestions…',
+      'Data Cleanup…',
       'Trim whitespace',
       'Convert text to numbers',
       'Change case…',
@@ -6490,10 +6492,10 @@ test('Phase 3 Frontend Fixes: inline autocomplete Tab/Arrow, cross-sheet Point M
     assert.equal(dataMenuBtn.disabled, false, 'Data menu must remain enabled in readOnly for local tools');
     dataMenuBtn.click();
     const roDataLabels = el.shadowRoot.querySelectorAll('.rs-menu-item').map((b) => b.textContent);
-    assert.ok(roDataLabels.some((l) => l.includes('Thống kê dạng cột')), 'Column stats available in readOnly');
+    assert.ok(roDataLabels.some((l) => l.includes('Thống kê cột')), 'Column stats available in readOnly');
     assert.ok(roDataLabels.some((l) => l.includes('Chế độ xem bộ lọc')), 'Filter views available in readOnly');
     assert.equal(roDataLabels.some((l) => l.includes('Xác thực dữ liệu')), false, 'Data validation hidden in readOnly');
-    assert.equal(roDataLabels.some((l) => l.includes('Điền tự động')), false, 'Flash Fill hidden in readOnly');
+    assert.equal(roDataLabels.some((l) => l.includes('Điền nhanh')), false, 'Flash Fill hidden in readOnly');
     el.shadowRoot.querySelector('.rs-menu-popup').dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true });
 
     // Ctrl+` toggles Show Formulas in readOnly mode
@@ -6802,7 +6804,7 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
     el.inputController.selectRange(cleanRange, { row: 0, col: 0 });
     const dataBtn = el.shadowRoot.querySelectorAll('.rs-menu-btn').find((b) => b.textContent.includes('Dữ liệu'));
     dataBtn.click();
-    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Gợi ý dọn dẹp')).click();
+    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Làm sạch dữ liệu')).click();
     const caseRow = el.shadowRoot.querySelectorAll('.rs-cleanup-row')[4];
     assert.equal(caseRow.querySelector('.rs-cleanup-count').textContent, '1 cột', 'case badge must include unit label');
     caseRow.querySelector('.rs-btn').click();
@@ -6815,7 +6817,7 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
     // Column Stats balanced 3x3 KPI grid + locale-formatted numeric bar labels
     el.inputController.selectRange({ startRow: 0, startCol: 2, endRow: 2, endCol: 2 }, { row: 0, col: 2 });
     dataBtn.click();
-    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê dạng cột')).click();
+    el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.textContent.includes('Thống kê cột')).click();
     assert.ok(
       el.shadowRoot.querySelector('.rs-stats-grid').className.includes('rs-stats-grid-3col'),
       'numeric Column Stats must use balanced 3x3 grid with zero orphan 9th card',
@@ -6923,21 +6925,16 @@ test('Phase 4 Part C: HTTP clipboard execCommand fallback writes HTML+TSV with V
     }
     pasteEl.disconnectedCallback();
 
-    // 3b. Even with non-null stale `lastInternalClipboard` from an earlier in-grid Copy, HTTP menu Paste
-    //     MUST NOT silently paste stale data — it MUST show `pasteBlockedHttp` and leave the target cell empty!
+    // 3b. P0-8: When `lastInternalClipboard` HAS in-grid copied data on LAN HTTP, menu Paste
+    //     immediately pastes the internal payload without showing `pasteBlockedHttp`!
     el.inputController.selectRange({ startRow: 0, startCol: 0, endRow: 0, endCol: 1 }, { row: 0, col: 0 });
     el.inputController.copySelection(false);
     assert.ok(el.inputController.lastInternalClipboard?.plainText, 'precondition: lastInternalClipboard must be populated');
     el.inputController.selectCell(6, 0);
-    for (const [loc, expectedMsg] of expectedPasteNotices) {
-      el.setAttribute('locale', loc);
-      const pasted = await el.pasteFromMenu();
-      assert.equal(pasted, false, `HTTP menu Paste must reject stale internal clipboard (${loc})`);
-      assert.equal(el.backend.getCellSnapshot(0, 6, 0).displayText, '', `target cell must remain empty on blocked HTTP Paste (${loc})`);
-      const notice = el.shadowRoot.querySelector('.rs-notice');
-      assert.ok(notice, `pasteBlockedHttp notice must render even with stale internal copy (${loc})`);
-      assert.equal(notice.textContent, expectedMsg);
-    }
+    const pastedInternal = await el.pasteFromMenu();
+    assert.equal(pastedInternal, true, 'HTTP menu Paste must succeed immediately when lastInternalClipboard is available');
+    assert.equal(el.backend.getCellSnapshot(0, 6, 0).displayText, 'Đơn hàng');
+    assert.equal(el.backend.getCellSnapshot(0, 6, 1).displayText, '订单数量');
 
     // 4. Copy failure (both navigator.clipboard absent AND execCommand fails) NEVER swallows error -> shows localized error toast!
     dom.setExecCommandEnabled(false);
@@ -8461,42 +8458,54 @@ test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM
     'Loading overlay must use defined grid/surface background token',
   );
 
-  // 2. L4-7: Locale-aware default print footer across vi-VN, en-US, zh-CN + custom footer preservation
+  // 2. L4-7 + Hạng mục 1: Empty default print header/footer (100% margin-flush) + locale-aware preset helpers
   assert.equal(defaultPrintFooterTemplate('vi-VN'), 'Trang &P / &N');
   assert.equal(defaultPrintFooterTemplate('en-US'), 'Page &P / &N');
   assert.equal(defaultPrintFooterTemplate('zh-CN'), '第 &P / &N 页');
 
   const ctrlEn = new RSpreadsheetController({ locale: 'en-US' });
+  assert.equal(ctrlEn.printSetup.headerTemplate, '');
+  assert.equal(ctrlEn.printSetup.footerTemplate, '');
+  const htmlDefaultFlush = ctrlEn.generatePrintHtml('Budget');
+  assert.equal(htmlDefaultFlush.includes('<header'), false, 'Default print HTML must omit header');
+  assert.equal(htmlDefaultFlush.includes('<footer'), false, 'Default print HTML must omit footer');
+
+  ctrlEn.updatePrintSetup({ footerTemplate: defaultPrintFooterTemplate('en-US') });
   const htmlEn = ctrlEn.generatePrintHtml('Budget');
-  assert.ok(htmlEn.includes('Page 1 / 1'), 'en-US print HTML must use English page footer');
+  assert.ok(htmlEn.includes('Page 1 / 1'), 'en-US preset print HTML must use English page footer');
   assert.equal(htmlEn.includes('Trang 1 / 1'), false, 'en-US print HTML must not leak Vietnamese footer');
 
   ctrlEn.setLocale('zh-CN');
+  ctrlEn.updatePrintSetup({ footerTemplate: defaultPrintFooterTemplate('zh-CN') });
   const htmlZh = ctrlEn.generatePrintHtml('预算表');
-  assert.ok(htmlZh.includes('第 1 / 1 页'), 'zh-CN print HTML must use Chinese page footer');
+  assert.ok(htmlZh.includes('第 1 / 1 页'), 'zh-CN preset print HTML must use Chinese page footer');
   assert.equal(htmlZh.includes('Trang 1 / 1'), false, 'zh-CN print HTML must not leak Vietnamese footer');
 
   ctrlEn.setLocale('vi-VN');
+  ctrlEn.updatePrintSetup({ footerTemplate: defaultPrintFooterTemplate('vi-VN') });
   const htmlVi = ctrlEn.generatePrintHtml('Báo cáo');
-  assert.ok(htmlVi.includes('Trang 1 / 1'), 'vi-VN print HTML must use Vietnamese page footer');
+  assert.ok(htmlVi.includes('Trang 1 / 1'), 'vi-VN preset print HTML must use Vietnamese page footer');
 
   ctrlEn.updatePrintSetup({ footerTemplate: 'CONFIDENTIAL &P/&N' });
   ctrlEn.setLocale('en-US');
   assert.ok(ctrlEn.generatePrintHtml('Report').includes('CONFIDENTIAL 1/1'), 'Custom footerTemplate must persist across locale switch');
 
-  // Direct generatePrintDocumentHtml(..., undefined, { locale }) resolves default Vietnamese footer per locale
+  // Direct generatePrintDocumentHtml(..., undefined, { locale }) defaults to clean margin-flush '' and honors explicit preset templates
   const snapDirect = ctrlEn.backend.getPrintSheetSnapshot(0, 'Direct');
-  const directEn = generatePrintDocumentHtml(snapDirect, undefined, { locale: 'en-US' });
-  assert.ok(directEn.includes('Page 1 / 1'), 'Direct generatePrintDocumentHtml with locale en-US must emit English footer');
-  assert.equal(directEn.includes('Trang 1 / 1'), false);
-  const directZh = generatePrintDocumentHtml(snapDirect, undefined, { locale: 'zh-CN' });
-  assert.ok(directZh.includes('第 1 / 1 页'), 'Direct generatePrintDocumentHtml with locale zh-CN must emit Chinese footer');
-  const directEmpty = generatePrintDocumentHtml(
+  const directDefaultEmpty = generatePrintDocumentHtml(snapDirect, undefined, { locale: 'en-US' });
+  assert.equal(directDefaultEmpty.includes('<footer'), false, 'Default generatePrintDocumentHtml must suppress footer');
+  const directEn = generatePrintDocumentHtml(
     snapDirect,
-    { ...ctrlEn.printSetup, footerTemplate: '' },
+    { ...ctrlEn.printSetup, footerTemplate: defaultPrintFooterTemplate('en-US') },
     { locale: 'en-US' },
   );
-  assert.equal(directEmpty.includes('<footer'), false, 'Explicit empty footerTemplate must remain suppressed');
+  assert.ok(directEn.includes('Page 1 / 1'), 'Explicit en-US footer preset must emit English footer');
+  const directZh = generatePrintDocumentHtml(
+    snapDirect,
+    { ...ctrlEn.printSetup, footerTemplate: defaultPrintFooterTemplate('zh-CN') },
+    { locale: 'zh-CN' },
+  );
+  assert.ok(directZh.includes('第 1 / 1 页'), 'Explicit zh-CN footer preset must emit Chinese footer');
 
   // 3. L4-7: All 28 [WASM_*] error codes localize cleanly in zh-CN (0 leaked English sentences) and vi-VN uses "dòng"
   const dom = installPhase2DomMock();
@@ -8531,9 +8540,10 @@ test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM
       '[WASM_IO_ERROR] Lỗi IO (invalid zip archive) / Spreadsheet I/O error (invalid zip archive).',
       '[WASM_WORKBOOK_ERROR] Thao tác lỗi (duplicate worksheet name: "Sheet1") / Workbook constraint error (duplicate worksheet name: "Sheet1").',
       '[WASM_COLLAB_ERROR] Lỗi đồng bộ (bad frame) / CRDT synchronization error (bad frame).',
+      '[WASM_CUT_FILTERED_ROWS] Không thể cắt hoặc di chuyển vùng ô chứa dòng đang ẩn bởi bộ lọc / Cannot cut or move a range across rows hidden by a filter; clear the filter or select contiguous visible rows, then try again.',
     ];
     const cjkRe = /[\u4E00-\u9FFF]/;
-    const leakedEnRe = /(The merged cells|The range contains|A workbook must|The pasted area|The cut cells|Input buffer is empty|Workbook is password-protected|Sheet index|exceeds Excel grid bounds|Spreadsheet I\/O error|Workbook constraint error|CRDT synchronization error)/i;
+    const leakedEnRe = /(The merged cells|The range contains|A workbook must|The pasted area|The cut cells|Cannot cut or move|Input buffer is empty|Workbook is password-protected|Sheet index|exceeds Excel grid bounds|Spreadsheet I\/O error|Workbook constraint error|CRDT synchronization error)/i;
     for (const sample of allWasmSamples) {
       const zh = el.localizeEngineMessage(sample);
       assert.ok(cjkRe.test(zh), `zh-CN error must contain Chinese for ${sample}, got: ${zh}`);
@@ -9044,12 +9054,21 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   assert.equal(shownErrors.length, 1);
   assert.ok(/密码保护/.test(shownErrors[0]), `zh-CN encrypted error must be Chinese, got: ${shownErrors[0]}`);
 
-  // Trigger Export PDF in zh-CN and verify setup.footerTemplate === '第 &P / &N 页'
+  // Trigger Export PDF in zh-CN: default footerTemplate is '' (Không in), and 'page-total' preset resolves Chinese '第 &P / &N 页'
   nodesById.get('btn-export-pdf').dispatchEvent({ type: 'click' });
   await new Promise((r) => setTimeout(r, 20));
   const pdfRpc = rpcLog.find((r) => r.method === 'print.exportPdf');
   assert.ok(pdfRpc, 'Expected print.exportPdf RPC');
-  assert.equal(pdfRpc.params.setup.footerTemplate, '第 &P / &N 页', 'L4-7: Desktop zh-CN PDF export must use Chinese footer');
+  assert.equal(pdfRpc.params.setup.footerTemplate, '', 'Hạng mục 1: Desktop PDF export defaults to empty footerTemplate');
+  const printFooterSel = nodesById.get('print-footer');
+  if (printFooterSel) {
+    printFooterSel.value = 'page-total';
+    printFooterSel.dispatchEvent({ type: 'change', target: { value: 'page-total' } });
+    nodesById.get('btn-export-pdf').dispatchEvent({ type: 'click' });
+    await new Promise((r) => setTimeout(r, 20));
+    const pdfRpcPreset = rpcLog.filter((r) => r.method === 'print.exportPdf').at(-1);
+    assert.equal(pdfRpcPreset.params.setup.footerTemplate, '第 &P / &N 页', 'L4-7: Desktop zh-CN page-total preset must use Chinese footer');
+  }
 
   // 6. L5-5: Share LAN (`#btn-lan-start`) gates on #rs-save-warning-dialog for existing .xlsx with unsupported content
   const lanStartBtn = nodesById.get('btn-lan-start');

@@ -10,12 +10,20 @@ export interface DialogButtons {
   readonly ok: string;
 }
 
+export type RefEditMode = 'cell' | 'range' | 'formula-range';
+
 export interface DialogSpec {
   readonly title: string;
   /** Keep a trailing `…` verbatim (for user-supplied titles rather than menu labels). */
   readonly literalTitle?: boolean;
   readonly okLabel?: string;
   readonly widthPx?: number;
+  /** Docks the dialog to the right side of the workspace without blocking worksheet clicks. */
+  readonly dock?: 'right';
+  /** Optional CSS selector inside dialog body to receive initial focus on open. */
+  readonly initialFocusSelector?: string;
+  /** Optional cleanup hook invoked whenever the dialog closes (OK, Cancel, Escape, or X). */
+  readonly onDispose?: () => void;
   /** Adds the fields. Called once, before the dialog is shown. */
   build(form: DialogForm): void;
   /**
@@ -54,6 +62,40 @@ export class DialogForm {
     return this.field(label, input);
   }
 
+  /** Cell or range address input (`RefEdit`) allowing direct click/drag selection on the worksheet grid. */
+  range(
+    label: string,
+    value = '',
+    options: { readonly mode?: RefEditMode; readonly sheetPrefix?: string } = {},
+  ): HTMLInputElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'rs-ref-edit-wrap';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'rs-input';
+    input.value = value;
+    input.dataset['rsRefEdit'] = options.mode ?? 'range';
+    if (options.sheetPrefix) {
+      input.dataset['rsRefSheet'] = options.sheetPrefix;
+    }
+    const badge = document.createElement('i');
+    badge.className = 'rs-ref-edit-badge';
+    badge.setAttribute('aria-hidden', 'true');
+    badge.innerHTML = renderIconSvg('table', { size: 13 });
+    input.addEventListener('focus', () => {
+      let cur: HTMLElement | null = input.parentElement;
+      while (cur && !cur.classList?.contains('rs-modal-scrim')) {
+        cur = cur.parentElement;
+      }
+      if (cur) {
+        cur.dataset['refPicking'] = 'true';
+      }
+    });
+    wrap.append(input, badge);
+    this.field(label, wrap);
+    return input;
+  }
+
   multiline(label: string, value = '', rows = 4): HTMLTextAreaElement {
     const input = document.createElement('textarea');
     input.className = 'rs-input rs-textarea';
@@ -65,7 +107,16 @@ export class DialogForm {
   select(label: string, options: readonly Choice[], value?: string): HTMLSelectElement {
     const select = document.createElement('select');
     select.className = 'rs-select';
-    for (const [id, text] of options) select.append(new Option(text, id, false, id === value));
+    for (const [id, text] of options) {
+      const opt = document.createElement('option');
+      opt.value = id;
+      opt.textContent = text;
+      if (id === value) opt.selected = true;
+      select.append(opt);
+    }
+    if (value !== undefined) {
+      select.value = value;
+    }
     return this.field(label, select);
   }
 
@@ -220,18 +271,30 @@ export function showDialog(
     return el;
   };
 
+  let disposed = false;
+  const finishClose = (restoreFocus: boolean): void => {
+    if (!disposed) {
+      disposed = true;
+      spec.onDispose?.();
+    }
+    close(restoreFocus);
+  };
+
   const cancel = (): void => {
-    close(true);
+    finishClose(true);
     if (spec.cancel) spec.cancel();
   };
 
   const scrim = document.createElement('div');
   scrim.className = 'rs-modal-scrim';
+  if (spec.dock === 'right') {
+    scrim.dataset['dock'] = 'right';
+  }
   const dialog = document.createElement('div');
   dialog.className = 'rs-dialog';
   dialog.style.width = `min(${spec.widthPx ?? 420}px, 100%)`;
   dialog.setAttribute('role', 'dialog');
-  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-modal', spec.dock === 'right' ? 'false' : 'true');
   // A menu label ends in … because it opens a dialog; the dialog's own title does not.
   const heading = spec.literalTitle ? spec.title : spec.title.replace(/…$/, '');
   dialog.setAttribute('aria-label', heading);
@@ -269,7 +332,7 @@ export function showDialog(
     ok.disabled = false;
     if (!toCorrect) {
       // The command may have opened another dialog in place of this one.
-      if (scrim.isConnected) close(true);
+      if (scrim.isConnected) finishClose(true);
       return;
     }
     problem.textContent = toCorrect;
@@ -288,7 +351,7 @@ export function showDialog(
         problem.hidden = true;
         try {
           await run();
-          if (scrim.isConnected) close(true);
+          if (scrim.isConnected) finishClose(true);
         } catch (error) {
           second.disabled = false;
           problem.textContent = describeError(error);
@@ -317,13 +380,37 @@ export function showDialog(
       const edge = event.shiftKey ? stops[0] : stops.at(-1);
       if (event.target === edge) {
         event.preventDefault();
-        (event.shiftKey ? stops.at(-1) : stops[0])?.focus();
+        (event.shiftKey ? stops[atEdgeIdx(stops, !event.shiftKey)] : stops[0])?.focus();
       }
     }
   });
 
+  const syncRefPickingState = (target: EventTarget | null): void => {
+    const el = target as HTMLElement | null;
+    if (el && typeof el.dataset === 'object' && el.dataset['rsRefEdit']) {
+      scrim.dataset['refPicking'] = 'true';
+    } else if (el && dialog.contains(el)) {
+      delete scrim.dataset['refPicking'];
+    }
+  };
+  dialog.addEventListener('focusin', (ev) => syncRefPickingState(ev.target));
+
   dialog.append(head, body, problem, foot);
   scrim.append(dialog);
   layer.append(scrim);
-  (body.querySelector<HTMLElement>('input, select, textarea') ?? ok).focus({ preventScroll: true });
+  const preferredFocus = spec.initialFocusSelector
+    ? body.querySelector<HTMLElement>(spec.initialFocusSelector)
+    : null;
+  const firstFocus =
+    preferredFocus ??
+    body.querySelector<HTMLElement>('input, select, textarea') ??
+    body.querySelector<HTMLElement>('input') ??
+    body.querySelector<HTMLElement>('select') ??
+    ok;
+  firstFocus.focus({ preventScroll: true });
+  syncRefPickingState(firstFocus);
+}
+
+function atEdgeIdx(stops: readonly HTMLElement[], last: boolean): number {
+  return last ? Math.max(0, stops.length - 1) : 0;
 }

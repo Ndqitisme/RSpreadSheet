@@ -25,6 +25,16 @@ import type {
   UnsupportedContentReport,
 } from './backend.js';
 import type { ClipboardGridBlock, ParsedClipboardGrid, SupportedLocaleId } from './clipboard.js';
+import { escapeHtml } from './html-escape.js';
+import {
+  DEFAULT_PRINT_PAGE_SETUP,
+  EMPTY_PRINT_PLAN_SUMMARY,
+  mergePrintPageSetup,
+  resolvePaperDimensionsMm,
+  type PrintPageSetup,
+  type PrintPlanSummary,
+  type PrintRenderOverride,
+} from './print.js';
 import { RSF1_HEADER_BYTES, RSF1_MAGIC, Rsf1ViewportFlags } from './rsf1.js';
 
 const DEFAULT_ROW_HEIGHT_PX = 30;
@@ -52,7 +62,7 @@ const EMPTY_PRINT_CELL: PrintCellSnapshot = Object.freeze({
   rawValue: null,
   style: EMPTY_STYLE,
 });
-const EMPTY_UNSUPPORTED: UnsupportedContentReport = Object.freeze({
+export const EMPTY_UNSUPPORTED_CONTENT_REPORT: UnsupportedContentReport = Object.freeze({
   hasUnsupported: false,
   protectedSheets: Object.freeze([]),
   externalFormulaCount: 0,
@@ -83,10 +93,12 @@ export class EmptyPlaceholderBackend implements SheetBackend {
   private overlayVersion = 0;
   private showGridlines = true;
   private showFormulas = false;
+  private pageSetup: PrintPageSetup = { ...DEFAULT_PRINT_PAGE_SETUP };
 
   constructor(options: { readonly localeId?: SupportedLocaleId; readonly mode?: GridDisplayMode } = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
     this.mode = options.mode ?? 'sheet';
+    this.pageSetup = { ...DEFAULT_PRINT_PAGE_SETUP };
   }
 
   async loadBytes(): Promise<void> {}
@@ -275,10 +287,18 @@ export class EmptyPlaceholderBackend implements SheetBackend {
     return null;
   }
   sortColumn(): void {}
-  findMatches(): readonly CellCoord[] {
+  findMatches(_sheet?: number, _query?: string, _matchCase?: boolean, _matchEntireCell?: boolean): readonly CellCoord[] {
     return [];
   }
-  replaceMatches(): number {
+  replaceMatches(
+    _sheet?: number,
+    _query?: string,
+    _replacement?: string,
+    _all?: boolean,
+    _target?: CellCoord,
+    _matchCase?: boolean,
+    _matchEntireCell?: boolean,
+  ): number {
     return 0;
   }
   setSelectionState(state: SelectionRenderState | null): void {
@@ -304,9 +324,9 @@ export class EmptyPlaceholderBackend implements SheetBackend {
       overlayVersion: this.overlayVersion,
     };
   }
-  getPrintSheetSnapshot(): PrintSheetSnapshot {
+  getPrintSheetSnapshot(_sheet = 0, workbookTitle = 'Workbook'): PrintSheetSnapshot {
     return {
-      workbookTitle: 'Workbook',
+      workbookTitle,
       sheetName: defaultSheetNameForLocale(this.localeId),
       usedEndRow: 0,
       usedEndCol: 0,
@@ -318,8 +338,40 @@ export class EmptyPlaceholderBackend implements SheetBackend {
       getCell: (row, col) => ({ ...EMPTY_PRINT_CELL, row, col }),
     };
   }
+  getSheetPageSetup(_sheet = 0): PrintPageSetup {
+    return this.pageSetup;
+  }
+  setSheetPageSetup(_sheet: number, patch: Partial<PrintPageSetup>, _nowMs?: number): void {
+    this.pageSetup = mergePrintPageSetup(this.pageSetup, patch);
+  }
+  // hygiene-ignore: HYG-DUP-FUNC -- cài đặt phương thức giao diện SheetBackend.computePrintPlan
+  computePrintPlan(_sheet: number, override?: PrintRenderOverride): PrintPlanSummary {
+    const dim = resolvePaperDimensionsMm(
+      override?.paperSize ?? this.pageSetup.paperSize,
+      override?.orientation ?? this.pageSetup.orientation,
+      override?.customWidthMm ?? override?.customPaperWidthMm ?? this.pageSetup.customWidthMm ?? this.pageSetup.customPaperWidthMm,
+      override?.customHeightMm ?? override?.customPaperHeightMm ?? this.pageSetup.customHeightMm ?? this.pageSetup.customPaperHeightMm,
+    );
+    return {
+      ...EMPTY_PRINT_PLAN_SUMMARY,
+      paperWidthMm: dim.widthMm,
+      paperHeightMm: dim.heightMm,
+      printArea: override?.ignorePrintArea ? null : (override?.printArea ?? this.pageSetup.printArea ?? null),
+      explicitPrintArea: override?.ignorePrintArea ? null : (this.pageSetup.printArea ?? null),
+    };
+  }
+  renderPrintPagesHtml(_s: number, _lo: number, _hi: number, workbookTitle = 'RSpreadsheet', override?: PrintRenderOverride): string {
+    const plan = this.computePrintPlan(0, override);
+    const m = override?.marginsMm ?? this.pageSetup.marginsMm;
+    const lc = (override?.locale ?? this.localeId).toLowerCase();
+    const lang = lc.startsWith('zh') ? 'zh-CN' : lc.startsWith('en') ? 'en-US' : 'vi';
+    const sheetName = defaultSheetNameForLocale(this.localeId);
+    const ftrTpl = override?.footerTemplate ?? this.pageSetup.footerTemplate ?? '';
+    const ftr = (ftrTpl ?? '').replace(/&[PN]/g, '1').replace(/&F/g, workbookTitle).replace(/&A/g, sheetName);
+    return `<!DOCTYPE html><html lang="${lang}" data-rs-print="light-only"><head><meta charset="utf-8"><title>${escapeHtml(workbookTitle)} — ${escapeHtml(sheetName)}</title><style>@page{size:${plan.paperWidthMm}mm ${plan.paperHeightMm}mm;margin:0;}:root{color-scheme:light only !important;}html,body{margin:0;padding:0;background:#FFFFFF !important;color:#22252A !important;font-family:'Inter','Be Vietnam Pro',sans-serif;}.rs-print-page{display:flex;flex-direction:column;justify-content:space-between;background:#FFFFFF !important;color:#22252A !important;box-sizing:border-box;}.rs-print-hf{font-size:10px;color:#565B62;display:flex;justify-content:flex-end;}</style></head><body><section class="rs-print-page" data-page="1" style="width:${plan.paperWidthMm}mm;min-height:${plan.paperHeightMm}mm;padding:${m.top}mm ${m.right}mm ${m.bottom}mm ${m.left}mm;"><div class="rs-print-body"></div>${ftr ? `<footer class="rs-print-hf">${escapeHtml(ftr)}</footer>` : ''}</section></body></html>`;
+  }
   getUnsupportedContent(): UnsupportedContentReport {
-    return EMPTY_UNSUPPORTED;
+    return EMPTY_UNSUPPORTED_CONTENT_REPORT;
   }
   getSheetViewFlags(): SheetViewFlags {
     return { showGridlines: this.showGridlines, showFormulas: this.showFormulas };

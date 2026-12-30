@@ -544,9 +544,17 @@ export function fallbackColumnStats(
     max = nums[nums.length - 1]!;
   }
 
+  const locale = backend.getLocale();
+  const isVi = locale.toLowerCase().startsWith('vi');
   const denom = Math.max(1, nonEmpty);
   const topValues: ColumnStatsTopValue[] = Array.from(freq.entries())
-    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1];
+      const na = tryParseLocaleNumber(a[0], locale, isVi);
+      const nb = tryParseLocaleNumber(b[0], locale, isVi);
+      if (na !== null && nb !== null) return na.value - nb.value;
+      return a[0].localeCompare(b[0], locale);
+    })
     .slice(0, 10)
     .map(([value, count]) => ({
       value,

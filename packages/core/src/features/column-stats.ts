@@ -4,37 +4,47 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import { colIndexToLetters, formatNumberForLocale, normalizeRange } from '../clipboard.js';
+import {
+  colIndexToLetters,
+  formatNumberForLocale,
+  normalizeRange,
+  tryParseLocaleNumber,
+} from '../clipboard.js';
 import type { Feature, FeatureHost } from './feature.js';
 
 export function openColumnStatsDialog(host: FeatureHost): void {
-  const { backend, sheet, activeCell, selection, locale } = host;
+  const { backend, locale } = host;
   const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
-  const norm = normalizeRange(selection);
-  const col = activeCell.col;
-  const colLetter = colIndexToLetters(col);
-  const last = backend.getLastUsedCell(sheet);
-  const isSingle = norm.startRow === norm.endRow && norm.startCol === norm.endCol;
-  const baseStartRow = isSingle ? 0 : norm.startRow;
-  const baseEndRow = isSingle
-    ? Math.max(0, last.row)
-    : Math.min(norm.endRow, Math.max(norm.startRow, last.row));
+  const isViLocale = locale.toLowerCase().startsWith('vi');
 
-  const headerGuess =
-    baseStartRow === 0 &&
-    baseEndRow > 0 &&
-    backend.getCellSnapshot(sheet, 0, col).valueKind === 'text';
+  const computeBounds = () => {
+    const curSheet = host.sheet;
+    const curCol = host.activeCell.col;
+    const curLetter = colIndexToLetters(curCol);
+    const norm = normalizeRange(host.selection);
+    const last = backend.getLastUsedCell(curSheet);
+    const isSingle = norm.startRow === norm.endRow && norm.startCol === norm.endCol;
+    const baseStartRow = isSingle ? 0 : norm.startRow;
+    const baseEndRow = isSingle
+      ? Math.max(0, last.row)
+      : Math.min(norm.endRow, Math.max(norm.startRow, last.row));
+    const headerGuess =
+      baseStartRow === 0 &&
+      baseEndRow > 0 &&
+      backend.getCellSnapshot(curSheet, 0, curCol).valueKind === 'text';
+    return { curSheet, curCol, curLetter, baseStartRow, baseEndRow, headerGuess };
+  };
+
+  const init = computeBounds();
 
   const fmtNum = (val: number | null): string =>
     val === null
       ? '—'
       : formatNumberForLocale(val, locale, { useGrouping: true, maxFractionDigits: 4 });
 
-  const isViLocale = locale.toLowerCase().startsWith('vi');
   const formatBarLabel = (raw: string): string => {
     if (!raw) return host.messages.blankValue;
     const trimmed = raw.trim();
-    // Format ungrouped numeric values identically to KPI cards while keeping leading-zero IDs/phones untouched.
     const plainNumRe = isViLocale
       ? /^-?(?:0|[1-9]\d*)(?:,\d+)?$/
       : /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
@@ -47,35 +57,63 @@ export function openColumnStatsDialog(host: FeatureHost): void {
     return raw;
   };
 
+  let unsubSelection: (() => void) | null = null;
+
   host.openDialog({
-    title: t(`Thống kê cột ${colLetter}`, `Column ${colLetter} stats`, `列 ${colLetter} 统计`),
+    title: t(`Thống kê cột ${init.curLetter}`, `Column ${init.curLetter} stats`, `列 ${init.curLetter} 统计`),
     literalTitle: true,
     okLabel: host.messages.close,
     cancel: false,
-    widthPx: 540,
+    dock: 'right',
+    widthPx: 380,
+    onDispose: () => {
+      unsubSelection?.();
+      unsubSelection = null;
+    },
     build(form) {
-      let skipHeaderCb: HTMLInputElement | null = null;
-      if (baseEndRow > baseStartRow) {
-        skipHeaderCb = form.check(
-          t('Bỏ qua dòng tiêu đề đầu tiên', 'Ignore first header row', '忽略首行标题'),
-          headerGuess,
-        );
-      }
+      const skipHeaderCb = form.check(
+        t('Bỏ qua dòng tiêu đề đầu tiên', 'Ignore first header row', '忽略首行标题'),
+        init.headerGuess,
+      );
+      let userToggledHeader = false;
 
       const redraw = form.section((sec) => {
-        const r1 = skipHeaderCb?.checked ? Math.min(baseEndRow, baseStartRow + 1) : baseStartRow;
-        const r2 = baseEndRow;
-        const stats = backend.columnStats!(sheet, col, r1, r2);
+        const b = computeBounds();
+        if (!userToggledHeader) {
+          skipHeaderCb.checked = b.headerGuess;
+        }
+        skipHeaderCb.parentElement!.hidden = b.baseEndRow <= b.baseStartRow;
+        let dialogEl: HTMLElement | null = sec.body;
+        while (dialogEl && !dialogEl.classList?.contains('rs-dialog')) {
+          dialogEl = dialogEl.parentElement;
+        }
+        const headTitleEl = dialogEl?.querySelector('.rs-dialog-head')?.children?.[0] as
+          | HTMLElement
+          | undefined;
+        const nextTitle = t(
+          `Thống kê cột ${b.curLetter}`,
+          `Column ${b.curLetter} stats`,
+          `列 ${b.curLetter} 统计`,
+        );
+        if (dialogEl) dialogEl.setAttribute('aria-label', nextTitle);
+        if (headTitleEl) headTitleEl.textContent = nextTitle;
+
+        const r1 =
+          skipHeaderCb.checked && b.baseEndRow > b.baseStartRow
+            ? Math.min(b.baseEndRow, b.baseStartRow + 1)
+            : b.baseStartRow;
+        const r2 = b.baseEndRow;
+        const stats = backend.columnStats!(b.curSheet, b.curCol, r1, r2);
 
         const scopeLine = document.createElement('div');
         scopeLine.className = 'rs-stats-scope rs-tabular-nums';
-        const headerTitle = backend.getCellSnapshot(sheet, baseStartRow, col).displayText;
-        scopeLine.textContent = headerTitle && skipHeaderCb?.checked
-          ? `${headerTitle} (${colLetter}${r1 + 1}:${colLetter}${r2 + 1})`
-          : `${colLetter}${r1 + 1}:${colLetter}${r2 + 1}`;
+        const headerTitle = backend.getCellSnapshot(b.curSheet, b.baseStartRow, b.curCol).displayText;
+        scopeLine.textContent =
+          headerTitle && skipHeaderCb.checked && b.baseEndRow > b.baseStartRow
+            ? `${headerTitle} (${b.curLetter}${r1 + 1}:${b.curLetter}${r2 + 1})`
+            : `${b.curLetter}${r1 + 1}:${b.curLetter}${r2 + 1}`;
         sec.body.append(scopeLine);
 
-        // Summary KPI grid (balanced 3x3 for 9 numeric cards, 4x1 for 4 non-numeric cards — zero orphan!)
         const grid = document.createElement('div');
         grid.className =
           stats.numericCount > 0
@@ -108,7 +146,6 @@ export function openColumnStatsDialog(host: FeatureHost): void {
         }
         sec.body.append(grid);
 
-        // Type distribution strip
         const rawTypes: readonly (readonly [string, number])[] = [
           [t('Số', 'Numbers', '数值'), stats.numericCount],
           [t('Văn bản', 'Text', '文本'), stats.textCount],
@@ -129,7 +166,6 @@ export function openColumnStatsDialog(host: FeatureHost): void {
           sec.body.append(strip);
         }
 
-        // Top 10 horizontal frequency bar chart
         const chartHead = document.createElement('div');
         chartHead.className = 'rs-stats-chart-head';
         chartHead.textContent = t(
@@ -151,11 +187,23 @@ export function openColumnStatsDialog(host: FeatureHost): void {
           return;
         }
 
+        // Numeric tie-break sort (`1.000.000` < `1.500.000` < `10.000.000`) when counts are equal
+        const sortedTop = stats.topValues
+          .slice()
+          .sort((a, b) => {
+            if (b.count !== a.count) return b.count - a.count;
+            const na = tryParseLocaleNumber(a.value, locale, isViLocale);
+            const nb = tryParseLocaleNumber(b.value, locale, isViLocale);
+            if (na !== null && nb !== null) return na.value - nb.value;
+            return a.value.localeCompare(b.value, locale);
+          })
+          .slice(0, 10);
+
         const chart = document.createElement('div');
         chart.className = 'rs-stats-bars';
-        const maxCount = Math.max(1, ...stats.topValues.map((v) => v.count));
+        const maxCount = Math.max(1, ...sortedTop.map((v) => v.count));
 
-        for (const item of stats.topValues.slice(0, 10)) {
+        for (const item of sortedTop) {
           const row = document.createElement('div');
           row.className = 'rs-stats-bar-row';
 
@@ -184,7 +232,22 @@ export function openColumnStatsDialog(host: FeatureHost): void {
         sec.body.append(chart);
       });
 
-      skipHeaderCb?.addEventListener('change', () => redraw());
+      skipHeaderCb.addEventListener('change', () => {
+        userToggledHeader = true;
+        redraw();
+      });
+
+      let lastCol = init.curCol;
+      let lastSheet = init.curSheet;
+      unsubSelection =
+        host.subscribeSelectionChange?.(() => {
+          if (host.sheet !== lastSheet || host.activeCell.col !== lastCol) {
+            lastSheet = host.sheet;
+            lastCol = host.activeCell.col;
+            userToggledHeader = false;
+          }
+          redraw();
+        }) ?? null;
     },
     submit() {
       return undefined;
@@ -194,7 +257,7 @@ export function openColumnStatsDialog(host: FeatureHost): void {
 
 export const columnStatsFeature: Feature = {
   id: 'column-stats',
-  label: { vi: 'Thống kê dạng cột…', en: 'Column stats…', zh: '列统计信息…' },
+  label: { vi: 'Thống kê cột…', en: 'Column stats…', zh: '列统计信息…' },
   icon: 'chart',
   menu: 'data',
   edits: false,

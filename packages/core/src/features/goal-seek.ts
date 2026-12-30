@@ -12,17 +12,24 @@ function openGoalSeek(host: FeatureHost): void {
   let input!: HTMLInputElement;
 
   host.openDialog({
-    title: host.say({ vi: 'Tìm giá trị đầu vào', en: 'Goal Seek', zh: '单变量求解' }),
+    title: host.say({ vi: 'Tìm mục tiêu', en: 'Goal Seek', zh: '单变量求解' }),
     build(form) {
       const start = isFormula(activeCell) ? formatCellAddress(activeCell.row, activeCell.col) : '';
-      formula = form.text(host.say({ vi: 'Ô công thức', en: 'Set cell', zh: '目标单元格' }), start);
+      formula = form.range(host.say({ vi: 'Ô công thức', en: 'Set cell', zh: '目标单元格' }), start, {
+        mode: 'cell',
+      });
       goal = form.text(host.say({ vi: 'Kết quả cần đạt', en: 'To value', zh: '目标值' }));
-      input = form.text(host.say({ vi: 'Bằng cách thay đổi ô', en: 'By changing cell', zh: '可变单元格' }));
-      for (const cell of [formula, input]) cell.placeholder = 'B4';
+      input = form.range(
+        host.say({ vi: 'Bằng cách thay đổi ô', en: 'By changing cell', zh: '可变单元格' }),
+        '',
+        { mode: 'cell' },
+      );
+      formula.placeholder = 'C10';
+      input.placeholder = 'B4';
       goal.inputMode = 'decimal';
     },
     submit() {
-      const from = parseCellAddress(formula.value);
+      const from = parseCellAddress(formula.value.replace(/\$/g, ''));
       if (!from || !isFormula(from)) {
         return host.say({
           vi: 'Nhập địa chỉ một ô có công thức, ví dụ B4.',
@@ -38,7 +45,7 @@ function openGoalSeek(host: FeatureHost): void {
           zh: '请以数字形式输入目标值。',
         });
       }
-      const change = parseCellAddress(input.value);
+      const change = parseCellAddress(input.value.replace(/\$/g, ''));
       if (!change || isFormula(change)) {
         return host.say({
           vi: 'Nhập địa chỉ một ô chứa số, không có công thức.',
@@ -71,7 +78,7 @@ function openGoalSeek(host: FeatureHost): void {
 
 export const goalSeek: Feature = {
   id: 'goal-seek',
-  label: { vi: 'Tìm giá trị đầu vào…', en: 'Goal Seek…', zh: '单变量求解…' },
+  label: { vi: 'Tìm mục tiêu…', en: 'Goal Seek…', zh: '单变量求解…' },
   icon: 'search',
   menu: 'data',
   edits: true,

@@ -243,7 +243,7 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
   let statusBanner: HTMLParagraphElement | null = null;
 
   host.openDialog({
-    title: t('Gợi ý dọn dẹp', 'Cleanup suggestions', '清理建议'),
+    title: t('Làm sạch dữ liệu', 'Data Cleanup', '数据清理'),
     okLabel: host.messages.close,
     cancel: false,
     widthPx: 500,
@@ -501,7 +501,7 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
 
 export const cleanupSuggestions: Feature = {
   id: 'cleanup-suggestions',
-  label: { vi: 'Gợi ý dọn dẹp…', en: 'Cleanup suggestions…', zh: '清理建议…' },
+  label: { vi: 'Làm sạch dữ liệu…', en: 'Data Cleanup…', zh: '数据清理…' },
   icon: 'rule-format',
   menu: 'data',
   edits: true,
@@ -511,7 +511,7 @@ export const cleanupSuggestions: Feature = {
 
 export const trimWhitespace: Feature = {
   id: 'trim-whitespace',
-  label: { vi: 'Cắt bỏ khoảng trắng', en: 'Trim whitespace', zh: '清除空格' },
+  label: { vi: 'Cắt khoảng trắng', en: 'Trim whitespace', zh: '清除空格' },
   icon: 'align-left',
   menu: 'data',
   edits: true,

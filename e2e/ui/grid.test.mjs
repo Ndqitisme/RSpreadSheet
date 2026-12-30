@@ -236,7 +236,7 @@ test('find and replace', async (t) => {
   await bar.locator('input').first().fill('cam');
   assert.match(await bar.innerText(), /1 \/ 2/);
   await bar.locator('input').nth(1).fill('quýt');
-  await bar.getByRole('button', { name: /Thay/ }).click();
+  await bar.getByRole('button', { name: 'Thay tất cả' }).click();
   assert.deepEqual([await s.show(0, 0), await s.show(2, 0)], ['quýt', 'quýt sành']);
 });
 

@@ -435,7 +435,7 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
           .querySelectorAll('.rs-rb-tile-label')
           .map((n) => n.children[0]?.textContent);
         assert.ok(captions.includes('Điền nhanh'), 'vi-VN Data tab must localize Flash Fill to Điền nhanh');
-        assert.ok(captions.includes('Xác thực DL'), 'vi-VN Data tab must localize Validation to Xác thực DL');
+        assert.ok(captions.includes('Xác thực dữ liệu'), 'vi-VN Data tab must localize Validation to Xác thực dữ liệu');
       }
     }
 

@@ -157,7 +157,11 @@ function openTextToColumns(host: FeatureHost): void {
         });
       };
 
-      const target = form.text(host.say({ vi: 'Ô đích', en: 'Destination', zh: '目标区域' }), formatRangeAddress({ ...source, endRow: source.startRow }));
+      const target = form.range(
+        host.say({ vi: 'Ô đích', en: 'Destination', zh: '目标区域' }),
+        formatRangeAddress({ ...source, endRow: source.startRow }),
+        { mode: 'cell' },
+      );
       const warning = form.note('');
       warning.classList.add('rs-dialog-warning');
       warning.setAttribute('role', 'status');
@@ -171,7 +175,7 @@ function openTextToColumns(host: FeatureHost): void {
           breaks: kind.value === 'fixed' ? breaks : null,
           formats,
         },
-        target: parseRangeAddress(target.value),
+        target: parseRangeAddress(target.value.replace(/\$/g, '')),
       });
 
       const warn = (replaced: number): void => {

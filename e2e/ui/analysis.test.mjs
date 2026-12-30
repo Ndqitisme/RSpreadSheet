@@ -21,7 +21,7 @@ test('Goal Seek finds the input, says when there is none, and undoes in one step
     ['Chữ', 'abc'],
   ]);
   await s.click(3, 1);
-  await command(s, 'Dữ liệu', 'Tìm giá trị đầu vào…');
+  await command(s, 'Dữ liệu', 'Tìm mục tiêu…');
   const dialog = s.host.getByRole('dialog');
   assert.equal(await dialog.getByLabel('Ô công thức').inputValue(), 'B4');
   await dialog.getByLabel('Kết quả cần đạt').fill('1.073,64');
@@ -39,7 +39,7 @@ test('Goal Seek finds the input, says when there is none, and undoes in one step
   assert.equal(await s.show(1, 1), '3%');
 
   await s.click(3, 1);
-  await command(s, 'Dữ liệu', 'Tìm giá trị đầu vào…');
+  await command(s, 'Dữ liệu', 'Tìm mục tiêu…');
   await dialog.getByLabel('Kết quả cần đạt').fill('5');
   await dialog.getByLabel('Bằng cách thay đổi ô').fill('B5');
   await s.keys.press('Enter');

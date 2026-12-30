@@ -25,7 +25,30 @@ function openNames(host: FeatureHost): void {
   host.openDialog({
     title: host.say({ vi: 'Quản lý tên', en: 'Name Manager', zh: '名称管理器' }),
     okLabel: host.say({ vi: 'Lưu', en: 'Save', zh: '保存' }),
+    widthPx: 540,
     build(form) {
+      let summaryTable: HTMLTableElement | null = null;
+      if (names.length > 0) {
+        summaryTable = form.table(
+          [
+            host.say({ vi: 'Tên', en: 'Name', zh: '名称' }),
+            host.say({ vi: 'Tham chiếu tới', en: 'Refers to', zh: '引用位置' }),
+            host.say({ vi: 'Dùng trong', en: 'Scope', zh: '范围' }),
+            host.say({ vi: 'Ghi chú', en: 'Comment', zh: '备注' }),
+          ],
+          names.map((n) => [n.name, n.formula, scopeOf(n), n.comment ?? '']),
+        );
+        const tbody = summaryTable.tBodies[0];
+        if (tbody) {
+          Array.from(tbody.rows).forEach((tr, idx) => {
+            tr.style.cursor = 'pointer';
+            tr.addEventListener('click', () => {
+              chosen.value = String(idx);
+              fill();
+            });
+          });
+        }
+      }
       chosen = form.select(host.say({ vi: 'Tên trong bảng tính', en: 'Names in this workbook', zh: '当前工作簿中的名称' }), [
         [NEW, host.say({ vi: '(Thêm tên mới)', en: '(New name)', zh: '（新建名称）' })],
         ...names.map((n, i): [string, string] => [String(i), `${n.name}  (${scopeOf(n)})`]),
@@ -38,7 +61,11 @@ function openNames(host: FeatureHost): void {
         ]);
       });
       name.placeholder = host.say({ vi: 'Doanh_thu', en: 'Sales', zh: '销售额' });
-      formula = form.text(host.say({ vi: 'Tham chiếu tới', en: 'Refers to', zh: '引用位置' }));
+      const activeSheetQuoted = quoteSheet(sheets[sheet]!.name);
+      formula = form.range(host.say({ vi: 'Tham chiếu tới', en: 'Refers to', zh: '引用位置' }), '', {
+        mode: 'formula-range',
+        sheetPrefix: activeSheetQuoted,
+      });
       comment = form.text(host.say({ vi: 'Ghi chú', en: 'Comment', zh: '备注' }), '', 255);
       const remove = form.button(host.say({ vi: 'Xóa tên này', en: 'Delete this name', zh: '删除此名称' }), () => {
         const gone = current();
@@ -46,15 +73,22 @@ function openNames(host: FeatureHost): void {
         host.edit((b) => b.setDefinedName!(gone.sheet, gone.name, ''));
         openNames(host);
       });
+      remove.style.alignSelf = 'flex-end';
       const fill = (): void => {
         const at = current();
         name.value = at?.name ?? '';
         scope.value = at?.sheet == null ? WORKBOOK : String(at.sheet);
         // Formulas know a name by its text and its scope.
-        name.disabled = scope.disabled = remove.disabled = at !== undefined;
+        name.disabled = scope.disabled = at !== undefined;
         remove.disabled = at === undefined;
-        formula.value = at?.formula ?? `=${quoteSheet(sheets[sheet]!.name)}!${absolute}`;
+        remove.hidden = at === undefined;
+        formula.value = at?.formula ?? `=${activeSheetQuoted}!${absolute}`;
         comment.value = at?.comment ?? '';
+        if (summaryTable?.tBodies[0]) {
+          Array.from(summaryTable.tBodies[0].rows).forEach((tr, idx) => {
+            tr.style.background = chosen.value === String(idx) ? 'var(--rs-accent-soft)' : '';
+          });
+        }
       };
       chosen.addEventListener('change', fill);
       fill();

@@ -9,7 +9,13 @@
 
 import type { IconName } from '@rspreadsheet/theme';
 import { featuresFor } from './features/index.js';
-import type { PrintFitMode, PrintOrientation, PrintPaperSize } from './print.js';
+import {
+  PRINT_PAPER_SIZE_OPTIONS,
+  formatPrintAreaA1,
+  type PrintFitMode,
+  type PrintOrientation,
+  type PrintPaperSize,
+} from './print.js';
 import type { RibbonDomHelpers, RibbonRenderContext } from './ribbon-dom.js';
 
 function buildHomeClipboardAndFontGroups(
@@ -51,8 +57,22 @@ function buildHomeClipboardAndFontGroups(
         h.edits(h.iconBtn('underline', msg.underline, () => ctx.onToggleStyleBool('underline'), 'underline', 'rs-rb-icon-cell')),
         h.edits(h.iconBtn('strikethrough', msg.strikethrough, () => ctx.onToggleStyleBool('strike'), 'strike', 'rs-rb-icon-cell')),
         h.edits(h.iconBtn('borders', msg.borders, (btn) => ctx.onOpenBordersMenu(btn), undefined, 'rs-rb-icon-cell')),
-        h.swatchBtn('fill-color', msg.fillColor, ctx.fillSwatchColor, (btn) => ctx.onOpenFillColorMenu(btn), 'rs-rb-swatch'),
-        h.swatchBtn('text-color', msg.textColor, ctx.textSwatchColor, (btn) => ctx.onOpenTextColorMenu(btn), 'rs-rb-swatch'),
+        h.swatchSplit({
+          icon: 'fill-color',
+          applyTitle: msg.fillColor,
+          openTitle: msg.swatchOpenFill,
+          color: ctx.fillSwatchColor,
+          onApply: () => ctx.onApplyFillSwatchColor(),
+          onOpen: (anchorEl) => ctx.onOpenFillColorMenu(anchorEl),
+        }),
+        h.swatchSplit({
+          icon: 'text-color',
+          applyTitle: msg.textColor,
+          openTitle: msg.swatchOpenText,
+          color: ctx.textSwatchColor,
+          onApply: () => ctx.onApplyTextSwatchColor(),
+          onOpen: (anchorEl) => ctx.onOpenTextColorMenu(anchorEl),
+        }),
       ],
     ]),
   ]);
@@ -104,6 +124,19 @@ function buildHomeAlignAndNumberGroups(
 
 function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
   const msg = ctx.messages;
+  const stylesGroup = h.group([
+    h.edits(
+      h.tileBtn({
+        icon: 'rule-format',
+        caption: msg.tileCondFormat,
+        ariaLabel: msg.condFormatTitle,
+        cmdId: 'conditional-format-tile',
+        hasPopup: true,
+        onClick: (btn) => ctx.onOpenCondFormatMenu(btn),
+      }),
+    ),
+  ]);
+
   const editingGroup = h.group([
     h.pairStack(
       h.edits(h.tileBtn({ icon: 'sum', caption: msg.tileAutoSum, ariaLabel: msg.quickSum, onClick: () => ctx.onQuickSum() })),
@@ -113,10 +146,12 @@ function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
       [
         h.edits(h.iconBtn('sort-asc', msg.sortAsc, () => ctx.onQuickSort(false), 'sort-asc', 'rs-rb-icon-cell')),
         h.edits(h.iconBtn('sort-desc', msg.sortDesc, () => ctx.onQuickSort(true), 'sort-desc', 'rs-rb-icon-cell')),
+        h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(!ctx.readOnly), 'find-replace', 'rs-rb-icon-cell'),
       ],
       [
         h.edits(h.iconBtn('freeze', msg.freezePanes, (btn) => ctx.onOpenFreezeMenu(btn), 'freeze', 'rs-rb-icon-cell')),
         h.edits(h.iconBtn('eraser', msg.clearMenuTitle, (btn) => ctx.onOpenClearMenu(btn), 'clear', 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('delete', msg.deleteCellsMenu, (btn) => ctx.onOpenDeleteCellsMenu(btn), 'delete-cells-menu', 'rs-rb-icon-cell')),
       ],
     ]),
   ]);
@@ -138,11 +173,11 @@ function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
     });
     menuBtns.push(featuresFor({ menu }, ctx.backend, true).length === 0 ? h.edits(pill) : pill);
   }
-  if (menuBtns.length === 0) return [editingGroup];
+  if (menuBtns.length === 0) return [stylesGroup, editingGroup];
   const grid = document.createElement('div');
   grid.className = 'rs-rb-menu-grid';
   for (const btn of menuBtns) grid.appendChild(btn);
-  return [editingGroup, h.group([grid])];
+  return [stylesGroup, editingGroup, h.group([grid])];
 }
 
 function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
@@ -153,14 +188,8 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
       h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
     ]),
     h.group([
-      h.pairStack(
-        h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, onClick: () => ctx.onInsertRows() })),
-        h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, onClick: () => ctx.onInsertCols() })),
-      ),
-      h.matrix([
-        [h.edits(h.pillBtn({ icon: 'delete', label: msg.btnDeleteRow, title: msg.deleteRow, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onDeleteRows() }))],
-        [h.edits(h.pillBtn({ icon: 'delete', label: msg.btnDeleteCol, title: msg.deleteCol, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onDeleteCols() }))],
-      ]),
+      h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, onClick: () => ctx.onInsertRows() })),
+      h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, onClick: () => ctx.onInsertCols() })),
     ]),
     h.group([
       h.edits(h.tileBtn({ icon: 'link', caption: msg.tileLink, ariaLabel: msg.tileLink, onClick: () => ctx.onRunFeature('edit-link') })),
@@ -176,51 +205,64 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
 function buildPageSetupMatrix(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
   const msg = ctx.messages;
   const setup = ctx.printSetup;
+  const baseFits: readonly (readonly [string, string])[] = [
+    ['fit-columns', msg.fitColumns],
+    ['fit-rows', msg.fitRows],
+    ['fit-sheet', msg.fitSheet],
+    ['actual', msg.actualSize],
+  ];
+  const fitOpts = setup.fitMode === 'fit-custom' ? [...baseFits, ['fit-custom', msg.fitCustom] as const] : baseFits;
+  const repN = Math.max(0, Math.trunc(setup.repeatHeaderRows));
+  const baseReps: readonly (readonly [string, string])[] = [['0', `${msg.repeatRows}: 0`], ['1', `${msg.repeatRows}: 1`], ['2', `${msg.repeatRows}: 1–2`]];
+  const repOpts = repN > 2 ? [...baseReps, [String(repN), `${msg.repeatRows}: 1–${repN}`] as const] : baseReps;
   return h.matrix([
     [
-      h.selectEl(
-        msg.paperSize,
-        [['A4', 'A4 (210 × 297 mm)'], ['Letter', 'Letter (8.5 × 11 in)'], ['A3', 'A3 (297 × 420 mm)']],
-        setup.paperSize,
-        (val) => ctx.onUpdatePrintSetup({ paperSize: val as PrintPaperSize }),
-        undefined,
-        'rs-rb-page-sel-a',
-      ),
-      h.selectEl(
-        msg.orientation,
-        [['portrait', msg.portrait], ['landscape', msg.landscape]],
-        setup.orientation,
-        (val) => ctx.onUpdatePrintSetup({ orientation: val as PrintOrientation }),
-        undefined,
-        'rs-rb-page-sel-b',
-      ),
+      h.selectEl(msg.paperSize, PRINT_PAPER_SIZE_OPTIONS, setup.paperSize, (val) => ctx.onUpdatePrintSetup({ paperSize: val as PrintPaperSize }), 'ribbon-paper-size', 'rs-rb-page-sel-a'),
+      h.selectEl(msg.orientation, [['portrait', msg.portrait], ['landscape', msg.landscape]], setup.orientation, (val) => ctx.onUpdatePrintSetup({ orientation: val as PrintOrientation }), 'ribbon-orientation', 'rs-rb-page-sel-b'),
     ],
     [
-      h.selectEl(
-        msg.fitMode,
-        [['fit-columns', msg.fitColumns], ['fit-sheet', msg.fitSheet], ['actual', msg.actualSize]],
-        setup.fitMode,
-        (val) => ctx.onUpdatePrintSetup({ fitMode: val as PrintFitMode }),
-        undefined,
-        'rs-rb-page-sel-a',
-      ),
-      h.selectEl(
-        msg.repeatRows,
-        [['0', `${msg.repeatRows}: 0`], ['1', `${msg.repeatRows}: 1`], ['2', `${msg.repeatRows}: 1–2`]],
-        String(setup.repeatHeaderRows),
-        (val) => ctx.onUpdatePrintSetup({ repeatHeaderRows: Number(val) }),
-        undefined,
-        'rs-rb-page-sel-b',
-      ),
+      h.selectEl(msg.fitMode, fitOpts, setup.fitMode, (val) => ctx.onUpdatePrintSetup({ fitMode: val as PrintFitMode }), 'ribbon-fit-mode', 'rs-rb-page-sel-a'),
+      h.selectEl(msg.repeatRows, repOpts, String(repN), (val) => ctx.onUpdatePrintSetup({ repeatHeaderRows: Number(val) }), 'ribbon-repeat-rows', 'rs-rb-page-sel-b'),
     ],
   ]);
 }
 
 function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
   const msg = ctx.messages;
+  const paText = formatPrintAreaA1(ctx.printSetup.printArea);
+  const paTip = paText ? `${msg.tilePrintArea}: ${paText}` : msg.tilePrintArea;
+  const printAreaBtn = h.edits(
+    h.tileBtn({
+      icon: 'layout-template',
+      caption: msg.tilePrintArea,
+      ariaLabel: paTip,
+      cmdId: 'print-area',
+      hasPopup: true,
+      onClick: (btn) => ctx.onOpenPrintAreaMenu(btn),
+    }),
+  );
+  if (paText) {
+    printAreaBtn.setAttribute('aria-pressed', 'true');
+  }
+  const pageBreaksBtn = h.tileBtn({
+    icon: 'columns-2',
+    caption: msg.tilePageBreaks,
+    ariaLabel: msg.tilePageBreaks,
+    cmdId: 'toggle-page-breaks',
+    onClick: () => ctx.onTogglePageBreaks(),
+  });
+  pageBreaksBtn.setAttribute('aria-pressed', ctx.showPageBreaks ? 'true' : 'false');
+
   return [
     h.group([
-      h.tileBtn({ icon: 'print', caption: msg.tilePrintSetup, ariaLabel: msg.printPdf, onClick: (btn) => ctx.onHostOrFallbackAction('print', btn) }),
+      h.tileBtn({
+        icon: 'print',
+        caption: msg.tilePrintSetup,
+        ariaLabel: msg.printPdf,
+        onClick: (btn) => ctx.onHostOrFallbackAction('print', btn),
+      }),
+      printAreaBtn,
+      pageBreaksBtn,
       buildPageSetupMatrix(ctx, h),
     ]),
     h.group([
@@ -228,7 +270,16 @@ function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers)
         h.tileBtn({ icon: 'grid-3x3', caption: msg.tileGridlines, ariaLabel: msg.tileGridlines, cmdId: 'toggle-gridlines', onClick: () => ctx.onRunFeature('toggle-gridlines') }),
         h.tileBtn({ icon: 'borders', caption: msg.tilePrintGridlines, ariaLabel: msg.showGridlines, cmdId: 'print-gridlines', onClick: () => ctx.onTogglePrintGridlines() }),
       ),
-      h.edits(h.tileBtn({ icon: 'fill-color', caption: msg.tileTabColor, ariaLabel: msg.tileTabColor, onClick: () => ctx.onRunFeature('sheet-color') })),
+      h.edits(
+        h.tileBtn({
+          icon: 'fill-color',
+          caption: msg.tileTabColor,
+          ariaLabel: msg.tileTabColor,
+          cmdId: 'tab-color-tile',
+          hasPopup: true,
+          onClick: () => ctx.onRunFeature('sheet-color'),
+        }),
+      ),
     ]),
     h.group([
       h.matrix([

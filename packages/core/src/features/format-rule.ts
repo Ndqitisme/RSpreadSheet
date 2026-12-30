@@ -367,7 +367,7 @@ function styleFields(host: FeatureHost, form: DialogForm, style: RuleStyle): () 
     host.say({ vi: 'Định dạng', en: 'Format with', zh: '格式设置为' }),
     [
       ...STYLES.map(([text], i) => [String(i), host.say(text)] as const),
-      ['-1', host.say({ vi: 'Định dạng tùy chỉnh', en: 'Custom format', zh: '自定义格式' })],
+      ['-1', host.say({ vi: 'Định dạng tùy chỉnh…', en: 'Custom format…', zh: '自定义格式…' })],
     ],
     String(known),
   );
@@ -518,6 +518,7 @@ export function openRuleDialog(
         : { vi: 'Quy tắc định dạng mới', en: 'New formatting rule', zh: '新建格式规则' },
     ),
     widthPx: 460,
+    ...(old ? {} : { initialFocusSelector: 'input.rs-input:not([data-rs-ref-edit])' }),
     build: (form) => {
       kind = form.select(
         host.say({ vi: 'Loại quy tắc', en: 'Rule type', zh: '规则类型' }),
@@ -532,8 +533,10 @@ export function openRuleDialog(
           : styleFields(host, part, 'style' in rule ? rule.style : STYLES[0]![1]);
       });
       kind.addEventListener('change', redraw);
-      appliesTo = form.text(
-        host.say({ vi: 'Áp dụng cho', en: 'Applies to', zh: '应用于' }), formatRanges(target.ranges, host.locale),
+      appliesTo = form.range(
+        host.say({ vi: 'Áp dụng cho', en: 'Applies to', zh: '应用于' }),
+        formatRanges(target.ranges, host.locale),
+        { mode: 'range' },
       );
     },
     submit: () => {

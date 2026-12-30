@@ -22,6 +22,24 @@ export function resolveRibbonDensityTier(toolbarWidthPx: number): RibbonDensityT
   return 'compact';
 }
 
+/**
+ * Applies the roomiest density whose active tab fits: labels differ in width per locale and per tab,
+ * so a short tab keeps its labels in a narrow window. `data-ribbon-tight` is the last step before arrows.
+ */
+export function fitRibbonDensity(toolbar: HTMLElement, toolbarWidthPx: number): void {
+  const steps: readonly (readonly [RibbonDensityTier, boolean])[] = [
+    ['full', false],
+    ['medium', false],
+    [resolveRibbonDensityTier(toolbarWidthPx) === 'compact' ? 'compact' : 'medium', true],
+  ];
+  for (const [tier, tight] of steps) {
+    toolbar.dataset['ribbonDensity'] = tier;
+    toolbar.dataset['ribbonTight'] = String(tight);
+    const track = toolbar.querySelector?.<HTMLElement>('.rs-ribbon-track');
+    if (!track || track.scrollWidth <= track.clientWidth + 2) return;
+  }
+}
+
 interface WholeItemClipInsets {
   readonly leftPx: number;
   readonly rightPx: number;
@@ -127,16 +145,22 @@ function syncRibbonStripGeometry(
     return;
   }
 
-  if (prevBtn) prevBtn.hidden = false;
+  const sl0 = track.scrollLeft || 0;
+  const atStart0 = sl0 <= 1;
+  if (prevBtn) prevBtn.hidden = atStart0;
   if (nextBtn) nextBtn.hidden = false;
 
   const currentVw = track.clientWidth || vw;
   const currentSw = track.scrollWidth || sw;
   const sl = track.scrollLeft || 0;
   const maxScroll = Math.max(0, currentSw - currentVw);
+  const atStart = sl <= 1;
+  const atEnd = sl >= maxScroll - 1;
 
-  setOverflowButtonDisabled(prevBtn, sl <= 1);
-  setOverflowButtonDisabled(nextBtn, sl >= maxScroll - 1);
+  if (prevBtn) prevBtn.hidden = atStart;
+  if (nextBtn) nextBtn.hidden = atEnd;
+  setOverflowButtonDisabled(prevBtn, atStart);
+  setOverflowButtonDisabled(nextBtn, atEnd);
 
   const boxes = measureTrackItems(track);
   const { leftPx, rightPx } = computeWholeItemClipInsets(currentVw, sl, boxes);
@@ -242,8 +266,17 @@ export function bindRibbonScrollableStrip(
 ): ScrollableStripBinding {
   const sync = (): void => syncRibbonStripGeometry(track, prevBtn, nextBtn);
   const onScroll = (): void => sync();
-  const onFocusIn = (e: FocusEvent): void =>
+  let pointerDown = false;
+  const onPointerDown = (): void => {
+    pointerDown = true;
+  };
+  const onPointerEnd = (): void => {
+    pointerDown = false;
+  };
+  const onFocusIn = (e: FocusEvent): void => {
+    if (pointerDown) return;
     revealFocusedRibbonItem(track, e.target as HTMLElement | null, sync);
+  };
   const onWheel = (e: WheelEvent): void => {
     const vw = track.clientWidth || 0;
     const sw = track.scrollWidth || 0;
@@ -262,6 +295,12 @@ export function bindRibbonScrollableStrip(
   const cleanPrev = bindOverflowNavButton(prevBtn, -1, (d) => stepRibbonStripByDirection(track, d, sync));
   const cleanNext = bindOverflowNavButton(nextBtn, 1, (d) => stepRibbonStripByDirection(track, d, sync));
   track.addEventListener('scroll', onScroll);
+  track.addEventListener('pointerdown', onPointerDown);
+  track.addEventListener('mousedown', onPointerDown);
+  track.addEventListener('pointerup', onPointerEnd);
+  track.addEventListener('pointercancel', onPointerEnd);
+  track.addEventListener('mouseup', onPointerEnd);
+  track.addEventListener('mouseleave', onPointerEnd);
   track.addEventListener('focusin', onFocusIn);
   wheelHost.addEventListener('wheel', onWheel, { passive: false });
 
@@ -271,6 +310,12 @@ export function bindRibbonScrollableStrip(
       cleanPrev();
       cleanNext();
       track.removeEventListener('scroll', onScroll);
+      track.removeEventListener('pointerdown', onPointerDown);
+      track.removeEventListener('mousedown', onPointerDown);
+      track.removeEventListener('pointerup', onPointerEnd);
+      track.removeEventListener('pointercancel', onPointerEnd);
+      track.removeEventListener('mouseup', onPointerEnd);
+      track.removeEventListener('mouseleave', onPointerEnd);
       track.removeEventListener('focusin', onFocusIn);
       wheelHost.removeEventListener('wheel', onWheel);
     },

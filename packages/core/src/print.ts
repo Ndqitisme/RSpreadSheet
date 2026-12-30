@@ -34,9 +34,12 @@ import {
   sortDrawingsByZOrder,
 } from './drawing-layer.js';
 
-export type PrintPaperSize = 'A4' | 'Letter' | 'A3' | 'Legal';
+export type PrintPaperSize = 'A4' | 'Letter' | 'A3' | 'Legal' | 'Custom';
 export type PrintOrientation = 'portrait' | 'landscape';
-export type PrintFitMode = 'actual' | 'fit-columns' | 'fit-sheet';
+export type PrintFitMode = 'actual' | 'fit-columns' | 'fit-rows' | 'fit-sheet' | 'fit-custom';
+export type PrintScope = 'active-sheet' | 'selection' | 'workbook';
+export type PrintPageOrder = 'down-then-over' | 'over-then-down';
+export type PrintMarginPreset = 'normal' | 'narrow' | 'wide' | 'custom';
 
 export interface PrintMarginsMm {
   readonly top: number;
@@ -49,23 +52,81 @@ export interface PrintMarginsMm {
 
 export interface PrintPageSetup {
   readonly paperSize: PrintPaperSize;
+  /** Optional custom paper width in millimeters when `paperSize === 'Custom'`. */
+  readonly customPaperWidthMm?: number;
+  /** Optional custom paper height in millimeters when `paperSize === 'Custom'`. */
+  readonly customPaperHeightMm?: number;
+  /** Alias for `customPaperWidthMm` when `paperSize === 'Custom'`. */
+  readonly customWidthMm?: number;
+  /** Alias for `customPaperHeightMm` when `paperSize === 'Custom'`. */
+  readonly customHeightMm?: number;
   readonly orientation: PrintOrientation;
   readonly fitMode: PrintFitMode;
   /** Zoom percentage `10..400` used when `fitMode === 'actual'`. Default: `100`. */
   readonly scalePercent: number;
+  /** Target horizontal page count (`0` = unbounded) when `fitMode === 'fit-custom'`. */
+  readonly fitToWidth?: number;
+  /** Target vertical page count (`0` = unbounded) when `fitMode === 'fit-custom'`. */
+  readonly fitToHeight?: number;
   readonly marginsMm: PrintMarginsMm;
+  readonly centerHorizontally?: boolean;
+  readonly centerVertically?: boolean;
+  readonly pageOrder?: PrintPageOrder;
   /** Number of top rows (`0..N`) repeated at the top of every vertical printed page. */
   readonly repeatHeaderRows: number;
   /** Number of left columns (`0..N`) repeated at the left of every horizontal printed page. */
   readonly repeatHeaderCols: number;
+  /** Explicit repeated row span `[startRow, endRow]` (0-based inclusive), if loaded from `.xlsx`. */
+  readonly titleRows?: readonly [number, number] | null;
+  /** Explicit repeated column span `[startCol, endCol]` (0-based inclusive), if loaded from `.xlsx`. */
+  readonly titleCols?: readonly [number, number] | null;
   readonly showGridlines: boolean;
   readonly showHeadings: boolean;
+  readonly blackAndWhite?: boolean;
   readonly printArea?: CellRange | null;
+  readonly hasExplicitHeader?: boolean;
+  readonly hasExplicitFooter?: boolean;
   /** Optional header template supporting Excel dynamic tokens (`&P`, `&N`, `&D`, `&F`, `&A`). */
   readonly headerTemplate?: string;
   /** Optional footer template supporting Excel dynamic tokens (`&P`, `&N`, `&D`, `&F`, `&A`). */
   readonly footerTemplate?: string;
 }
+
+export interface PrintRenderOverride extends Partial<PrintPageSetup> {
+  readonly scope?: PrintScope;
+  readonly selectionRange?: CellRange | null;
+  readonly ignorePrintArea?: boolean;
+  readonly locale?: string;
+  readonly printDateText?: string;
+}
+
+export interface PrintPlanSummary {
+  readonly totalPages: number;
+  readonly rawTotalPages: number;
+  readonly scale: number;
+  readonly paperWidthMm: number;
+  readonly paperHeightMm: number;
+  readonly printableWidthPx: number;
+  readonly printableHeightPx: number;
+  readonly printArea: CellRange | null;
+  readonly explicitPrintArea: CellRange | null;
+  readonly rowBreaks: readonly number[];
+  readonly colBreaks: readonly number[];
+}
+
+export const EMPTY_PRINT_PLAN_SUMMARY: PrintPlanSummary = Object.freeze({
+  totalPages: 1,
+  rawTotalPages: 0,
+  scale: 1,
+  paperWidthMm: 210,
+  paperHeightMm: 297,
+  printableWidthPx: 659.3,
+  printableHeightPx: 978.5,
+  printArea: null,
+  explicitPrintArea: null,
+  rowBreaks: Object.freeze([]),
+  colBreaks: Object.freeze([]),
+});
 
 export const PAPER_DIMENSIONS_MM: Readonly<
   Record<PrintPaperSize, { readonly widthMm: number; readonly heightMm: number }>
@@ -74,7 +135,15 @@ export const PAPER_DIMENSIONS_MM: Readonly<
   Letter: Object.freeze({ widthMm: 215.9, heightMm: 279.4 }),
   A3: Object.freeze({ widthMm: 297, heightMm: 420 }),
   Legal: Object.freeze({ widthMm: 215.9, heightMm: 355.6 }),
+  Custom: Object.freeze({ widthMm: 210, heightMm: 297 }),
 });
+
+export const PRINT_PAPER_SIZE_OPTIONS: readonly (readonly [PrintPaperSize, string])[] = Object.freeze([
+  ['A4', 'A4 (210 × 297 mm)'],
+  ['Letter', 'Letter (8.5 × 11 in)'],
+  ['A3', 'A3 (297 × 420 mm)'],
+  ['Legal', 'Legal (8.5 × 14 in)'],
+]);
 
 export const DEFAULT_PRINT_MARGINS_MM: PrintMarginsMm = Object.freeze({
   top: 19.05,
@@ -84,6 +153,86 @@ export const DEFAULT_PRINT_MARGINS_MM: PrintMarginsMm = Object.freeze({
   header: 7.62,
   footer: 7.62,
 });
+
+export const EXCEL_MARGIN_PRESETS_MM: Readonly<
+  Record<Exclude<PrintMarginPreset, 'custom'>, PrintMarginsMm>
+> = Object.freeze({
+  normal: DEFAULT_PRINT_MARGINS_MM,
+  narrow: Object.freeze({
+    top: 19.05,
+    right: 6.35,
+    bottom: 19.05,
+    left: 6.35,
+    header: 7.62,
+    footer: 7.62,
+  }),
+  wide: Object.freeze({
+    top: 25.4,
+    right: 25.4,
+    bottom: 25.4,
+    left: 25.4,
+    header: 12.7,
+    footer: 12.7,
+  }),
+});
+
+export function detectPrintMarginPreset(margins: PrintMarginsMm): PrintMarginPreset {
+  const close = (a: number, b: number): boolean => Math.abs(a - b) <= 0.2;
+  for (const key of ['normal', 'narrow', 'wide'] as const) {
+    const p = EXCEL_MARGIN_PRESETS_MM[key];
+    if (
+      close(margins.top, p.top) &&
+      close(margins.right, p.right) &&
+      close(margins.bottom, p.bottom) &&
+      close(margins.left, p.left)
+    ) {
+      return key;
+    }
+  }
+  return 'custom';
+}
+
+export function formatPrintAreaA1(range: CellRange | null | undefined): string {
+  if (!range) return '';
+  const r = normalizeRange(range);
+  const start = `${colIndexToLetters(r.startCol)}${r.startRow + 1}`;
+  const end = `${colIndexToLetters(r.endCol)}${r.endRow + 1}`;
+  return start === end ? start : `${start}:${end}`;
+}
+
+export function parseTupleRange(raw: unknown): CellRange | null {
+  if (Array.isArray(raw) && raw.length >= 4) {
+    const r1 = Number(raw[0]);
+    const c1 = Number(raw[1]);
+    const r2 = Number(raw[2]);
+    const c2 = Number(raw[3]);
+    if ([r1, c1, r2, c2].every(Number.isFinite)) {
+      return normalizeRange({ startRow: r1, startCol: c1, endRow: r2, endCol: c2 });
+    }
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as Partial<CellRange>;
+    if (
+      typeof obj.startRow === 'number' &&
+      typeof obj.startCol === 'number' &&
+      typeof obj.endRow === 'number' &&
+      typeof obj.endCol === 'number'
+    ) {
+      return normalizeRange(obj as CellRange);
+    }
+  }
+  return null;
+}
+
+export function mergePrintPageSetup(
+  base: PrintPageSetup,
+  patch: Partial<PrintPageSetup>,
+): PrintPageSetup {
+  return {
+    ...base,
+    ...patch,
+    marginsMm: patch.marginsMm ? { ...base.marginsMm, ...patch.marginsMm } : base.marginsMm,
+  };
+}
 
 export function defaultPrintFooterTemplate(locale?: string): string {
   const lc = String(locale ?? '').trim().toLowerCase();
@@ -97,13 +246,22 @@ export const DEFAULT_PRINT_PAGE_SETUP: PrintPageSetup = Object.freeze({
   orientation: 'portrait',
   fitMode: 'fit-columns',
   scalePercent: 100,
+  fitToWidth: 1,
+  fitToHeight: 0,
   marginsMm: DEFAULT_PRINT_MARGINS_MM,
+  centerHorizontally: false,
+  centerVertically: false,
+  pageOrder: 'down-then-over',
   repeatHeaderRows: 0,
   repeatHeaderCols: 0,
+  titleRows: null,
+  titleCols: null,
   showGridlines: true,
   showHeadings: false,
-  headerTemplate: '&F — &A',
-  footerTemplate: 'Trang &P / &N',
+  blackAndWhite: false,
+  printArea: null,
+  headerTemplate: '',
+  footerTemplate: '',
 });
 
 const PX_PER_MM_96DPI = 96 / 25.4;
@@ -141,8 +299,22 @@ export interface PrintPaginationResult {
 export function resolvePaperDimensionsMm(
   paperSize: PrintPaperSize,
   orientation: PrintOrientation,
+  customWidthMm?: number,
+  customHeightMm?: number,
 ): { readonly widthMm: number; readonly heightMm: number } {
-  const base = PAPER_DIMENSIONS_MM[paperSize] ?? PAPER_DIMENSIONS_MM.A4;
+  const base =
+    paperSize === 'Custom'
+      ? {
+          widthMm:
+            typeof customWidthMm === 'number' && Number.isFinite(customWidthMm) && customWidthMm >= 40
+              ? customWidthMm
+              : PAPER_DIMENSIONS_MM.A4.widthMm,
+          heightMm:
+            typeof customHeightMm === 'number' && Number.isFinite(customHeightMm) && customHeightMm >= 40
+              ? customHeightMm
+              : PAPER_DIMENSIONS_MM.A4.heightMm,
+        }
+      : (PAPER_DIMENSIONS_MM[paperSize] ?? PAPER_DIMENSIONS_MM.A4);
   return orientation === 'landscape'
     ? { widthMm: base.heightMm, heightMm: base.widthMm }
     : { widthMm: base.widthMm, heightMm: base.heightMm };
@@ -230,22 +402,23 @@ export function paginateSheetForPrint(
   const { widthMm: paperWidthMm, heightMm: paperHeightMm } = resolvePaperDimensionsMm(
     setup.paperSize,
     setup.orientation,
+    setup.customWidthMm ?? setup.customPaperWidthMm,
+    setup.customHeightMm ?? setup.customPaperHeightMm,
   );
 
   const printableWidthMm = Math.max(
     30,
     paperWidthMm - setup.marginsMm.left - setup.marginsMm.right,
   );
-  const headerReserveMm = setup.headerTemplate ? Math.max(6, setup.marginsMm.header) : 0;
-  const footerReserveMm = setup.footerTemplate ? Math.max(6, setup.marginsMm.footer) : 0;
-  const printableHeightMm = Math.max(
-    30,
-    paperHeightMm -
-      setup.marginsMm.top -
-      setup.marginsMm.bottom -
-      headerReserveMm * 0.5 -
-      footerReserveMm * 0.5,
-  );
+  const hasHeader = Boolean(setup.headerTemplate && setup.headerTemplate.trim().length > 0);
+  const hasFooter = Boolean(setup.footerTemplate && setup.footerTemplate.trim().length > 0);
+  const effectiveTopMm = hasHeader
+    ? Math.max(setup.marginsMm.top, setup.marginsMm.header + 4)
+    : setup.marginsMm.top;
+  const effectiveBottomMm = hasFooter
+    ? Math.max(setup.marginsMm.bottom, setup.marginsMm.footer + 4)
+    : setup.marginsMm.bottom;
+  const printableHeightMm = Math.max(30, paperHeightMm - effectiveTopMm - effectiveBottomMm);
 
   const printableWidthPx = printableWidthMm * PX_PER_MM_96DPI;
   const printableHeightPx = printableHeightMm * PX_PER_MM_96DPI;
@@ -309,24 +482,45 @@ export function paginateSheetForPrint(
   const totalUnscaledHeight = headingH + repeatedRowsHeight + bodyRowsHeight;
 
   let scale = Math.min(4, Math.max(0.1, setup.scalePercent / 100));
+  const fitW = Math.max(0, Math.trunc(setup.fitToWidth ?? 1));
+  const fitH = Math.max(0, Math.trunc(setup.fitToHeight ?? 1));
   if (setup.fitMode === 'fit-columns') {
     scale =
       totalUnscaledWidth > printableWidthPx
         ? Math.max(0.1, printableWidthPx / totalUnscaledWidth)
         : 1.0;
+  } else if (setup.fitMode === 'fit-rows') {
+    scale =
+      totalUnscaledHeight > printableHeightPx
+        ? Math.max(0.1, printableHeightPx / totalUnscaledHeight)
+        : 1.0;
   } else if (setup.fitMode === 'fit-sheet') {
     const sx = totalUnscaledWidth > 0 ? printableWidthPx / totalUnscaledWidth : 1;
     const sy = totalUnscaledHeight > 0 ? printableHeightPx / totalUnscaledHeight : 1;
     scale = Math.max(0.1, Math.min(1.0, sx, sy));
+  } else if (setup.fitMode === 'fit-custom') {
+    const sx =
+      fitW > 0 && totalUnscaledWidth > 0
+        ? (printableWidthPx * fitW) / totalUnscaledWidth
+        : 1.0;
+    const sy =
+      fitH > 0 && totalUnscaledHeight > 0
+        ? (printableHeightPx * fitH) / totalUnscaledHeight
+        : 1.0;
+    scale = Math.max(0.1, Math.min(1.0, sx, sy));
   }
 
   const unscaledColBudget =
-    setup.fitMode === 'fit-columns' || setup.fitMode === 'fit-sheet'
+    setup.fitMode === 'fit-columns' ||
+    setup.fitMode === 'fit-sheet' ||
+    (setup.fitMode === 'fit-custom' && fitW === 1)
       ? Number.POSITIVE_INFINITY
       : Math.max(40, printableWidthPx / scale - headingW - repeatedColsWidth);
 
   const unscaledRowBudget =
-    setup.fitMode === 'fit-sheet'
+    setup.fitMode === 'fit-rows' ||
+    setup.fitMode === 'fit-sheet' ||
+    (setup.fitMode === 'fit-custom' && fitH === 1)
       ? Number.POSITIVE_INFINITY
       : Math.max(24, printableHeightPx / scale - headingH - repeatedRowsHeight);
 
@@ -349,30 +543,38 @@ export function paginateSheetForPrint(
       : sliceAxisWholeCells(bodyRowCandidates, rowSize, unscaledRowBudget, rowMergeSpans);
 
   const rawSlices: Omit<PrintPageSlice, 'pageNumber' | 'totalPages'>[] = [];
+  const pushBandPair = (colGroup: number[], rowGroup: number[]): void => {
+    const colsOnPage = [...repeatedCols, ...colGroup];
+    const rowsOnPage = [...repeatedRows, ...rowGroup];
+    if (colsOnPage.length === 0 && rowsOnPage.length === 0) return;
+    const contentW =
+      (headingW + colsOnPage.reduce((sum, c) => sum + colSize(c), 0)) * scale;
+    const contentH =
+      (headingH + rowsOnPage.reduce((sum, r) => sum + rowSize(r), 0)) * scale;
+    rawSlices.push({
+      repeatedRows,
+      bodyRows: rowGroup,
+      repeatedCols,
+      bodyCols: colGroup,
+      scale,
+      paperWidthMm,
+      paperHeightMm,
+      contentWidthPx: contentW,
+      contentHeightPx: contentH,
+    });
+  };
 
-  // Standard Excel Down-then-Over traversal
-  for (const colGroup of colPages) {
+  if (setup.pageOrder === 'over-then-down') {
     for (const rowGroup of rowPages) {
-      const colsOnPage = [...repeatedCols, ...colGroup];
-      const rowsOnPage = [...repeatedRows, ...rowGroup];
-      if (colsOnPage.length === 0 && rowsOnPage.length === 0) continue;
-
-      const contentW =
-        (headingW + colsOnPage.reduce((sum, c) => sum + colSize(c), 0)) * scale;
-      const contentH =
-        (headingH + rowsOnPage.reduce((sum, r) => sum + rowSize(r), 0)) * scale;
-
-      rawSlices.push({
-        repeatedRows,
-        bodyRows: rowGroup,
-        repeatedCols,
-        bodyCols: colGroup,
-        scale,
-        paperWidthMm,
-        paperHeightMm,
-        contentWidthPx: contentW,
-        contentHeightPx: contentH,
-      });
+      for (const colGroup of colPages) {
+        pushBandPair(colGroup, rowGroup);
+      }
+    }
+  } else {
+    for (const colGroup of colPages) {
+      for (const rowGroup of rowPages) {
+        pushBandPair(colGroup, rowGroup);
+      }
     }
   }
 
@@ -415,6 +617,73 @@ export interface GeneratePrintHtmlOptions {
   readonly printDateText?: string;
   /** Locale used for `<html lang="...">` and fallback default page footer when `footerTemplate` is omitted. */
   readonly locale?: string;
+  /** Optional 1-based start page (`1..totalPages`). */
+  readonly startPage?: number;
+  /** Optional 1-based inclusive end page (`0` or omitted = all pages). */
+  readonly endPage?: number;
+}
+
+export function computePrintPlanFromSnapshot(
+  snapshot: PrintSheetSnapshot,
+  setup: PrintPageSetup = DEFAULT_PRINT_PAGE_SETUP,
+  override?: PrintRenderOverride,
+): PrintPlanSummary {
+  const effectiveSetup = resolveEffectiveSetupForOverride(setup, override);
+  const pagination = paginateSheetForPrint(snapshot, effectiveSetup);
+  const explicitArea =
+    override?.ignorePrintArea || override?.scope === 'selection'
+      ? null
+      : setup.printArea
+        ? normalizeRange(setup.printArea)
+        : null;
+  const printArea = effectiveSetup.printArea
+    ? normalizeRange(effectiveSetup.printArea)
+    : {
+        startRow: 0,
+        startCol: 0,
+        endRow: Math.max(0, snapshot.usedEndRow),
+        endCol: Math.max(0, snapshot.usedEndCol),
+      };
+  const rowBreakSet = new Set<number>();
+  const colBreakSet = new Set<number>();
+  for (let i = 1; i < pagination.pages.length; i++) {
+    const prev = pagination.pages[i - 1]!;
+    const cur = pagination.pages[i]!;
+    if (cur.bodyRows.length > 0 && prev.bodyRows.length > 0 && cur.bodyRows[0]! > prev.bodyRows[0]!) {
+      rowBreakSet.add(cur.bodyRows[0]!);
+    }
+    if (cur.bodyCols.length > 0 && prev.bodyCols.length > 0 && cur.bodyCols[0]! > prev.bodyCols[0]!) {
+      colBreakSet.add(cur.bodyCols[0]!);
+    }
+  }
+  return {
+    totalPages: Math.max(1, pagination.pages.length),
+    rawTotalPages: pagination.pages.length,
+    scale: pagination.scale,
+    paperWidthMm: pagination.paperWidthMm,
+    paperHeightMm: pagination.paperHeightMm,
+    printableWidthPx: pagination.printableWidthPx,
+    printableHeightPx: pagination.printableHeightPx,
+    printArea,
+    explicitPrintArea: explicitArea,
+    rowBreaks: [...rowBreakSet].sort((a, b) => a - b),
+    colBreaks: [...colBreakSet].sort((a, b) => a - b),
+  };
+}
+
+export function resolveEffectiveSetupForOverride(
+  base: PrintPageSetup,
+  override?: PrintRenderOverride,
+): PrintPageSetup {
+  if (!override) return base;
+  const merged = mergePrintPageSetup(base, override);
+  if (override.scope === 'selection' && override.selectionRange) {
+    return { ...merged, printArea: normalizeRange(override.selectionRange) };
+  }
+  if (override.ignorePrintArea) {
+    return { ...merged, printArea: null };
+  }
+  return merged;
 }
 
 function expandHeaderFooterTokens(
@@ -1107,15 +1376,17 @@ function buildPrintCellStyle(
   hPx: number,
   scale: number,
   showGridlines: boolean,
+  blackAndWhite = false,
 ): string {
   // CRITICAL RULE (docs/DESIGN.md §3.4(5)):
   // Print output ALWAYS uses raw stored workbook colors on pure white paper (#FFFFFF) with
   // InkOnLightFill (#22252A) default ink — completely ignoring Dark Mode CellInkMap!
   const defaultInk = LIGHT_CANVAS_TOKENS.inkOnLightFill; // #22252A
-  const bgHex = normalizePrintHex(cell.style.bgColor) ?? '#FFFFFF';
-  const fgHex =
-    normalizePrintHex(cell.style.fgColor) ??
-    (cell.valueKind === 'error' ? LIGHT_CANVAS_TOKENS.error : defaultInk);
+  const bgHex = blackAndWhite ? '#FFFFFF' : (normalizePrintHex(cell.style.bgColor) ?? '#FFFFFF');
+  const fgHex = blackAndWhite
+    ? defaultInk
+    : (normalizePrintHex(cell.style.fgColor) ??
+      (cell.valueKind === 'error' ? LIGHT_CANVAS_TOKENS.error : defaultInk));
 
   const fontPt = (cell.style.fontSizePt ?? 10) * scale;
   const fontPx = Math.max(7, Math.round(((fontPt * 96) / 72) * 100) / 100);
@@ -1165,7 +1436,7 @@ function buildPrintCellStyle(
     edge: NonNullable<PrintCellSnapshot['style']['borders']>['top'],
   ): string => {
     if (!edge || edge.style === 'none') return gridBorder;
-    const c = normalizePrintHex(edge.color) ?? '#22252A';
+    const c = blackAndWhite ? '#22252A' : (normalizePrintHex(edge.color) ?? '#22252A');
     switch (edge.style) {
       case 'medium':
         return `1.5px solid ${c}`;
@@ -1200,7 +1471,12 @@ export function generatePrintDocumentHtml(
   options: GeneratePrintHtmlOptions = {},
 ): string {
   const pagination = paginateSheetForPrint(snapshot, setup);
-  const { paperWidthMm, paperHeightMm, pages } = pagination;
+  const { paperWidthMm, paperHeightMm } = pagination;
+  const totalCount = pagination.pages.length;
+  const lo = Math.max(1, Math.min(totalCount, Math.trunc(options.startPage ?? 1)));
+  const hiRaw = options.endPage && options.endPage > 0 ? Math.trunc(options.endPage) : totalCount;
+  const hi = Math.max(lo, Math.min(totalCount, hiRaw));
+  const pages = pagination.pages.slice(lo - 1, hi);
   const dateText = options.printDateText ?? new Date().toISOString().slice(0, 10);
 
   const normalizedMerges = snapshot.merges.map((m) => normalizeRange(m));
@@ -1323,7 +1599,14 @@ export function generatePrintDocumentHtml(
           (span && span.rowSpan > 1 ? ` rowspan="${span.rowSpan}"` : '') +
           (span && span.colSpan > 1 ? ` colspan="${span.colSpan}"` : '');
         const numClass = cell.valueKind === 'number' ? ' class="rs-tabular-nums"' : '';
-        const css = buildPrintCellStyle(cell, wPx, hPx, page.scale, setup.showGridlines);
+        const css = buildPrintCellStyle(
+          cell,
+          wPx,
+          hPx,
+          page.scale,
+          setup.showGridlines,
+          Boolean(setup.blackAndWhite),
+        );
 
         const contentHtml = cell.checkbox
           ? renderVectorCheckboxSvg(
@@ -1347,12 +1630,7 @@ export function generatePrintDocumentHtml(
       workbookTitle: snapshot.workbookTitle,
       sheetName: snapshot.sheetName,
     });
-    const effectiveFooterTemplate =
-      options.locale &&
-      (setup.footerTemplate === undefined ||
-        setup.footerTemplate === DEFAULT_PRINT_PAGE_SETUP.footerTemplate)
-        ? defaultPrintFooterTemplate(options.locale)
-        : setup.footerTemplate;
+    const effectiveFooterTemplate = setup.footerTemplate ?? '';
     const footerText = expandHeaderFooterTokens(effectiveFooterTemplate, {
       pageNumber: page.pageNumber,
       totalPages: page.totalPages,
@@ -1385,12 +1663,17 @@ export function generatePrintDocumentHtml(
       ? `<div class="rs-print-sheet-wrap" style="position:relative;display:inline-block;width:${page.contentWidthPx.toFixed(2)}px;height:${page.contentHeightPx.toFixed(2)}px;">${tableHtml}${drawingsOverlayHtml}</div>`
       : tableHtml;
 
+    const bodyAlignStyle =
+      (setup.centerHorizontally || setup.centerVertically)
+        ? ` style="display:flex;justify-content:${setup.centerHorizontally ? 'center' : 'flex-start'};align-items:${setup.centerVertically ? 'center' : 'flex-start'};"`
+        : '';
+
     return (
       `<section class="rs-print-page" data-page="${page.pageNumber}" style="width:${paperWidthMm}mm;min-height:${paperHeightMm}mm;padding:${setup.marginsMm.top}mm ${setup.marginsMm.right}mm ${setup.marginsMm.bottom}mm ${setup.marginsMm.left}mm;${breakCss}">` +
       (headerText
         ? `<header class="rs-print-hf rs-print-header">${escapeHtml(headerText)}</header>`
         : '') +
-      `<div class="rs-print-body">${bodyInnerHtml}</div>` +
+      `<div class="rs-print-body"${bodyAlignStyle}>${bodyInnerHtml}</div>` +
       (footerText
         ? `<footer class="rs-print-hf rs-print-footer rs-tabular-nums">${escapeHtml(footerText)}</footer>`
         : '') +

@@ -55,6 +55,10 @@ export interface FeatureHost {
   setFocusCrosshair?(enabled: boolean): void;
   /** Refreshes view-only chrome (e.g. active local Filter View banner) after local view mutations. */
   syncViewState?(localOnly?: boolean): void;
+  /** Opens the 1-click Excel swatch popover for a worksheet tab color (`P1-6`). */
+  openTabColorPopover?(sheetIndex: number): boolean;
+  /** Subscribes to active cell / selection changes while a docked inspector is open (`P1-11`). */
+  subscribeSelectionChange?(listener: () => void): () => void;
 }
 
 export interface Feature {

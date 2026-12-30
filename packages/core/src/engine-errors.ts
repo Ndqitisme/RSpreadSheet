@@ -87,16 +87,32 @@ const FORMULA_REASON_RULES: ReadonlyArray<readonly [RegExp, string, string]> = [
   [/invalid/i, 'định dạng tham chiếu hoặc hằng số không hợp lệ', '引用格式或常量写法无效'],
 ];
 
+const EN_FORMULA_TOKEN_LABELS: Readonly<Record<string, string>> = {
+  Eof: 'end of formula', ArgSep: 'argument separator', ArrayColSep: 'array column separator',
+  Semicolon: '";"', LParen: '"("', RParen: '")"', LBrace: '"{"', RBrace: '"}"',
+  Plus: '"+"', Minus: '"-"', Star: '"*"', Slash: '"/"', Caret: '"^"', Percent: '"%"',
+  Amp: '"&"', Colon: '":"', Bang: '"!"', Eq: '"="', Ne: '"<>"', Lt: '"<"', Le: '"<="', Gt: '">"', Ge: '">="',
+};
+
+function humanizeEnglishFormulaReason(trimmed: string): string {
+  return trimmed
+    .replace(/\bunexpected token Eof(?:\s+in\s+expression)?\b/gi, 'unexpected end of formula')
+    .replace(
+      /\btoken\s+([A-Za-z]+)(?:\([^)]*\))?(?:\s+in\s+expression)?/g,
+      (_m, tok: string) => EN_FORMULA_TOKEN_LABELS[tok] ?? tok.toLowerCase(),
+    );
+}
+
 function translateFormulaParserReason(reason: string, lang: EngineErrorLocale): string {
   const trimmed = reason.trim();
-  if (lang === 'en') return trimmed;
+  if (lang === 'en') return humanizeEnglishFormulaReason(trimmed);
   for (const [pattern, viText, zhText] of FORMULA_REASON_RULES) {
     if (pattern.test(trimmed)) {
       return lang === 'vi' ? viText : zhText;
     }
   }
   return lang === 'zh'
-    ? '请检查括号、引号与参数分隔符'
+    ? '检查括号、引号与参数分隔符'
     : 'kiểm tra dấu ngoặc, dấu nháy và dấu phân tách tham số';
 }
 
@@ -160,6 +176,11 @@ const STATIC_WASM_ERRORS: Readonly<Record<string, LocalizedTriple>> = {
     vi: 'Các ô đã cắt không còn trong bảng tính; cắt lại, sau đó dán.',
     en: 'The cut cells are no longer in the workbook; cut again, then paste.',
     zh: '已剪切的单元格已不存在于工作簿中；请重新剪切后再粘贴。',
+  },
+  WASM_CUT_FILTERED_ROWS: {
+    vi: 'Không thể cắt hoặc di chuyển vùng ô chứa dòng đang ẩn bởi bộ lọc; xóa bộ lọc hoặc chọn vùng các dòng hiển thị liền kề, sau đó thực hiện lại.',
+    en: 'Cannot cut or move a range across rows hidden by a filter; clear the filter or select contiguous visible rows, then try again.',
+    zh: '无法跨筛选隐藏行剪切或移动单元格区域；请先清除筛选，或仅选择连续的可见行后重试。',
   },
   WASM_SERIES_START: {
     vi: 'Ô đầu tiên của vùng chọn cần chứa số hoặc ngày; nhập giá trị bắt đầu, sau đó điền chuỗi.',
@@ -305,17 +326,17 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
     const m = /at byte (\d+):\s*(.+?)\.?$/i.exec(enPart);
     if (!m) {
       return pick(lang, {
-        vi: 'Công thức không hợp lệ; kiểm tra dấu ngoặc và dấu phân cách tham số.',
-        en: 'Invalid formula syntax.',
-        zh: '公式语法错误，请检查括号与参数分隔符。',
+        vi: 'Công thức sai cú pháp. Kiểm tra toán tử, dấu ngoặc hoặc nhấn Esc để hủy.',
+        en: 'Formula syntax error. Check operators and parentheses, or press Esc to cancel.',
+        zh: '公式语法错误。检查运算符与括号，或按 Esc 取消。',
       });
     }
     const bytePos = m[1] ?? '0';
     const localizedReason = translateFormulaParserReason(m[2] ?? '', lang);
     return pick(lang, {
-      vi: `Công thức không hợp lệ tại vị trí ${bytePos}: ${localizedReason}.`,
-      en: `Invalid formula syntax at byte ${bytePos}: ${localizedReason}.`,
-      zh: `公式语法错误（位置 ${bytePos}）：${localizedReason}。`,
+      vi: `Công thức sai cú pháp tại vị trí ${bytePos} (${localizedReason}). Kiểm tra toán tử, dấu ngoặc hoặc nhấn Esc để hủy.`,
+      en: `Formula syntax error at position ${bytePos} (${localizedReason}). Check operators and parentheses, or press Esc to cancel.`,
+      zh: `公式语法错误（位置 ${bytePos}：${localizedReason}）。检查运算符与括号，或按 Esc 取消。`,
     });
   },
   WASM_INVALID_EXTERNAL_LINK(lang, enPart) {
@@ -364,7 +385,7 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
     if (lang === 'vi') {
       const inner = rawDetail ? translateWorkbookDetail(rawDetail, 'vi') : '';
       return inner
-        ? `Thao tác trang tính không hợp lệ (${inner}).`
+        ? `Thao tác trang tính không hợp lệ: ${inner}.`
         : 'Thao tác trang tính không hợp lệ.';
     }
     return enPart;
@@ -377,7 +398,7 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
  */
 export function localizeWasmEngineErrorMessage(message: string, locale: string): string {
   const lang = resolveErrorLocale(locale);
-  const parts = /^\[([A-Z0-9_]+)\]\s*(.+?)\s*\/\s*(.+)$/s.exec(message);
+  const parts = /^\[([A-Z0-9_]+)\]\s*(.+?)\s+\/\s+(.+)$/s.exec(message);
   const code = parts?.[1] ?? /^\[([A-Z0-9_]+)\]/.exec(message)?.[1] ?? '';
   const viPart = parts?.[2] ?? message;
   const enPart = parts?.[3] ?? message;

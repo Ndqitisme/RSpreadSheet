@@ -467,14 +467,13 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStr
     tabsBundle.nextBtn,
     tabsBundle.shell,
   );
-  let revealedActiveTab = false;
+  let revealedAtWidth = 0;
   const syncTabsWithActiveReveal = (): void => {
     tabsBinding.sync();
-    if (revealedActiveTab) return;
     const vp = tabsBundle.viewport;
     const vw = vp.clientWidth || 0;
-    if (vw <= 0) return;
-    revealedActiveTab = true;
+    if (vw <= 0 || vw === revealedAtWidth) return;
+    revealedAtWidth = vw;
     const activeEl = vp.querySelector<HTMLElement>('.rs-ribbon-tab[aria-checked="true"]');
     if (!activeEl || vp.scrollWidth <= vw + 2) return;
     const vpRect = vp.getBoundingClientRect?.();

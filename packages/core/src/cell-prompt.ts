@@ -15,9 +15,10 @@ import {
 } from './dv-chips.js';
 import type { ValidationListItem } from './rules.js';
 
-const ARROW_WIDTH_PX = 20;
+const ARROW_SIZE_PX = 18;
+const ARROW_INSET_RIGHT_PX = 2;
 const LIST_MIN_WIDTH_PX = 160;
-const GAP_PX = 4;
+const GAP_PX = 6;
 
 export interface CellPromptHost {
   readonly backend: SheetBackend;
@@ -26,6 +27,8 @@ export interface CellPromptHost {
   readonly stageSize?: { readonly width: number; readonly height: number };
   /** `null` while nothing may be entered. */
   readonly activeCell: CellCoord | null;
+  /** `true` while the user is actively typing/editing inside the cell or Formula Bar. */
+  readonly isEditing?: boolean;
   readonly themeMode?: ThemeMode;
   readonly texts: {
     readonly openList: string;
@@ -92,24 +95,36 @@ export class CellPrompt {
     }
     this.box = box;
 
-    this.arrow.hidden = !(box && rule?.kind === 'list' && rule.dropdown);
+    const editing = Boolean(this.host.isEditing);
+    this.arrow.hidden = editing || !(box && rule?.kind === 'list' && rule.dropdown);
     if (box && !this.arrow.hidden) {
+      const arrowSize = Math.max(14, Math.min(ARROW_SIZE_PX, Math.floor(box.height - 2)));
+      const idealLeft = Math.max(box.x, box.x + box.width - ARROW_SIZE_PX - ARROW_INSET_RIGHT_PX);
+      const maxLeft = Math.max(0, stageW - ARROW_SIZE_PX - ARROW_INSET_RIGHT_PX);
       this.arrow.setAttribute('aria-label', this.host.texts.openList);
-      this.arrow.style.left = `${Math.min(box.x + box.width, stageW - ARROW_WIDTH_PX)}px`;
-      this.arrow.style.top = `${box.y}px`;
-      this.arrow.style.height = `${box.height}px`;
+      this.arrow.style.left = `${Math.round(Math.min(idealLeft, maxLeft))}px`;
+      this.arrow.style.top = `${Math.round(box.y + Math.max(0, (box.height - arrowSize) / 2))}px`;
+      this.arrow.style.width = `${arrowSize}px`;
+      this.arrow.style.height = `${arrowSize}px`;
     }
 
-    this.message.hidden = !(box && rule?.showInput && (rule.inputTitle || rule.inputMessage));
+    this.message.hidden =
+      editing || !(box && rule?.showInput && (rule.inputTitle || rule.inputMessage));
     if (box && rule && !this.message.hidden) {
       const title = document.createElement('strong');
       title.textContent = rule.inputTitle;
       this.message.replaceChildren(...(rule.inputTitle ? [title] : []), rule.inputMessage);
       const { offsetWidth, offsetHeight } = this.message;
-      const below = box.y + box.height + GAP_PX;
-      const fitsBelow = below + offsetHeight <= stageH;
-      this.message.style.left = `${Math.max(GAP_PX, Math.min(box.x + GAP_PX, stageW - offsetWidth - GAP_PX))}px`;
-      this.message.style.top = `${fitsBelow ? below : Math.max(GAP_PX, box.y - offsetHeight - GAP_PX)}px`;
+      const rightSideX = box.x + box.width + GAP_PX;
+      if (offsetWidth > 0 && rightSideX + offsetWidth <= stageW - GAP_PX) {
+        this.message.style.left = `${Math.round(rightSideX)}px`;
+        this.message.style.top = `${Math.round(Math.max(GAP_PX, Math.min(box.y, stageH - offsetHeight - GAP_PX)))}px`;
+      } else {
+        const below = box.y + box.height + GAP_PX;
+        const fitsBelow = below + offsetHeight <= stageH;
+        this.message.style.left = `${Math.round(Math.max(GAP_PX, Math.min(box.x + GAP_PX, stageW - offsetWidth - GAP_PX)))}px`;
+        this.message.style.top = `${Math.round(fitsBelow ? below : Math.max(GAP_PX, box.y - offsetHeight - GAP_PX))}px`;
+      }
     }
   }
 

@@ -239,6 +239,8 @@ export {
 export {
   BUILTIN_FORMULA_CATALOG,
   EN_US_MESSAGES,
+  EXCEL_STANDARD_SWATCHES,
+  EXCEL_THEME_SWATCHES,
   SWATCH_COLORS_FILL,
   SWATCH_COLORS_TEXT,
   VI_VN_MESSAGES,
@@ -275,11 +277,13 @@ export {
 
 export {
   FORMULA_REF_PALETTE,
+  autoCloseFormulaParentheses,
   canInsertFormulaReferenceAt,
   formatSheetPrefixForFormula,
   getFormulaRefColor,
   insertOrReplaceFormulaReference,
   parseFormulaReferences,
+  type FormulaParenAutoCloseResult,
   type FormulaRefColor,
   type FormulaRefHighlight,
   type FormulaRefToken,
@@ -289,21 +293,32 @@ export {
 export {
   DEFAULT_PRINT_MARGINS_MM,
   DEFAULT_PRINT_PAGE_SETUP,
+  EXCEL_MARGIN_PRESETS_MM,
   PAPER_DIMENSIONS_MM,
+  computePrintPlanFromSnapshot,
   defaultPrintFooterTemplate,
+  detectPrintMarginPreset,
+  formatPrintAreaA1,
   generatePrintDocumentHtml,
+  mergePrintPageSetup,
   paginateSheetForPrint,
   printVectorHtmlInIframe,
   resolvePaperDimensionsMm,
   type GeneratePrintHtmlOptions,
   type PrintFitMode,
+  type PrintMarginPreset,
   type PrintMarginsMm,
   type PrintOrientation,
+  type PrintPageOrder,
   type PrintPageSetup,
   type PrintPageSlice,
   type PrintPaginationResult,
   type PrintPaperSize,
+  type PrintPlanSummary,
+  type PrintRenderOverride,
+  type PrintScope,
 } from './print.js';
+export type { PageBreakGridOverlay } from './canvas-renderer.js';
 
 export type {
   DialogForm,
@@ -321,6 +336,7 @@ export {
   defineSpreadsheetElement,
   type ElementDisplayMode,
   type RSpreadsheetControllerOptions,
+  type SpreadsheetViewMode,
   type SpreadsheetViewState,
   type ThemePreference,
 } from './element.js';

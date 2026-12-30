@@ -37,6 +37,18 @@ const CATEGORY_ZH: Readonly<Record<string, string>> = {
   Financial: '财务',
 };
 
+const CATEGORY_VI: Readonly<Record<string, string>> = {
+  Math: 'Toán học',
+  Statistical: 'Thống kê',
+  Logical: 'Logic',
+  Information: 'Thông tin',
+  Lookup: 'Tra cứu',
+  'Dynamic Array': 'Mảng động',
+  Text: 'Văn bản',
+  'Date & Time': 'Ngày giờ',
+  Financial: 'Tài chính',
+};
+
 function selectFormulaSummary(fn: BuiltinFormulaDoc, localeId: SupportedLocaleId): string {
   const lower = localeId.toLowerCase();
   if (lower.startsWith('zh')) return fn.summaryZh;
@@ -45,10 +57,9 @@ function selectFormulaSummary(fn: BuiltinFormulaDoc, localeId: SupportedLocaleId
 }
 
 function selectFormulaCategory(category: string, localeId: SupportedLocaleId): string {
-  if (localeId.toLowerCase().startsWith('zh')) {
-    return CATEGORY_ZH[category] ?? category;
-  }
-  return category;
+  const lower = localeId.toLowerCase();
+  const names = lower.startsWith('zh') ? CATEGORY_ZH : lower.startsWith('vi') ? CATEGORY_VI : {};
+  return names[category] ?? category;
 }
 
 type CompactFnTuple = readonly [

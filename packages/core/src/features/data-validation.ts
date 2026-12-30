@@ -94,7 +94,9 @@ function openValidationDialog(host: FeatureHost): void {
         const [value1, value2] = kind.value === rule.kind ? [rule.formula1, rule.formula2] : [];
         if (kind.value === 'any') return;
         if (kind.value === 'list') {
-          formula1 = text({ vi: 'Nguồn', en: 'Source', zh: '来源' }, value1);
+          formula1 = limits.range(host.say({ vi: 'Nguồn', en: 'Source', zh: '来源' }), value1, {
+            mode: 'formula-range',
+          });
           limits.note(
             host.say({
               vi: `Nhập các mục cách nhau bằng dấu "${listSep}", hoặc nhập vùng ô chứa danh sách, ví dụ =$A$1:$A$10.`,

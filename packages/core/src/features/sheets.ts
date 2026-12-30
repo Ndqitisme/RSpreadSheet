@@ -61,6 +61,7 @@ function openUnhideDialog(host: FeatureHost): void {
 }
 
 function openColorDialog(host: FeatureHost, sheet: number): void {
+  if (host.openTabColorPopover?.(sheet)) return;
   const setColor = (color: string | null): void => void host.edit((b) => b.setSheetTabColor!(sheet, color));
   let color!: HTMLInputElement;
   host.openDialog({

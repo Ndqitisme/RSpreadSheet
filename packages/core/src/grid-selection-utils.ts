@@ -203,7 +203,7 @@ function edgeSpeedCssPerFrame(overshootCss: number): number {
 export function computeDragEdgeAutoScrollStep(input: {
   readonly pointerXCss: number;
   readonly pointerYCss: number;
-  readonly dragKind: 'cells' | 'rows' | 'cols' | 'point-mode' | 'fill-handle';
+  readonly dragKind: 'cells' | 'rows' | 'cols' | 'point-mode' | 'fill-handle' | 'move-selection';
   readonly metrics: SheetLayoutMetrics;
   readonly sb: DockedScrollbarLayout;
   readonly scrollX: number;

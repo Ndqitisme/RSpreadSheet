@@ -247,3 +247,114 @@ export function insertOrReplaceFormulaReference(
     refText,
   };
 }
+
+export interface FormulaParenAutoCloseResult {
+  readonly text: string;
+  readonly addedCount: number;
+}
+
+const DANGLING_FORMULA_TAIL_CHARS = new Set([
+  '=',
+  '+',
+  '-',
+  '*',
+  '/',
+  '^',
+  '&',
+  '<',
+  '>',
+  ':',
+  ',',
+  ';',
+]);
+
+/**
+ * Skips a quoted string (`"..."` with `""`), quoted sheet prefix (`'...'` with `''`), or balanced
+ * structured/external bracket (`[...]`) starting at `index`. Returns `-1` when unclosed.
+ */
+export function skipFormulaQuotedOrBracketed(src: string, index: number): number {
+  const len = src.length;
+  const open = src[index];
+  if (open === '"' || open === "'") {
+    let i = index + 1;
+    while (i < len) {
+      if (src[i] !== open) {
+        i += 1;
+        continue;
+      }
+      if (src[i + 1] === open) {
+        i += 2;
+        continue;
+      }
+      return i + 1;
+    }
+    return -1;
+  }
+  if (open === '[') {
+    let i = index + 1;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      const cur = src[i]!;
+      if (cur === "'") {
+        const nxt = src[i + 1];
+        i += nxt !== undefined && "'[]#@".includes(nxt) ? 2 : 1;
+        continue;
+      }
+      if (cur === '[') depth += 1;
+      else if (cur === ']') depth -= 1;
+      i += 1;
+    }
+    return depth === 0 ? i : -1;
+  }
+  return index + 1;
+}
+
+/**
+ * Excel-compatible lexical parenthesis auto-closer for user-entered formulas (`=...`).
+ * Skips `(` and `)` inside double-quoted strings (`"..."` with `""`), single-quoted sheet prefixes
+ * (`'...'` with `''`), and structured/external brackets (`[...]`). Refuses to append `)` when
+ * quotes/brackets are unclosed, when `)` ever exceeded `(` (`depth < 0`), or when the formula ends
+ * with a dangling operator or argument separator.
+ */
+export function autoCloseFormulaParentheses(rawInput: string): FormulaParenAutoCloseResult {
+  if (!rawInput.startsWith('=')) {
+    return { text: rawInput, addedCount: 0 };
+  }
+
+  let depth = 0;
+  let lastNonWs = '=';
+  let i = 1;
+  const len = rawInput.length;
+
+  while (i < len) {
+    const ch = rawInput[i]!;
+    if (ch === '"' || ch === "'" || ch === '[') {
+      const nextIdx = skipFormulaQuotedOrBracketed(rawInput, i);
+      if (nextIdx < 0) return { text: rawInput, addedCount: 0 };
+      lastNonWs = ch === '[' ? ']' : ch;
+      i = nextIdx;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return { text: rawInput, addedCount: 0 };
+    }
+    lastNonWs = ch;
+    i += 1;
+  }
+
+  if (depth <= 0 || DANGLING_FORMULA_TAIL_CHARS.has(lastNonWs)) {
+    return { text: rawInput, addedCount: 0 };
+  }
+
+  return {
+    text: `${rawInput.trimEnd()}${')'.repeat(depth)}`,
+    addedCount: depth,
+  };
+}

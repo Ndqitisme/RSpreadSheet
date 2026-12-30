@@ -179,6 +179,13 @@ export class MiniEl {
     return this.attrs.has(k);
   }
   appendChild(child) {
+    if (typeof child === 'string') {
+      const t = new MiniEl('#text', this._focusState);
+      t._text = child;
+      t.parentElement = this;
+      this.children.push(t);
+      return t;
+    }
     if (child && typeof child === 'object') {
       if (child.parentElement) {
         const idx = child.parentElement.children.indexOf(child);

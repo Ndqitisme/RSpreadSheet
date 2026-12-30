@@ -36,13 +36,14 @@ import {
   type ThemeMode,
 } from '@rspreadsheet/theme';
 import type {
+  CellCoord,
   CellLookContext,
   CellRange,
   CellRect,
   DecoratorCanvasContext,
   PluginRegistry,
 } from '@rspreadsheet/plugin-sdk';
-import { colIndexToLetters, normalizeRange } from './clipboard.js';
+import { colIndexToLetters, formatNumberForLocale, normalizeRange } from './clipboard.js';
 import {
   hasCellDecorators,
   type BackendOverlayState,
@@ -62,6 +63,23 @@ import {
 } from './drawing-layer.js';
 import { getFormulaRefColor, type FormulaRefHighlight } from './formula-refs.js';
 import type { DataValidation } from './rules.js';
+
+export interface PageBreakGridOverlay {
+  readonly sheetIndex: number;
+  readonly printArea: CellRange | null;
+  readonly explicitPrintArea: CellRange | null;
+  readonly rowBreaks: readonly number[];
+  readonly colBreaks: readonly number[];
+  /** `'page-break'` renders Excel Page Break Preview (exterior gray mask, 2px blue frame, and centered `Trang X` watermarks). */
+  readonly mode?: 'normal-breaks' | 'page-break';
+  readonly pageOrder?: 'down-then-over' | 'over-then-down';
+  readonly pageWatermarkTemplate?: string;
+}
+
+export interface DragMovePreviewOverlay {
+  readonly sheetIndex: number;
+  readonly range: CellRange;
+}
 
 const FORMULA_ERROR_TEXTS = new Set([
   '#N/A',
@@ -474,6 +492,8 @@ export class CanvasViewportRenderer {
   private activeScrollAxis: ScrollbarAxis | null = null;
   private focusCrosshairEnabled = false;
   private formulaRefHighlights: readonly FormulaRefHighlight[] = [];
+  private pageBreakOverlay: PageBreakGridOverlay | null = null;
+  private dragMovePreview: DragMovePreviewOverlay | null = null;
   private listDvCache: { readonly key: string; readonly rules: readonly DataValidation[] } | null = null;
   private readonly drawingLayer: DrawingLayer;
   private lastDrawingSheetIdx = -1;
@@ -487,6 +507,7 @@ export class CanvasViewportRenderer {
   // Bounded LRU text measurement & wrapping caches
   private readonly textWidthCache = new Map<string, number>();
   private readonly wrappedLinesCache = new Map<string, readonly string[]>();
+  private readonly fittedNumberCache = new Map<string, string | null>();
 
   // Visible axis layout caches (eliminates 150-250 WASM FFI calls/frame on unchanged scroll/layout)
   private colAxisCache: VisibleAxisCache | null = null;
@@ -785,6 +806,20 @@ export class CanvasViewportRenderer {
   setFormulaRefHighlights(refs: readonly FormulaRefHighlight[]): void {
     if (this.formulaRefHighlights.length === 0 && refs.length === 0) return;
     this.formulaRefHighlights = refs;
+    this.invalidateOverlay();
+  }
+
+  /** Sets Excel Print Area border & dashed automatic page-break lines in the overlay pass (0 grid cache bust!). */
+  setPageBreakOverlay(overlay: PageBreakGridOverlay | null): void {
+    if (this.pageBreakOverlay === null && overlay === null) return;
+    this.pageBreakOverlay = overlay;
+    this.invalidateOverlay();
+  }
+
+  /** Sets the 2px dashed Ghost Outline rendered during selection-border drag move/copy (0 grid cache bust!). */
+  setDragMovePreview(preview: DragMovePreviewOverlay | null): void {
+    if (this.dragMovePreview === null && preview === null) return;
+    this.dragMovePreview = preview;
     this.invalidateOverlay();
   }
 
@@ -1763,6 +1798,10 @@ export class CanvasViewportRenderer {
       if (paneBoxes) occupiedBoxesByPane.set(paneId, paneBoxes);
     }
 
+    if (meta.paneSlices.length === 0) {
+      this.maybePaintFallbackEmptyGridlines(baseCtx, frame, prefetchedFg, sheetIdx, contentVersion, metrics, frozenX, frozenY, gridVw, gridVh, paneClipMap, dpr);
+    }
+
     baseCtx.restore();
 
     const cacheState: GridLayerCacheState = {
@@ -1882,10 +1921,22 @@ export class CanvasViewportRenderer {
 
     // 4. Pass G: Top overlays (Spill, PageBreak, Selection 1px border, ActiveCell 2px inner ring, Fill Handle, MarchingAnts, Formula Refs, Peer Presence)
     const hasFormulaRefs = this.formulaRefHighlights.length > 0;
+    const hasPageBreaks =
+      this.pageBreakOverlay !== null && this.pageBreakOverlay.sheetIndex === sheetIdx;
+    const hasDragMovePreview =
+      this.dragMovePreview !== null && this.dragMovePreview.sheetIndex === sheetIdx;
     for (const paneId of SINGLE_PANE_IDS) {
       const staticOvs = cache.staticOverlaysByPane.get(paneId);
       const dynOvs = cache.dynamicOverlaysByPane.get(paneId);
-      if ((!staticOvs || staticOvs.length === 0) && (!dynOvs || dynOvs.length === 0) && !hasFormulaRefs) continue;
+      if (
+        (!staticOvs || staticOvs.length === 0) &&
+        (!dynOvs || dynOvs.length === 0) &&
+        !hasFormulaRefs &&
+        !hasPageBreaks &&
+        !hasDragMovePreview
+      ) {
+        continue;
+      }
       const clipRect = paneClipMap.get(paneId);
       if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
 
@@ -1893,6 +1944,17 @@ export class CanvasViewportRenderer {
       ctx.beginPath();
       ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
       ctx.clip();
+      if (hasPageBreaks && this.pageBreakOverlay) {
+        this.paintPanePageBreakOverlay(
+          ctx,
+          sheetIdx,
+          metrics,
+          paneId,
+          clipRect,
+          this.pageBreakOverlay,
+          dpr,
+        );
+      }
       const baseBoxes = cache.occupiedBoxesByPane.get(paneId);
       const paneBoxes = baseBoxes ? baseBoxes.slice() : undefined;
       if (staticOvs && staticOvs.length > 0) {
@@ -1903,6 +1965,9 @@ export class CanvasViewportRenderer {
       }
       if (hasFormulaRefs) {
         this.paintPaneFormulaRefHighlights(ctx, sheetIdx, metrics, paneId, dpr);
+      }
+      if (hasDragMovePreview && this.dragMovePreview) {
+        this.paintPaneDragMovePreview(ctx, sheetIdx, metrics, paneId, this.dragMovePreview, dpr);
       }
       ctx.restore();
     }
@@ -2136,6 +2201,39 @@ export class CanvasViewportRenderer {
     // Flush lazy media decodes AFTER all RSF1 frame reads complete (prevents WASM memory.grow detachment!)
     if (hasDrawings) {
       this.drawingLayer.flushScheduledDecodes(this.fetchMediaAsset);
+    }
+
+    if (meta.paneSlices.length === 0) {
+      this.maybePaintFallbackEmptyGridlines(ctx, frame, prefetchedFg, sheetIdx, contentVersion, metrics, frozenX, frozenY, gridVw, gridVh, paneClipMap, dpr);
+    }
+
+    if (
+      (this.pageBreakOverlay && this.pageBreakOverlay.sheetIndex === sheetIdx) ||
+      (this.dragMovePreview && this.dragMovePreview.sheetIndex === sheetIdx)
+    ) {
+      for (const paneId of SINGLE_PANE_IDS) {
+        const clipRect = paneClipMap.get(paneId);
+        if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+        ctx.clip();
+        if (this.pageBreakOverlay && this.pageBreakOverlay.sheetIndex === sheetIdx) {
+          this.paintPanePageBreakOverlay(
+            ctx,
+            sheetIdx,
+            metrics,
+            paneId,
+            clipRect,
+            this.pageBreakOverlay,
+            dpr,
+          );
+        }
+        if (this.dragMovePreview && this.dragMovePreview.sheetIndex === sheetIdx) {
+          this.paintPaneDragMovePreview(ctx, sheetIdx, metrics, paneId, this.dragMovePreview, dpr);
+        }
+        ctx.restore();
+      }
     }
 
     // 3-5. Headers, FrozenEdgeShadow & Google Sheets 14px Docked Scrollbars
@@ -2523,6 +2621,404 @@ export class CanvasViewportRenderer {
     }
   }
 
+  /**
+   * Defense-in-depth fallback gridline painter invoked when an RSF1 frame has `cellCount === 0`
+   * (e.g. `EmptyPlaceholderBackend`) and gridlines are enabled, guaranteeing the canvas never shows
+   * an empty white void.
+   */
+  private maybePaintFallbackEmptyGridlines(
+    ctx: Canvas2DContextLike,
+    frame: Rsf1FrameView,
+    prefetchedFg: { readonly viewFlags?: SheetViewFlags | undefined } | null | undefined,
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenX: number,
+    frozenY: number,
+    gridVw: number,
+    gridVh: number,
+    paneClipMap: ReadonlyMap<number, PaneClipRect>,
+    dpr: number,
+  ): void {
+    const viewFlags = prefetchedFg ? prefetchedFg.viewFlags : this.backend.getSheetViewFlags?.(sheetIdx);
+    if (frame.header.hideGridlines || viewFlags?.showGridlines === false) return;
+    this.paintFallbackEmptyGridlines(ctx, sheetIdx, contentVersion, metrics, frozenX, frozenY, gridVw, gridVh, paneClipMap, dpr);
+  }
+
+  private paintFallbackEmptyGridlines(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    contentVersion: number,
+    metrics: SheetLayoutMetrics,
+    frozenX: number,
+    frozenY: number,
+    gridVw: number,
+    gridVh: number,
+    paneClipMap: ReadonlyMap<number, PaneClipRect>,
+    dpr: number,
+  ): void {
+    const { colAxis, rowAxis } = this.getVisibleAxes(
+      sheetIdx,
+      contentVersion,
+      metrics,
+      frozenX,
+      frozenY,
+      gridVw,
+      gridVh,
+    );
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+
+    for (const paneId of SINGLE_PANE_IDS) {
+      const clipRect = paneClipMap.get(paneId);
+      if (!clipRect || clipRect.w <= 0 || clipRect.h <= 0) continue;
+      const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+      const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+      const cols = isScrollX ? colAxis.scrollable : colAxis.frozen;
+      const rows = isScrollY ? rowAxis.scrollable : rowAxis.frozen;
+      if (cols.length === 0 || rows.length === 0) continue;
+      const offX = isScrollX ? this.scrollX : 0;
+      const offY = isScrollY ? this.scrollY : 0;
+
+      const xStart = Math.max(clipRect.x, headerW + cols[0]!.offsetPx - offX);
+      const lastCol = cols[cols.length - 1]!;
+      const xEnd = Math.min(
+        clipRect.x + clipRect.w,
+        headerW + lastCol.offsetPx + lastCol.sizePx - offX,
+      );
+      const yStart = Math.max(clipRect.y, headerH + rows[0]!.offsetPx - offY);
+      const lastRow = rows[rows.length - 1]!;
+      const yEnd = Math.min(
+        clipRect.y + clipRect.h,
+        headerH + lastRow.offsetPx + lastRow.sizePx - offY,
+      );
+      if (xEnd <= xStart || yEnd <= yStart) continue;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+      ctx.clip();
+      ctx.strokeStyle = this.tokens.gridLine;
+      ctx.lineWidth = crispHairlineWidth(dpr);
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (const c of cols) {
+        if (c.sizePx <= 0) continue;
+        const rx = crispLine(headerW + c.offsetPx + c.sizePx - offX, dpr);
+        ctx.moveTo(rx, yStart);
+        ctx.lineTo(rx, yEnd);
+      }
+      for (const r of rows) {
+        if (r.sizePx <= 0) continue;
+        const by = crispLine(headerH + r.offsetPx + r.sizePx - offY, dpr);
+        ctx.moveTo(xStart, by);
+        ctx.lineTo(xEnd, by);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private paintPaneDragMovePreview(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    paneId: number,
+    preview: DragMovePreviewOverlay,
+    dpr: number,
+  ): void {
+    const r = normalizeRange(preview.range);
+    const top = r.startRow < metrics.frozenRows;
+    const bottom = r.endRow >= metrics.frozenRows;
+    const left = r.startCol < metrics.frozenCols;
+    const right = r.endCol >= metrics.frozenCols;
+    const intersects =
+      paneId === Rsf1PaneId.TopLeft
+        ? top && left
+        : paneId === Rsf1PaneId.TopRight
+          ? top && right
+          : paneId === Rsf1PaneId.BottomLeft
+            ? bottom && left
+            : bottom && right;
+    if (!intersects) return;
+
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+    const offX = isScrollX ? this.scrollX : 0;
+    const offY = isScrollY ? this.scrollY : 0;
+
+    const x1 = headerW + this.backend.getColOffsetPx(sheetIdx, r.startCol) - offX;
+    const y1 = headerH + this.backend.getRowOffsetPx(sheetIdx, r.startRow) - offY;
+    const x2 =
+      headerW +
+      this.backend.getColOffsetPx(sheetIdx, r.endCol) +
+      this.backend.getColWidthPx(sheetIdx, r.endCol) -
+      offX;
+    const y2 =
+      headerH +
+      this.backend.getRowOffsetPx(sheetIdx, r.endRow) +
+      this.backend.getRowHeightPx(sheetIdx, r.endRow) -
+      offY;
+    const w = Math.max(0, x2 - x1);
+    const h = Math.max(0, y2 - y1);
+    if (w <= 0 || h <= 0) return;
+
+    const isDark = this.tokens.mode === 'dark';
+    ctx.save();
+    ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.12)' : 'rgba(100, 116, 139, 0.08)';
+    ctx.fillRect(x1, y1, w, h);
+    ctx.strokeStyle = isDark ? 'rgba(203, 213, 225, 0.92)' : 'rgba(71, 85, 105, 0.88)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
+    ctx.strokeRect(
+      crispLine(x1 + 1, dpr),
+      crispLine(y1 + 1, dpr),
+      Math.max(0, w - 2),
+      Math.max(0, h - 2),
+    );
+    ctx.restore();
+  }
+
+  /**
+   * Paints Excel-style Print Area perimeter, dashed horizontal/vertical automatic page-break
+   * boundaries, and (when `overlay.mode === 'page-break'`) the Page Break Preview exterior mask
+   * and centered `O(visible_pages)` page number watermarks clipped to `paneId`.
+   */
+  private paintPanePageBreakOverlay(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    paneId: number,
+    clipRect: PaneClipRect,
+    overlay: PageBreakGridOverlay,
+    dpr: number,
+  ): void {
+    const isPageBreakView = overlay.mode === 'page-break';
+    const isDark = this.tokens.mode === 'dark';
+    const maskFill = isDark ? 'rgba(15, 23, 42, 0.48)' : 'rgba(148, 163, 184, 0.24)';
+    const areaRaw = overlay.explicitPrintArea ?? overlay.printArea;
+    if (!areaRaw) {
+      if (isPageBreakView) {
+        ctx.save();
+        ctx.fillStyle = maskFill;
+        ctx.fillRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+        ctx.restore();
+      }
+      return;
+    }
+
+    const area = normalizeRange(areaRaw);
+    const top = area.startRow < metrics.frozenRows;
+    const bottom = area.endRow >= metrics.frozenRows;
+    const left = area.startCol < metrics.frozenCols;
+    const right = area.endCol >= metrics.frozenCols;
+    const intersects =
+      paneId === Rsf1PaneId.TopLeft
+        ? top && left
+        : paneId === Rsf1PaneId.TopRight
+          ? top && right
+          : paneId === Rsf1PaneId.BottomLeft
+            ? bottom && left
+            : bottom && right;
+    if (!intersects) {
+      if (isPageBreakView) {
+        ctx.save();
+        ctx.fillStyle = maskFill;
+        ctx.fillRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+        ctx.restore();
+      }
+      return;
+    }
+
+    const headerW = metrics.rowHeaderWidthPx;
+    const headerH = metrics.colHeaderHeightPx;
+    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
+    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
+    const offX = isScrollX ? this.scrollX : 0;
+    const offY = isScrollY ? this.scrollY : 0;
+
+    const areaX1 = headerW + this.backend.getColOffsetPx(sheetIdx, area.startCol) - offX;
+    const areaY1 = headerH + this.backend.getRowOffsetPx(sheetIdx, area.startRow) - offY;
+    const areaX2 =
+      headerW +
+      this.backend.getColOffsetPx(sheetIdx, area.endCol) +
+      this.backend.getColWidthPx(sheetIdx, area.endCol) -
+      offX;
+    const areaY2 =
+      headerH +
+      this.backend.getRowOffsetPx(sheetIdx, area.endRow) +
+      this.backend.getRowHeightPx(sheetIdx, area.endRow) -
+      offY;
+    if (areaX2 <= areaX1 || areaY2 <= areaY1) {
+      if (isPageBreakView) {
+        ctx.save();
+        ctx.fillStyle = maskFill;
+        ctx.fillRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h);
+        ctx.restore();
+      }
+      return;
+    }
+
+    const cx1 = clipRect.x;
+    const cy1 = clipRect.y;
+    const cx2 = clipRect.x + clipRect.w;
+    const cy2 = clipRect.y + clipRect.h;
+
+    if (isPageBreakView) {
+      const ix1 = Math.max(cx1, Math.min(cx2, areaX1));
+      const iy1 = Math.max(cy1, Math.min(cy2, areaY1));
+      const ix2 = Math.max(ix1, Math.min(cx2, areaX2));
+      const iy2 = Math.max(iy1, Math.min(cy2, areaY2));
+      ctx.save();
+      ctx.fillStyle = maskFill;
+      if (iy1 > cy1) ctx.fillRect(cx1, cy1, cx2 - cx1, iy1 - cy1);
+      if (iy2 < cy2) ctx.fillRect(cx1, iy2, cx2 - cx1, cy2 - iy2);
+      if (ix1 > cx1 && iy2 > iy1) ctx.fillRect(cx1, iy1, ix1 - cx1, iy2 - iy1);
+      if (ix2 < cx2 && iy2 > iy1) ctx.fillRect(ix2, iy1, cx2 - ix2, iy2 - iy1);
+      ctx.restore();
+    }
+
+    const spanX1 = Math.max(cx1 - 2, areaX1);
+    const spanX2 = Math.min(cx2 + 2, areaX2);
+    const spanY1 = Math.max(cy1 - 2, areaY1);
+    const spanY2 = Math.min(cy2 + 2, areaY2);
+
+    const excelPrintBlue = isDark ? '#669DF6' : '#1E4E8C';
+    const breakStroke = isPageBreakView ? excelPrintBlue : isDark ? '#8FA6C4' : '#52657D';
+    const areaFrameStroke = isPageBreakView ? excelPrintBlue : isDark ? '#A5B8D0' : '#3F5168';
+
+    // Visible content coordinate bounds in this pane for O(log B) break & watermark culling
+    const minContentX = Math.max(0, cx1 - headerW + offX);
+    const maxContentX = Math.max(minContentX, cx2 - headerW + offX);
+    const minContentY = Math.max(0, cy1 - headerH + offY);
+    const maxContentY = Math.max(minContentY, cy2 - headerH + offY);
+
+    const minVisCol = isScrollX
+      ? Math.max(metrics.frozenCols, this.backend.colAtContentX(sheetIdx, minContentX).col)
+      : 0;
+    const maxVisCol = isScrollX
+      ? this.backend.colAtContentX(sheetIdx, maxContentX).col + 1
+      : Math.max(0, metrics.frozenCols - 1);
+    const minVisRow = isScrollY
+      ? Math.max(metrics.frozenRows, this.backend.rowAtContentY(sheetIdx, minContentY).row)
+      : 0;
+    const maxVisRow = isScrollY
+      ? this.backend.rowAtContentY(sheetIdx, maxContentY).row + 1
+      : Math.max(0, metrics.frozenRows - 1);
+
+    ctx.save();
+
+    // 1. Centered Page Number Watermarks (`Trang 1`, `Trang 2`, ...) in O(visible_pages)
+    if (isPageBreakView && spanX2 > spanX1 && spanY2 > spanY1) {
+      const rowEdges: number[] = [area.startRow];
+      for (const rb of overlay.rowBreaks) {
+        if (rb > area.startRow && rb <= area.endRow) rowEdges.push(rb);
+      }
+      rowEdges.push(area.endRow + 1);
+
+      const colEdges: number[] = [area.startCol];
+      for (const cb of overlay.colBreaks) {
+        if (cb > area.startCol && cb <= area.endCol) colEdges.push(cb);
+      }
+      colEdges.push(area.endCol + 1);
+
+      const numRowBands = rowEdges.length - 1;
+      const numColBands = colEdges.length - 1;
+      const rbStart = Math.max(0, lowerBoundIndex(rowEdges, minVisRow + 1) - 1);
+      const cbStart = Math.max(0, lowerBoundIndex(colEdges, minVisCol + 1) - 1);
+      const overThenDown = overlay.pageOrder === 'over-then-down';
+      const tpl = overlay.pageWatermarkTemplate ?? 'Trang {0}';
+
+      ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.30)' : 'rgba(100, 116, 139, 0.28)';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      let lastFontPx = -1;
+
+      for (let rbi = rbStart; rbi < numRowBands; rbi++) {
+        const r0 = rowEdges[rbi]!;
+        if (r0 > maxVisRow) break;
+        const r1 = rowEdges[rbi + 1]! - 1;
+        const by1 = headerH + this.backend.getRowOffsetPx(sheetIdx, r0) - offY;
+        const by2 =
+          headerH +
+          this.backend.getRowOffsetPx(sheetIdx, r1) +
+          this.backend.getRowHeightPx(sheetIdx, r1) -
+          offY;
+        if (by2 < cy1 || by1 > cy2) continue;
+        const visBy1 = Math.max(cy1, by1);
+        const visBy2 = Math.min(cy2, by2);
+        const bh = by2 - by1;
+
+        for (let cbi = cbStart; cbi < numColBands; cbi++) {
+          const c0 = colEdges[cbi]!;
+          if (c0 > maxVisCol) break;
+          const c1 = colEdges[cbi + 1]! - 1;
+          const bx1 = headerW + this.backend.getColOffsetPx(sheetIdx, c0) - offX;
+          const bx2 =
+            headerW +
+            this.backend.getColOffsetPx(sheetIdx, c1) +
+            this.backend.getColWidthPx(sheetIdx, c1) -
+            offX;
+          if (bx2 < cx1 || bx1 > cx2) continue;
+          const bw = bx2 - bx1;
+          const visBx1 = Math.max(cx1, bx1);
+          const visBx2 = Math.min(cx2, bx2);
+          if (visBx2 - visBx1 < 36 || visBy2 - visBy1 < 20) continue;
+
+          const pageNum = overThenDown
+            ? rbi * numColBands + cbi + 1
+            : cbi * numRowBands + rbi + 1;
+          const fontPx = Math.round(Math.min(34, Math.max(13, Math.min(bw * 0.16, bh * 0.22))));
+          if (fontPx !== lastFontPx) {
+            ctx.font = `700 ${fontPx}px ${UI_FONT_STACK}`;
+            lastFontPx = fontPx;
+          }
+          const cx = snapTextCoord((Math.max(cx1 - 80, bx1) + Math.min(cx2 + 80, bx2)) * 0.5, dpr);
+          const cy = snapTextCoord((Math.max(cy1 - 40, by1) + Math.min(cy2 + 40, by2)) * 0.5, dpr);
+          ctx.fillText(tpl.replace('{0}', String(pageNum)), cx, cy);
+        }
+      }
+    }
+
+    // 2. Inner dashed automatic page-break boundaries
+    if ((overlay.rowBreaks.length > 0 || overlay.colBreaks.length > 0) && spanX2 > spanX1 && spanY2 > spanY1) {
+      ctx.strokeStyle = breakStroke;
+      ctx.lineWidth = isPageBreakView ? 1.5 : Math.max(1, crispHairlineWidth(dpr));
+      ctx.setLineDash(isPageBreakView ? [6, 4] : [5, 4]);
+      ctx.beginPath();
+      for (let i = lowerBoundIndex(overlay.rowBreaks, Math.max(area.startRow + 1, minVisRow)); i < overlay.rowBreaks.length; i++) {
+        const brkRow = overlay.rowBreaks[i]!;
+        if (brkRow > maxVisRow || brkRow > area.endRow) break;
+        const y = crispLine(headerH + this.backend.getRowOffsetPx(sheetIdx, brkRow) - offY, dpr);
+        if (y >= cy1 - 1 && y <= cy2 + 1) (ctx.moveTo(spanX1, y), ctx.lineTo(spanX2, y));
+      }
+      for (let i = lowerBoundIndex(overlay.colBreaks, Math.max(area.startCol + 1, minVisCol)); i < overlay.colBreaks.length; i++) {
+        const brkCol = overlay.colBreaks[i]!;
+        if (brkCol > maxVisCol || brkCol > area.endCol) break;
+        const x = crispLine(headerW + this.backend.getColOffsetPx(sheetIdx, brkCol) - offX, dpr);
+        if (x >= cx1 - 1 && x <= cx2 + 1) (ctx.moveTo(x, spanY1), ctx.lineTo(x, spanY2));
+      }
+      ctx.stroke();
+    }
+
+    // 3. Outer Print Area perimeter (2px solid Excel blue in page-break view; 1.5px solid when explicit Print Area is set)
+    const isExplicit = overlay.explicitPrintArea !== null;
+    ctx.strokeStyle = isPageBreakView || isExplicit ? areaFrameStroke : breakStroke;
+    ctx.lineWidth = isPageBreakView ? 2 : isExplicit ? 1.5 : Math.max(1, crispHairlineWidth(dpr));
+    ctx.setLineDash(isPageBreakView || isExplicit ? [] : [5, 4]);
+    const fx = crispLine(areaX1, dpr);
+    const fy = crispLine(areaY1, dpr);
+    const fw = Math.max(0, crispLine(areaX2, dpr) - fx);
+    const fh = Math.max(0, crispLine(areaY2, dpr) - fy);
+    if (fw > 0 && fh > 0) {
+      ctx.strokeRect(fx, fy, fw, fh);
+    }
+
+    ctx.restore();
+  }
+
   /** Cached list of `kind === 'list'` Data Validation rules on `sheetIdx` (0 overhead when none). */
   private getListDataValidations(
     sheetIdx: number,
@@ -2614,6 +3110,10 @@ export class CanvasViewportRenderer {
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     const textState: TextPaintState = { lastFont: '', lastFillStyle: '' };
+    const coordOf = (cell: Rsf1CellCmd): CellCoord => ({
+      row: this.backend.rowAtContentY(sheetIdx, cell.yPx - metrics.colHeaderHeightPx + paneOffY + 1).row,
+      col: this.backend.colAtContentX(sheetIdx, cell.xPx - metrics.rowHeaderWidthPx + paneOffX + 1).col,
+    });
 
     for (let i = cellStart; i < cellEnd; i++) {
       const cell = frame.readCellStyleInto(i, this.cellScratch);
@@ -2701,6 +3201,7 @@ export class CanvasViewportRenderer {
         textState,
         dpr,
         occupiedContentBoxes,
+        coordOf,
       );
     }
 
@@ -3312,6 +3813,39 @@ export class CanvasViewportRenderer {
     return result;
   }
 
+  /** What a number or date too wide for its cell shows; `null` for text, which is clipped instead. */
+  private fitNumberText(
+    cell: Rsf1CellCmd,
+    at: CellCoord,
+    maxWidth: number,
+    font: string,
+    measure: (text: string) => number,
+  ): string | null {
+    const key = [at.row, at.col, cell.styleFlags, maxWidth, font, cell.text].join('|');
+    const known = this.fittedNumberCache.get(key);
+    if (known !== undefined) return known;
+    if (this.fittedNumberCache.size >= WRAPPED_LINES_CACHE_MAX) this.fittedNumberCache.clear();
+    const fitted = this.computeFittedNumber(at, maxWidth, measure);
+    this.fittedNumberCache.set(key, fitted);
+    return fitted;
+  }
+
+  private computeFittedNumber(at: CellCoord, maxWidth: number, measure: (text: string) => number): string | null {
+    const snap = this.backend.getCellSnapshot(this.backend.getActiveSheetIndex(), at.row, at.col);
+    if (snap.valueKind !== 'number') return null;
+    const general = (snap.style.numberFormat ?? 'general') === 'general' && !snap.style.numberFormatCode;
+    if (general && typeof snap.rawValue === 'number') {
+      for (let digits = 9; digits >= 0; digits--) {
+        const text = formatNumberForLocale(snap.rawValue, this.backend.getLocale(), {
+          useGrouping: false,
+          maxFractionDigits: digits,
+        });
+        if (measure(text) <= maxWidth) return text;
+      }
+    }
+    return '#'.repeat(Math.max(1, Math.floor(maxWidth / Math.max(1, measure('#')))));
+  }
+
   private paintClippedCellText(
     ctx: Canvas2DContextLike,
     cell: Rsf1CellCmd,
@@ -3320,7 +3854,8 @@ export class CanvasViewportRenderer {
     font: CellFont,
     state: TextPaintState,
     dpr: number,
-    occupiedContentBoxes?: ContentOcclusionBox[],
+    occupiedContentBoxes: ContentOcclusionBox[] | undefined,
+    coordOf: (cell: Rsf1CellCmd) => CellCoord,
   ): void {
     const decoratorIndent = Math.max(0, look?.textIndentLeft ?? 0);
     const styleIndent = cell.indentLevel * 10;
@@ -3405,6 +3940,19 @@ export class CanvasViewportRenderer {
           firstRunWidths.push(w);
           firstLineWidth += w;
         }
+      }
+    }
+
+    // A number cut in half reads as another number, so like Excel it is rounded to fit or shown as ####.
+    if (isSingleLine && !cell.wrap && firstLineWidth > boxW + basePadX - 1 && /^[^=]*\d/.test(lines[0]!)) {
+      const fitted = this.fitNumberText(cell, coordOf(cell), boxW + basePadX - 1, uiFont, (t) =>
+        this.measureTextCached(ctx, uiFont, t, state),
+      );
+      if (fitted !== null) {
+        lines = [fitted];
+        firstRuns = splitCjkTextRuns(fitted);
+        firstRunWidths = null;
+        firstLineWidth = this.measureTextCached(ctx, uiFont, fitted, state);
       }
     }
 
@@ -4195,6 +4743,10 @@ export class CanvasViewportRenderer {
     const contentRight = Math.min(gridVw, headerW + metrics.totalContentWidthPx - this.scrollX);
     const contentBottom = Math.min(gridVh, headerH + metrics.totalContentHeightPx - this.scrollY);
 
+    ctx.fillStyle = tokens.controlBorder;
+    if (frozenX > headerW) ctx.fillRect(frozenX - 1, headerH, 1, Math.max(0, contentBottom - headerH));
+    if (frozenY > headerH) ctx.fillRect(headerW, frozenY - 1, Math.max(0, contentRight - headerW), 1);
+
     if (showFrozenColShadow && frozenX > headerW && contentBottom > headerH) {
       const grad = ctx.createLinearGradient(frozenX, 0, frozenX + 6, 0);
       grad.addColorStop(0, tokens.frozenShadow);
@@ -4576,4 +5128,18 @@ export class CanvasViewportRenderer {
       this.antsTimer = null;
     }
   }
+}
+
+function lowerBoundIndex(sorted: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }

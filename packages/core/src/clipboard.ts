@@ -2655,7 +2655,7 @@ export function parseTsvRows(tsv: string): string[][] {
         i++;
         continue;
       }
-      curField += ch;
+      if (ch !== '\r' || tsv[i + 1] !== '\n') curField += ch;
       i++;
       continue;
     }

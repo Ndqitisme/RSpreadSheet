@@ -91,6 +91,16 @@ export const ICONS = Object.freeze({
   'zoom-in': 'M11 3a8 8 0 1 0 0 16 8 8 0 1 0 0-16Z M21 21l-4.35-4.35 M11 8v6 M8 11h6',
   'copy-x': 'm12 13.5 4 4 M16 13.5l-4 4 M8 8h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2Z M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2',
   heart: 'M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z',
+  pencil: 'M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z M15 5l4 4',
+  'border-bottom': 'M4 20h16 M4 4h.01 M9 4h.01 M15 4h.01 M20 4h.01 M4 9h.01 M20 9h.01 M4 15h.01 M20 15h.01 M12 12h.01',
+  'border-top': 'M4 4h16 M4 20h.01 M9 20h.01 M15 20h.01 M20 20h.01 M4 9h.01 M20 9h.01 M4 15h.01 M20 15h.01 M12 12h.01',
+  'border-left': 'M4 4v16 M20 4h.01 M20 9h.01 M20 15h.01 M20 20h.01 M9 4h.01 M15 4h.01 M9 20h.01 M15 20h.01 M12 12h.01',
+  'border-right': 'M20 4v16 M4 4h.01 M4 9h.01 M4 15h.01 M4 20h.01 M9 4h.01 M15 4h.01 M9 20h.01 M15 20h.01 M12 12h.01',
+  'border-none': 'M4 4h.01 M9 4h.01 M15 4h.01 M20 4h.01 M4 9h.01 M12 9h.01 M20 9h.01 M4 15h.01 M12 15h.01 M20 15h.01 M4 20h.01 M9 20h.01 M15 20h.01 M20 20h.01',
+  'border-outer': 'M4 4h16v16H4Z M12 8v.01 M12 12v.01 M12 16v.01 M8 12h.01 M16 12h.01',
+  'border-thick-outer': 'M3.5 3.5h17v17h-17Z M5 5h14v14H5Z M12 9v.01 M12 15v.01 M9 12h.01 M15 12h.01',
+  'border-double-bottom': 'M4 18h16 M4 21h16 M4 4h.01 M12 4h.01 M20 4h.01 M4 11h.01 M20 11h.01',
+  'border-top-double-bottom': 'M4 4h16 M4 18h16 M4 21h16 M4 11h.01 M12 11h.01 M20 11h.01',
 } as const);
 
 export type IconName = keyof typeof ICONS;

@@ -279,7 +279,7 @@ test('a read-only grid offers only local read-only data tools and no mutating da
   assert.equal(await s.tool('Dữ liệu').isEnabled(), true);
   await s.tool('Dữ liệu').click();
   const items = (await s.host.getByRole('menuitem').allTextContents()).map((x) => x.trim());
-  assert.deepEqual(items, ['Chế độ xem bộ lọc…', 'Thống kê dạng cột…']);
+  assert.deepEqual(items, ['Chế độ xem bộ lọc…', 'Thống kê cột…']);
   await s.keys.press('Escape');
   assert.equal(await s.tool('Sắp xếp A').isEnabled(), false);
   await s.keys.press('Control+Shift+Digit8');

@@ -83,6 +83,7 @@ export interface RibbonRenderContext {
   readonly textSwatchColor: string;
   readonly hostLanState: HostLanState;
   readonly printSetup: PrintPageSetup;
+  readonly showPageBreaks: boolean;
   readonly zoomPercent: number;
   readonly toolbarCmdButtons: Map<string, HTMLButtonElement>;
   readonly toolbarCmdSelects: Map<string, HTMLSelectElement>;
@@ -105,8 +106,12 @@ export interface RibbonRenderContext {
   onToggleStyleBool(flag: 'bold' | 'italic' | 'underline' | 'strike' | 'wrap' | 'checkbox'): void;
   onToggleMerge(): void;
   onOpenBordersMenu(anchorBtn: HTMLButtonElement): void;
-  onOpenFillColorMenu(anchorBtn: HTMLButtonElement): void;
-  onOpenTextColorMenu(anchorBtn: HTMLButtonElement): void;
+  onApplyFillSwatchColor(): void;
+  onOpenFillColorMenu(anchorEl: HTMLElement): void;
+  onApplyTextSwatchColor(): void;
+  onOpenTextColorMenu(anchorEl: HTMLElement): void;
+  onOpenCondFormatMenu(anchorBtn: HTMLButtonElement): void;
+  onOpenDeleteCellsMenu(anchorBtn: HTMLButtonElement): void;
   onToggleAutoFilter(): void;
   onQuickSort(descending: boolean): void;
   onQuickSum(): void;
@@ -121,6 +126,8 @@ export interface RibbonRenderContext {
   onDeleteCols(): void;
   onAddSheet(): void;
   onUpdatePrintSetup(patch: Partial<PrintPageSetup>): void;
+  onOpenPrintAreaMenu(anchorBtn: HTMLButtonElement): void;
+  onTogglePageBreaks(): void;
   onSetZoomPercent(pct: number): void;
   onTogglePrintGridlines(): void;
   onOpenFind(replaceMode: boolean): void;
@@ -173,6 +180,15 @@ export interface RibbonDomHelpers {
     onOpen: (btn: HTMLButtonElement) => void,
     extraClass?: string,
   ): HTMLButtonElement;
+  swatchSplit(opts: {
+    readonly icon: IconName;
+    readonly applyTitle: string;
+    readonly openTitle: string;
+    readonly color: string;
+    readonly onApply: () => void;
+    readonly onOpen: (anchorEl: HTMLElement) => void;
+    readonly extraClass?: string;
+  }): HTMLDivElement;
   selectEl(
     title: string,
     options: readonly (readonly [string, string])[],
@@ -300,6 +316,7 @@ function buildMenuPillBtn(
 }
 
 function buildSwatchBtn(
+  ctx: RibbonRenderContext,
   icon: IconName,
   title: string,
   color: string,
@@ -311,12 +328,55 @@ function buildSwatchBtn(
   btn.className = extraClass ? `rs-btn rs-btn-swatch ${extraClass}` : 'rs-btn rs-btn-swatch';
   btn.title = title;
   btn.setAttribute('aria-label', title);
+  registerCmdBtn(ctx, icon, btn);
   btn.innerHTML =
     renderIconSvg(icon, { size: 14, strokeWidth: 1.5 }) + '<span class="rs-swatch-bar"></span>';
   const bar = btn.querySelector<HTMLElement>('.rs-swatch-bar');
   if (bar) bar.style.background = color;
   btn.addEventListener('click', () => onOpen(btn));
   return btn;
+}
+
+function buildSwatchSplit(
+  ctx: RibbonRenderContext,
+  edits: RibbonDomHelpers['edits'],
+  opts: {
+    readonly icon: IconName;
+    readonly applyTitle: string;
+    readonly openTitle: string;
+    readonly color: string;
+    readonly onApply: () => void;
+    readonly onOpen: (anchorEl: HTMLElement) => void;
+    readonly extraClass?: string;
+  },
+): HTMLDivElement {
+  const wrap = document.createElement('div');
+  wrap.className = opts.extraClass ? `rs-swatch-split ${opts.extraClass}` : 'rs-swatch-split';
+
+  const applyBtn = edits(document.createElement('button'));
+  applyBtn.type = 'button';
+  applyBtn.className = 'rs-btn rs-btn-swatch rs-swatch-apply';
+  applyBtn.title = opts.applyTitle;
+  applyBtn.setAttribute('aria-label', opts.applyTitle);
+  registerCmdBtn(ctx, opts.icon, applyBtn);
+  applyBtn.innerHTML =
+    renderIconSvg(opts.icon, { size: 14, strokeWidth: 1.5 }) + '<span class="rs-swatch-bar"></span>';
+  const bar = applyBtn.querySelector<HTMLElement>('.rs-swatch-bar');
+  if (bar) bar.style.background = opts.color;
+  applyBtn.addEventListener('click', () => opts.onApply());
+
+  const arrowBtn = edits(document.createElement('button'));
+  arrowBtn.type = 'button';
+  arrowBtn.className = 'rs-btn rs-swatch-arrow';
+  arrowBtn.title = opts.openTitle;
+  arrowBtn.setAttribute('aria-label', opts.openTitle);
+  arrowBtn.setAttribute('aria-haspopup', 'dialog');
+  registerCmdBtn(ctx, `${opts.icon}-menu`, arrowBtn);
+  arrowBtn.innerHTML = renderIconSvg('chevron-down', { size: 10, strokeWidth: 1.75 });
+  arrowBtn.addEventListener('click', () => opts.onOpen(wrap));
+
+  wrap.append(applyBtn, arrowBtn);
+  return wrap;
 }
 
 function buildSelectEl(
@@ -449,7 +509,8 @@ export function createRibbonDomHelpers(ctx: RibbonRenderContext): RibbonDomHelpe
       return pair;
     },
     swatchBtn: (icon, title, color, onOpen, extra) =>
-      edits(buildSwatchBtn(icon, title, color, onOpen, extra)),
+      edits(buildSwatchBtn(ctx, icon, title, color, onOpen, extra)),
+    swatchSplit: (opts) => buildSwatchSplit(ctx, edits, opts),
     selectEl: (title, opts, init, onChange, cmdId, extra) =>
       buildSelectEl(ctx, title, opts, init, onChange, cmdId, extra),
     fontSelectPair: (fontExtra, sizeExtra) => buildFontSelectPair(ctx, edits, fontExtra, sizeExtra),

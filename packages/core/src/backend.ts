@@ -36,6 +36,7 @@ import {
   escapeTsvField,
   formatNumberForLocale,
   hasSignificantLeadingZero,
+  lettersToColIndex,
   normalizeRange,
   parseCellAddress,
   parseRangeAddress,
@@ -65,6 +66,21 @@ import {
   type ValidationListItem,
 } from './rules.js';
 import { splitExcelFormatSections } from './number-format-step.js';
+import { skipFormulaQuotedOrBracketed } from './formula-refs.js';
+import {
+  DEFAULT_PRINT_MARGINS_MM,
+  DEFAULT_PRINT_PAGE_SETUP,
+  EMPTY_PRINT_PLAN_SUMMARY,
+  computePrintPlanFromSnapshot,
+  generatePrintDocumentHtml,
+  mergePrintPageSetup,
+  paginateSheetForPrint,
+  parseTupleRange,
+  resolveEffectiveSetupForOverride,
+  type PrintPageSetup,
+  type PrintPlanSummary,
+  type PrintRenderOverride,
+} from './print.js';
 import {
   Rsf1BorderLineStyle,
   Rsf1CheckboxOverlayFlags,
@@ -86,7 +102,9 @@ import {
   type Rsf1VAlignValue,
 } from './rsf1.js';
 import type { XlsDecodedSheet } from '@rspreadsheet/wasm-xls';
-import { EmptyPlaceholderBackend } from './empty-placeholder-backend.js';
+import { EMPTY_UNSUPPORTED_CONTENT_REPORT, EmptyPlaceholderBackend } from './empty-placeholder-backend.js';
+
+export { EMPTY_UNSUPPORTED_CONTENT_REPORT };
 import {
   fallbackChangeCase,
   fallbackColumnStats,
@@ -814,6 +832,8 @@ export interface LoadBytesOptions {
 export interface RecoveryJournalOp {
   readonly m: string;
   readonly a: readonly unknown[];
+  /** Language typed input is read in from this call on, where it differs from the call before. */
+  readonly l?: string;
 }
 
 /** Result of draining new mutations since the last recovery checkpoint or save. */
@@ -844,19 +864,6 @@ export interface UnsupportedContentReport {
   readonly unshiftedFormulaCount: number;
   readonly unshiftedFormulaSheets: readonly string[];
 }
-
-export const EMPTY_UNSUPPORTED_CONTENT_REPORT: UnsupportedContentReport = Object.freeze({
-  hasUnsupported: false,
-  protectedSheets: Object.freeze([]),
-  externalFormulaCount: 0,
-  externalFormulaSheets: Object.freeze([]),
-  controlCount: 0,
-  controlSheets: Object.freeze([]),
-  oleObjectCount: 0,
-  oleObjectSheets: Object.freeze([]),
-  unshiftedFormulaCount: 0,
-  unshiftedFormulaSheets: Object.freeze([]),
-});
 
 export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedContentReport {
   if (!raw || typeof raw !== 'object') {
@@ -950,7 +957,7 @@ export interface SheetBackend {
   /** Drains incremental mutation ops recorded since the last recovery checkpoint or `resetRecoveryJournal()`. */
   drainRecoveryJournal?(): RecoveryJournalDrainResult;
   /** Clears buffered recovery journal ops and overflow state after a full snapshot or disk save. */
-  resetRecoveryJournal?(): void;
+  resetRecoveryJournal?(base?: 'file'): void;
   /** Replays previously persisted recovery journal ops onto the currently loaded base workbook. */
   replayRecoveryJournal?(ops: readonly RecoveryJournalOp[]): void;
   saveCsv(sheetIdx: number, delimiter?: number, utf8Bom?: boolean): Promise<Uint8Array>;
@@ -971,6 +978,8 @@ export interface SheetBackend {
   ): void;
   insertRows(sheet: number, atRow: number, count: number, nowMs?: number): void;
   deleteRows(sheet: number, atRow: number, count: number, nowMs?: number): void;
+  /** Deletes the rows of several separate ranges, given from top to bottom, as one edit. */
+  deleteRowRanges?(sheet: number, ranges: readonly CellRange[]): void;
   insertCols(sheet: number, atCol: number, count: number, nowMs?: number): void;
   deleteCols(sheet: number, atCol: number, count: number, nowMs?: number): void;
 
@@ -1000,6 +1009,10 @@ export interface SheetBackend {
 
   undo(nowMs?: number): boolean;
   redo(nowMs?: number): boolean;
+  /** Position in the undo history: an edit that can be undone moves it up, an undo down. */
+  undoDepth?(): number;
+  /** `value` in the number format of a cell, or `''` when the cell has none. */
+  formatLike?(sheet: number, cell: CellCoord, value: number): string;
 
   collabStateVector(): Uint8Array;
   collabExportDelta(remoteSv: Uint8Array): Uint8Array;
@@ -1174,7 +1187,12 @@ export interface SheetBackend {
   splitText?(sheet: number, source: CellRange, split: TextSplit, target: CellCoord): void;
   addSubtotals?(sheet: number, range: CellRange, options: SubtotalOptions): void;
 
-  findMatches(sheet: number, query: string, matchCase?: boolean): readonly CellCoord[];
+  findMatches(
+    sheet: number,
+    query: string,
+    matchCase?: boolean,
+    matchEntireCell?: boolean,
+  ): readonly CellCoord[];
   replaceMatches(
     sheet: number,
     query: string,
@@ -1182,7 +1200,15 @@ export interface SheetBackend {
     all: boolean,
     target?: CellCoord,
     matchCase?: boolean,
+    matchEntireCell?: boolean,
   ): number;
+  /** Optional `O(1)` counter bumped only on row/col size, visibility, merge, pageSetup, or used-bounds changes. */
+  getLayoutGeometryEpoch?(sheet: number): number;
+  /** Optional fast count of non-empty cells (plus whether top-left is non-empty) inside `range`. */
+  countNonEmptyInRange?(
+    sheet: number,
+    range: CellRange,
+  ): { readonly nonEmptyCount: number; readonly topLeftNonEmpty: boolean; readonly firstNonEmptyText: string | null };
 
   setSelectionState(state: SelectionRenderState): void;
   setPeerPresences(peers: readonly SyncPeerPresence[]): void;
@@ -1197,6 +1223,16 @@ export interface SheetBackend {
   getOverlayState?(): BackendOverlayState;
 
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot;
+  getSheetPageSetup?(sheet: number): PrintPageSetup;
+  setSheetPageSetup?(sheet: number, patch: Partial<PrintPageSetup>, nowMs?: number): void;
+  computePrintPlan?(sheet: number, override?: PrintRenderOverride): PrintPlanSummary;
+  renderPrintPagesHtml?(
+    sheet: number,
+    startPage: number,
+    endPage: number,
+    workbookTitle?: string,
+    override?: PrintRenderOverride,
+  ): string;
 
   // --- Drawings, embedded media, formula cache & save-warning metadata ---
   getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
@@ -1387,6 +1423,7 @@ const EDIT_METHODS: EditMethods = {
     count > 0 ? { kind: 'replace', sheetIndex, ...target } : null,
   insertRows: editOf('structure'),
   deleteRows: editOf('structure'),
+  deleteRowRanges: editOf('structure'),
   insertCols: editOf('structure'),
   deleteCols: editOf('structure'),
   mergeRange: editIfDone('structure'),
@@ -1428,6 +1465,7 @@ const EDIT_METHODS: EditMethods = {
   moveSheet: editOf('sheet'),
   setSheetHidden: editOf('sheet'),
   setSheetTabColor: editOf('sheet'),
+  setSheetPageSetup: editOf('sheet'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
   flashFill: ([sheetIndex, range], res) =>
     res.filled > 0 ? { kind: 'fill', sheetIndex, range: res.appliedRange ?? range } : null,
@@ -1452,6 +1490,19 @@ const EDIT_METHODS: EditMethods = {
   loadSharedBufferChunks: (_args, _result, b) => editOfWorkbook('load')(_args, true, b),
 };
 
+const GEOMETRY_EDIT_KINDS = new Set<SheetEdit['kind']>([
+  'structure',
+  'size',
+  'filter',
+  'sheet',
+  'paste',
+  'style',
+  'undo',
+  'redo',
+  'remote-delta',
+  'load',
+]);
+
 /**
  * Reports the edits made through `backend`. Edits an operation makes internally are not reported on
  * their own; those inside `batch` are, once it has finished.
@@ -1459,10 +1510,20 @@ const EDIT_METHODS: EditMethods = {
 function reportEdits(
   backend: SheetBackend,
   onMutate?: () => void,
+  onGeometryMutate?: () => void,
 ): (listener: (edit: SheetEdit) => void) => () => void {
   const listeners = new Set<(edit: SheetEdit) => void>();
+  let fallbackGeomEpoch = 0;
+  if (typeof backend.getLayoutGeometryEpoch !== 'function') {
+    Reflect.set(backend, 'getLayoutGeometryEpoch', () => fallbackGeomEpoch);
+  }
   const emit = (edit: SheetEdit | null): void => {
-    if (edit) for (const listener of [...listeners]) listener(edit);
+    if (!edit) return;
+    if (GEOMETRY_EDIT_KINDS.has(edit.kind)) {
+      fallbackGeomEpoch += 1;
+      onGeometryMutate?.();
+    }
+    for (const listener of [...listeners]) listener(edit);
   };
   let insideEdit = false;
   let batched: (SheetEdit | null)[] | null = null;
@@ -1622,6 +1683,7 @@ export interface WasmWorkbookEngineInstance {
   cell_snapshot(sheet: number, row: number, col: number): string;
   range_snapshot(sheet: number, range: FlatCells): string;
   aggregates(sheet: number, ranges: FlatCells): Float64Array;
+  format_like(sheet: number, row: number, col: number, value: number): string;
 
   begin_edit_group(): void;
   end_edit_group(): void;
@@ -1635,6 +1697,8 @@ export interface WasmWorkbookEngineInstance {
   ): void;
   insert_rows(sheet: number, atRow: number, count: number, nowMs: number): void;
   delete_rows(sheet: number, atRow: number, count: number, nowMs: number): void;
+  delete_row_spans(sheet: number, spans: Uint32Array, nowMs: number): void;
+  undo_depth(): number;
   insert_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
   delete_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
   clear_range(sheet: number, range: FlatCells, nowMs: number): void;
@@ -1890,6 +1954,20 @@ export interface WasmWorkbookEngineInstance {
   ): Uint32Array;
   take_last_paste_notice_json?(): string;
 
+  // Two-phase Print Pagination & Persisted OpenXML PageSetup
+  get_sheet_page_setup_json?(sheet: number): string;
+  set_sheet_page_setup_json?(sheet: number, json: string, nowMs: number): void;
+  compute_print_plan_json?(sheet: number, overrideJson: string): string;
+  render_print_pages_html?(
+    sheet: number,
+    startPage: number,
+    endPage: number,
+    title: string,
+    overrideJson: string,
+  ): string;
+  layout_geometry_epoch?(sheet: number): number;
+  count_non_empty_in_range?(sheet: number, range: FlatCells): number;
+
   free(): void;
 }
 
@@ -1996,6 +2074,62 @@ const BLANK_CLIPBOARD_CELL: ClipboardCellData = Object.freeze({
   displayText: '',
 });
 
+function parseWasmPageSetupJson(rawJson: string, _localeId: string): PrintPageSetup {
+  const p = JSON.parse(rawJson) as Record<string, unknown>;
+  const rp = String(p['paperSize'] ?? 'A4');
+  const rf = String(p['fitMode'] ?? 'actual');
+  const m = (p['marginsMm'] ?? {}) as Record<string, unknown>;
+  const n = (v: unknown, fb: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  const pair = (v: unknown): readonly [number, number] | null =>
+    Array.isArray(v) && typeof v[0] === 'number' && typeof v[1] === 'number' ? [v[0], v[1]] : null;
+  const eh = Boolean(p['hasExplicitHeader']);
+  const ef = Boolean(p['hasExplicitFooter']);
+  const dm = DEFAULT_PRINT_MARGINS_MM;
+  const paperSize =
+    rp === 'Letter' || rp === 'A3' || rp === 'Legal' || rp === 'Custom' ? rp : 'A4';
+  const cw = n(p['customPaperWidthMm'] ?? p['customWidthMm'], 210);
+  const ch = n(p['customPaperHeightMm'] ?? p['customHeightMm'], 297);
+  return {
+    paperSize,
+    ...(paperSize === 'Custom'
+      ? {
+          customPaperWidthMm: cw,
+          customPaperHeightMm: ch,
+          customWidthMm: cw,
+          customHeightMm: ch,
+        }
+      : {}),
+    orientation: p['orientation'] === 'landscape' ? 'landscape' : 'portrait',
+    fitMode: rf === 'fit-columns' || rf === 'fit-rows' || rf === 'fit-sheet' || rf === 'fit-custom' ? rf : 'actual',
+    scalePercent: n(p['scalePercent'], 100),
+    fitToWidth: n(p['fitToWidth'], 1),
+    fitToHeight: n(p['fitToHeight'], 0),
+    marginsMm: {
+      top: n(m['top'], dm.top),
+      right: n(m['right'], dm.right),
+      bottom: n(m['bottom'], dm.bottom),
+      left: n(m['left'], dm.left),
+      header: n(m['header'], dm.header),
+      footer: n(m['footer'], dm.footer),
+    },
+    centerHorizontally: Boolean(p['centerHorizontally']),
+    centerVertically: Boolean(p['centerVertically']),
+    pageOrder: p['pageOrder'] === 'over-then-down' ? 'over-then-down' : 'down-then-over',
+    repeatHeaderRows: Math.max(0, Math.trunc(n(p['repeatHeaderRows'], 0))),
+    repeatHeaderCols: Math.max(0, Math.trunc(n(p['repeatHeaderCols'], 0))),
+    titleRows: pair(p['titleRows']),
+    titleCols: pair(p['titleCols']),
+    showGridlines: Boolean(p['showGridlines']),
+    showHeadings: Boolean(p['showHeadings']),
+    blackAndWhite: Boolean(p['blackAndWhite']),
+    printArea: parseTupleRange(p['printArea']),
+    hasExplicitHeader: eh,
+    hasExplicitFooter: ef,
+    headerTemplate: typeof p['headerTemplate'] === 'string' ? p['headerTemplate'] : '',
+    footerTemplate: typeof p['footerTemplate'] === 'string' ? p['footerTemplate'] : '',
+  };
+}
+
 function flattenRange(range: CellRange | null): number[] {
   if (!range) return [];
   const r = normalizeRange(range);
@@ -2101,6 +2235,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'move_sheet',
   'set_sheet_hidden',
   'set_sheet_tab_color',
+  'set_sheet_page_setup_json',
   'set_row_height',
   'set_col_width',
   'auto_fit_col',
@@ -2114,6 +2249,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'apply_batch_tsv',
   'insert_rows',
   'delete_rows',
+  'delete_row_spans',
   'insert_cols',
   'delete_cols',
   'clear_range',
@@ -2214,6 +2350,12 @@ export class WasmBackendAdapter implements SheetBackend {
   private pendingJournalOps: RecoveryJournalOp[] = [];
   private pendingJournalApproxBytes = 0;
   private recoveryJournalOverflowed = false;
+  /** What a replay of the journal so far would know about; `null` right after its base was written. */
+  private journalLocale: string | null = null;
+  private journalActiveIndex = 0;
+  private journalHasCopy = false;
+  /** `false` over a saved file: reading it back numbers the conditional formats anew. */
+  private journalKnowsRuleIds = true;
   private suppressJournalDepth = 0;
   private initPromise: Promise<void> | null = null;
   private autoInitStarted = false;
@@ -2257,10 +2399,13 @@ export class WasmBackendAdapter implements SheetBackend {
     { activeId: string | null; views: { id: string; name: string; range: CellRange; criteriaJson: string; criteriaCount: number; hiddenCount: number }[] }
   >();
   private contentVersion = 0;
+  private fallbackLayoutGeometryEpoch = 0;
   private overlayVersion = 0;
   private inRoom = false;
   private roomTimezoneOffsetMinutes = 0;
-  readonly subscribeEdits = reportEdits(this);
+  readonly subscribeEdits = reportEdits(this, undefined, () => {
+    this.fallbackLayoutGeometryEpoch += 1;
+  });
 
   constructor(options: WasmBackendAdapterOptions = {}) {
     this.localeId = options.localeId ?? 'vi-VN';
@@ -2470,7 +2615,9 @@ export class WasmBackendAdapter implements SheetBackend {
         if (typeof prop === 'string' && JOURNALED_ENGINE_METHODS.has(prop)) {
           const wrapped = (...callArgs: unknown[]): unknown => {
             const res = fn.apply(target, callArgs);
-            this.recordJournalOp(prop, callArgs);
+            if ((prop !== 'undo' && prop !== 'redo') || res === true) {
+              this.recordJournalOp(prop, callArgs);
+            }
             return res;
           };
           methodCache.set(prop, wrapped);
@@ -2501,7 +2648,18 @@ export class WasmBackendAdapter implements SheetBackend {
 
   private recordJournalOp(method: string, args: readonly unknown[]): void {
     if (this.suppressJournalDepth > 0 || this.recoveryJournalOverflowed) return;
+    if (method === 'copy_range') this.journalHasCopy = true;
+    if (
+      (method === 'paste' && !this.journalHasCopy) ||
+      (!this.journalKnowsRuleIds &&
+        /^(set|remove|order)_conditional_format/.test(method) &&
+        args[1] !== '')
+    ) {
+      this.markJournalOverflowed();
+      return;
+    }
     if (method === '__activeSheet') {
+      this.journalActiveIndex = args[0] as number;
       const last = this.pendingJournalOps[this.pendingJournalOps.length - 1];
       if (last && last.m === '__activeSheet') {
         this.pendingJournalOps[this.pendingJournalOps.length - 1] = { m: '__activeSheet', a: [...args] };
@@ -2522,7 +2680,9 @@ export class WasmBackendAdapter implements SheetBackend {
       this.markJournalOverflowed();
       return;
     }
-    this.pendingJournalOps.push({ m: method, a: encodedArgs });
+    const l = this.localeId;
+    this.pendingJournalOps.push({ m: method, a: encodedArgs, ...(l !== this.journalLocale && { l }) });
+    this.journalLocale = l;
     this.pendingJournalApproxBytes += approx;
   }
 
@@ -2533,12 +2693,22 @@ export class WasmBackendAdapter implements SheetBackend {
     if (this.pendingJournalOps.length === 0) {
       return { complete: true, ops: [] };
     }
+    // Adding, copying or deleting a sheet shows another one without a call of its own.
     const drained = this.pendingJournalOps.splice(0);
+    if (this.journalActiveIndex !== this.activeIndex) {
+      this.journalActiveIndex = this.activeIndex;
+      drained.push({ m: '__activeSheet', a: [this.activeIndex] });
+    }
     this.pendingJournalApproxBytes = 0;
     return { complete: true, ops: drained };
   }
 
-  resetRecoveryJournal(): void {
+  /** The next drain starts from the workbook as it is now; `base` says it was written as a plain file. */
+  resetRecoveryJournal(base?: 'file'): void {
+    this.journalLocale = null;
+    this.journalActiveIndex = this.activeIndex;
+    this.journalHasCopy = false;
+    this.journalKnowsRuleIds = base !== 'file';
     this.pendingJournalOps.length = 0;
     this.pendingJournalApproxBytes = 0;
     this.recoveryJournalOverflowed = false;
@@ -2563,6 +2733,7 @@ export class WasmBackendAdapter implements SheetBackend {
         const fn: unknown = Reflect.get(raw, op.m);
         if (typeof fn !== 'function') continue;
         try {
+          if (op.l) raw.set_locale(op.l);
           const revived = op.a.map(reviveJournalArg);
           fn.apply(raw, revived);
         } catch (opErr) {
@@ -2575,6 +2746,7 @@ export class WasmBackendAdapter implements SheetBackend {
     } finally {
       try {
         if (this.rawEngine === raw) {
+          raw.set_locale(this.localeId);
           this.readTabs(raw);
           for (const tab of this.tabs) this.fitGrid(raw, tab.index);
           if (!this.tabs[this.activeIndex] || this.tabs[this.activeIndex]?.hidden) {
@@ -2617,6 +2789,7 @@ export class WasmBackendAdapter implements SheetBackend {
       const lastOpen = this.tabs[next.active_sheet()];
       const shown = lastOpen && !lastOpen.hidden ? lastOpen : this.tabs.find((t) => !t.hidden);
       this.activeIndex = shown?.index ?? 0;
+      this.journalActiveIndex = this.activeIndex;
       this.pushSelection(next);
       this.pushPeers(next);
     } finally {
@@ -2837,9 +3010,35 @@ export class WasmBackendAdapter implements SheetBackend {
         const session = WorkbookLoadSession.begin_chunked(len, false);
         try {
           const CHUNK_BYTES = 4 * 1024 * 1024;
+          const now =
+            typeof performance !== 'undefined' && typeof performance.now === 'function'
+              ? () => performance.now()
+              : () => Date.now();
+          let sliceStart = now();
           for (let off = 0; off < len; off += CHUNK_BYTES) {
+            if (generation !== this.loadGeneration || this.disposed) {
+              releaseOnce();
+              this.safeWasmTeardown(() => session.free());
+              return;
+            }
             const chunkLen = Math.min(CHUNK_BYTES, len - off);
             session.push_chunk!(new Uint8Array(sharedBuffer, off, chunkLen));
+            const processed = off + chunkLen;
+            if (processed < len && now() - sliceStart >= 12) {
+              options?.onProgress?.({
+                progress: (processed / Math.max(1, len)) * 0.2,
+                processedBytes: processed,
+                totalBytes: len,
+                phase: 'chunks',
+              });
+              await yieldToUiFrame();
+              sliceStart = now();
+            }
+          }
+          if (generation !== this.loadGeneration || this.disposed) {
+            releaseOnce();
+            this.safeWasmTeardown(() => session.free());
+            return;
           }
           // Release OS SharedBuffer BEFORE decoding/finalizing so shared pages are freed immediately!
           releaseOnce();
@@ -3032,6 +3231,19 @@ export class WasmBackendAdapter implements SheetBackend {
 
   deleteRows(sheet: number, atRow: number, count: number, nowMs = Date.now()): void {
     this.edit((e) => e.delete_rows(sheet, atRow, count, nowMs), undefined);
+  }
+
+  deleteRowRanges(sheet: number, ranges: readonly CellRange[]): void {
+    const spans = Uint32Array.from(ranges.flatMap((r) => [r.startRow, r.endRow]));
+    this.edit((e) => e.delete_row_spans(sheet, spans, Date.now()), undefined);
+  }
+
+  undoDepth(): number {
+    return this.engine?.undo_depth() ?? 0;
+  }
+
+  formatLike(sheet: number, { row, col }: CellCoord, value: number): string {
+    return this.liveEngine()?.format_like(sheet, row, col, value) ?? '';
   }
 
   insertCols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {
@@ -3372,8 +3584,9 @@ export class WasmBackendAdapter implements SheetBackend {
   private replay(run: (engine: WasmWorkbookEngineInstance) => boolean): boolean {
     if (!this.engine) return false;
     return this.edit((e) => {
+      const before = JSON.stringify(this.tabs);
       const changed = run(e);
-      if (changed) this.refreshTabs(e);
+      if (changed) this.refreshTabs(e, before, false);
       return changed;
     }, false);
   }
@@ -3808,11 +4021,15 @@ export class WasmBackendAdapter implements SheetBackend {
   private refreshTabs(
     engine: WasmWorkbookEngineInstance,
     before = JSON.stringify(this.tabs),
+    fitAllTabs = true,
   ): void {
+    const prevCount = this.tabs.length;
     const activeId = this.tabs[this.activeIndex]?.id;
     this.readTabs(engine);
     this.keepActive(activeId);
-    for (const tab of this.tabs) this.fitGrid(engine, tab.index);
+    if (fitAllTabs || this.tabs.length !== prevCount) {
+      for (const tab of this.tabs) this.fitGrid(engine, tab.index);
+    }
     if (JSON.stringify(this.tabs) !== before) this.emitSheetChange('load');
   }
 
@@ -4271,10 +4488,24 @@ export class WasmBackendAdapter implements SheetBackend {
     );
   }
 
-  findMatches(sheet: number, query: string, matchCase = false): readonly CellCoord[] {
+  findMatches(
+    sheet: number,
+    query: string,
+    matchCase = false,
+    matchEntireCell = false,
+  ): readonly CellCoord[] {
     const flat = (query && this.engine?.find(sheet, query, matchCase)) || [];
     const out: CellCoord[] = [];
-    for (let i = 0; i < flat.length; i += 2) out.push({ row: flat[i]!, col: flat[i + 1]! });
+    for (let i = 0; i < flat.length; i += 2) {
+      const row = flat[i]!;
+      const col = flat[i + 1]!;
+      if (matchEntireCell) {
+        const text = this.getCellSnapshot(sheet, row, col).displayText;
+        const matched = matchCase ? text === query : text.toLowerCase() === query.toLowerCase();
+        if (!matched) continue;
+      }
+      out.push({ row, col });
+    }
     return out;
   }
 
@@ -4285,10 +4516,37 @@ export class WasmBackendAdapter implements SheetBackend {
     all: boolean,
     target?: CellCoord,
     matchCase = false,
+    matchEntireCell = false,
   ): number {
     if (!query) return 0;
-    const matches = !all && target ? [target] : this.findMatches(sheet, query, matchCase);
-    const cells = (all ? matches : matches.slice(0, 1)).flatMap((m) => [m.row, m.col]);
+    const matches =
+      !all && target
+        ? matchEntireCell
+          ? this.findMatches(sheet, query, matchCase, true).filter(
+              (m) => m.row === target.row && m.col === target.col,
+            )
+          : [target]
+        : this.findMatches(sheet, query, matchCase, matchEntireCell);
+    const selected = all ? matches : matches.slice(0, 1);
+    if (selected.length === 0) return 0;
+    if (matchEntireCell) {
+      let count = 0;
+      this.batch(() => {
+        for (const m of selected) {
+          const snap = this.getCellSnapshot(sheet, m.row, m.col);
+          if (snap.formula) continue;
+          const ok = matchCase
+            ? snap.displayText === query
+            : snap.displayText.toLowerCase() === query.toLowerCase();
+          if (ok && snap.displayText !== replacement) {
+            this.setCellInput(sheet, m.row, m.col, replacement);
+            count++;
+          }
+        }
+      });
+      return count;
+    }
+    const cells = selected.flatMap((m) => [m.row, m.col]);
     return this.edit(
       (e) => e.replace(sheet, cells, query, replacement, matchCase, Date.now()),
       0,
@@ -4697,50 +4955,217 @@ export class WasmBackendAdapter implements SheetBackend {
    * Printing
    * ------------------------------------------------------------------------ */
 
+  getLayoutGeometryEpoch(sheet: number): number {
+    const engine = this.liveEngine();
+    if (!engine) return 0;
+    if (typeof engine.layout_geometry_epoch === 'function') {
+      return engine.layout_geometry_epoch(sheet);
+    }
+    return this.fallbackLayoutGeometryEpoch;
+  }
+
+  countNonEmptyInRange(
+    sheet: number,
+    range: CellRange,
+  ): { readonly nonEmptyCount: number; readonly topLeftNonEmpty: boolean; readonly firstNonEmptyText: string | null } {
+    const norm = normalizeRange(range);
+    const engine = this.liveEngine();
+    if (!engine) {
+      return { nonEmptyCount: 0, topLeftNonEmpty: false, firstNonEmptyText: null };
+    }
+    const topLeftSnap = this.getCellSnapshot(sheet, norm.startRow, norm.startCol);
+    const topLeftNonEmpty = topLeftSnap.valueKind !== 'empty' || Boolean(topLeftSnap.formula);
+    if (typeof engine.count_non_empty_in_range === 'function') {
+      const nonEmptyCount = engine.count_non_empty_in_range(sheet, flattenRange(norm));
+      let firstNonEmptyText: string | null = topLeftNonEmpty ? topLeftSnap.rawInput || topLeftSnap.displayText : null;
+      if (!firstNonEmptyText && nonEmptyCount > 0) {
+        const used = engine.used_bounds(sheet);
+        const rEnd = Math.min(norm.endRow, used[2] ?? norm.endRow);
+        const cEnd = Math.min(norm.endCol, used[3] ?? norm.endCol);
+        outer: for (let r = norm.startRow; r <= rEnd; r++) {
+          for (let c = norm.startCol; c <= cEnd; c++) {
+            const s = this.getCellSnapshot(sheet, r, c);
+            if (s.valueKind !== 'empty' || s.formula) {
+              firstNonEmptyText = s.rawInput || s.displayText;
+              break outer;
+            }
+          }
+        }
+      }
+      return { nonEmptyCount, topLeftNonEmpty, firstNonEmptyText };
+    }
+    const used = engine.used_bounds(sheet);
+    if ((used.length >= 5 && used[4] === 0)) {
+      return { nonEmptyCount: 0, topLeftNonEmpty: false, firstNonEmptyText: null };
+    }
+    const rStart = Math.max(norm.startRow, used[0] ?? 0);
+    const cStart = Math.max(norm.startCol, used[1] ?? 0);
+    const rEnd = Math.min(norm.endRow, used[2] ?? norm.endRow);
+    const cEnd = Math.min(norm.endCol, used[3] ?? norm.endCol);
+    let nonEmptyCount = 0;
+    let firstNonEmptyText: string | null = null;
+    for (let r = rStart; r <= rEnd; r++) {
+      for (let c = cStart; c <= cEnd; c++) {
+        const s = this.getCellSnapshot(sheet, r, c);
+        if (s.valueKind !== 'empty' || s.formula) {
+          nonEmptyCount++;
+          if (firstNonEmptyText === null) {
+            firstNonEmptyText = s.rawInput || s.displayText;
+          }
+          if (nonEmptyCount >= 2 && firstNonEmptyText !== null) {
+            return { nonEmptyCount, topLeftNonEmpty, firstNonEmptyText };
+          }
+        }
+      }
+    }
+    return { nonEmptyCount, topLeftNonEmpty, firstNonEmptyText };
+  }
+
+  getSheetPageSetup(sheet: number): PrintPageSetup {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.get_sheet_page_setup_json !== 'function') {
+      return this.blank.getSheetPageSetup(sheet);
+    }
+    return this.cached(`page-setup:${sheet}`, () => {
+      try {
+        return parseWasmPageSetupJson(engine.get_sheet_page_setup_json!(sheet), this.localeId);
+      } catch {
+        return { ...DEFAULT_PRINT_PAGE_SETUP };
+      }
+    });
+  }
+
+  setSheetPageSetup(sheet: number, patch: Partial<PrintPageSetup>, nowMs = Date.now()): void {
+    this.blank.setSheetPageSetup(sheet, patch, nowMs);
+    const payload: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if (k === 'customWidthMm') {
+        payload['customPaperWidthMm'] = v;
+      } else if (k === 'customHeightMm') {
+        payload['customPaperHeightMm'] = v;
+      } else if (k === 'printArea') {
+        payload['printArea'] = patch.printArea ? flattenRange(patch.printArea) : null;
+      } else {
+        payload[k] = v;
+      }
+    }
+    if (Object.keys(payload).length === 0) return;
+    const json = JSON.stringify(payload);
+    this.edit((e) => {
+      e.set_sheet_page_setup_json?.(sheet, json, nowMs);
+    }, undefined);
+  }
+
+  // hygiene-ignore: HYG-DUP-FUNC -- cài đặt phương thức giao diện SheetBackend.computePrintPlan
+  computePrintPlan(sheet: number, override?: PrintRenderOverride): PrintPlanSummary {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.compute_print_plan_json !== 'function') {
+      return this.blank.computePrintPlan(sheet, override);
+    }
+    const overrideJson = this.serializePrintOverrideJson(override);
+    try {
+      const parsed = JSON.parse(engine.compute_print_plan_json(sheet, overrideJson)) as Record<string, unknown>;
+      const toNumArr = (v: unknown): number[] => (Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : []);
+      const totalPages = Math.max(1, Math.trunc(Number(parsed['totalPages'] ?? 1)));
+      const rawTotalPages = Math.max(0, Math.trunc(Number(parsed['rawTotalPages'] ?? totalPages)));
+      return {
+        totalPages,
+        rawTotalPages,
+        scale: Number(parsed['scale'] ?? 1) || 1,
+        paperWidthMm: Number(parsed['paperWidthMm'] ?? 210) || 210,
+        paperHeightMm: Number(parsed['paperHeightMm'] ?? 297) || 297,
+        printableWidthPx: Number(parsed['printableWidthPx'] ?? 659.3) || 659.3,
+        printableHeightPx: Number(parsed['printableHeightPx'] ?? 978.5) || 978.5,
+        printArea: parseTupleRange(parsed['printArea']),
+        explicitPrintArea: parseTupleRange(parsed['explicitPrintArea']),
+        rowBreaks: toNumArr(parsed['rowBreaks']),
+        colBreaks: toNumArr(parsed['colBreaks']),
+      };
+    } catch {
+      return EMPTY_PRINT_PLAN_SUMMARY;
+    }
+  }
+
+  renderPrintPagesHtml(
+    sheet: number,
+    startPage: number,
+    endPage: number,
+    workbookTitle = 'RSpreadsheet',
+    override?: PrintRenderOverride,
+  ): string {
+    const engine = this.liveEngine();
+    if (!engine || typeof engine.render_print_pages_html !== 'function') {
+      return (
+        this.blank.renderPrintPagesHtml?.(sheet, startPage, endPage, workbookTitle, override) ?? ''
+      );
+    }
+    this.syncEngineTimezone(engine, this.clockProvider());
+    const overrideJson = this.serializePrintOverrideJson(override);
+    return engine.render_print_pages_html(
+      sheet,
+      Math.max(1, Math.trunc(startPage)),
+      Math.max(0, Math.trunc(endPage)),
+      workbookTitle,
+      overrideJson,
+    );
+  }
+
+  private serializePrintOverrideJson(override?: PrintRenderOverride): string {
+    if (!override) return '{}';
+    const payload: Record<string, unknown> = { ...override };
+    if ('printArea' in override) {
+      payload['printArea'] = override.printArea ? flattenRange(override.printArea) : null;
+    }
+    if ('selectionRange' in override) {
+      payload['selectionRange'] = override.selectionRange
+        ? flattenRange(override.selectionRange)
+        : null;
+    }
+    return JSON.stringify(payload);
+  }
+
   getPrintSheetSnapshot(sheet: number, workbookTitle = 'RSpreadsheet'): PrintSheetSnapshot {
-    const used = this.engine?.used_bounds(sheet) ?? [];
+    const used = this.liveEngine()?.used_bounds(sheet) ?? [];
     const merges = this.listMergedRegions(sheet);
     const drawings = this.getSheetDrawings(sheet);
     let endRow = Math.max(used[2] ?? 0, ...merges.map((m) => m.endRow));
     let endCol = Math.max(used[3] ?? 0, ...merges.map((m) => m.endCol));
     for (const d of drawings) {
       if (d.hidden) continue;
-      const dRow = d.toRow ?? d.fromRow;
-      const dCol = d.toCol ?? d.fromCol;
-      if (dRow > endRow && dRow < EXCEL_MAX_ROWS) endRow = dRow;
-      if (dCol > endCol && dCol < EXCEL_MAX_COLS) endCol = dCol;
+      const dr = d.toRow ?? d.fromRow;
+      const dc = d.toCol ?? d.fromCol;
+      if (dr > endRow && dr < EXCEL_MAX_ROWS) endRow = dr;
+      if (dc > endCol && dc < EXCEL_MAX_COLS) endCol = dc;
     }
-    const rows = Array.from({ length: endRow + 1 }, (_, r) => r);
-    const cols = Array.from({ length: endCol + 1 }, (_, c) => c);
-    const cells = new Map(
-      this.snapshotRange(sheet, { startRow: 0, startCol: 0, endRow, endCol }).map((s) => [
-        s.row * EXCEL_MAX_COLS + s.col,
-        s,
-      ]),
-    );
+    const rowHeightsPx = Array.from({ length: endRow + 1 }, (_, r) => this.getRowHeightPx(sheet, r));
+    const colWidthsPx = Array.from({ length: endCol + 1 }, (_, c) => this.getColWidthPx(sheet, c));
+    const hiddenRows = new Set<number>();
+    for (let r = 0; r <= endRow; r++) if (this.isRowHidden(sheet, r)) hiddenRows.add(r);
+    const hiddenCols = new Set<number>();
+    for (let c = 0; c <= endCol; c++) if (this.isColHidden(sheet, c)) hiddenCols.add(c);
+    const cache = new Map<number, CellSnapshot>();
     return {
       workbookTitle,
       sheetName: this.listSheets()[sheet]?.name ?? '',
       usedEndRow: endRow,
       usedEndCol: endCol,
-      rowHeightsPx: rows.map((r) => this.getRowHeightPx(sheet, r)),
-      colWidthsPx: cols.map((c) => this.getColWidthPx(sheet, c)),
-      hiddenRows: new Set(rows.filter((r) => this.isRowHidden(sheet, r))),
-      hiddenCols: new Set(cols.filter((c) => this.isColHidden(sheet, c))),
+      rowHeightsPx,
+      colWidthsPx,
+      hiddenRows,
+      hiddenCols,
       merges,
       drawings,
-      getMediaAsset: (mediaId) => this.getMediaAsset(mediaId),
+      getMediaAsset: (id) => this.getMediaAsset(id),
       getCell: (row, col) => {
-        const snap = cells.get(row * EXCEL_MAX_COLS + col);
-        return {
-          row,
-          col,
-          displayText: snap?.displayText ?? '',
-          valueKind: snap?.valueKind ?? 'empty',
-          rawValue: snap?.rawValue ?? null,
-          ...(snap?.style.checkbox ? { checkbox: true } : {}),
-          style: snap?.style ?? {},
-        };
+        const key = row * EXCEL_MAX_COLS + col;
+        let s = cache.get(key);
+        if (!s) {
+          if (cache.size >= 4096) cache.clear();
+          s = this.getCellSnapshot(sheet, row, col);
+          cache.set(key, s);
+        }
+        return { row, col, displayText: s.displayText, valueKind: s.valueKind, rawValue: s.rawValue, ...(s.style.checkbox ? { checkbox: true } : {}), style: s.style };
       },
     };
   }
@@ -5161,8 +5586,13 @@ export class RemoteHostBackendAdapter implements SheetBackend {
     this.transport.postCommand({ cmd: 'sort_column', payload: { sheet, col, direction } });
     this.fallback.sortColumn(sheet, col, direction);
   }
-  findMatches(sheet: number, query: string, matchCase?: boolean): readonly CellCoord[] {
-    return this.fallback.findMatches(sheet, query, matchCase);
+  findMatches(
+    sheet: number,
+    query: string,
+    matchCase?: boolean,
+    matchEntireCell?: boolean,
+  ): readonly CellCoord[] {
+    return this.fallback.findMatches(sheet, query, matchCase, matchEntireCell);
   }
   replaceMatches(
     sheet: number,
@@ -5171,12 +5601,21 @@ export class RemoteHostBackendAdapter implements SheetBackend {
     all: boolean,
     target?: CellCoord,
     matchCase?: boolean,
+    matchEntireCell?: boolean,
   ): number {
     this.transport.postCommand({
       cmd: 'replace',
-      payload: { sheet, query, replacement, all, target, matchCase },
+      payload: { sheet, query, replacement, all, target, matchCase, matchEntireCell },
     });
-    return this.fallback.replaceMatches(sheet, query, replacement, all, target, matchCase);
+    return this.fallback.replaceMatches(
+      sheet,
+      query,
+      replacement,
+      all,
+      target,
+      matchCase,
+      matchEntireCell,
+    );
   }
   setSelectionState(state: SelectionRenderState): void {
     this.fallback.setSelectionState(state);
@@ -5198,6 +5637,26 @@ export class RemoteHostBackendAdapter implements SheetBackend {
   }
   getPrintSheetSnapshot(sheet: number, workbookTitle?: string): PrintSheetSnapshot {
     return this.fallback.getPrintSheetSnapshot(sheet, workbookTitle);
+  }
+  getSheetPageSetup(sheet: number): PrintPageSetup {
+    return this.fallback.getSheetPageSetup?.(sheet) ?? { ...DEFAULT_PRINT_PAGE_SETUP };
+  }
+  setSheetPageSetup(sheet: number, patch: Partial<PrintPageSetup>, nowMs?: number): void {
+    this.transport.postCommand({ cmd: 'set_sheet_page_setup', payload: { sheet, patch, nowMs } });
+    this.fallback.setSheetPageSetup?.(sheet, patch, nowMs);
+  }
+  // hygiene-ignore: HYG-DUP-FUNC -- cài đặt phương thức giao diện SheetBackend.computePrintPlan
+  computePrintPlan(sheet: number, override?: PrintRenderOverride): PrintPlanSummary {
+    return this.fallback.computePrintPlan!(sheet, override);
+  }
+  renderPrintPagesHtml(
+    sheet: number,
+    startPage: number,
+    endPage: number,
+    workbookTitle?: string,
+    override?: PrintRenderOverride,
+  ): string {
+    return this.fallback.renderPrintPagesHtml!(sheet, startPage, endPage, workbookTitle, override);
   }
   getSheetDrawings(sheet: number): readonly SheetDrawingItem[] {
     return this.fallback.getSheetDrawings(sheet);
@@ -5777,6 +6236,9 @@ export class StandaloneLightBackend implements SheetBackend {
     input: string,
     nowMs = Date.now(),
   ): void {
+    if (input.startsWith('=')) {
+      assertValidLightFormulaSyntax(input);
+    }
     this.pushUndoSnapshot();
     this.writeCellInternal(sheet, row, col, input, true);
     this.recordCollabOp(sheet, row, col, input, nowMs);
@@ -6111,7 +6573,7 @@ export class StandaloneLightBackend implements SheetBackend {
     const fnMatch = /^([A-Za-z_][A-Za-z0-9_.]*)\(([\s\S]*)\)$/.exec(trimmed);
     if (fnMatch && hasBalancedOuterParens(trimmed)) {
       const fnName = fnMatch[1]!.toUpperCase();
-      const rawArgs = splitTopLevelArgs(fnMatch[2]!, this.localeId);
+      const rawArgs = splitTopLevelArgs(fnMatch[2]!, this.localeId, fnName);
       return this.evalFunctionCall(fnName, rawArgs, sIdx, row, col, evalCell);
     }
 
@@ -6195,18 +6657,20 @@ export class StandaloneLightBackend implements SheetBackend {
     return { error: '#NAME?' };
   }
 
-  private resolveReferenceToken(
+  private parseLightRefBounds(
     currentSheetIdx: number,
     token: string,
-    evalCell: (s: number, r: number, c: number) => CustomFunctionValue,
-  ): CustomFunctionValue | undefined {
+  ):
+    | { readonly kind: 'error'; readonly error: '#REF!' }
+    | { readonly kind: 'range'; readonly sheetIdx: number; readonly range: CellRange; readonly isSingleCell: boolean }
+    | null {
     let targetSheetIdx = currentSheetIdx;
-    let refPart = token;
+    let refPart = token.trim();
 
-    const bangIdx = findSheetBangIndex(token);
+    const bangIdx = findSheetBangIndex(refPart);
     if (bangIdx > 0) {
-      let rawSheet = token.slice(0, bangIdx).trim();
-      refPart = token.slice(bangIdx + 1).trim();
+      let rawSheet = refPart.slice(0, bangIdx).trim();
+      refPart = refPart.slice(bangIdx + 1).trim();
       if (rawSheet.startsWith("'") && rawSheet.endsWith("'") && rawSheet.length >= 2) {
         rawSheet = rawSheet.slice(1, -1).replace(/''/g, "'");
       }
@@ -6214,36 +6678,93 @@ export class StandaloneLightBackend implements SheetBackend {
         (s) => s.name.toLowerCase() === rawSheet.toLowerCase(),
       );
       if (foundIdx < 0) {
-        // ReoGrid NOTICE.md 2026-10-21: missing sheet evaluates to #REF!, never own sheet!
-        return { error: '#REF!' };
+        return { kind: 'error', error: '#REF!' };
       }
       targetSheetIdx = foundIdx;
     }
 
     if (refPart.toUpperCase() === '#REF!') {
-      return { error: '#REF!' };
+      return { kind: 'error', error: '#REF!' };
     }
 
     if (refPart.includes(':')) {
-      const range = parseRangeAddress(refPart.replace(/\$/g, ''));
-      if (!range) return undefined;
-      const matrix: import('@rspreadsheet/plugin-sdk').CellScalarValue[][] = [];
-      for (let r = range.startRow; r <= range.endRow; r++) {
-        const rowVals: import('@rspreadsheet/plugin-sdk').CellScalarValue[] = [];
-        for (let c = range.startCol; c <= range.endCol; c++) {
-          const v = evalCell(targetSheetIdx, r, c);
-          rowVals.push(Array.isArray(v) ? (v[0]?.[0] ?? null) : (v as import('@rspreadsheet/plugin-sdk').CellScalarValue));
-        }
-        matrix.push(rowVals);
+      const clean = refPart.replace(/\$/g, '');
+      const range = parseRangeAddress(clean);
+      if (range) {
+        return { kind: 'range', sheetIdx: targetSheetIdx, range, isSingleCell: false };
       }
-      return matrix;
+      const rowSpanMatch = /^([1-9]\d{0,6}):([1-9]\d{0,6})$/.exec(clean);
+      if (rowSpanMatch) {
+        const r1 = Number(rowSpanMatch[1]!) - 1;
+        const r2 = Number(rowSpanMatch[2]!) - 1;
+        if (r1 >= 0 && r2 >= 0 && r1 < EXCEL_MAX_ROWS && r2 < EXCEL_MAX_ROWS) {
+          const targetSheet = this.getSheet(targetSheetIdx);
+          this.ensureLightUsedBounds(targetSheet);
+          const endCol = Math.max(0, targetSheet.maxUsedCol);
+          return {
+            kind: 'range',
+            sheetIdx: targetSheetIdx,
+            range: normalizeRange({ startRow: r1, startCol: 0, endRow: r2, endCol }),
+            isSingleCell: false,
+          };
+        }
+      }
+      const colSpanMatch = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(clean);
+      if (colSpanMatch) {
+        const c1 = lettersToColIndex(colSpanMatch[1]!);
+        const c2 = lettersToColIndex(colSpanMatch[2]!);
+        if (c1 !== null && c2 !== null && c1 < EXCEL_MAX_COLS && c2 < EXCEL_MAX_COLS) {
+          const targetSheet = this.getSheet(targetSheetIdx);
+          this.ensureLightUsedBounds(targetSheet);
+          const endRow = Math.max(0, targetSheet.maxUsedRow);
+          return {
+            kind: 'range',
+            sheetIdx: targetSheetIdx,
+            range: normalizeRange({ startRow: 0, startCol: c1, endRow, endCol: c2 }),
+            isSingleCell: false,
+          };
+        }
+      }
+      return null;
     }
 
     const cell = parseCellAddress(refPart);
     if (cell) {
-      return evalCell(targetSheetIdx, cell.row, cell.col);
+      return {
+        kind: 'range',
+        sheetIdx: targetSheetIdx,
+        range: { startRow: cell.row, startCol: cell.col, endRow: cell.row, endCol: cell.col },
+        isSingleCell: true,
+      };
     }
-    return undefined;
+    return null;
+  }
+
+  private resolveReferenceToken(
+    currentSheetIdx: number,
+    token: string,
+    evalCell: (s: number, r: number, c: number) => CustomFunctionValue,
+  ): CustomFunctionValue | undefined {
+    const parsed = this.parseLightRefBounds(currentSheetIdx, token);
+    if (!parsed) return undefined;
+    if (parsed.kind === 'error') return { error: parsed.error };
+    if (parsed.isSingleCell) {
+      return evalCell(parsed.sheetIdx, parsed.range.startRow, parsed.range.startCol);
+    }
+    const matrix: import('@rspreadsheet/plugin-sdk').CellScalarValue[][] = [];
+    for (let r = parsed.range.startRow; r <= parsed.range.endRow; r++) {
+      const rowVals: import('@rspreadsheet/plugin-sdk').CellScalarValue[] = [];
+      for (let c = parsed.range.startCol; c <= parsed.range.endCol; c++) {
+        const v = evalCell(parsed.sheetIdx, r, c);
+        rowVals.push(
+          Array.isArray(v)
+            ? (v[0]?.[0] ?? null)
+            : (v as import('@rspreadsheet/plugin-sdk').CellScalarValue),
+        );
+      }
+      matrix.push(rowVals);
+    }
+    return matrix;
   }
 
   private evalFunctionCall(
@@ -6259,9 +6780,11 @@ export class StandaloneLightBackend implements SheetBackend {
       if (isErrorVal(cond)) return cond;
       const truthy = typeof cond === 'boolean' ? cond : Boolean(toFiniteNum(cond, this.localeId));
       if (truthy) {
-        return rawArgs[1] ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[1], evalCell) : true;
+        if (rawArgs.length < 2) return true;
+        return rawArgs[1]!.trim() === '' ? 0 : this.evaluateFormulaExpr(sIdx, row, col, rawArgs[1]!, evalCell);
       }
-      return rawArgs[2] ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[2], evalCell) : false;
+      if (rawArgs.length < 3) return false;
+      return rawArgs[2]!.trim() === '' ? 0 : this.evaluateFormulaExpr(sIdx, row, col, rawArgs[2]!, evalCell);
     }
 
     if (fnName === 'IFERROR') {
@@ -6272,6 +6795,45 @@ export class StandaloneLightBackend implements SheetBackend {
         return rawArgs[1] ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[1], evalCell) : '';
       }
       return primary;
+    }
+
+    if (fnName === 'OFFSET') {
+      const anchor = rawArgs[0] ? this.parseLightRefBounds(sIdx, rawArgs[0]) : null;
+      if (!anchor) return { error: '#VALUE!' };
+      if (anchor.kind === 'error') return { error: anchor.error };
+      const dRowVal = rawArgs[1]?.trim() ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[1], evalCell) : 0;
+      if (isErrorVal(dRowVal)) return dRowVal;
+      const dColVal = rawArgs[2]?.trim() ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[2], evalCell) : 0;
+      if (isErrorVal(dColVal)) return dColVal;
+      const dRow = Math.trunc(toFiniteNum(dRowVal, this.localeId) ?? 0);
+      const dCol = Math.trunc(toFiniteNum(dColVal, this.localeId) ?? 0);
+      const targetRow = anchor.range.startRow + dRow;
+      const targetCol = anchor.range.startCol + dCol;
+      if (targetRow < 0 || targetCol < 0 || targetRow >= EXCEL_MAX_ROWS || targetCol >= EXCEL_MAX_COLS) {
+        return { error: '#REF!' };
+      }
+      const hVal = rawArgs[3]?.trim() ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[3], evalCell) : null;
+      const wVal = rawArgs[4]?.trim() ? this.evaluateFormulaExpr(sIdx, row, col, rawArgs[4], evalCell) : null;
+      if (hVal !== null && isErrorVal(hVal)) return hVal;
+      if (wVal !== null && isErrorVal(wVal)) return wVal;
+      const h = hVal !== null ? Math.trunc(toFiniteNum(hVal, this.localeId) ?? 1) : anchor.range.endRow - anchor.range.startRow + 1;
+      const w = wVal !== null ? Math.trunc(toFiniteNum(wVal, this.localeId) ?? 1) : anchor.range.endCol - anchor.range.startCol + 1;
+      if (h < 1 || w < 1 || targetRow + h > EXCEL_MAX_ROWS || targetCol + w > EXCEL_MAX_COLS) {
+        return { error: '#REF!' };
+      }
+      if (h === 1 && w === 1) {
+        return evalCell(anchor.sheetIdx, targetRow, targetCol);
+      }
+      const mat: import('@rspreadsheet/plugin-sdk').CellScalarValue[][] = [];
+      for (let rr = 0; rr < h; rr++) {
+        const rArr: import('@rspreadsheet/plugin-sdk').CellScalarValue[] = [];
+        for (let cc = 0; cc < w; cc++) {
+          const v = evalCell(anchor.sheetIdx, targetRow + rr, targetCol + cc);
+          rArr.push(Array.isArray(v) ? (v[0]?.[0] ?? null) : (v as import('@rspreadsheet/plugin-sdk').CellScalarValue));
+        }
+        mat.push(rArr);
+      }
+      return mat;
     }
 
     const evaluatedArgs = rawArgs.map((a) => this.evaluateFormulaExpr(sIdx, row, col, a, evalCell));
@@ -6354,6 +6916,83 @@ export class StandaloneLightBackend implements SheetBackend {
       case 'ABS': {
         const n = toFiniteNum(evaluatedArgs[0] ?? 0, this.localeId);
         return n === null ? { error: '#VALUE!' } : Math.abs(n);
+      }
+      case 'LOG': {
+        const n = toFiniteNum(evaluatedArgs[0] ?? 0, this.localeId);
+        const base =
+          rawArgs.length >= 2 && rawArgs[1]!.trim() !== ''
+            ? toFiniteNum(evaluatedArgs[1] ?? 10, this.localeId)
+            : 10;
+        if (n === null || base === null) return { error: '#VALUE!' };
+        if (n <= 0 || base <= 0 || base === 1) return { error: '#NUM!' };
+        return round15Significant(Math.log(n) / Math.log(base));
+      }
+      case 'VLOOKUP': {
+        if (evaluatedArgs.length < 3) return { error: '#VALUE!' };
+        const lookup = evaluatedArgs[0] ?? null;
+        const rawTable = evaluatedArgs[1];
+        const table: readonly (readonly CustomFunctionValue[])[] = Array.isArray(rawTable)
+          ? (rawTable as readonly (readonly CustomFunctionValue[])[])
+          : [[rawTable ?? null]];
+        const colIdxNum = Math.trunc(toFiniteNum(evaluatedArgs[2] ?? 0, this.localeId) ?? 0);
+        if (colIdxNum < 1) return { error: '#VALUE!' };
+        const maxCols = table.reduce((mx, r) => Math.max(mx, r.length), 0);
+        if (colIdxNum > maxCols) return { error: '#REF!' };
+        const approxArg =
+          rawArgs.length >= 4 && rawArgs[3]!.trim() !== '' ? evaluatedArgs[3] : true;
+        const approx =
+          typeof approxArg === 'boolean'
+            ? approxArg
+            : Boolean(toFiniteNum(approxArg ?? 1, this.localeId));
+        if (!approx) {
+          for (const tblRow of table) {
+            const first = tblRow[0] ?? null;
+            if (first !== null && compareScalars(first, lookup, '=')) {
+              return (tblRow[colIdxNum - 1] ?? 0) as CustomFunctionValue;
+            }
+          }
+          return { error: '#N/A' } as unknown as CustomFunctionValue;
+        }
+        let bestRow: readonly CustomFunctionValue[] | null = null;
+        for (const tblRow of table) {
+          const first = tblRow[0] ?? null;
+          if (first === null || typeof first !== typeof lookup) continue;
+          if (compareScalars(first, lookup, '<=')) {
+            bestRow = tblRow;
+          } else {
+            break;
+          }
+        }
+        if (!bestRow) return { error: '#N/A' } as unknown as CustomFunctionValue;
+        return (bestRow[colIdxNum - 1] ?? 0) as CustomFunctionValue;
+      }
+      case 'INDEX': {
+        if (evaluatedArgs.length < 1) return { error: '#VALUE!' };
+        const rawArr = evaluatedArgs[0];
+        const mat: readonly (readonly CustomFunctionValue[])[] = Array.isArray(rawArr)
+          ? (rawArr as readonly (readonly CustomFunctionValue[])[])
+          : [[rawArr ?? null]];
+        const rowsLen = mat.length;
+        const colsLen = mat[0]?.length ?? 1;
+        const hasRowArg = rawArgs.length >= 2 && rawArgs[1]!.trim() !== '';
+        const hasColArg = rawArgs.length >= 3 && rawArgs[2]!.trim() !== '';
+        const rNum = hasRowArg ? Math.trunc(toFiniteNum(evaluatedArgs[1] ?? 0, this.localeId) ?? -1) : 0;
+        const cNum = hasColArg ? Math.trunc(toFiniteNum(evaluatedArgs[2] ?? 0, this.localeId) ?? -1) : 0;
+        if (rNum < 0 || cNum < 0) return { error: '#VALUE!' };
+        if (rowsLen === 1 && !hasColArg && rNum >= 1) {
+          if (rNum > colsLen) return { error: '#REF!' };
+          return (mat[0]?.[rNum - 1] ?? 0) as CustomFunctionValue;
+        }
+        if (rNum > rowsLen || cNum > colsLen) return { error: '#REF!' };
+        if (rNum === 0 && cNum === 0) return mat as CustomFunctionValue;
+        if (rNum === 0) {
+          return mat.map((r) => [r[cNum - 1] ?? 0]) as CustomFunctionValue;
+        }
+        if (cNum === 0) {
+          if (colsLen === 1) return (mat[rNum - 1]?.[0] ?? 0) as CustomFunctionValue;
+          return [mat[rNum - 1] ?? []] as CustomFunctionValue;
+        }
+        return (mat[rNum - 1]?.[cNum - 1] ?? 0) as CustomFunctionValue;
       }
       case 'CONCAT':
       case 'CONCATENATE':
@@ -7432,18 +8071,115 @@ export class StandaloneLightBackend implements SheetBackend {
   }
 
   autoFitColumn(sheetIdx: number, col: number): number {
+    this.pushUndoSnapshot();
+    return this.autoFitColInternal(sheetIdx, col);
+  }
+
+  private autoFitColInternal(sheetIdx: number, col: number): number {
     const sheet = this.getSheet(sheetIdx);
     let maxChars = colIndexToLetters(col).length + 2;
     for (let r = 0; r <= sheet.maxUsedRow; r++) {
       const snap = this.getCellSnapshot(sheetIdx, r, col);
-      if (snap.displayText.length > maxChars) {
-        maxChars = snap.displayText.length;
+      for (const line of snap.displayText.split('\n')) {
+        if (line.length > maxChars) maxChars = line.length;
       }
     }
-    const filterPad = sheet.autoFilterRange && col >= sheet.autoFilterRange.startCol && col <= sheet.autoFilterRange.endCol ? 24 : 0;
+    const filterPad =
+      sheet.autoFilterRange &&
+      col >= sheet.autoFilterRange.startCol &&
+      col <= sheet.autoFilterRange.endCol
+        ? 24
+        : 0;
     const targetWidth = Math.min(420, Math.max(MIN_COL_WIDTH_PX, maxChars * 7.5 + 20 + filterPad));
     this.setColWidth(sheetIdx, col, targetWidth);
     return Math.round(targetWidth);
+  }
+
+  private measureWrappedRowHeightPx(sheetIdx: number, row: number): number {
+    const sheet = this.getSheet(sheetIdx);
+    let best = 0;
+    for (let c = 0; c <= sheet.maxUsedCol; c++) {
+      const rec = sheet.cells.get(`${row}:${c}`);
+      if (!rec) continue;
+      const text = this.formatCellDisplay(rec);
+      if (!text) continue;
+      const pt = rec.style.fontSizePt ?? 11;
+      const charW = 7.2 * (pt / 11) * (rec.style.bold ? 1.08 : 1);
+      const availW = Math.max(12, this.getColWidthPx(sheetIdx, c) - 12);
+      const perLine = Math.max(1, Math.floor(availW / charW));
+      const lines = rec.style.wrap
+        ? text
+            .split('\n')
+            .reduce((acc, ln) => acc + Math.max(1, Math.ceil(ln.length / perLine)), 0)
+        : 1;
+      const first = Math.max(DEFAULT_ROW_HEIGHT_PX, Math.ceil(pt * 1.85 + 6));
+      const more = Math.ceil(pt * (12 / 11) * 1.5);
+      const px = Math.min(409, first + more * Math.max(0, lines - 1));
+      if (px > best) best = px;
+    }
+    return best;
+  }
+
+  setAxisSize(sheetIdx: number, axis: Axis, spans: readonly AxisSpan[], sizePx: number): void {
+    this.pushUndoSnapshot();
+    const sheet = this.getSheet(sheetIdx);
+    const maxIdx = axis === 'col' ? sheet.colCount - 1 : sheet.rowCount - 1;
+    for (const [first, last] of spans) {
+      const lo = Math.max(0, Math.min(first, last));
+      const hi = Math.min(maxIdx, Math.max(first, last));
+      for (let idx = lo; idx <= hi; idx++) {
+        if (axis === 'col') this.setColWidth(sheetIdx, idx, sizePx);
+        else this.setRowHeight(sheetIdx, idx, sizePx);
+      }
+    }
+    this.contentVersion++;
+  }
+
+  autoFit(sheetIdx: number, axis: Axis, spans: readonly AxisSpan[]): void {
+    this.pushUndoSnapshot();
+    const sheet = this.getSheet(sheetIdx);
+    const maxIdx = axis === 'col' ? sheet.colCount - 1 : sheet.rowCount - 1;
+    for (const [first, last] of spans) {
+      const lo = Math.max(0, Math.min(first, last));
+      const hi = Math.min(maxIdx, Math.max(first, last));
+      for (let idx = lo; idx <= hi; idx++) {
+        if (axis === 'col') {
+          this.autoFitColInternal(sheetIdx, idx);
+        } else {
+          const needed = this.measureWrappedRowHeightPx(sheetIdx, idx);
+          this.setRowHeight(
+            sheetIdx,
+            idx,
+            needed > DEFAULT_ROW_HEIGHT_PX ? needed : DEFAULT_ROW_HEIGHT_PX,
+          );
+        }
+      }
+    }
+    this.contentVersion++;
+  }
+
+  fillDownEnd(sheetIdx: number, range: CellRange): number {
+    const sheet = this.getSheet(sheetIdx);
+    const r = normalizeRange(range);
+    const neighborCols = [r.startCol - 1, r.endCol + 1].filter(
+      (c) => c >= 0 && c < sheet.colCount,
+    );
+    let bestEnd = r.endRow;
+    for (const c of neighborCols) {
+      const startHasData =
+        this.getCellSnapshot(sheetIdx, r.startRow, c).valueKind !== 'empty' ||
+        this.getCellSnapshot(sheetIdx, r.endRow + 1, c).valueKind !== 'empty';
+      if (!startHasData) continue;
+      let cur = r.endRow;
+      while (
+        cur + 1 <= sheet.maxUsedRow &&
+        this.getCellSnapshot(sheetIdx, cur + 1, c).valueKind !== 'empty'
+      ) {
+        cur += 1;
+      }
+      if (cur > bestEnd) bestEnd = cur;
+    }
+    return bestEnd;
   }
 
   setFreezePanes(sheetIdx: number, frozenRows: number, frozenCols: number): void {
@@ -7816,6 +8552,12 @@ export class StandaloneLightBackend implements SheetBackend {
       for (let col = r.startCol; col <= r.endCol; col++) {
         applyToCoord(row, col);
       }
+      if (patch.wrap === true && row <= sheet.maxUsedRow) {
+        const needed = this.measureWrappedRowHeightPx(sheetIdx, row);
+        if (needed > this.getRowHeightPx(sheetIdx, row)) {
+          this.setRowHeight(sheetIdx, row, needed);
+        }
+      }
     }
   }
 
@@ -7834,6 +8576,32 @@ export class StandaloneLightBackend implements SheetBackend {
     rec.comment = comment.trim();
   }
 
+  countNonEmptyInRange(
+    sheetIdx: number,
+    range: CellRange,
+  ): { readonly nonEmptyCount: number; readonly topLeftNonEmpty: boolean; readonly firstNonEmptyText: string | null } {
+    const norm = normalizeRange(range);
+    const sheet = this.getSheet(sheetIdx);
+    const topLeftRec = sheet.cells.get(`${norm.startRow}:${norm.startCol}`);
+    const topLeftNonEmpty = Boolean(
+      topLeftRec && !topLeftRec.spillGhost && (topLeftRec.valueKind !== 'empty' || topLeftRec.formula),
+    );
+    let nonEmptyCount = 0;
+    let firstNonEmptyText: string | null = null;
+    for (let r = norm.startRow; r <= norm.endRow; r++) {
+      for (let c = norm.startCol; c <= norm.endCol; c++) {
+        const rec = sheet.cells.get(`${r}:${c}`);
+        if (rec && !rec.spillGhost && (rec.valueKind !== 'empty' || rec.formula)) {
+          nonEmptyCount++;
+          if (firstNonEmptyText === null) {
+            firstNonEmptyText = rec.rawInput;
+          }
+        }
+      }
+    }
+    return { nonEmptyCount, topLeftNonEmpty, firstNonEmptyText };
+  }
+
   mergeRange(sheetIdx: number, range: CellRange): boolean {
     const norm = normalizeRange(range);
     if (norm.startRow === norm.endRow && norm.startCol === norm.endCol) {
@@ -7843,8 +8611,22 @@ export class StandaloneLightBackend implements SheetBackend {
     if (sheet.merges.some((m) => rangesIntersect(m, norm))) {
       return false;
     }
+    const info = this.countNonEmptyInRange(sheetIdx, norm);
     this.pushUndoSnapshot();
+    if (!info.topLeftNonEmpty && info.firstNonEmptyText !== null) {
+      this.writeCellInternal(sheetIdx, norm.startRow, norm.startCol, info.firstNonEmptyText, false);
+    }
+    for (let r = norm.startRow; r <= norm.endRow; r++) {
+      for (let c = norm.startCol; c <= norm.endCol; c++) {
+        if (r === norm.startRow && c === norm.startCol) continue;
+        if (sheet.cells.has(`${r}:${c}`)) {
+          this.writeCellInternal(sheetIdx, r, c, '', true);
+        }
+      }
+    }
     sheet.merges.push(norm);
+    sheet.usedBoundsDirty = true;
+    this.recalculateAll();
     return true;
   }
 
@@ -8303,7 +9085,12 @@ export class StandaloneLightBackend implements SheetBackend {
     this.recomputeFilteredHiddenRows(sheetIdx);
   }
 
-  findMatches(sheetIdx: number, query: string, matchCase = false): readonly CellCoord[] {
+  findMatches(
+    sheetIdx: number,
+    query: string,
+    matchCase = false,
+    matchEntireCell = false,
+  ): readonly CellCoord[] {
     if (!query) return [];
     const sheet = this.getSheet(sheetIdx);
     const needle = matchCase ? query : query.toLowerCase();
@@ -8315,7 +9102,7 @@ export class StandaloneLightBackend implements SheetBackend {
         const snap = this.getCellSnapshot(sheetIdx, r, c);
         if (snap.valueKind === 'empty') continue;
         const hay = matchCase ? snap.displayText : snap.displayText.toLowerCase();
-        if (hay.includes(needle)) {
+        if (matchEntireCell ? hay === needle : hay.includes(needle)) {
           out.push({ row: r, col: c });
         }
       }
@@ -8330,13 +9117,14 @@ export class StandaloneLightBackend implements SheetBackend {
     all: boolean,
     target?: CellCoord,
     matchCase = false,
+    matchEntireCell = false,
   ): number {
     if (!query) return 0;
     const matches = all
-      ? this.findMatches(sheetIdx, query, matchCase)
+      ? this.findMatches(sheetIdx, query, matchCase, matchEntireCell)
       : target
         ? [target]
-        : this.findMatches(sheetIdx, query, matchCase).slice(0, 1);
+        : this.findMatches(sheetIdx, query, matchCase, matchEntireCell).slice(0, 1);
 
     if (matches.length === 0) return 0;
     this.pushUndoSnapshot();
@@ -8347,7 +9135,15 @@ export class StandaloneLightBackend implements SheetBackend {
     for (const m of matches) {
       const snap = this.getCellSnapshot(sheetIdx, m.row, m.col);
       if (snap.formula) continue;
-      const next = snap.displayText.replace(re, replacement);
+      let next = snap.displayText;
+      if (matchEntireCell) {
+        const ok = matchCase
+          ? snap.displayText === query
+          : snap.displayText.toLowerCase() === query.toLowerCase();
+        if (ok) next = replacement;
+      } else {
+        next = snap.displayText.replace(re, replacement);
+      }
       if (next !== snap.displayText) {
         this.writeCellInternal(sheetIdx, m.row, m.col, next, true);
         count++;
@@ -8401,6 +9197,105 @@ export class StandaloneLightBackend implements SheetBackend {
       endRow: Math.max(0, sheet.maxUsedRow),
       endCol: Math.max(0, sheet.maxUsedCol),
     };
+  }
+
+  private sheetPageSetups = new Map<number, PrintPageSetup>();
+
+  getSheetPageSetup(sheetIdx: number): PrintPageSetup {
+    const sheet = this.getSheet(sheetIdx);
+    return this.sheetPageSetups.get(sheet.id) ?? { ...DEFAULT_PRINT_PAGE_SETUP };
+  }
+
+  setSheetPageSetup(sheetIdx: number, patch: Partial<PrintPageSetup>, _nowMs?: number): void {
+    const sheet = this.getSheet(sheetIdx);
+    const prev = this.getSheetPageSetup(sheetIdx);
+    this.sheetPageSetups.set(sheet.id, mergePrintPageSetup(prev, patch));
+    this.contentVersion += 1;
+  }
+
+  // hygiene-ignore: HYG-DUP-FUNC -- cài đặt phương thức giao diện SheetBackend.computePrintPlan
+  computePrintPlan(sheetIdx: number, override?: PrintRenderOverride): PrintPlanSummary {
+    if (override?.scope === 'workbook') {
+      const visible = this.listSheets().filter((s) => !s.hidden);
+      let total = 0;
+      let refPlan: PrintPlanSummary | null = null;
+      for (const tab of visible) {
+        const snap = this.getPrintSheetSnapshot(tab.index);
+        const p = computePrintPlanFromSnapshot(snap, this.getSheetPageSetup(tab.index), override);
+        total += p.totalPages;
+        if (tab.index === sheetIdx || !refPlan) refPlan = p;
+      }
+      return refPlan
+        ? { ...refPlan, totalPages: Math.max(1, total), rawTotalPages: total }
+        : computePrintPlanFromSnapshot(
+            this.getPrintSheetSnapshot(sheetIdx),
+            this.getSheetPageSetup(sheetIdx),
+            override,
+          );
+    }
+    const snap = this.getPrintSheetSnapshot(sheetIdx);
+    return computePrintPlanFromSnapshot(snap, this.getSheetPageSetup(sheetIdx), override);
+  }
+
+  renderPrintPagesHtml(
+    sheetIdx: number,
+    startPage: number,
+    endPage: number,
+    workbookTitle = 'RSpreadsheet',
+    override?: PrintRenderOverride,
+  ): string {
+    const effLocale = override?.locale ?? this.localeId;
+    if (override?.scope === 'workbook') {
+      const visible = this.listSheets().filter((s) => !s.hidden);
+      const docs: string[] = [];
+      let cursor = 0;
+      const hiReq = endPage > 0 ? endPage : Number.MAX_SAFE_INTEGER;
+      for (const tab of visible) {
+        const snap = this.getPrintSheetSnapshot(tab.index, workbookTitle);
+        const effSetup = resolveEffectiveSetupForOverride(this.getSheetPageSetup(tab.index), override);
+        const pag = paginateSheetForPrint(snap, effSetup);
+        const segStart = cursor + 1;
+        const segEnd = cursor + pag.pages.length;
+        if (segEnd >= startPage && segStart <= hiReq) {
+          const localStart = Math.max(1, startPage - cursor);
+          const localEnd = Math.min(pag.pages.length, hiReq - cursor);
+          docs.push(
+            generatePrintDocumentHtml(snap, effSetup, {
+              locale: effLocale,
+              ...(override?.printDateText !== undefined
+                ? { printDateText: override.printDateText }
+                : {}),
+              startPage: localStart,
+              endPage: localEnd,
+            }),
+          );
+        }
+        cursor = segEnd;
+      }
+      if (docs.length <= 1) {
+        return docs[0] ?? generatePrintDocumentHtml(this.getPrintSheetSnapshot(sheetIdx, workbookTitle), resolveEffectiveSetupForOverride(this.getSheetPageSetup(sheetIdx), override), { locale: effLocale });
+      }
+      const first = docs[0]!;
+      const extraBodies = docs
+        .slice(1)
+        .map((d) => {
+          const m = /<body>([\s\S]*?)<\/body>/i.exec(d);
+          return m ? m[1] : '';
+        })
+        .join('');
+      return first.replace(
+        /<\/body><\/html>$/i,
+        `${extraBodies}</body></html>`,
+      );
+    }
+    const snap = this.getPrintSheetSnapshot(sheetIdx, workbookTitle);
+    const effSetup = resolveEffectiveSetupForOverride(this.getSheetPageSetup(sheetIdx), override);
+    return generatePrintDocumentHtml(snap, effSetup, {
+      locale: effLocale,
+      ...(override?.printDateText !== undefined ? { printDateText: override.printDateText } : {}),
+      startPage,
+      endPage,
+    });
   }
 
   getPrintSheetSnapshot(sheetIdx: number, workbookTitle = 'RSpreadsheet'): PrintSheetSnapshot {
@@ -8971,12 +9866,51 @@ function hasBalancedOuterParens(expr: string): boolean {
   return depth === 0;
 }
 
-function splitTopLevelArgs(argsStr: string, localeId: SupportedLocaleId = 'vi-VN'): string[] {
+const UNARY_LIGHT_FORMULA_FUNCTIONS: ReadonlySet<string> = new Set([
+  'ABS',
+  'INT',
+  'SIGN',
+  'SQRT',
+  'EXP',
+  'LN',
+  'LOG10',
+  'SIN',
+  'COS',
+  'TAN',
+  'ASIN',
+  'ACOS',
+  'ATAN',
+  'EVEN',
+  'ODD',
+  'FACT',
+  'VALUE',
+  'N',
+  'T',
+  'LEN',
+  'TRIM',
+  'UPPER',
+  'LOWER',
+  'PROPER',
+  'ISNUMBER',
+  'ISTEXT',
+  'ISBLANK',
+  'ISERROR',
+  'ISNA',
+  'ISLOGICAL',
+  'NOT',
+]);
+
+function splitTopLevelArgs(
+  argsStr: string,
+  localeId: SupportedLocaleId = 'vi-VN',
+  fnName = '',
+): string[] {
   const trimmedAll = argsStr.trim();
   if (trimmedAll.length === 0) return [];
 
-  // Detect whether `;` appears at top level (vi-VN formula list separator, allowing `0,08` decimal commas inside args!)
+  // Detect whether `;` or spaced `, ` appears at top level
   let hasTopSemicolon = false;
+  let hasTopSpacedComma = false;
   let depth = 0;
   let inDouble = false;
   let inSingle = false;
@@ -8987,23 +9921,29 @@ function splitTopLevelArgs(argsStr: string, localeId: SupportedLocaleId = 'vi-VN
     else if (!inDouble && !inSingle) {
       if (ch === '(') depth++;
       else if (ch === ')') depth--;
-      else if (ch === ';' && depth === 0) {
-        hasTopSemicolon = true;
-        break;
+      else if (depth === 0) {
+        if (ch === ';') {
+          hasTopSemicolon = true;
+          break;
+        }
+        if (ch === ',' && i + 1 < argsStr.length && /\s/.test(argsStr[i + 1]!)) {
+          hasTopSpacedComma = true;
+        }
       }
     }
   }
 
-  // In vi-VN, a single decimal argument like `=ABS(-3,14)` has no `;` and must not split on its decimal comma!
+  const isVi = localeId.toLowerCase().startsWith('vi');
+  // In vi-VN, a single decimal argument to a 1-arg function like `=ABS(-3,14)` has no `;` and must not split on its decimal comma!
   if (
     !hasTopSemicolon &&
-    localeId.toLowerCase().startsWith('vi') &&
+    isVi &&
+    (!fnName || UNARY_LIGHT_FORMULA_FUNCTIONS.has(fnName)) &&
     tryReadStrictViDecimalArg(trimmedAll)
   ) {
     return [argsStr];
   }
 
-  const sepChar = hasTopSemicolon ? ';' : ',';
   const out: string[] = [];
   depth = 0;
   inDouble = false;
@@ -9017,9 +9957,27 @@ function splitTopLevelArgs(argsStr: string, localeId: SupportedLocaleId = 'vi-VN
     else if (!inDouble && !inSingle) {
       if (ch === '(') depth++;
       else if (ch === ')') depth--;
-      else if (ch === sepChar && depth === 0) {
-        out.push(argsStr.slice(start, i));
-        start = i + 1;
+      else if (depth === 0) {
+        if (ch === ';') {
+          if (isVi || hasTopSemicolon) {
+            out.push(argsStr.slice(start, i));
+            start = i + 1;
+          }
+        } else if (ch === ',' && !hasTopSemicolon) {
+          const prevSeg = argsStr.slice(start, i);
+          // Only preserve tight `<int>,<digit>` as a Vietnamese decimal when the user mixed in `, ` spaced separators (e.g. `=SUM(10,5, 2)` or `=AVERAGE(1,5, 2,5)`).
+          const isMixedViDecimal =
+            isVi &&
+            hasTopSpacedComma &&
+            i + 1 < argsStr.length &&
+            /\d/.test(argsStr[i + 1]!) &&
+            /^\s*[+-]?\d*$/.test(prevSeg) &&
+            prevSeg.trim() !== ':';
+          if (!isMixedViDecimal) {
+            out.push(argsStr.slice(start, i));
+            start = i + 1;
+          }
+        }
       }
     }
   }
@@ -9028,7 +9986,7 @@ function splitTopLevelArgs(argsStr: string, localeId: SupportedLocaleId = 'vi-VN
 }
 
 function tryReadStrictViDecimalArg(s: string): boolean {
-  return /^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/.test(s);
+  return /^[+-]?\d*,\d+(?:[eE][+-]?\d+)?$/.test(s);
 }
 
 function findTopLevelBinaryOp(
@@ -9166,6 +10124,150 @@ function flattenFormulaValues(args: readonly CustomFunctionValue[]): CustomFunct
     }
   }
   return out;
+}
+
+function throwLightFormulaError(offset: number, reason: string): never {
+  throw new Error(
+    `[WASM_FORMULA_ERROR] Công thức không hợp lệ tại vị trí byte ${offset}: ${reason} / Invalid formula syntax at byte ${offset}: ${reason}.`,
+  );
+}
+
+type LightFormulaTokenKind = 'start' | 'lparen' | 'rparen' | 'binop' | 'unary' | 'sep' | 'atom';
+
+interface LightFormulaScanState {
+  i: number;
+  parenDepth: number;
+  braceDepth: number;
+  readonly callStack: boolean[];
+  prevKind: LightFormulaTokenKind;
+}
+
+function stepLightFormulaGroupOrSign(input: string, st: LightFormulaScanState, ch: string): boolean {
+  if (ch === '#') {
+    const errLit = /^#(NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|SPILL!|CALC!)/i.exec(input.slice(st.i));
+    if (errLit) {
+      st.i += errLit[0].length;
+      st.prevKind = 'atom';
+      return true;
+    }
+    if (st.prevKind !== 'atom' && st.prevKind !== 'rparen') throwLightFormulaError(st.i, 'unexpected "#"');
+    st.i += 1;
+    return true;
+  }
+  if (ch === '(') {
+    st.callStack.push(st.prevKind === 'atom');
+    st.parenDepth += 1;
+    st.prevKind = 'lparen';
+    st.i += 1;
+    return true;
+  }
+  if (ch === ')') {
+    if (st.parenDepth <= 0) throwLightFormulaError(st.i, 'unexpected ")"');
+    const wasCall = st.callStack.pop() ?? false;
+    if (st.prevKind === 'binop' || st.prevKind === 'unary' || (st.prevKind === 'lparen' && !wasCall)) {
+      throwLightFormulaError(st.i, 'expected expression before ")"');
+    }
+    st.parenDepth -= 1;
+    st.prevKind = 'rparen';
+    st.i += 1;
+    return true;
+  }
+  if (ch === '{') {
+    st.braceDepth += 1;
+    st.prevKind = 'lparen';
+    st.i += 1;
+    return true;
+  }
+  if (ch === '}') {
+    if (st.braceDepth <= 0 || st.prevKind === 'binop' || st.prevKind === 'unary' || st.prevKind === 'lparen') {
+      throwLightFormulaError(st.i, 'unexpected "}"');
+    }
+    st.braceDepth -= 1;
+    st.prevKind = 'atom';
+    st.i += 1;
+    return true;
+  }
+  if (ch === '+' || ch === '-' || ch === '@') {
+    st.prevKind =
+      st.prevKind === 'atom' || st.prevKind === 'rparen' ? (ch === '@' ? 'unary' : 'binop') : 'unary';
+    st.i += 1;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Structural formula syntax validator for `StandaloneLightBackend` matching `WasmBackendAdapter`
+ * (`[WASM_FORMULA_ERROR]`) on malformed quotes, brackets, parentheses, and operator sequences.
+ */
+function assertValidLightFormulaSyntax(input: string): void {
+  const len = input.length;
+  const st: LightFormulaScanState = {
+    i: 1,
+    parenDepth: 0,
+    braceDepth: 0,
+    callStack: [],
+    prevKind: 'start',
+  };
+
+  while (st.i < len) {
+    const ch = input[st.i]!;
+    if (/\s/.test(ch)) {
+      st.i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '[') {
+      const nextIdx = skipFormulaQuotedOrBracketed(input, st.i);
+      if (nextIdx < 0) throwLightFormulaError(st.i, 'unterminated literal or reference');
+      st.prevKind = 'atom';
+      st.i = nextIdx;
+      continue;
+    }
+    if (stepLightFormulaGroupOrSign(input, st, ch)) continue;
+    if (ch === '%') {
+      if (st.prevKind !== 'atom' && st.prevKind !== 'rparen') throwLightFormulaError(st.i, 'unexpected "%"');
+      st.i += 1;
+      continue;
+    }
+    if (ch === ',' || ch === ';' || (st.braceDepth > 0 && ch === '\\')) {
+      const isLeadingViDec =
+        ch === ',' &&
+        st.i + 1 < len &&
+        /\d/.test(input[st.i + 1]!) &&
+        (st.prevKind === 'start' ||
+          st.prevKind === 'lparen' ||
+          st.prevKind === 'binop' ||
+          st.prevKind === 'unary');
+      if (isLeadingViDec) {
+        st.i += 1;
+        while (st.i < len && /\d/.test(input[st.i]!)) st.i += 1;
+        st.prevKind = 'atom';
+        continue;
+      }
+      const invalidTop = st.parenDepth === 0 && st.braceDepth === 0 && st.prevKind === 'start';
+      if (invalidTop || st.prevKind === 'binop' || st.prevKind === 'unary') {
+        throwLightFormulaError(st.i, `unexpected "${ch}"`);
+      }
+      st.prevKind = 'sep';
+      st.i += 1;
+      continue;
+    }
+    const twoCharCmp =
+      (ch === '<' && (input[st.i + 1] === '=' || input[st.i + 1] === '>')) ||
+      (ch === '>' && input[st.i + 1] === '=');
+    if (twoCharCmp || '*/^&:=<>'.includes(ch)) {
+      if (st.prevKind !== 'atom' && st.prevKind !== 'rparen') throwLightFormulaError(st.i, `unexpected "${ch}"`);
+      st.prevKind = 'binop';
+      st.i += twoCharCmp ? 2 : 1;
+      continue;
+    }
+    while (st.i < len && !/[\s"'[\]()+\-*/^&:=<>,;{}%@#]/.test(input[st.i]!)) st.i += 1;
+    st.prevKind = 'atom';
+  }
+
+  if (st.parenDepth !== 0) throwLightFormulaError(len, "expected closing ')'");
+  if (st.braceDepth !== 0) throwLightFormulaError(len, "expected closing '}'");
+  if (st.prevKind !== 'atom' && st.prevKind !== 'rparen') throwLightFormulaError(len, 'unexpected end of formula');
 }
 
 export { argbToHex };

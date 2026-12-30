@@ -116,7 +116,7 @@ export function runFlashFill(host: FeatureHost): void {
 
 export const flashFill: Feature = {
   id: 'flash-fill',
-  label: { vi: 'Điền tự động', en: 'Flash Fill', zh: '快速填充' },
+  label: { vi: 'Điền nhanh', en: 'Flash Fill', zh: '快速填充' },
   icon: 'sort-asc',
   menu: 'data',
   shortcut: 'Ctrl+E',

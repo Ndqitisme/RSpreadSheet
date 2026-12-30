@@ -58,7 +58,6 @@ export interface ChromeMessages {
   readonly borderNone: string;
   readonly fillColor: string;
   readonly textColor: string;
-  readonly clearColor: string;
   readonly numberFormat: string;
   readonly fmtGeneral: string;
   readonly fmtNumber: string;
@@ -80,7 +79,6 @@ export interface ChromeMessages {
   readonly filterNoFill: string;
   readonly filterAutoFont: string;
   readonly clearFilterSearch: string;
-  readonly filterTruncated: string;
   readonly sortAsc: string;
   readonly sortDesc: string;
   readonly clearFilter: string;
@@ -104,7 +102,6 @@ export interface ChromeMessages {
   readonly nameBoxLabel: string;
   readonly cellEditorLabel: string;
   readonly zoomLabel: string;
-  readonly emptySelection: string;
   readonly formulaPlaceholder: string;
   readonly addSheet: string;
   readonly allSheets: string;
@@ -131,7 +128,6 @@ export interface ChromeMessages {
   readonly statusMax: string;
   readonly copiedStat: string;
   readonly copyStatTooltip: string;
-  readonly syncOffline: string;
   readonly syncConnecting: string;
   readonly syncConnected: string;
   readonly syncError: string;
@@ -154,6 +150,8 @@ export interface ChromeMessages {
   readonly repeatRows: string;
   readonly showGridlines: string;
   readonly printNow: string;
+  readonly printKeepSetup: string;
+  readonly checkboxNeedsBlanks: string;
   readonly pageIndicator: string;
   readonly lanTitle: string;
   readonly lanEndpoint: string;
@@ -207,10 +205,13 @@ export interface ChromeMessages {
   readonly saveWarningSaveAs: string;
   readonly saveWarningContinue: string;
   readonly unshiftedFormulaNotice: string;
+  readonly replacedCount: string;
+  readonly pageLayoutViewOnly: string;
   readonly invalidExternalLinkError: string;
   readonly externalFormulaPastedAsValuesNotice: string;
   readonly staleExternalFormulaHint: string;
   readonly staleCachedFormulaHint: string;
+  readonly calcErrorHint: string;
   readonly staleCachedCellsBadge: string;
   readonly staleCachedCellsTooltip: string;
   readonly unparseableFormulaHint: string;
@@ -253,7 +254,6 @@ export interface ChromeMessages {
   readonly quickThousands: string;
   readonly decimalInc: string;
   readonly decimalDec: string;
-  readonly fillMenuTitle: string;
   readonly clearMenuTitle: string;
   readonly clearAll: string;
   readonly clearFormats: string;
@@ -261,15 +261,62 @@ export interface ChromeMessages {
   readonly tileCheckbox: string;
   readonly tileInsertRow: string;
   readonly tileInsertCol: string;
-  readonly btnDeleteRow: string;
-  readonly btnDeleteCol: string;
   readonly tileLink: string;
   readonly tileNote: string;
   readonly tileNewSheet: string;
   readonly tileDuplicateSheet: string;
   readonly tilePrintSetup: string;
+  readonly tilePrintArea: string;
+  readonly setPrintArea: string;
+  readonly clearPrintArea: string;
+  readonly selectPrintArea: string;
+  readonly tilePageBreaks: string;
   readonly tileGridlines: string;
   readonly tilePrintGridlines: string;
+  readonly printScope: string;
+  readonly scopeActiveSheet: string;
+  readonly scopeSelection: string;
+  readonly scopeWorkbook: string;
+  readonly ignorePrintArea: string;
+  readonly printPagesMode: string;
+  readonly printPagesAll: string;
+  readonly printPagesRange: string;
+  readonly printPageFrom: string;
+  readonly printPageTo: string;
+  readonly printLargeDocWarn: string;
+  readonly fitRows: string;
+  readonly fitCustom: string;
+  readonly scalePercentLabel: string;
+  readonly fitPagesWide: string;
+  readonly fitPagesTall: string;
+  readonly marginsLabel: string;
+  readonly marginNormal: string;
+  readonly marginNarrow: string;
+  readonly marginWide: string;
+  readonly marginCustom: string;
+  readonly marginTop: string;
+  readonly marginRight: string;
+  readonly marginBottom: string;
+  readonly marginLeft: string;
+  readonly centerHoriz: string;
+  readonly centerVert: string;
+  readonly repeatCols: string;
+  readonly pageOrderLabel: string;
+  readonly orderDownOver: string;
+  readonly orderOverDown: string;
+  readonly showHeadings: string;
+  readonly blackAndWhite: string;
+  readonly headerLabel: string;
+  readonly footerLabel: string;
+  readonly hfNone: string;
+  readonly hfFileSheet: string;
+  readonly hfSheetDate: string;
+  readonly hfPageOfTotal: string;
+  readonly hfCustom: string;
+  readonly firstPage: string;
+  readonly prevPage: string;
+  readonly nextPage: string;
+  readonly lastPage: string;
   readonly tileTabColor: string;
   readonly btnRowHeight: string;
   readonly btnFitRows: string;
@@ -294,6 +341,45 @@ export interface ChromeMessages {
   readonly tileFreeze: string;
   readonly tileCrosshair: string;
   readonly tileZoom100: string;
+  readonly uncommittedEditBlockSave: string;
+  readonly viewModeGroupLabel: string;
+  readonly viewModeNormal: string;
+  readonly viewModePageBreak: string;
+  readonly viewModePageLayout: string;
+  readonly pageWatermarkLabel: string;
+  readonly tabsScrollLeft: string;
+  readonly tabsScrollRight: string;
+  readonly confirmOverwriteTitle: string;
+  readonly confirmMoveOverwriteBody: string;
+  readonly confirmMergeTitle: string;
+  readonly confirmMergeLoseDataBody: string;
+  readonly filterAddCurrentSelection: string;
+  readonly findPrev: string;
+  readonly findNext: string;
+  readonly findToggleReplace: string;
+  readonly findMatchCase: string;
+  readonly findMatchEntireCell: string;
+  readonly tileCondFormat: string;
+  readonly condFormatTitle: string;
+  readonly condFormatNewRule: string;
+  readonly condFormatManageRules: string;
+  readonly condFormatClearRules: string;
+  readonly deleteCellsMenu: string;
+  readonly swatchOpenFill: string;
+  readonly swatchOpenText: string;
+  readonly swatchThemeColors: string;
+  readonly swatchStandardColors: string;
+  readonly swatchRecentColors: string;
+  readonly swatchNoFill: string;
+  readonly swatchAutoText: string;
+  readonly swatchNoTabColor: string;
+  readonly swatchCustomColorLabel: string;
+  readonly borderTop: string;
+  readonly borderLeft: string;
+  readonly borderRight: string;
+  readonly borderThickOuter: string;
+  readonly borderDoubleBottom: string;
+  readonly borderTopDoubleBottom: string;
 }
 
 export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
@@ -318,7 +404,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   borderNone: 'Xóa viền',
   fillColor: 'Màu nền ô',
   textColor: 'Màu chữ',
-  clearColor: 'Mặc định',
   numberFormat: 'Định dạng dữ liệu',
   fmtGeneral: 'Chung',
   fmtNumber: 'Số (1.234,56)',
@@ -340,7 +425,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   filterNoFill: 'Không có màu nền',
   filterAutoFont: 'Màu chữ tự động',
   clearFilterSearch: 'Xóa từ khóa tìm kiếm',
-  filterTruncated: 'Đang hiển thị {0} / {1} giá trị. Nhập từ khóa để thu hẹp danh sách.',
   sortAsc: 'Sắp xếp A → Z',
   sortDesc: 'Sắp xếp Z → A',
   clearFilter: 'Xóa điều kiện lọc',
@@ -364,7 +448,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   nameBoxLabel: 'Địa chỉ vùng chọn',
   cellEditorLabel: 'Trình chỉnh sửa ô bảng tính',
   zoomLabel: 'Thu phóng',
-  emptySelection: 'Trống',
   formulaPlaceholder: 'Nhập giá trị hoặc công thức bắt đầu bằng =',
   addSheet: 'Thêm trang tính',
   allSheets: 'Danh sách trang tính',
@@ -391,7 +474,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   statusMax: 'Max',
   copiedStat: 'Đã sao chép {0}: {1}',
   copyStatTooltip: 'Bấm để sao chép {0}',
-  syncOffline: 'Đơn lẻ',
   syncConnecting: 'Đang kết nối LAN',
   syncConnected: 'Đã đồng bộ LAN',
   syncError: 'Lỗi kết nối LAN',
@@ -414,6 +496,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   repeatRows: 'Lặp dòng tiêu đề',
   showGridlines: 'In đường lưới',
   printNow: 'In / Xuất PDF',
+  printKeepSetup: 'Lưu thiết lập',
+  checkboxNeedsBlanks: 'Vùng chọn có dữ liệu. Chọn ô trống, sau đó bấm "Hộp kiểm" để chèn.',
   pageIndicator: 'Trang {0} / {1}',
   lanTitle: 'Chia sẻ cộng tác mạng LAN nội bộ',
   lanEndpoint: 'Máy chủ WebSocket LAN',
@@ -491,6 +575,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Chọn "Tiếp tục" để lưu đè và chấp nhận mất các mục trên, hoặc "Hủy" để giữ nguyên tệp hiện tại.',
   saveWarningSaveAs: 'Lưu bản khác',
   saveWarningContinue: 'Tiếp tục',
+  replacedCount: 'Đã thay thế {0} kết quả.',
+  pageLayoutViewOnly:
+    'Chế độ xem trang in không hỗ trợ sửa ô. Bấm "Bình thường" ở góc phải dưới để sửa.',
   unshiftedFormulaNotice:
     'Có {0} công thức trên {1} không thể tự động cập nhật tham chiếu. Kiểm tra lại trước khi lưu.',
   invalidExternalLinkError:
@@ -501,6 +588,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Giá trị cũ: thiếu bộ đệm tệp ngoài, công thức chưa tính lại',
   staleCachedFormulaHint:
     'Giá trị cũ: phụ thuộc công thức chưa hỗ trợ tính toán trực tiếp',
+  calcErrorHint: 'Tham chiếu vòng hoặc không có kết quả: sửa công thức',
   staleCachedCellsBadge: '{0} ô dùng giá trị cũ',
   staleCachedCellsTooltip:
     'Một số ô đang hiển thị giá trị cũ do công thức chưa hỗ trợ hoặc thiếu bộ đệm tệp ngoài',
@@ -546,7 +634,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   quickThousands: 'Định dạng phân nhóm số',
   decimalInc: 'Tăng chữ số thập phân',
   decimalDec: 'Giảm chữ số thập phân',
-  fillMenuTitle: 'Điền nhanh ô',
   clearMenuTitle: 'Xóa nội dung hoặc định dạng',
   clearAll: 'Xóa tất cả',
   clearFormats: 'Xóa định dạng',
@@ -554,39 +641,127 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   tileCheckbox: 'Hộp kiểm',
   tileInsertRow: 'Chèn dòng',
   tileInsertCol: 'Chèn cột',
-  btnDeleteRow: 'Xóa dòng',
-  btnDeleteCol: 'Xóa cột',
   tileLink: 'Liên kết',
   tileNote: 'Ghi chú',
   tileNewSheet: 'Trang mới',
   tileDuplicateSheet: 'Nhân bản',
   tilePrintSetup: 'In & PDF',
+  tilePrintArea: 'Vùng in',
+  setPrintArea: 'Đặt vùng in theo vùng chọn',
+  clearPrintArea: 'Xóa vùng in',
+  selectPrintArea: 'Chọn vùng in ({0})',
+  tilePageBreaks: 'Ngắt trang',
   tileGridlines: 'Đường lưới',
   tilePrintGridlines: 'In lưới',
+  printScope: 'Phạm vi in',
+  scopeActiveSheet: 'Trang tính hiện tại',
+  scopeSelection: 'Vùng đang chọn ({0})',
+  scopeWorkbook: 'Toàn bộ sổ tính',
+  ignorePrintArea: 'Bỏ qua vùng in đã đặt',
+  printPagesMode: 'Trang xuất',
+  printPagesAll: 'Tất cả ({0})',
+  printPagesRange: 'Từ trang … đến …',
+  printPageFrom: 'Từ',
+  printPageTo: 'Đến',
+  printLargeDocWarn: 'Tài liệu gồm {0} trang. Giới hạn dải trang hoặc bật co giãn cột trước khi xuất.',
+  fitRows: 'Vừa tất cả dòng trên 1 trang',
+  fitCustom: 'Tùy chỉnh ngang × dọc',
+  scalePercentLabel: 'Tỉ lệ (%)',
+  fitPagesWide: 'Trang ngang (0: tự động)',
+  fitPagesTall: 'Trang dọc (0: tự động)',
+  marginsLabel: 'Lề trang',
+  marginNormal: 'Bình thường (19,1 / 17,8 mm)',
+  marginNarrow: 'Hẹp (19,1 / 6,4 mm)',
+  marginWide: 'Rộng (25,4 / 25,4 mm)',
+  marginCustom: 'Tùy chỉnh (mm)',
+  marginTop: 'Trên',
+  marginRight: 'Phải',
+  marginBottom: 'Dưới',
+  marginLeft: 'Trái',
+  centerHoriz: 'Căn giữa ngang',
+  centerVert: 'Căn giữa chiều dọc',
+  repeatCols: 'Lặp cột bên trái',
+  pageOrderLabel: 'Thứ tự trang',
+  orderDownOver: 'Dọc xuống trước, sang ngang sau',
+  orderOverDown: 'Sang ngang trước, dọc xuống sau',
+  showHeadings: 'In tiêu đề dòng và cột',
+  blackAndWhite: 'In đen trắng',
+  headerLabel: 'Đầu trang',
+  footerLabel: 'Chân trang',
+  hfNone: 'Không in',
+  hfFileSheet: 'Tệp — Trang tính (&F — &A)',
+  hfSheetDate: 'Trang tính & Ngày (&A · &D)',
+  hfPageOfTotal: 'Số trang (Trang &P / &N)',
+  hfCustom: 'Mẫu tùy chỉnh',
+  firstPage: 'Trang đầu',
+  prevPage: 'Trang trước',
+  nextPage: 'Trang sau',
+  lastPage: 'Trang cuối',
   tileTabColor: 'Màu thẻ',
-  btnRowHeight: 'Chiều cao dòng…',
+  btnRowHeight: 'Chiều cao dòng',
   btnFitRows: 'Tự khớp dòng',
-  btnColWidth: 'Độ rộng cột…',
+  btnColWidth: 'Độ rộng cột',
   btnFitCols: 'Tự khớp cột',
   tileNameManager: 'Quản lý tên',
-  tileShowFormulas: 'Hiện CT',
+  tileShowFormulas: 'Hiện công thức',
   tileGoalSeek: 'Tìm mục tiêu',
   insertFuncTip: 'Chèn hàm {0}',
-  tileCustomSort: 'Sắp xếp…',
+  tileCustomSort: 'Sắp xếp',
   btnClearFilter: 'Xóa lọc',
-  btnFilterViews: 'Chế độ lọc…',
+  btnFilterViews: 'Chế độ xem bộ lọc',
   tileTextToCols: 'Tách cột',
   tileFlashFill: 'Điền nhanh',
   tileRemoveDups: 'Xóa trùng',
-  tileValidation: 'Xác thực DL',
-  tileCleanup: 'Làm sạch',
+  tileValidation: 'Xác thực dữ liệu',
+  tileCleanup: 'Làm sạch dữ liệu',
   btnTrimSpace: 'Cắt khoảng trắng',
   btnTextToNum: 'Chuyển sang số',
   tileColStats: 'Thống kê cột',
-  tileSubtotal: 'Tổng nhóm',
+  tileSubtotal: 'Tổng phụ',
   tileFreeze: 'Cố định ô',
   tileCrosshair: 'Tâm điểm ô',
   tileZoom100: '100%',
+  uncommittedEditBlockSave:
+    'Không thể lưu hoặc xuất khi ô đang sửa còn lỗi công thức hoặc dữ liệu không hợp lệ.',
+  viewModeGroupLabel: 'Chế độ xem trang tính',
+  viewModeNormal: 'Bình thường',
+  viewModePageBreak: 'Xem ngắt trang',
+  viewModePageLayout: 'Xem trang in',
+  pageWatermarkLabel: 'Trang {0}',
+  tabsScrollLeft: 'Cuộn dải trang tính sang trái',
+  tabsScrollRight: 'Cuộn dải trang tính sang phải',
+  confirmOverwriteTitle: 'Thay thế dữ liệu hiện có',
+  confirmMoveOverwriteBody: 'Ở đây đã có dữ liệu. Thay thế dữ liệu hiện có ở vùng đích?',
+  confirmMergeTitle: 'Gộp ô',
+  confirmMergeLoseDataBody:
+    'Thao tác gộp ô chỉ giữ lại giá trị đầu tiên ở ô góc trên bên trái và xóa các giá trị khác.',
+  filterAddCurrentSelection: 'Thêm lựa chọn hiện tại vào bộ lọc',
+  findPrev: 'Kết quả trước (Shift+Enter)',
+  findNext: 'Kết quả tiếp theo (Enter)',
+  findToggleReplace: 'Mở hoặc đóng khung nhập nội dung mới',
+  findMatchCase: 'Phân biệt chữ HOA/thường',
+  findMatchEntireCell: 'Khớp toàn bộ nội dung ô',
+  tileCondFormat: 'Định dạng ĐK',
+  condFormatTitle: 'Định dạng có điều kiện',
+  condFormatNewRule: 'Quy tắc mới…',
+  condFormatManageRules: 'Quản lý quy tắc…',
+  condFormatClearRules: 'Xóa quy tắc trên vùng chọn',
+  deleteCellsMenu: 'Xóa ô',
+  swatchOpenFill: 'Chọn màu nền ô',
+  swatchOpenText: 'Chọn màu chữ',
+  swatchThemeColors: 'Màu chủ đề',
+  swatchStandardColors: 'Màu tiêu chuẩn',
+  swatchRecentColors: 'Màu gần đây',
+  swatchNoFill: 'Không tô màu',
+  swatchAutoText: 'Tự động',
+  swatchNoTabColor: 'Không màu',
+  swatchCustomColorLabel: 'Màu',
+  borderTop: 'Viền trên',
+  borderLeft: 'Viền trái',
+  borderRight: 'Viền phải',
+  borderThickOuter: 'Viền bao ngoài dày',
+  borderDoubleBottom: 'Viền dưới kép',
+  borderTopDoubleBottom: 'Viền trên và dưới kép',
 });
 
 export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
@@ -611,7 +786,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   borderNone: 'No Border',
   fillColor: 'Fill Color',
   textColor: 'Text Color',
-  clearColor: 'Default',
   numberFormat: 'Number Format',
   fmtGeneral: 'General',
   fmtNumber: 'Number (1,234.56)',
@@ -633,7 +807,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   filterNoFill: 'No Fill',
   filterAutoFont: 'Automatic Font Color',
   clearFilterSearch: 'Clear search',
-  filterTruncated: 'Showing {0} of {1} values. Type to narrow the list.',
   sortAsc: 'Sort A → Z',
   sortDesc: 'Sort Z → A',
   clearFilter: 'Clear Column Filter',
@@ -657,7 +830,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   nameBoxLabel: 'Selection Address',
   cellEditorLabel: 'Spreadsheet Cell Editor',
   zoomLabel: 'Zoom',
-  emptySelection: 'Empty',
   formulaPlaceholder: 'Enter value or formula starting with =',
   addSheet: 'Add Sheet',
   allSheets: 'All Sheets',
@@ -684,7 +856,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   statusMax: 'Max',
   copiedStat: 'Copied {0}: {1}',
   copyStatTooltip: 'Click to copy {0}',
-  syncOffline: 'Local',
   syncConnecting: 'Connecting LAN',
   syncConnected: 'LAN Synced',
   syncError: 'LAN Sync Error',
@@ -707,6 +878,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   repeatRows: 'Repeat Header Rows',
   showGridlines: 'Print Gridlines',
   printNow: 'Print / Save PDF',
+  printKeepSetup: 'Save Setup',
+  checkboxNeedsBlanks: 'The selection holds data. Select blank cells, then click "Checkbox" to insert.',
   pageIndicator: 'Page {0} of {1}',
   lanTitle: 'Local LAN Collaboration Session',
   lanEndpoint: 'LAN WebSocket Endpoint',
@@ -784,6 +957,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Choose "Continue" to save and discard the items above, or "Cancel" to abort.',
   saveWarningSaveAs: 'Save As',
   saveWarningContinue: 'Continue',
+  replacedCount: 'Replaced {0} matches.',
+  pageLayoutViewOnly:
+    'Cells cannot be edited in Page Layout view. Select Normal view at the bottom right to edit.',
   unshiftedFormulaNotice:
     '{0} formula(s) on {1} could not update references automatically. Review before saving.',
   invalidExternalLinkError:
@@ -794,6 +970,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Outdated cached value: external cache missing, formula not recalculated',
   staleCachedFormulaHint:
     'Outdated cached value: depends on an unsupported formula (not recalculated)',
+  calcErrorHint: 'Circular reference or no result: edit the formula',
   staleCachedCellsBadge: '{0} outdated cached value(s)',
   staleCachedCellsTooltip:
     'Some cells display outdated cached values due to unsupported formulas or missing external workbook cache',
@@ -839,7 +1016,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   quickThousands: 'Number Grouping Format',
   decimalInc: 'Increase Decimal',
   decimalDec: 'Decrease Decimal',
-  fillMenuTitle: 'Quick Fill',
   clearMenuTitle: 'Clear Cells or Formatting',
   clearAll: 'Clear All',
   clearFormats: 'Clear Formats',
@@ -847,32 +1023,79 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   tileCheckbox: 'Checkbox',
   tileInsertRow: 'Insert Row',
   tileInsertCol: 'Insert Column',
-  btnDeleteRow: 'Delete Row',
-  btnDeleteCol: 'Delete Column',
   tileLink: 'Link',
   tileNote: 'Note',
   tileNewSheet: 'New Sheet',
   tileDuplicateSheet: 'Duplicate',
   tilePrintSetup: 'Print & PDF',
+  tilePrintArea: 'Print Area',
+  setPrintArea: 'Set Print Area from Selection',
+  clearPrintArea: 'Clear Print Area',
+  selectPrintArea: 'Select Print Area ({0})',
+  tilePageBreaks: 'Page Breaks',
   tileGridlines: 'Gridlines',
   tilePrintGridlines: 'Print Grid',
+  printScope: 'Print Scope',
+  scopeActiveSheet: 'Active Sheet',
+  scopeSelection: 'Selection ({0})',
+  scopeWorkbook: 'Entire Workbook',
+  ignorePrintArea: 'Ignore Set Print Area',
+  printPagesMode: 'Pages',
+  printPagesAll: 'All ({0})',
+  printPagesRange: 'Page Range',
+  printPageFrom: 'From',
+  printPageTo: 'To',
+  printLargeDocWarn: 'Document spans {0} pages. Restrict the page range or fit columns before printing.',
+  fitRows: 'Fit All Rows on One Page',
+  fitCustom: 'Fit to M Wide × N Tall',
+  scalePercentLabel: 'Scale (%)',
+  fitPagesWide: 'Pages Wide (0: auto)',
+  fitPagesTall: 'Pages Tall (0: auto)',
+  marginsLabel: 'Margins',
+  marginNormal: 'Normal (19.1 / 17.8 mm)',
+  marginNarrow: 'Narrow (19.1 / 6.4 mm)',
+  marginWide: 'Wide (25.4 / 25.4 mm)',
+  marginCustom: 'Custom (mm)',
+  marginTop: 'Top',
+  marginRight: 'Right',
+  marginBottom: 'Bottom',
+  marginLeft: 'Left',
+  centerHoriz: 'Center Horizontally',
+  centerVert: 'Center Vertically',
+  repeatCols: 'Repeat Left Columns',
+  pageOrderLabel: 'Page Order',
+  orderDownOver: 'Down, Then Over',
+  orderOverDown: 'Over, Then Down',
+  showHeadings: 'Print Row & Column Headings',
+  blackAndWhite: 'Black and White',
+  headerLabel: 'Header',
+  footerLabel: 'Footer',
+  hfNone: 'None',
+  hfFileSheet: 'File — Sheet (&F — &A)',
+  hfSheetDate: 'Sheet & Date (&A · &D)',
+  hfPageOfTotal: 'Page Number (Page &P / &N)',
+  hfCustom: 'Custom Template',
+  firstPage: 'First Page',
+  prevPage: 'Previous Page',
+  nextPage: 'Next Page',
+  lastPage: 'Last Page',
   tileTabColor: 'Tab Color',
-  btnRowHeight: 'Row Height…',
+  btnRowHeight: 'Row Height',
   btnFitRows: 'AutoFit Rows',
-  btnColWidth: 'Column Width…',
+  btnColWidth: 'Column Width',
   btnFitCols: 'AutoFit Cols',
   tileNameManager: 'Name Manager',
-  tileShowFormulas: 'Formulas',
+  tileShowFormulas: 'Show Formulas',
   tileGoalSeek: 'Goal Seek',
   insertFuncTip: 'Insert {0} function',
-  tileCustomSort: 'Custom Sort…',
+  tileCustomSort: 'Custom Sort',
   btnClearFilter: 'Clear Filter',
-  btnFilterViews: 'Filter Views…',
+  btnFilterViews: 'Filter Views',
   tileTextToCols: 'Split Text',
   tileFlashFill: 'Flash Fill',
   tileRemoveDups: 'Duplicates',
-  tileValidation: 'Validation',
-  tileCleanup: 'Cleanup',
+  tileValidation: 'Data Validation',
+  tileCleanup: 'Data Cleanup',
   btnTrimSpace: 'Trim Spaces',
   btnTextToNum: 'Text to Number',
   tileColStats: 'Column Stats',
@@ -880,6 +1103,48 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   tileFreeze: 'Freeze Panes',
   tileCrosshair: 'Crosshair',
   tileZoom100: '100%',
+  uncommittedEditBlockSave:
+    'Cannot save or export while the active cell edit has a formula error or invalid value.',
+  viewModeGroupLabel: 'Worksheet View Modes',
+  viewModeNormal: 'Normal',
+  viewModePageBreak: 'Page Break Preview',
+  viewModePageLayout: 'Page Layout',
+  pageWatermarkLabel: 'Page {0}',
+  tabsScrollLeft: 'Scroll sheet tabs left',
+  tabsScrollRight: 'Scroll sheet tabs right',
+  confirmOverwriteTitle: 'Replace Existing Data',
+  confirmMoveOverwriteBody:
+    'There is already data here. Replace the existing data in the target range?',
+  confirmMergeTitle: 'Merge Cells',
+  confirmMergeLoseDataBody:
+    'Merging cells keeps only the upper-left value and discards other values.',
+  filterAddCurrentSelection: 'Add current selection to filter',
+  findPrev: 'Previous match (Shift+Enter)',
+  findNext: 'Next match (Enter)',
+  findToggleReplace: 'Toggle replacement row',
+  findMatchCase: 'Match case',
+  findMatchEntireCell: 'Match entire cell contents',
+  tileCondFormat: 'Cond. Format',
+  condFormatTitle: 'Conditional Formatting',
+  condFormatNewRule: 'New Rule…',
+  condFormatManageRules: 'Manage Rules…',
+  condFormatClearRules: 'Clear Rules from Selected Cells',
+  deleteCellsMenu: 'Delete',
+  swatchOpenFill: 'Choose Fill Color',
+  swatchOpenText: 'Choose Font Color',
+  swatchThemeColors: 'Theme Colors',
+  swatchStandardColors: 'Standard Colors',
+  swatchRecentColors: 'Recent Colors',
+  swatchNoFill: 'No Fill',
+  swatchAutoText: 'Automatic',
+  swatchNoTabColor: 'No Color',
+  swatchCustomColorLabel: 'Color',
+  borderTop: 'Top Border',
+  borderLeft: 'Left Border',
+  borderRight: 'Right Border',
+  borderThickOuter: 'Thick Outside Borders',
+  borderDoubleBottom: 'Bottom Double Border',
+  borderTopDoubleBottom: 'Top and Double Bottom Border',
 });
 
 export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
@@ -904,7 +1169,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   borderNone: '无框线',
   fillColor: '填充颜色',
   textColor: '字体颜色',
-  clearColor: '默认',
   numberFormat: '数字格式',
   fmtGeneral: '常规',
   fmtNumber: '数值 (1,234.56)',
@@ -926,7 +1190,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   filterNoFill: '无填充',
   filterAutoFont: '自动字体颜色',
   clearFilterSearch: '清除搜索',
-  filterTruncated: '当前显示 {0} / {1} 项，输入关键字以缩小范围。',
   sortAsc: '升序 A → Z',
   sortDesc: '降序 Z → A',
   clearFilter: '清除列筛选',
@@ -950,7 +1213,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   nameBoxLabel: '选区地址',
   cellEditorLabel: '电子表格单元格编辑器',
   zoomLabel: '缩放',
-  emptySelection: '空',
   formulaPlaceholder: '输入数值或以 = 开头的公式',
   addSheet: '新建工作表',
   allSheets: '全部工作表',
@@ -977,7 +1239,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   statusMax: '最大值',
   copiedStat: '已复制{0}：{1}',
   copyStatTooltip: '点击复制{0}',
-  syncOffline: '本地',
   syncConnecting: '正在连接局域网',
   syncConnected: '局域网已同步',
   syncError: '局域网同步异常',
@@ -1000,6 +1261,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   repeatRows: '重复标题行',
   showGridlines: '打印网格线',
   printNow: '打印 / 另存为 PDF',
+  printKeepSetup: '保存设置',
+  checkboxNeedsBlanks: '所选区域包含数据。请选择空白单元格，然后点击“复选框”插入。',
   pageIndicator: '第 {0} 页 / 共 {1} 页',
   lanTitle: '局域网实时协作会话',
   lanEndpoint: '局域网 WebSocket 地址',
@@ -1077,6 +1340,9 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '选择“继续”以保存并舍弃上述内容，或选择“取消”以中止保存。',
   saveWarningSaveAs: '另存为',
   saveWarningContinue: '继续',
+  replacedCount: '已替换 {0} 处。',
+  pageLayoutViewOnly:
+    '页面布局视图不支持编辑单元格。请点击右下角的普通视图进行编辑。',
   unshiftedFormulaNotice:
     '{1} 中有 {0} 个公式无法自动更新引用，请在保存前核对。',
   invalidExternalLinkError:
@@ -1087,6 +1353,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '过时缓存值：缺少外部缓存，未重新计算',
   staleCachedFormulaHint:
     '过时缓存值：依赖暂不支持直接计算的公式，未重新计算',
+  calcErrorHint: '循环引用或无结果：请修改公式',
   staleCachedCellsBadge: '{0} 个单元格使用过时缓存值',
   staleCachedCellsTooltip:
     '部分单元格因公式暂不支持或缺少外部缓存而显示过时缓存值',
@@ -1132,7 +1399,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   quickThousands: '千位分隔样式',
   decimalInc: '增加小数位数',
   decimalDec: '减少小数位数',
-  fillMenuTitle: '快速填充',
   clearMenuTitle: '清除内容或格式',
   clearAll: '全部清除',
   clearFormats: '清除格式',
@@ -1140,27 +1406,74 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   tileCheckbox: '复选框',
   tileInsertRow: '插入行',
   tileInsertCol: '插入列',
-  btnDeleteRow: '删除行',
-  btnDeleteCol: '删除列',
   tileLink: '链接',
   tileNote: '批注',
   tileNewSheet: '新建工作表',
   tileDuplicateSheet: '复制工作表',
   tilePrintSetup: '打印与 PDF',
+  tilePrintArea: '打印区域',
+  setPrintArea: '将选区设为打印区域',
+  clearPrintArea: '清除打印区域',
+  selectPrintArea: '选中打印区域 ({0})',
+  tilePageBreaks: '分页符',
   tileGridlines: '网格线',
   tilePrintGridlines: '打印网格线',
+  printScope: '打印范围',
+  scopeActiveSheet: '当前工作表',
+  scopeSelection: '当前选区 ({0})',
+  scopeWorkbook: '整个工作簿',
+  ignorePrintArea: '忽略已设打印区域',
+  printPagesMode: '打印页码',
+  printPagesAll: '全部 ({0})',
+  printPagesRange: '页码范围',
+  printPageFrom: '从',
+  printPageTo: '至',
+  printLargeDocWarn: '文档共 {0} 页。打印前请限定页码范围或启用列缩放。',
+  fitRows: '将所有行调整为一页',
+  fitCustom: '自定义页宽 × 页高',
+  scalePercentLabel: '缩放 (%)',
+  fitPagesWide: '页宽 (0: 自动)',
+  fitPagesTall: '页高 (0: 自动)',
+  marginsLabel: '页边距',
+  marginNormal: '常规 (19.1 / 17.8 mm)',
+  marginNarrow: '窄 (19.1 / 6.4 mm)',
+  marginWide: '宽 (25.4 / 25.4 mm)',
+  marginCustom: '自定义 (mm)',
+  marginTop: '上',
+  marginRight: '右',
+  marginBottom: '下',
+  marginLeft: '左',
+  centerHoriz: '水平居中',
+  centerVert: '垂直居中',
+  repeatCols: '左侧重复标题列',
+  pageOrderLabel: '分页顺序',
+  orderDownOver: '先列后行',
+  orderOverDown: '先行后列',
+  showHeadings: '打印行号与列标',
+  blackAndWhite: '单色打印',
+  headerLabel: '页眉',
+  footerLabel: '页脚',
+  hfNone: '无',
+  hfFileSheet: '文件 — 工作表 (&F — &A)',
+  hfSheetDate: '工作表与日期 (&A · &D)',
+  hfPageOfTotal: '页码 (第 &P / &N 页)',
+  hfCustom: '自定义模板',
+  firstPage: '第一页',
+  prevPage: '上一页',
+  nextPage: '下一页',
+  lastPage: '最后一页',
   tileTabColor: '标签颜色',
-  btnRowHeight: '行高…',
+  btnRowHeight: '行高',
   btnFitRows: '自动行高',
-  btnColWidth: '列宽…',
+  btnColWidth: '列宽',
   btnFitCols: '自动列宽',
   tileNameManager: '名称管理器',
   tileShowFormulas: '显示公式',
   tileGoalSeek: '单变量求解',
   insertFuncTip: '插入 {0} 函数',
-  tileCustomSort: '自定义排序…',
+  tileCustomSort: '自定义排序',
   btnClearFilter: '清除筛选',
-  btnFilterViews: '筛选视图…',
+  btnFilterViews: '筛选视图',
   tileTextToCols: '分列',
   tileFlashFill: '智能填充',
   tileRemoveDups: '删除重复项',
@@ -1173,6 +1486,45 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   tileFreeze: '冻结窗格',
   tileCrosshair: '焦点十字线',
   tileZoom100: '原始 100%',
+  uncommittedEditBlockSave: '当前正在编辑的单元格存在公式错误或无效数据，无法保存或导出。',
+  viewModeGroupLabel: '工作表视图模式',
+  viewModeNormal: '普通视图',
+  viewModePageBreak: '分页预览',
+  viewModePageLayout: '页面布局视图',
+  pageWatermarkLabel: '第 {0} 页',
+  tabsScrollLeft: '向左滚动工作表标签',
+  tabsScrollRight: '向右滚动工作表标签',
+  confirmOverwriteTitle: '替换现有数据',
+  confirmMoveOverwriteBody: '此处已有数据，是否替换目标区域中的现有数据？',
+  confirmMergeTitle: '合并单元格',
+  confirmMergeLoseDataBody: '合并单元格仅保留左上角的值并清除其余单元格的值。',
+  filterAddCurrentSelection: '将当前所选内容添加到筛选器',
+  findPrev: '上一个匹配项 (Shift+Enter)',
+  findNext: '下一个匹配项 (Enter)',
+  findToggleReplace: '展开或收起替换栏',
+  findMatchCase: '区分大小写',
+  findMatchEntireCell: '单元格匹配',
+  tileCondFormat: '条件格式',
+  condFormatTitle: '条件格式',
+  condFormatNewRule: '新建规则…',
+  condFormatManageRules: '管理规则…',
+  condFormatClearRules: '清除所选单元格的规则',
+  deleteCellsMenu: '删除',
+  swatchOpenFill: '选择填充颜色',
+  swatchOpenText: '选择字体颜色',
+  swatchThemeColors: '主题颜色',
+  swatchStandardColors: '标准色',
+  swatchRecentColors: '最近使用的颜色',
+  swatchNoFill: '无填充',
+  swatchAutoText: '自动',
+  swatchNoTabColor: '无颜色',
+  swatchCustomColorLabel: '颜色',
+  borderTop: '上框线',
+  borderLeft: '左框线',
+  borderRight: '右框线',
+  borderThickOuter: '粗匣框线',
+  borderDoubleBottom: '双底框线',
+  borderTopDoubleBottom: '上框线和双下框线',
 });
 
 /** Formats a list of sheet names compactly for warning dialogs. */
@@ -1347,7 +1699,18 @@ export function formatCollabRejectedOpError(
   return null;
 }
 
-/** Curated Warm-Stone & Semantic Swatches for Fill / Text Color Split Buttons. */
+/** Excel 10-column Theme & Standard Palettes for Fill, Font & Tab Color Popovers. */
+export const EXCEL_THEME_SWATCHES: readonly string[] = Object.freeze([
+  '#FFFFFF', '#000000', '#E7E6E6', '#44546A', '#4472C4', '#ED7D31', '#A5A5A5', '#FFC000', '#5B9BD5', '#70AD47',
+  '#F2F2F2', '#7F7F7F', '#D0CECE', '#D6DCE4', '#D9E1F2', '#FCE4D6', '#EDEDED', '#FFF2CC', '#DDEBF7', '#E2EFDA',
+  '#D9D9D9', '#595959', '#AEAAAA', '#ACB9CA', '#B4C6E7', '#F8CBAD', '#DBDBDB', '#FFE699', '#BDD7EE', '#C6E0B4',
+  '#BFBFBF', '#3F3F3F', '#757171', '#8497B0', '#8EA9DB', '#F4B084', '#C9C9C9', '#FFD966', '#9BC2E6', '#A9D08E',
+  '#A6A6A6', '#262626', '#3A3838', '#333F4F', '#2F5597', '#C65911', '#7B7B7B', '#BF8F00', '#2F75B5', '#548235',
+]);
+
+export const EXCEL_STANDARD_SWATCHES: readonly string[] = Object.freeze([
+  '#C00000', '#FF0000', '#FFC000', '#FFFF00', '#92D050', '#00B050', '#00B0F0', '#0070C0', '#002060', '#7030A0',
+]);
 export const SWATCH_COLORS_FILL: readonly string[] = Object.freeze([
   '#FEF3C7',
   '#E3F3E9',
@@ -1383,21 +1746,25 @@ export function safeRenderIcon(iconNameOrText: string | undefined, size = 16): s
 }
 
 
-function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string {
-  const peerLines = PEER_PRESENCE_PALETTE.map((p) => {
-    const border = isDark ? p.borderDark : p.borderLight;
-    return `--rs-peer-${p.slot}:${border};--rs-peer-${p.slot}-tag:${p.tagFill};--rs-peer-${p.slot}-fill:${p.selectionFill};`;
-  }).join('');
+function emitStaticPeerTokenVars(): string {
+  return PEER_PRESENCE_PALETTE.map(
+    (p) => `--rs-peer-${p.slot}-tag:${p.tagFill};--rs-peer-${p.slot}-fill:${p.selectionFill};`,
+  ).join('');
+}
 
+function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string {
+  const peerLines = PEER_PRESENCE_PALETTE.map(
+    (p) => `--rs-peer-${p.slot}:${isDark ? p.borderDark : p.borderLight};`,
+  ).join('');
   const shadowE1 = isDark
-    ? '0 1px 3px rgba(0,0,0,0.35), 0 1px 2px rgba(0,0,0,0.20)'
-    : '0 1px 3px rgba(34,30,26,0.08), 0 1px 2px rgba(34,30,26,0.04)';
+    ? '0 1px 3px rgba(0,0,0,0.35),0 1px 2px rgba(0,0,0,0.2)'
+    : '0 1px 3px rgba(34,30,26,0.08),0 1px 2px rgba(34,30,26,0.04)';
   const shadowE2 = isDark
-    ? '0 8px 24px rgba(0,0,0,0.45), 0 1px 4px rgba(0,0,0,0.25)'
-    : '0 8px 24px rgba(34,30,26,0.14), 0 1px 4px rgba(34,30,26,0.07)';
+    ? '0 8px 24px rgba(0,0,0,0.45),0 1px 4px rgba(0,0,0,0.25)'
+    : '0 8px 24px rgba(34,30,26,0.14),0 1px 4px rgba(34,30,26,0.07)';
   const shadowE3 = isDark
-    ? '0 16px 40px rgba(0,0,0,0.50), 0 2px 8px rgba(0,0,0,0.30)'
-    : '0 16px 40px rgba(34,30,26,0.18), 0 2px 8px rgba(34,30,26,0.08)';
+    ? '0 16px 40px rgba(0,0,0,0.5),0 2px 8px rgba(0,0,0,0.3)'
+    : '0 16px 40px rgba(34,30,26,0.18),0 2px 8px rgba(34,30,26,0.08)';
 
   return (
     `color-scheme:${tokens.mode};` +
@@ -1438,7 +1805,6 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `--rs-marching-ants:${tokens.marchingAnts};` +
     `--rs-marching-ants-gap:${tokens.marchingAntsGap};` +
     `--rs-frozen-shadow:${tokens.frozenShadow};` +
-    `--rs-scrollbar-gutter:14px;` +
     `--rs-scroll-track:${tokens.scrollTrack};` +
     `--rs-scroll-track-border:${tokens.scrollTrackBorder};` +
     `--rs-scroll-thumb:${tokens.scrollThumb};` +
@@ -1478,15 +1844,21 @@ export function buildSpreadsheetShadowCss(): string {
   --rs-duration-popup-out: 110ms;
   --rs-duration-dialog-in: 220ms;
   --rs-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  ${emitThemeTokenVars(LIGHT_CANVAS_TOKENS, false)}
+  --rs-scrollbar-gutter: 14px;
+  ${emitStaticPeerTokenVars()}
 }
 
+:host,
 .rs-root[data-rs-theme="light"] {
   ${emitThemeTokenVars(LIGHT_CANVAS_TOKENS, false)}
 }
 
 .rs-root[data-rs-theme="dark"] {
   ${emitThemeTokenVars(DARK_CANVAS_TOKENS, true)}
+}
+
+.rs-root [hidden] {
+  display: none;
 }
 
 .rs-root, .rs-root *, .rs-root *::before, .rs-root *::after {
@@ -1546,11 +1918,7 @@ export function buildSpreadsheetShadowCss(): string {
   font-feature-settings: "tnum" 1;
 }
 
-.rs-root button:focus-visible,
-.rs-root select:focus-visible,
-.rs-root input:focus-visible,
-.rs-root textarea:focus-visible,
-.rs-root [tabindex]:focus-visible {
+.rs-root :is(button, select, input, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--rs-accent-indicator);
   outline-offset: 1px;
 }
@@ -1567,6 +1935,10 @@ export function buildSpreadsheetShadowCss(): string {
   border-bottom: none;
 }
 
+:is(.rs-root[data-compact="true"] .rs-toolbar, .rs-ribbon-bar, .rs-ribbon-tabs, .rs-ribbon-track)::-webkit-scrollbar {
+  display: none;
+}
+
 .rs-root[data-compact="true"] .rs-toolbar {
   flex-direction: row;
   flex-wrap: nowrap;
@@ -1581,10 +1953,6 @@ export function buildSpreadsheetShadowCss(): string {
   scrollbar-width: none;
 }
 
-.rs-root[data-compact="true"] .rs-toolbar::-webkit-scrollbar {
-  display: none;
-}
-
 .rs-ribbon-bar {
   display: flex;
   align-items: center;
@@ -1594,10 +1962,6 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0 12px;
   background: var(--rs-bg-subtle);
   overflow: hidden;
-}
-
-.rs-ribbon-bar::-webkit-scrollbar {
-  display: none;
 }
 
 .rs-root[data-ribbon-collapsed="true"] .rs-ribbon-bar {
@@ -1662,10 +2026,6 @@ export function buildSpreadsheetShadowCss(): string {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-}
-
-.rs-ribbon-tabs::-webkit-scrollbar {
-  display: none;
 }
 
 .rs-ribbon-tab {
@@ -1747,12 +2107,7 @@ export function buildSpreadsheetShadowCss(): string {
   transform: scale(0.98);
 }
 
-.rs-lan-cta-btn[data-lan-active="true"] {
-  background: var(--rs-success-soft);
-  border-color: var(--rs-success);
-  color: var(--rs-success);
-}
-
+.rs-lan-cta-btn[data-lan-active="true"],
 .rs-lan-cta-btn[data-lan-active="true"]:hover:not(:disabled) {
   background: var(--rs-success-soft);
   border-color: var(--rs-success);
@@ -1765,10 +2120,6 @@ export function buildSpreadsheetShadowCss(): string {
   border-radius: 50%;
   background: var(--rs-success);
   flex: 0 0 auto;
-}
-
-.rs-lan-cta-dot[hidden] {
-  display: none;
 }
 
 .rs-btn.rs-ribbon-collapse-btn {
@@ -1818,10 +2169,6 @@ export function buildSpreadsheetShadowCss(): string {
   scrollbar-width: none;
 }
 
-.rs-ribbon-track::-webkit-scrollbar {
-  display: none;
-}
-
 .rs-btn.rs-ribbon-nav-btn {
   width: 22px;
   min-width: 22px;
@@ -1840,24 +2187,13 @@ export function buildSpreadsheetShadowCss(): string {
   border-color: transparent;
 }
 
-.rs-btn.rs-ribbon-nav-btn[hidden] {
-  display: none;
-}
-
 .rs-btn.rs-ribbon-nav-btn[data-disabled="true"] {
   opacity: 0.35;
   cursor: default;
   pointer-events: none;
 }
 
-.rs-ribbon-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 60px;
-  flex: 0 0 auto;
-}
-
+.rs-ribbon-group,
 .rs-rb-pair-stack {
   display: inline-flex;
   flex-direction: row;
@@ -1870,7 +2206,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-rb-sep {
   width: 1px;
   height: 48px;
-  margin: 0 8px;
+  margin: 0 5px;
   background: var(--rs-separator);
   flex: 0 0 auto;
   align-self: center;
@@ -1942,31 +2278,12 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-select.rs-rb-font-family {
-  width: 112px;
-}
-
-.rs-select.rs-rb-font-size {
-  width: 54px;
-  padding: 0 18px 0 7px;
-}
-
-.rs-select.rs-rb-num-format {
-  width: 156px;
-}
-
-.rs-select.rs-tb-font-family {
-  width: 110px;
-}
-
-.rs-select.rs-tb-font-size {
-  width: 54px;
-  padding: 0 18px 0 7px;
-}
-
-.rs-select.rs-tb-num-format {
-  width: 132px;
-}
+.rs-select.rs-rb-font-family { width: 100px; }
+.rs-select.rs-tb-font-family { width: 110px; }
+.rs-select.rs-rb-font-size,
+.rs-select.rs-tb-font-size { width: 52px; padding: 0 18px 0 6px; }
+.rs-select.rs-rb-num-format { width: 132px; }
+.rs-select.rs-tb-num-format { width: 132px; }
 
 .rs-rb-menu-grid {
   display: grid;
@@ -1977,10 +2294,10 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-btn.rs-rb-menu-pill {
   width: 100%;
-  min-width: 82px;
+  min-width: 72px;
   height: 28px;
   justify-content: flex-start;
-  padding: 0 7px;
+  padding: 0 6px;
   gap: 5px;
   white-space: nowrap;
 }
@@ -2014,27 +2331,21 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 6px 8px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-sep,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-sep {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-sep {
   margin: 0 4px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-matrix,
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-matrix-row,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-matrix,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-matrix-row {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-matrix, .rs-rb-matrix-row) {
   gap: 2px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-icon-cell,
-.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-icon-cell {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn.rs-rb-icon-cell {
   width: 26px;
   height: 26px;
   min-width: 26px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack {
   flex-direction: column;
   justify-content: center;
   align-items: center;
@@ -2042,8 +2353,7 @@ export function buildSpreadsheetShadowCss(): string {
   height: 56px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile {
   flex-direction: row;
   justify-content: center;
   width: 28px;
@@ -2053,46 +2363,62 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 0;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label {
   display: none;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile :is(.rs-rb-tile-icon, .rs-rb-tile-icon svg) {
   width: 16px;
   height: 16px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon svg,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-icon svg {
-  width: 16px;
-  height: 16px;
-}
-
-.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-font-family {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-select.rs-rb-font-family {
   width: 88px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-font-size {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-select.rs-rb-font-size {
   width: 50px;
   padding: 0 16px 0 6px;
 }
 
 .rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-num-format {
-  width: 138px;
+  width: 112px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-rb-menu-grid,
-.rs-toolbar[data-ribbon-density="compact"] .rs-rb-menu-grid {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is([data-cmd="conditional-format-tile"] .rs-rb-tile-label > span:first-child, .rs-rb-menu-pill-icon) {
+  display: none;
+}
+
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn[data-cmd="conditional-format-tile"] {
+  min-width: 30px;
+  padding: 5px 2px;
+}
+
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-menu-grid {
   gap: 2px 4px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-menu-pill {
-  min-width: 76px;
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn.rs-rb-menu-pill {
+  min-width: 74px;
   height: 26px;
   padding: 0 6px;
   gap: 4px;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-pill-chev {
+  display: none;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-btn.rs-rb-menu-pill {
+  min-width: 0;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-select.rs-rb-num-format {
+  width: 98px;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-select.rs-rb-font-family {
+  width: 80px;
 }
 
 .rs-toolbar[data-ribbon-density="medium"] .rs-select.rs-rb-page-sel-a {
@@ -2107,16 +2433,12 @@ export function buildSpreadsheetShadowCss(): string {
   width: 124px;
 }
 
-.rs-toolbar[data-ribbon-density="compact"] .rs-qat-secondary {
+.rs-toolbar[data-ribbon-density="compact"] :is(.rs-qat-secondary, .rs-lan-cta-label) {
   display: none;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-lan-cta-btn {
   padding: 0 8px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-lan-cta-label {
-  display: none;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-tab {
@@ -2126,23 +2448,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-card {
   margin: 0 8px 6px 8px;
-  padding: 6px 6px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-font-family {
-  width: 88px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-font-size {
-  width: 50px;
-  padding: 0 16px 0 6px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-menu-pill {
-  min-width: 74px;
-  height: 26px;
-  padding: 0 6px;
-  gap: 4px;
+  padding: 6px;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-md {
@@ -2185,39 +2491,23 @@ export function buildSpreadsheetShadowCss(): string {
   height: 32px;
 }
 
-.rs-btn.rs-rb-pill-sm {
-  width: 88px;
+.rs-btn:is(.rs-rb-pill-sm, .rs-rb-pill-md, .rs-rb-pill-lg) {
   height: 28px;
   justify-content: flex-start;
-  padding: 0 8px;
-  gap: 6px;
+  padding: 0 7px;
+  gap: 5px;
   white-space: nowrap;
 }
-
-.rs-btn.rs-rb-pill-md {
-  width: 132px;
-  height: 28px;
-  justify-content: flex-start;
-  padding: 0 8px;
-  gap: 6px;
-  white-space: nowrap;
-}
-
-.rs-btn.rs-rb-pill-lg {
-  width: 148px;
-  height: 28px;
-  justify-content: flex-start;
-  padding: 0 8px;
-  gap: 6px;
-  white-space: nowrap;
-}
+.rs-btn.rs-rb-pill-sm { min-width: 96px; width: auto; }
+.rs-btn.rs-rb-pill-md { width: 132px; }
+.rs-btn.rs-rb-pill-lg { width: 148px; }
 
 .rs-select.rs-rb-page-sel-a {
-  width: 148px;
+  width: 172px;
 }
 
 .rs-select.rs-rb-page-sel-b {
-  width: 168px;
+  width: 144px;
 }
 
 .rs-select.rs-rb-zoom-select {
@@ -2286,10 +2576,14 @@ export function buildSpreadsheetShadowCss(): string {
   cursor: not-allowed;
 }
 
-.rs-btn-primary {
+.rs-btn-primary,
+.rs-btn-secondary {
   height: 30px;
   min-width: 76px;
   padding: 0 12px;
+}
+
+.rs-btn-primary {
   background: var(--rs-accent-strong);
   color: var(--rs-on-accent);
   border-color: var(--rs-accent-strong);
@@ -2307,9 +2601,6 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-btn-secondary {
-  height: 30px;
-  min-width: 76px;
-  padding: 0 12px;
   background: var(--rs-bg-surface);
   color: var(--rs-text-label);
   border: 1px solid var(--rs-border-strong);
@@ -2321,7 +2612,7 @@ export function buildSpreadsheetShadowCss(): string {
   border: 1px solid var(--rs-border-control);
   border-radius: var(--rs-radius-sm);
   background-color: var(--rs-bg-surface);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236B7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%236B7280' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 6px center;
   background-size: 12px 12px;
@@ -2341,7 +2632,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 :host([theme="dark"]) .rs-select,
 .rs-root[data-rs-theme="dark"] .rs-select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239CA3AF' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
 
 .rs-zoom-select {
@@ -2350,6 +2641,11 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Inline Alert Banner & Dialog Error Notice */
 .rs-error-banner {
+  position: absolute;
+  right: 16px;
+  bottom: 44px;
+  left: 16px;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2357,14 +2653,12 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 6px 12px;
   background: var(--rs-error-soft);
   color: var(--rs-error);
-  border-bottom: 1px solid var(--rs-error);
+  border: 1px solid var(--rs-error);
+  border-radius: var(--rs-radius-md);
+  box-shadow: var(--rs-shadow-e2);
   font-size: 12px;
   font-weight: 600;
   line-height: 18px;
-}
-
-.rs-error-banner[hidden] {
-  display: none;
 }
 
 .rs-error-banner-text {
@@ -2380,10 +2674,6 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-error-banner-actions[hidden] {
-  display: none;
-}
-
 /* Delayed (> 300ms) Non-Blocking Workbook Loading Overlay */
 .rs-loading-overlay {
   position: absolute;
@@ -2395,9 +2685,6 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 24px;
   background: color-mix(in srgb, var(--rs-grid-bg, var(--rs-surface)) 78%, transparent);
   backdrop-filter: blur(2px);
-}
-.rs-loading-overlay[hidden] {
-  display: none;
 }
 .rs-loading-card {
   width: min(360px, 100%);
@@ -2478,8 +2765,63 @@ export function buildSpreadsheetShadowCss(): string {
   user-select: text;
 }
 
-.rs-dialog-error[hidden] {
-  display: none;
+.rs-btn[data-locked="true"] {
+  outline: 1.5px solid var(--rs-accent);
+  outline-offset: -1.5px;
+  box-shadow: inset 0 -2px 0 var(--rs-accent);
+}
+
+.rs-swatch-split {
+  display: inline-flex;
+  align-items: stretch;
+  height: 28px;
+  border-radius: var(--rs-radius-sm);
+  border: 1px solid transparent;
+  flex: 0 0 auto;
+}
+
+.rs-swatch-split:hover {
+  border-color: var(--rs-border);
+  background: var(--rs-bg-hover);
+}
+
+.rs-btn.rs-swatch-apply {
+  width: 24px;
+  min-width: 24px;
+  height: 26px;
+  padding: 2px 3px;
+  border-radius: 5px 0 0 5px;
+}
+
+.rs-btn.rs-swatch-arrow {
+  width: 13px;
+  min-width: 13px;
+  height: 26px;
+  padding: 0;
+  border-radius: 0 5px 5px 0;
+  border-left: 1px solid transparent;
+  opacity: 0.78;
+}
+
+.rs-swatch-split:hover .rs-btn.rs-swatch-arrow:not(:disabled) {
+  border-left-color: var(--rs-separator);
+  opacity: 1;
+}
+
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-swatch-split {
+  height: 26px;
+}
+
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn.rs-swatch-apply {
+  width: 22px;
+  min-width: 22px;
+  height: 24px;
+}
+
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn.rs-swatch-arrow {
+  width: 12px;
+  min-width: 12px;
+  height: 24px;
 }
 
 .rs-swatch-bar {
@@ -2599,9 +2941,17 @@ export function buildSpreadsheetShadowCss(): string {
   cursor: ns-resize;
 }
 
+:is(.rs-context-menu, .rs-menu-popup, .rs-filter-popup, .rs-autocomplete, .rs-param-hint, .rs-find-bar, .rs-swatch-popover, .rs-list-popup) {
+  position: absolute;
+  background: var(--rs-bg-surface);
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md);
+  box-shadow: var(--rs-shadow-e2);
+  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
 /* Formula Autocomplete Popup */
 .rs-autocomplete {
-  position: absolute;
   left: 0;
   top: calc(100% + 4px);
   z-index: 60;
@@ -2609,12 +2959,7 @@ export function buildSpreadsheetShadowCss(): string {
   max-height: 240px;
   overflow-y: auto;
   padding: 4px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e2);
   transform-origin: top left;
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
 }
 
 .rs-ac-item {
@@ -2659,22 +3004,17 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Formula Parameter Hint Tooltip & Colored Reference Chips */
 .rs-param-hint {
-  position: absolute;
   left: 0;
   top: calc(100% + 4px);
   z-index: 59;
   max-width: min(480px, 92vw);
   padding: 6px 10px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e2);
-  pointer-events: none;
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+  cursor: grab;
+  user-select: none;
 }
 
-.rs-param-hint[hidden] {
-  display: none;
+.rs-param-hint:active {
+  cursor: grabbing;
 }
 
 .rs-param-sig {
@@ -2702,81 +3042,61 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-formula-refs-bar {
   position: absolute;
-  left: 116px;
-  top: 100%;
+  right: 16px;
+  top: 4px;
   z-index: 58;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   width: fit-content;
-  max-width: calc(100% - 132px);
-  padding: 2px 8px 3px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-top: 0;
-  border-radius: 0 0 var(--rs-radius-md) var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e1);
+  max-width: min(44%, calc(100% - 220px));
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 1px 4px;
+  background: color-mix(in srgb, var(--rs-bg-surface) 92%, transparent);
+  border-radius: var(--rs-radius-sm);
 }
-
-.rs-formula-refs-bar[hidden] {
+.rs-formula-refs-bar::-webkit-scrollbar {
   display: none;
 }
 
-.rs-formula-status-badge {
+.rs-formula-status-badge,
+.rs-stale-chip {
   display: inline-flex;
   align-items: center;
+  border-radius: 4px;
+  border: 1px solid #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rs-formula-status-badge {
   align-self: center;
   flex-shrink: 0;
   max-width: 320px;
   height: 22px;
   margin: 2px 6px 2px 0;
   padding: 0 8px;
-  border-radius: 4px;
-  border: 1px solid #d97706;
-  background: rgba(245, 158, 11, 0.12);
-  color: #92400e;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-:host([theme="dark"]) .rs-formula-status-badge,
-.rs-root[data-rs-theme="dark"] .rs-formula-status-badge {
-  border-color: #f59e0b;
-  background: rgba(245, 158, 11, 0.18);
-  color: #fcd34d;
-}
-
-.rs-formula-status-badge[hidden] {
-  display: none;
-}
-
 .rs-stale-chip {
-  display: inline-flex;
-  align-items: center;
   height: 20px;
   padding: 0 7px;
-  border-radius: 4px;
-  border: 1px solid #d97706;
-  background: rgba(245, 158, 11, 0.12);
-  color: #92400e;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
 }
 
+:host([theme="dark"]) .rs-formula-status-badge,
+.rs-root[data-rs-theme="dark"] .rs-formula-status-badge,
 :host([theme="dark"]) .rs-stale-chip,
 .rs-root[data-rs-theme="dark"] .rs-stale-chip {
   border-color: #f59e0b;
   background: rgba(245, 158, 11, 0.18);
   color: #fcd34d;
-}
-
-.rs-stale-chip[hidden] {
-  display: none;
 }
 
 .rs-formula-ref-chip {
@@ -2821,10 +3141,6 @@ export function buildSpreadsheetShadowCss(): string {
   font-weight: 600;
 }
 
-.rs-filter-view-bar[hidden] {
-  display: none;
-}
-
 .rs-filter-view-info {
   display: inline-flex;
   align-items: center;
@@ -2842,21 +3158,70 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Find & Replace Floating Bar */
 .rs-find-bar {
-  position: absolute;
   top: 8px;
   right: 22px;
   z-index: 55;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
-  max-width: min(460px, calc(100% - 32px));
+  width: min(440px, calc(100% - 28px));
   padding: 8px 10px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e2);
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
+.rs-find-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rs-find-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 24px;
+  color: var(--rs-text-muted);
+  cursor: grab;
+  flex: 0 0 auto;
+  font-size: 12px;
+  letter-spacing: -1px;
+}
+
+.rs-find-drag-grip:active {
+  cursor: grabbing;
+}
+
+.rs-find-input-shell {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 120px;
+}
+
+.rs-find-input-shell > .rs-input {
+  width: 100%;
+  padding-right: 52px;
+}
+
+.rs-find-count {
+  position: absolute;
+  right: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rs-text-muted);
+  pointer-events: none;
+}
+
+.rs-find-opt-btn {
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  font-family: var(--rs-font-mono);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .rs-input {
@@ -2897,6 +3262,64 @@ export function buildSpreadsheetShadowCss(): string {
   width: 100%;
   height: 100%;
   touch-action: none;
+  cursor: cell;
+}
+
+/* Inline Virtualized Page Layout View (page-layout mode) */
+.rs-page-layout-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  overflow: auto;
+  background: #E7E3DC;
+}
+
+:host([theme="dark"]) .rs-page-layout-stage,
+.rs-root[data-rs-theme="dark"] .rs-page-layout-stage {
+  background: #201E1B;
+}
+
+.rs-page-layout-track {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+
+.rs-page-layout-card {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #FFFFFF;
+  border: 1px solid #CFC9BF;
+  border-radius: 3px;
+  box-shadow: 0 8px 24px rgba(24, 22, 19, 0.16), 0 1px 4px rgba(24, 22, 19, 0.08);
+  overflow: hidden;
+}
+
+.rs-page-layout-card > iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #FFFFFF;
+  pointer-events: none;
+}
+
+.rs-page-layout-hud {
+  position: sticky;
+  bottom: 0;
+  left: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--rs-bg-surface);
+  border-top: 1px solid var(--rs-border-strong);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rs-text-primary);
 }
 
 .rs-cell-mirror {
@@ -2935,11 +3358,32 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-tabs-strip {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   min-width: 160px;
   flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.rs-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
   overflow-x: auto;
   scrollbar-width: none;
+}
+
+.rs-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.rs-btn.rs-tabs-nav-btn {
+  width: 20px;
+  min-width: 20px;
+  height: 24px;
+  padding: 0;
+  flex: 0 0 auto;
 }
 
 .rs-tabs-strip > .rs-btn {
@@ -3070,10 +3514,6 @@ export function buildSpreadsheetShadowCss(): string {
   scrollbar-width: none;
 }
 
-.rs-agg-group[hidden] {
-  display: none;
-}
-
 .rs-agg-text {
   display: inline-flex;
   align-items: center;
@@ -3143,26 +3583,44 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-error);
 }
 
+.rs-sync-chip[hidden] {
+  display: none !important;
+}
+
 .rs-sync-chip[data-state="disconnected"] {
   background: var(--rs-bg-hover);
   color: var(--rs-text-muted);
 }
 
+.rs-view-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-surface);
+  flex: 0 0 auto;
+}
+
+.rs-btn.rs-view-mode-btn {
+  width: 24px;
+  min-width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+}
+
 /* Context Menu & Toolbar Dropdowns (min-width 188px, 32px item height, 10px outer / 6px inner radius — docs/DESIGN.md §4.2) */
 .rs-context-menu,
 .rs-menu-popup {
-  position: absolute;
   z-index: 70;
   min-width: 188px;
   max-height: min(calc(100vh - 80px), calc(100% - 16px));
   overflow-y: auto;
   padding: 4px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
   border-radius: var(--rs-radius-menu);
-  box-shadow: var(--rs-shadow-e2);
   transform-origin: top left;
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
 }
 
 .rs-menu-check {
@@ -3227,19 +3685,34 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Filter Popup (exact 296px wide, rounded 8px, shadow E2 — docs/DESIGN.md §4.2) */
 .rs-filter-popup {
-  position: absolute;
   display: flex;
   flex-direction: column;
   max-height: calc(100% - 16px);
   overflow: hidden;
   z-index: 65;
-  width: 296px;
-  background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e2);
+  width: 304px;
+  min-width: 268px;
+  max-width: min(520px, calc(100% - 16px));
   transform-origin: top left;
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+}
+
+.rs-filter-add-current {
+  flex: 0 0 auto;
+  margin: 0 8px 4px 8px;
+  font-size: 12px;
+  color: var(--rs-accent-text);
+  font-weight: 600;
+}
+
+.rs-filter-resize-grip {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  opacity: 0.55;
+  background: linear-gradient(135deg, transparent 50%, var(--rs-text-muted) 50%, var(--rs-text-muted) 60%, transparent 60%, transparent 75%, var(--rs-text-muted) 75%);
 }
 
 .rs-filter-top {
@@ -3460,26 +3933,99 @@ export function buildSpreadsheetShadowCss(): string {
   border-top: 1px solid var(--rs-separator);
 }
 
-/* Swatch Popover */
+/* Excel Theme + Standard + Recent Swatch Popover */
 .rs-swatch-popover {
-  position: absolute;
   z-index: 68;
-  display: grid;
-  grid-template-columns: repeat(5, 24px);
-  gap: 6px;
-  padding: 8px;
-  background: var(--rs-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 248px;
+  padding: 10px;
+}
+
+.rs-swatch-reset-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
   border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e2);
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-subtle);
+  color: var(--rs-text-primary);
+  font-family: var(--rs-font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rs-swatch-reset-btn:hover {
+  background: var(--rs-bg-hover);
+  border-color: var(--rs-border-strong);
+}
+
+.rs-swatch-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--rs-text-muted);
+  line-height: 14px;
+}
+
+.rs-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(10, 18px);
+  gap: 4px;
+  justify-content: space-between;
 }
 
 .rs-swatch-cell {
-  width: 24px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(120, 113, 108, 0.38);
+  border-radius: 3px;
+  cursor: pointer;
+  transition: transform 90ms var(--rs-ease-out);
+}
+
+.rs-swatch-cell:hover {
+  transform: scale(1.16);
+  border-color: var(--rs-text-primary);
+  z-index: 1;
+}
+
+.rs-swatch-cell[aria-current="true"] {
+  outline: 2px solid var(--rs-accent-strong);
+  outline-offset: 1px;
+}
+
+.rs-swatch-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rs-separator);
+}
+
+.rs-swatch-custom-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--rs-text-label);
+  cursor: pointer;
+}
+
+.rs-swatch-color-input {
+  width: 28px;
   height: 24px;
-  border: 1px solid var(--rs-border-strong);
+  padding: 1px;
+  border: 1px solid var(--rs-border-control);
   border-radius: 4px;
+  background: var(--rs-bg-surface);
   cursor: pointer;
 }
 
@@ -3490,13 +4036,15 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  min-height: 16px;
+  width: 18px;
+  height: 18px;
+  min-height: 14px;
   padding: 0;
   border: 1px solid var(--rs-border-control);
-  border-radius: var(--rs-radius-sm);
+  border-radius: 4px;
   background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   cursor: pointer;
 }
 
@@ -3525,13 +4073,7 @@ export function buildSpreadsheetShadowCss(): string {
   display: block;
 }
 
-.rs-list-arrow[hidden],
-.rs-cell-message[hidden] {
-  display: none;
-}
-
 .rs-list-popup {
-  position: absolute;
   z-index: 65;
   display: flex;
   flex-direction: column;
@@ -3539,14 +4081,9 @@ export function buildSpreadsheetShadowCss(): string {
   max-height: min(296px, calc(100% - 16px));
   padding: 6px;
   gap: 6px;
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
-  box-shadow: var(--rs-shadow-e2);
   font-family: var(--rs-font-ui);
   font-size: 13px;
-  animation: rs-popup-in var(--rs-duration-popup-in) var(--rs-ease-out);
 }
 
 .rs-root .rs-list-popup:focus-visible {
@@ -3580,8 +4117,14 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0;
 }
 
-.rs-list-clear-btn[hidden] {
-  display: none;
+.rs-cleanup-feedback {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-success-soft);
+  color: var(--rs-success);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .rs-list-items {
@@ -3650,20 +4193,6 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 12px;
   font-weight: 600;
   color: var(--rs-text-secondary);
-}
-
-.rs-cleanup-feedback {
-  margin: 0;
-  padding: 6px 10px;
-  border-radius: var(--rs-radius-sm);
-  background: var(--rs-success-soft);
-  color: var(--rs-success);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.rs-cleanup-feedback[hidden] {
-  display: none;
 }
 
 .rs-cleanup-clean {
@@ -3878,7 +4407,7 @@ export function buildSpreadsheetShadowCss(): string {
   white-space: nowrap;
 }
 
-/* Modal Scrim & Dialog (Print Preview / LAN Share) */
+/* Modal Scrim & Dialog (Print Preview / LAN Share / RefEdit / Right Drawer) */
 .rs-modal-scrim {
   position: absolute;
   inset: 0;
@@ -3888,6 +4417,74 @@ export function buildSpreadsheetShadowCss(): string {
   justify-content: center;
   padding: 16px;
   background: rgba(20, 18, 16, 0.42);
+}
+
+.rs-modal-scrim[data-ref-picking="true"] {
+  background: rgba(20, 18, 16, 0.06);
+  pointer-events: none;
+}
+
+.rs-modal-scrim[data-ref-picking="true"] > .rs-dialog {
+  pointer-events: auto;
+  opacity: 0.96;
+}
+
+.rs-modal-scrim[data-dock="right"] {
+  background: transparent;
+  pointer-events: none;
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 8px 16px 36px 8px;
+}
+
+.rs-modal-scrim[data-dock="right"] > .rs-dialog {
+  pointer-events: auto;
+  width: min(380px, calc(100% - 16px));
+  max-height: 100%;
+}
+
+.rs-ref-edit-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.rs-ref-edit-wrap > .rs-input {
+  width: 100%;
+  padding-right: 28px;
+  font-family: var(--rs-font-mono);
+}
+
+.rs-ref-edit-badge {
+  position: absolute;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  color: var(--rs-accent-text);
+  opacity: 0.78;
+  pointer-events: none;
+}
+
+.rs-format-sample-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-sm);
+  background: var(--rs-bg-subtle);
+  font-size: 12.5px;
+}
+
+.rs-format-sample-val {
+  font-family: var(--rs-font-mono);
+  font-weight: 600;
+  color: var(--rs-text-primary);
 }
 
 .rs-dialog {
@@ -3923,12 +4520,64 @@ export function buildSpreadsheetShadowCss(): string {
   overflow-y: auto;
 }
 
+.rs-dialog.rs-dialog-print {
+  width: min(1040px, 100%);
+  height: min(740px, calc(100% - 24px));
+}
+
+.rs-dialog-print .rs-dialog-body {
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  min-height: 0;
+}
+
 .rs-print-controls {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-width: 220px;
-  flex: 0 0 230px;
+  width: 340px;
+  flex: 0 0 340px;
+  padding: 14px 16px;
+  border-right: 1px solid var(--rs-border);
+  overflow-y: auto;
+}
+
+.rs-print-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--rs-border);
+}
+
+.rs-print-section:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+
+.rs-print-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.rs-print-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.rs-print-warn {
+  padding: 6px 8px;
+  border-radius: var(--rs-radius-sm);
+  border: 1px solid var(--rs-warning, #B45309);
+  background: rgba(180, 83, 9, 0.08);
+  color: var(--rs-text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 
 .rs-field {
@@ -3940,22 +4589,88 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-print-preview-pane {
-  flex: 1 1 320px;
-  min-height: 240px;
-  background: #FAF8F5;
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  padding: 12px;
+  flex: 1 1 360px;
+  min-width: 0;
+  min-height: 280px;
+  background: #ECE8E1;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  overflow: hidden;
+}
+
+:host([theme='dark']) .rs-print-preview-pane,
+.rs-root[data-rs-theme='dark'] .rs-print-preview-pane {
+  background: #23211E;
+}
+
+.rs-print-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.rs-print-pager-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rs-print-page-meta {
+  min-width: 116px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--rs-text-primary);
+}
+
+.rs-print-paper-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  padding: 4px;
+}
+
+.rs-print-paper-card {
+  position: relative;
+  max-width: 100%;
+  max-height: 100%;
+  background: #FFFFFF;
+  border: 1px solid #CFC9BF;
+  border-radius: 3px;
+  box-shadow: 0 6px 20px rgba(24, 22, 19, 0.16), 0 1px 3px rgba(24, 22, 19, 0.08);
+  overflow: hidden;
 }
 
 .rs-print-preview-frame {
   width: 100%;
-  height: 260px;
-  border: 1px solid #D8D2C9;
+  height: 100%;
+  border: 0;
   background: #FFFFFF;
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+@media (max-width: 780px) {
+  .rs-dialog-print .rs-dialog-body {
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .rs-print-controls {
+    width: 100%;
+    flex: none;
+    border-right: 0;
+    border-bottom: 1px solid var(--rs-border);
+  }
 }
 
 .rs-dialog-form {
@@ -4267,6 +4982,11 @@ export function buildSpreadsheetShadowCss(): string {
   box-shadow: var(--rs-shadow-e2);
   font-size: 13px;
   line-height: 20px;
+  pointer-events: none;
+}
+
+.rs-error-banner:not([hidden]) ~ .rs-notice {
+  bottom: 92px;
 }
 
 .rs-notice[data-tone="error"] {
@@ -4454,11 +5174,14 @@ export function buildSpreadsheetShadowCss(): string {
     right: 12px;
   }
   .rs-swatch-popover {
-    grid-template-columns: repeat(5, 44px);
+    width: min(296px, calc(100vw - 24px));
+  }
+  .rs-swatch-grid {
+    grid-template-columns: repeat(5, 1fr);
   }
   .rs-swatch-cell {
-    width: 44px;
-    height: 44px;
+    width: 100%;
+    height: 32px;
   }
 }
 
@@ -4472,21 +5195,18 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-save-warning-dialog {
   width: min(500px, calc(100vw - 32px));
 }
-.rs-save-warning-lead {
+.rs-save-warning-lead,
+.rs-save-warning-list {
   margin: 0 0 12px;
   font-size: 13px;
   line-height: 20px;
   color: var(--rs-text-primary);
 }
 .rs-save-warning-list {
-  margin: 0 0 12px;
   padding: 10px 14px 10px 28px;
   border-radius: 8px;
-  border: 1px solid rgba(180, 83, 9, 0.28);
-  background: rgba(245, 158, 11, 0.08);
-  color: var(--rs-text-primary);
-  font-size: 13px;
-  line-height: 20px;
+  border: 1px solid rgba(180,83,9,.28);
+  background: rgba(245,158,11,.08);
 }
 .rs-save-warning-list li + li {
   margin-top: 6px;
