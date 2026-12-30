@@ -9,13 +9,14 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_model::{
-    AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
+    AnchorPoint, DrawingAnchor, DrawingChart, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign,
     EXCEL_MAX_COLS, EXCEL_MAX_ROWS, InitialAnchorCoords, MediaAsset, MediaId, MediaMime,
     MediaPayload, SheetDrawing, SheetId, SheetStore, Workbook,
 };
 
 use crate::IoError;
 use crate::opc::OpcError;
+use crate::xlsx::chart::chart_formulas;
 use crate::xlsx::metadata::{OpcRelationship, resolve_opc_target};
 use crate::xlsx::reader::{ensure_grid_size_budgeted, parent_dir};
 use crate::xlsx::styles::{ColorPalette, parse_hex_argb};
@@ -202,6 +203,7 @@ struct ParsedDrawingItem {
     kind: DrawingKind,
     hidden: bool,
     group_sub_rect: Option<[f32; 4]>,
+    chart: Option<Box<DrawingChart>>,
 }
 
 /// Callback interface allowing [`parse_drawing_xml`] to fetch referenced media lazily and inspect
@@ -212,6 +214,8 @@ pub(crate) trait DrawingPartLoader {
         media_path: &str,
     ) -> Result<Option<(MediaMime, MediaPayload)>, IoError>;
     fn read_part(&mut self, part_path: &str) -> Result<Option<Vec<u8>>, IoError>;
+    /// `part_path` as the package spells it.
+    fn part_name(&self, part_path: &str) -> String;
 }
 
 struct DrawingParseCtx<'a> {
@@ -255,15 +259,24 @@ impl<'a> DrawingParseCtx<'a> {
         Ok(Some(id))
     }
 
-    fn try_read_chart_title(&mut self, rel_id: &str) -> Result<Option<String>, IoError> {
+    /// The chart behind `rel_id`, unless it is of the newer kind that only a placeholder shows, and
+    /// its title.
+    fn read_chart(&mut self, rel_id: &str) -> Result<(Option<DrawingChart>, Option<String>), IoError> {
         let Some(rel) = self.rel_by_id.get(rel_id).copied() else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let chart_path = resolve_opc_target(&self.drawing_dir, &rel.target);
-        let Some(raw) = self.loader.read_part(&chart_path)? else {
-            return Ok(None);
+        let part = resolve_opc_target(&self.drawing_dir, &rel.target);
+        let Some(raw) = self.loader.read_part(&part)? else {
+            return Ok((None, None));
         };
-        Ok(extract_chart_title(&raw))
+        let known = matches!(rel.rel_type.as_str(), REL_TYPE_CHART | REL_TYPE_CHART_STRICT);
+        let xml = std::str::from_utf8(&raw).ok().filter(|_| known);
+        let chart = xml.map(|xml| DrawingChart {
+            part: Some(self.loader.part_name(&part)),
+            xml: None,
+            formulas: chart_formulas(xml),
+        });
+        Ok((chart, extract_chart_title(&raw)))
     }
 
     fn emit_anchor_items(
@@ -295,6 +308,7 @@ impl<'a> DrawingParseCtx<'a> {
                 source_anchor_index: Some(anchor_idx),
                 initial_anchor_coords: initial_coords,
                 edit: DrawingEdit::None,
+                chart: item.chart,
             });
         }
         Ok(())
@@ -1534,6 +1548,7 @@ fn parse_pic(
         },
         hidden,
         group_sub_rect,
+        chart: None,
     }))
 }
 
@@ -1589,6 +1604,7 @@ fn parse_sp(
                         },
                         hidden,
                         group_sub_rect,
+                        chart: None,
                     }));
                 }
             }
@@ -1636,6 +1652,7 @@ fn parse_sp(
         },
         hidden,
         group_sub_rect,
+        chart: None,
     }))
 }
 
@@ -1698,6 +1715,7 @@ fn parse_cxn_sp(
         },
         hidden,
         group_sub_rect,
+        chart: None,
     }))
 }
 
@@ -1734,9 +1752,9 @@ fn parse_graphic_frame(
         }
     }
 
-    let chart_title = match chart_rid.as_deref() {
-        Some(rid) => ctx.try_read_chart_title(rid)?,
-        None => None,
+    let (chart, chart_title) = match chart_rid.as_deref() {
+        Some(rid) => ctx.read_chart(rid)?,
+        None => (None, None),
     };
     let title = chart_title
         .filter(|t| !t.trim().is_empty())
@@ -1748,6 +1766,7 @@ fn parse_graphic_frame(
         kind: DrawingKind::Placeholder { kind_label, title },
         hidden,
         group_sub_rect,
+        chart: chart.map(Box::new),
     }))
 }
 
@@ -2610,11 +2629,11 @@ pub(crate) fn rewrite_drawing_xml_anchors(
     Ok(writer.into_inner())
 }
 
-/// Relationships of a rewritten drawing part without the pictures it no longer shows.
-pub(crate) fn drop_unused_image_rels(rels: &mut Vec<OpcRelationship>, drawing_xml: &[u8]) {
+/// Relationships of a rewritten drawing part without the pictures and charts it no longer shows.
+pub(crate) fn drop_unused_rels(rels: &mut Vec<OpcRelationship>, drawing_xml: &[u8]) {
     let xml = String::from_utf8_lossy(drawing_xml);
     rels.retain(|r| {
-        !r.rel_type.ends_with("/image")
+        !(r.rel_type.ends_with("/image") || r.rel_type.ends_with("/chart"))
             || xml.contains(&format!("\"{}\"", r.id))
             || xml.contains(&format!("'{}'", r.id))
     });

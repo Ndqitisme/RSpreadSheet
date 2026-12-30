@@ -692,6 +692,11 @@ impl WorkbookEngine {
                     *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, &name);
                 }
             }
+            for chart in copy.drawings.iter_mut().filter_map(|d| d.chart.as_mut()) {
+                for formula in &mut chart.formulas {
+                    *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, &name);
+                }
+            }
             self.wb.sheets.pop();
             self.wb.sheets.insert(sheet as usize + 1, copy);
             copy_preserved_sheet_protection(&mut self.wb, from, id);
@@ -877,6 +882,11 @@ impl WorkbookEngine {
         }
         for rule in &mut copy.data_validations {
             for formula in rule.kind.formulas_mut() {
+                *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, name);
+            }
+        }
+        for chart in copy.drawings.iter_mut().filter_map(|d| d.chart.as_mut()) {
+            for formula in &mut chart.formulas {
                 *formula = rewrite_sheet_refs_in_formula(formula, &orig_name, name);
             }
         }
@@ -1265,7 +1275,7 @@ impl WorkbookEngine {
             .collect()
     }
 
-    /// Puts what `rewrite` makes of every formula of a name or rule in place, and returns the formulas
+    /// Puts what `rewrite` makes of every formula of a name, rule or chart in place, and returns the formulas
     /// it replaced.
     pub(crate) fn rewrite_rule_formulas(
         &mut self,
@@ -1292,6 +1302,12 @@ impl WorkbookEngine {
                 let owner = RuleOwner::Validation(sheet.id, rule.id);
                 add(owner, rule.kind.clone().formulas_mut());
             }
+            for drawing in &sheet.drawings {
+                if let Some(chart) = &drawing.chart {
+                    let owner = RuleOwner::Chart(sheet.id, drawing.id);
+                    add(owner, chart.formulas.clone().iter_mut().collect());
+                }
+            }
         }
         swap_rule_texts(&mut self.wb, &mut texts);
         texts
@@ -1306,7 +1322,7 @@ impl WorkbookEngine {
             .record_entry(LocalUndoEntry::RuleTexts { seq, texts });
     }
 
-    /// Follows rows (or columns) of `edited` that moved, in the formulas of names and rules. `place`
+    /// Follows rows (or columns) of `edited` that moved, in the formulas of names, rules and charts. `place`
     /// maps an old index to the new one, and says whether that row is still there; `bases` are the
     /// rules' cells before the move.
     pub(crate) fn shifted_rule_formulas(
@@ -1322,6 +1338,7 @@ impl WorkbookEngine {
                 RuleOwner::Name(..) => (None, None),
                 RuleOwner::Format(sheet, id) => (Some(*sheet), Some((false, *id))),
                 RuleOwner::Validation(sheet, id) => (Some(*sheet), Some((true, *id))),
+                RuleOwner::Chart(sheet, _) => (Some(*sheet), None),
             };
             let axis = |cell: &(u32, u32)| if rows { cell.0 } else { cell.1 };
             let base = |cells: &RuleBases| Some(axis(cells.get(&key?)?));
@@ -1339,7 +1356,7 @@ impl WorkbookEngine {
                 bases,
                 place: Some(place),
             };
-            shift.apply(formula)
+            shift.apply_for(owner, formula)
         })
     }
 
@@ -1348,7 +1365,9 @@ impl WorkbookEngine {
         self.rewrite_rule_formulas(|wb, owner, formula| {
             let home = match owner {
                 RuleOwner::Name(home, _) => *home,
-                RuleOwner::Format(home, _) | RuleOwner::Validation(home, _) => Some(*home),
+                RuleOwner::Format(home, _)
+                | RuleOwner::Validation(home, _)
+                | RuleOwner::Chart(home, _) => Some(*home),
             };
             if home == Some(sheet) {
                 return formula.to_owned();
@@ -1361,7 +1380,7 @@ impl WorkbookEngine {
                 bases: None,
                 place: None,
             };
-            shift.apply(formula)
+            shift.apply_for(owner, formula)
         })
     }
 
@@ -1394,6 +1413,19 @@ struct FormulaShift<'a> {
 
 #[cfg(feature = "collab")]
 impl FormulaShift<'_> {
+    fn apply_for(&self, owner: &RuleOwner, formula: &str) -> String {
+        if !matches!(owner, RuleOwner::Chart(..)) {
+            return self.apply(formula);
+        }
+        let pinned = rspreadsheet_model::formula_refs::pin_formula_refs(formula);
+        let moved = self.apply(&pinned);
+        if moved == pinned {
+            formula.to_owned()
+        } else {
+            moved
+        }
+    }
+
     fn apply(&self, formula: &str) -> String {
         use rspreadsheet_model::formula_refs::{
             is_external_sheet_piece, split_formula_refs, FormulaPiece,

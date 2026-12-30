@@ -438,6 +438,24 @@ pub fn is_external_sheet_piece(sheet_piece: &str) -> bool {
     }
 }
 
+/// `formula` with every reference pinned by `$`. A chart has no cell of its own to count from, so
+/// `Sheet1!A1` in one means `Sheet1!$A$1`.
+#[must_use]
+pub fn pin_formula_refs(formula: &str) -> String {
+    split_formula_refs(formula)
+        .into_iter()
+        .map(|mut piece| {
+            match &mut piece {
+                FormulaPiece::Cell { row: a, col: b }
+                | FormulaPiece::Rows { from: a, to: b, .. }
+                | FormulaPiece::Cols { from: a, to: b, .. } => (a.1, b.1) = (true, true),
+                FormulaPiece::Text(_) | FormulaPiece::Sheet(_) => {}
+            }
+            piece.to_string()
+        })
+        .collect()
+}
+
 /// Wire-compatible CRDT formula prefix carrying OpenXML multi-cell / dynamic-array metadata
 /// (`is_dynamic_array` + optional `VisualRect` `<f t="array" ref="...">`) for unparseable verbatim
 /// formulas and cached external array formulas without changing `RSOP v1` or `RSSN v2` binary tags.

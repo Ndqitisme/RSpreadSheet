@@ -235,6 +235,16 @@ pub(crate) enum SheetEdit {
     PageSetup(SheetId, Box<PageSetup>),
     /// Drawing id and where it goes; `None` deletes it.
     Drawing(SheetId, u32, Option<DrawingPlacement>),
+    /// A chart, put on the sheet or in the place of the drawing with its id.
+    Chart(SheetId, Box<SheetDrawing>),
+}
+
+/// What people working together are told about the chart in `drawing`.
+#[cfg(feature = "collab")]
+pub(crate) fn chart_record(drawing: &SheetDrawing) -> Option<Record> {
+    let chart = drawing.chart.as_ref()?;
+    let inserted = drawing.source_part.is_none().then(|| drawing.placement());
+    Some(Record::Chart(Box::new((inserted, (**chart).clone()))))
 }
 
 #[cfg(feature = "collab")]
@@ -1447,6 +1457,9 @@ impl WorkbookEngine {
             push_json_f64_2dp(json.key("wPx"), w_px);
             push_json_f64_2dp(json.key("hPx"), h_px);
             let _ = write!(json.key("hidden"), "{hidden}");
+            if d.chart.is_some() {
+                json.key("chart").push_str("true");
+            }
             if let Some(frame) = frame {
                 let group = store.drawings.iter().find(|o| o.shares_anchor(d)).map_or(d.id, |o| o.id);
                 let mut at = JsonFields::open(json.key("frame"));
@@ -2805,7 +2818,8 @@ impl WorkbookEngine {
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
             | SheetEdit::PageSetup(s, _)
-            | SheetEdit::Drawing(s, ..) => Some(*s),
+            | SheetEdit::Drawing(s, ..)
+            | SheetEdit::Chart(s, _) => Some(*s),
             SheetEdit::Name(scope, ..) => *scope,
         };
         let mutation = match edit {
@@ -2855,6 +2869,10 @@ impl WorkbookEngine {
                 key: RecordKey::Drawing(sheet, id),
                 record: Some(Record::Drawing(placement)),
             },
+            SheetEdit::Chart(sheet, drawing) => LocalMutation::SetRecord {
+                key: RecordKey::Chart(sheet, drawing.id),
+                record: chart_record(&drawing),
+            },
         };
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, now)?;
@@ -2896,7 +2914,8 @@ impl WorkbookEngine {
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
             | SheetEdit::PageSetup(s, _)
-            | SheetEdit::Drawing(s, ..) => *s,
+            | SheetEdit::Drawing(s, ..)
+            | SheetEdit::Chart(s, _) => *s,
         };
         let style_id = match &edit {
             SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
@@ -2943,6 +2962,9 @@ impl WorkbookEngine {
                 if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
                     d.place(placement);
                 }
+            }
+            SheetEdit::Chart(_, drawing) => {
+                store.swap_drawing(drawing.id, Some(drawing));
             }
             SheetEdit::Name(..) => {}
             SheetEdit::Merge(_, region) => {
@@ -3026,7 +3048,7 @@ impl WorkbookEngine {
     }
 
     /// Cell under a point of the sheet, growing the sheet to reach it, and the way into that cell.
-    fn anchor_point_at(&mut self, sheet: u16, x: f64, y: f64) -> Result<AnchorPoint, WasmEngineError> {
+    pub(crate) fn anchor_point_at(&mut self, sheet: u16, x: f64, y: f64) -> Result<AnchorPoint, WasmEngineError> {
         let store = &self.wb.sheets[sheet as usize];
         let spatial = &self.spatials[sheet as usize];
         let past = |px: f64, total: u64, size: u16| ((px - total as f64) / f64::from(size)) as u32;

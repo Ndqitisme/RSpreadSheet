@@ -411,6 +411,7 @@ mod tests {
             source_anchor_index: None,
             initial_anchor_coords: None,
             edit: Default::default(),
+            chart: None,
         }
     }
 

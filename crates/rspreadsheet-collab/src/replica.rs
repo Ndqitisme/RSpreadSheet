@@ -12,7 +12,7 @@ use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
     CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
-    PageSetup, RowId, RuleId, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
+    PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
     StyleId, TableDef, UnknownPartsStore, VisualRect, Workbook, WorkbookError,
     excel_names_eq_ignore_case, validate_sheet_name,
 };
@@ -810,7 +810,7 @@ pub struct SheetBaselineMeta {
     pub default_row_px: u16,
     pub default_col_px: u16,
     pub tables: Vec<TableDef>,
-    pub drawings: Vec<rspreadsheet_model::SheetDrawing>,
+    pub drawings: Vec<SheetDrawing>,
     pub page_setup: PageSetup,
     pub raw_ext_lst: Option<Vec<u8>>,
     pub extras: BTreeMap<(RowId, ColId), CellExtra>,
@@ -3047,7 +3047,15 @@ impl CollabReplica {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
                     tables: sheet_store.tables.clone(),
-                    drawings: sheet_store.drawings.clone(),
+                    // What a chart shows is a record of its own.
+                    drawings: sheet_store
+                        .drawings
+                        .iter()
+                        .map(|d| SheetDrawing {
+                            chart: None,
+                            ..d.clone()
+                        })
+                        .collect(),
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
                     extras: BTreeMap::new(),
@@ -3285,6 +3293,14 @@ impl CollabReplica {
         for name in &wb.defined_names {
             let key = RecordKey::defined_name(name.scope, &name.name);
             records.push((key, Record::DefinedName(name.clone())));
+        }
+        for sheet in &wb.sheets {
+            for drawing in &sheet.drawings {
+                if let Some(chart) = &drawing.chart {
+                    let key = RecordKey::Chart(sheet.id, drawing.id);
+                    records.push((key, Record::Chart(Box::new((None, (**chart).clone())))));
+                }
+            }
         }
         for (key, record) in records {
             // All rows and columns of `wb` are registered above.
@@ -4480,6 +4496,9 @@ impl CollabReplica {
                         RecordKey::PageSetup(sheet) if *sheet == from => RecordKey::PageSetup(to),
                         RecordKey::Drawing(sheet, id) if *sheet == from => {
                             RecordKey::Drawing(to, *id)
+                        }
+                        RecordKey::Chart(sheet, id) if *sheet == from => {
+                            RecordKey::Chart(to, *id)
                         }
                         _ => continue,
                     };

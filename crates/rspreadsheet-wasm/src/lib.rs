@@ -14,6 +14,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
+mod charts;
 mod custom_functions;
 mod data_tools;
 pub mod error;
@@ -3088,12 +3089,13 @@ impl WorkbookEngine {
                     prev_setup: Box::new(ps),
                 }
             }
-            LocalUndoEntry::Drawing { sheet, prev } => LocalUndoEntry::Drawing {
+            LocalUndoEntry::Drawing { sheet, id, .. } => LocalUndoEntry::Drawing {
                 sheet: *sheet,
+                id: *id,
                 prev: wb_cursor
                     .sheet(*sheet)
-                    .and_then(|s| s.drawings.iter().find(|d| d.id == prev.id))
-                    .map_or_else(|| prev.clone(), |d| Box::new(d.clone())),
+                    .and_then(|s| s.drawings.iter().find(|d| d.id == *id))
+                    .map(|d| Box::new(d.clone())),
             },
             LocalUndoEntry::SheetRename { seq, sheet, .. } => {
                 let cur_name = wb_cursor
@@ -3357,12 +3359,9 @@ impl WorkbookEngine {
                     store.page_setup = (**prev_setup).clone();
                 }
             }
-            LocalUndoEntry::Drawing { sheet, prev } => {
-                let live = wb_cursor
-                    .sheet_mut(*sheet)
-                    .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
-                if let Some(live) = live {
-                    *live = (**prev).clone();
+            LocalUndoEntry::Drawing { sheet, id, prev } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.swap_drawing(*id, prev.clone());
                 }
             }
             LocalUndoEntry::SheetRename {
@@ -3876,19 +3875,22 @@ impl WorkbookEngine {
                     now_u64,
                 );
             }
-            LocalUndoEntry::Drawing { sheet, prev } => {
-                let _ = replica.try_apply_local_mutation(
-                    wb_base,
-                    LocalMutation::SetRecord {
-                        key: RecordKey::Drawing(*sheet, prev.id),
-                        record: match prev.edit {
-                            DrawingEdit::None => None,
-                            DrawingEdit::Placed => Some(Record::Drawing(Some(prev.placement()))),
-                            DrawingEdit::Deleted => Some(Record::Drawing(None)),
-                        },
-                    },
-                    now_u64,
-                );
+            LocalUndoEntry::Drawing { sheet, id, prev } => {
+                let chart = prev.as_ref().and_then(|d| ui::chart_record(d));
+                let is_chart = chart.is_some() || prev.is_none();
+                let placed = prev.as_ref().and_then(|prev| match prev.edit {
+                    DrawingEdit::None => None,
+                    DrawingEdit::Placed => Some(Record::Drawing(Some(prev.placement()))),
+                    DrawingEdit::Deleted => Some(Record::Drawing(None)),
+                });
+                let chart = is_chart.then_some((RecordKey::Chart(*sheet, *id), chart));
+                for (key, record) in chart.into_iter().chain([(RecordKey::Drawing(*sheet, *id), placed)]) {
+                    let _ = replica.try_apply_local_mutation(
+                        wb_base,
+                        LocalMutation::SetRecord { key, record },
+                        now_u64,
+                    );
+                }
             }
             LocalUndoEntry::DefinedName {
                 scope,
@@ -7219,17 +7221,21 @@ impl WorkbookEngine {
                 }
                 *s
             }
-            ui::SheetEdit::Drawing(s, id, _) => {
+            ui::SheetEdit::Drawing(s, ..) | ui::SheetEdit::Chart(s, _) => {
+                let id = match &edit {
+                    ui::SheetEdit::Drawing(_, id, _) => *id,
+                    ui::SheetEdit::Chart(_, drawing) => drawing.id,
+                    _ => 0,
+                };
                 let live = self
                     .wb
                     .sheet(*s)
-                    .and_then(|store| store.drawings.iter().find(|d| d.id == *id));
-                if let Some(live) = live {
-                    self.local_undo.record_entry(LocalUndoEntry::Drawing {
-                        sheet: *s,
-                        prev: Box::new(live.clone()),
-                    });
-                }
+                    .and_then(|store| store.drawings.iter().find(|d| d.id == id));
+                self.local_undo.record_entry(LocalUndoEntry::Drawing {
+                    sheet: *s,
+                    id,
+                    prev: live.map(|d| Box::new(d.clone())),
+                });
                 *s
             }
             ui::SheetEdit::Name(scope, name, defined) => {
@@ -7303,6 +7309,9 @@ impl WorkbookEngine {
                 if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
                     d.place(placement);
                 }
+            }
+            ui::SheetEdit::Chart(_, drawing) => {
+                store.swap_drawing(drawing.id, Some(drawing));
             }
             ui::SheetEdit::Name(..) => {}
             ui::SheetEdit::Merge(_, region) => {
@@ -7605,14 +7614,10 @@ impl WorkbookEngine {
                         touched_sheets.insert(sheet);
                     }
                 }
-                LocalUndoEntry::Drawing { sheet, mut prev } => {
-                    let live = self
-                        .wb
-                        .sheet_mut(sheet)
-                        .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
-                    if let Some(live) = live {
-                        std::mem::swap(live, &mut *prev);
-                        inverse_entries.push(LocalUndoEntry::Drawing { sheet, prev });
+                LocalUndoEntry::Drawing { sheet, id, prev } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let prev = store.swap_drawing(id, prev);
+                        inverse_entries.push(LocalUndoEntry::Drawing { sheet, id, prev });
                         touched_sheets.insert(sheet);
                     }
                 }

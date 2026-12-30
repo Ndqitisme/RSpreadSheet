@@ -21,7 +21,7 @@ use rspreadsheet_model::{
     DENSE_MIXED_TAG_ERROR, DENSE_MIXED_TAG_NUMBER, DENSE_MIXED_TAG_TEXT,
     DENSE_MIXED_WORD_PAYLOAD_MASK, DENSE_MIXED_WORD_TAG_SHIFT, DataBarAxisPosition,
     DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
-    DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
+    DrawingAnchor, DrawingChart, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
     EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition, FormulaId, HeaderFooterSetup, HorizontalAlign,
     Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload,
     MediaStore, MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize,
@@ -3262,9 +3262,17 @@ fn encode_sheet_drawing(w: &mut Writer, d: &SheetDrawing) {
             w.write_bool(*flip_v);
         }
         DrawingKind::Placeholder { kind_label, title } => {
-            w.write_u8(3);
+            w.write_u8(if d.chart.is_some() { 4 } else { 3 });
             w.write_str(kind_label);
             w.write_opt_str(title.as_deref());
+            if let Some(chart) = &d.chart {
+                w.write_opt_str(chart.part.as_deref());
+                w.write_opt_str(chart.xml.as_deref());
+                w.write_u32(chart.formulas.len() as u32);
+                for formula in &chart.formulas {
+                    w.write_str(formula);
+                }
+            }
         }
     }
     w.write_u8(d.state_byte());
@@ -3310,7 +3318,8 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         },
         _ => return Err(r.err("RSWB invalid DrawingAnchor")),
     };
-    let kind = match r.read_u8("Drawing.kind")? {
+    let kind_tag = r.read_u8("Drawing.kind")?;
+    let kind = match kind_tag {
         0 => DrawingKind::Picture {
             media_id: MediaId(r.read_u32("Picture.media_id")?),
             crop_ltrb: decode_opt_rect_f32(r)?,
@@ -3353,11 +3362,21 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
             flip_h: r.read_bool("Connector.flip_h")?,
             flip_v: r.read_bool("Connector.flip_v")?,
         },
-        3 => DrawingKind::Placeholder {
+        3 | 4 => DrawingKind::Placeholder {
             kind_label: r.read_string("Placeholder.label")?,
             title: r.read_opt_string("Placeholder.title")?,
         },
         _ => return Err(r.err("RSWB invalid DrawingKind")),
+    };
+    let chart = if kind_tag == 4 {
+        let part = r.read_opt_string("Chart.part")?;
+        let xml = r.read_opt_string("Chart.xml")?.map(Arc::from);
+        let count = r.read_u32("Chart.formulas")? as usize;
+        r.check_min_remaining(count, 4, "Chart.formulas")?;
+        let formulas = (0..count).map(|_| r.read_string("Chart.formula")).collect::<Result<_, _>>()?;
+        Some(Box::new(DrawingChart { part, xml, formulas }))
+    } else {
+        None
     };
     let (hidden, edit) = SheetDrawing::state_from_byte(r.read_u8("Drawing.state")?)
         .ok_or_else(|| r.err("RSWB invalid drawing state"))?;
@@ -3385,6 +3404,7 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         source_anchor_index,
         initial_anchor_coords,
         edit,
+        chart,
     })
 }
 

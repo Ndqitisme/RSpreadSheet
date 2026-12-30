@@ -163,7 +163,9 @@ pub(crate) enum LocalUndoEntry {
     },
     Drawing {
         sheet: SheetId,
-        prev: Box<SheetDrawing>,
+        id: u32,
+        /// `None` when there was none: a chart was inserted.
+        prev: Option<Box<SheetDrawing>>,
     },
     SheetRename {
         seq: u64,
@@ -233,7 +235,7 @@ pub(crate) enum LocalUndoEntry {
         padding_count: u32,
         cols: Vec<ColId>,
     },
-    /// Formulas of defined names and rules, rewritten because the cells they point at moved.
+    /// Formulas of defined names, rules and charts, rewritten because the cells they point at moved.
     RuleTexts {
         seq: u64,
         texts: RuleTexts,
@@ -247,6 +249,7 @@ pub(crate) enum RuleOwner {
     Name(Option<SheetId>, String),
     Format(SheetId, RuleId),
     Validation(SheetId, RuleId),
+    Chart(SheetId, u32),
 }
 
 pub(crate) type RuleTexts = Vec<(RuleOwner, Vec<String>)>;
@@ -268,6 +271,10 @@ pub(crate) fn swap_rule_texts(wb: &mut Workbook, texts: &mut RuleTexts) {
                 .sheet_mut(*sheet)
                 .and_then(|s| s.data_validations.iter_mut().find(|r| r.id == *id))
                 .map(|r| r.kind.formulas_mut()),
+            RuleOwner::Chart(sheet, id) => wb
+                .sheet_mut(*sheet)
+                .and_then(|s| s.drawings.iter_mut().find(|d| d.id == *id)?.chart.as_mut())
+                .map(|chart| chart.formulas.iter_mut().collect()),
         };
         for (live, saved) in live.into_iter().flatten().zip(saved) {
             std::mem::swap(live, saved);
@@ -316,7 +323,7 @@ impl LocalUndoEntry {
                 scope, lower_name, ..
             } => UndoTargetKey::DefinedName(*scope, lower_name.clone()),
             Self::PageSetup { sheet, .. } => UndoTargetKey::PageSetup(*sheet),
-            Self::Drawing { sheet, prev } => UndoTargetKey::Drawing(*sheet, prev.id),
+            Self::Drawing { sheet, id, .. } => UndoTargetKey::Drawing(*sheet, *id),
             Self::SheetRename { seq, .. }
             | Self::SheetOrder { seq, .. }
             | Self::SheetProps { seq, .. }

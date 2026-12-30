@@ -1,0 +1,183 @@
+//! Charts of a drawing: the formulas inside a chart part, and the anchor that puts a new chart on a
+//! sheet. What a chart looks like is read and written by the user interface.
+
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use rspreadsheet_model::formula_refs::pin_formula_refs;
+use rspreadsheet_model::{DrawingAnchor, SheetDrawing, SheetStore, UnknownPartsStore};
+
+/// Where the texts of the formulas (`<c:f>`, and `<c15:sqref>` of a filtered series) are in `xml`.
+fn formula_spans(xml: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while let Some(tag) = xml[at..].find('<').map(|i| at + i + 1) {
+        let Some(end) = xml[tag..].find('>').map(|i| tag + i) else {
+            break;
+        };
+        at = end + 1;
+        let name = xml[tag..end].split_ascii_whitespace().next().unwrap_or_default();
+        let local = name.rsplit(':').next().unwrap_or_default();
+        if matches!(local, "f" | "sqref") && !name.starts_with('/') && !xml[tag..end].ends_with('/') {
+            let close = xml[at..].find('<').map_or(xml.len(), |i| at + i);
+            spans.push(at..close);
+            at = close;
+        }
+    }
+    spans
+}
+
+fn unescape(text: &str) -> String {
+    quick_xml::escape::unescape(text).map_or_else(|_| text.to_string(), |t| t.into_owned())
+}
+
+/// The formulas inside a chart part, in document order.
+#[must_use]
+pub fn chart_formulas(xml: &str) -> Vec<String> {
+    let spans = formula_spans(xml);
+    spans.into_iter().map(|span| unescape(xml[span].trim())).collect()
+}
+
+/// Whether two formulas of a chart mean the same cells, however they are written.
+fn same_refs(a: &str, b: &str) -> bool {
+    let plain = |f: &str| pin_formula_refs(f).replace('\'', "").to_lowercase();
+    a == b || plain(a) == plain(b)
+}
+
+/// `xml` with `formulas` in place of its own, or `None` when it means the same without a change.
+#[must_use]
+pub fn with_chart_formulas(xml: &str, formulas: &[String]) -> Option<String> {
+    let mut out = String::new();
+    let mut done = 0;
+    for (span, formula) in formula_spans(xml).into_iter().zip(formulas) {
+        if !same_refs(&unescape(xml[span.clone()].trim()), formula) {
+            out.push_str(&xml[done..span.start]);
+            out.push_str(&quick_xml::escape::partial_escape(formula.as_str()));
+            done = span.end;
+        }
+    }
+    (done > 0).then(|| {
+        out.push_str(&xml[done..]);
+        out
+    })
+}
+
+/// The XML the chart of `drawing` was made of or opened with; its formulas may have moved since.
+#[must_use]
+pub fn chart_source<'a>(drawing: &'a SheetDrawing, parts: &'a UnknownPartsStore) -> Option<&'a str> {
+    let chart = drawing.chart.as_ref()?;
+    match (&chart.xml, &chart.part) {
+        (Some(xml), _) => Some(xml),
+        (None, Some(part)) => std::str::from_utf8(parts.raw_zip_entries.get(part)?).ok(),
+        (None, None) => None,
+    }
+}
+
+/// The chart part as it is to be saved, or `None` when it stays as it was in the opened file.
+pub(crate) fn changed_chart_xml(drawing: &SheetDrawing, parts: &UnknownPartsStore) -> Option<String> {
+    let xml = chart_source(drawing, parts)?;
+    let chart = drawing.chart.as_ref()?;
+    with_chart_formulas(xml, &chart.formulas).or_else(|| chart.xml.as_ref().map(|x| x.to_string()))
+}
+
+/// The anchor that shows the chart part `rel_id` where `drawing` is.
+pub(crate) fn chart_anchor_xml(
+    sheet: &SheetStore,
+    drawing: &SheetDrawing,
+    object_id: u32,
+    rel_id: &str,
+) -> String {
+    let was = drawing.initial_anchor_coords.unwrap_or_default();
+    let mut out = String::from(
+        "<xdr:twoCellAnchor xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
+         xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">",
+    );
+    if let DrawingAnchor::TwoCell { from, to, .. } = drawing.anchor {
+        let ends = [
+            ("from", from, was.from_row, was.from_col),
+            ("to", to, was.to_row.unwrap_or(was.from_row), was.to_col.unwrap_or(was.from_col)),
+        ];
+        for (tag, at, was_row, was_col) in ends {
+            // Where the row or column was deleted, the start of the one that took its place.
+            let (row, row_off) = match sheet.rows.index_of(at.row) {
+                Some(row) => (row, at.row_off_emu),
+                None => (was_row.min(sheet.rows.len().saturating_sub(1)), 0),
+            };
+            let (col, col_off) = match sheet.cols.index_of(at.col) {
+                Some(col) => (col, at.col_off_emu),
+                None => (was_col.min(sheet.cols.len().saturating_sub(1)), 0),
+            };
+            let _ = write!(
+                out,
+                "<xdr:{tag}><xdr:col>{col}</xdr:col><xdr:colOff>{col_off}</xdr:colOff>\
+                 <xdr:row>{row}</xdr:row><xdr:rowOff>{row_off}</xdr:rowOff></xdr:{tag}>"
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{object_id}\" name=\"Chart {object_id}\"/>\
+         <xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>\
+         <xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>\
+         <a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">\
+         <c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"{rel_id}\"/>\
+         </a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"
+    );
+    out
+}
+
+/// The highest `id` of an object in a drawing part.
+pub(crate) fn last_object_id(drawing_xml: &str) -> u32 {
+    let ids = drawing_xml.split("cNvPr ").skip(1).filter_map(|rest| {
+        let tag = rest.split('>').next()?;
+        let value = tag.split("id=").nth(1)?.get(1..)?;
+        value.split(['"', '\'']).next()?.parse::<u32>().ok()
+    });
+    ids.max().unwrap_or(1)
+}
+
+/// A drawing part with `anchors` after the ones it has.
+pub(crate) fn append_anchors(drawing_xml: Option<&str>, anchors: &str) -> String {
+    const EMPTY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+        <xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\">\
+        </xdr:wsDr>";
+    let mut out = drawing_xml.unwrap_or(EMPTY).trim_end().to_string();
+    if out.ends_with("/>") && !out.contains("</") {
+        let start = out.rfind('<').map_or(0, |i| i + 1);
+        let name = out[start..].split_ascii_whitespace().next().unwrap_or_default().trim_end_matches("/>");
+        let close = format!("></{name}>");
+        out.truncate(out.len() - 2);
+        out.push_str(&close);
+    }
+    let at = out.rfind("</").unwrap_or(out.len());
+    out.insert_str(at, anchors);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formulas_are_found_under_any_prefix_and_replaced_only_where_they_differ() {
+        let xml = "<c:chart a=\"f\"><c:f>'A &amp; B'!$A$1:$A$3</c:f><c:fmt/><f>Sheet1!B2</f><c:f/><c15:sqref>S!$C$1</c15:sqref></c:chart>";
+        let mut formulas = chart_formulas(xml);
+        assert_eq!(formulas, ["'A & B'!$A$1:$A$3", "Sheet1!B2", "S!$C$1"]);
+        formulas[1] = "'Sheet1'!$B$2".to_string();
+        assert_eq!(with_chart_formulas(xml, &formulas), None);
+        formulas[0] = "'A < B'!$A$2:$A$4".to_string();
+        assert_eq!(
+            with_chart_formulas(xml, &formulas).unwrap(),
+            xml.replace("'A &amp; B'!$A$1:$A$3", "'A &lt; B'!$A$2:$A$4")
+        );
+    }
+
+    #[test]
+    fn anchors_go_after_the_last_one_also_into_an_empty_part() {
+        assert_eq!(append_anchors(Some("<x:wsDr a=\"1\"/>\n"), "<new/>"), "<x:wsDr a=\"1\"><new/></x:wsDr>");
+        assert_eq!(append_anchors(Some("<wsDr><old/></wsDr>"), "<new/>"), "<wsDr><old/><new/></wsDr>");
+        assert!(append_anchors(None, "<new/>").ends_with("\"><new/></xdr:wsDr>"));
+        assert_eq!(last_object_id("<xdr:cNvPr id=\"4\" name=\"a\"/><cNvPr name=\"b\" id='17'/>"), 17);
+    }
+}

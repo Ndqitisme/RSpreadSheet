@@ -24,8 +24,8 @@ use rspreadsheet_locale::round_15_significant;
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
-    ComparisonOperator, ConditionalFormatKind, CoordHashMap, DataValidationKind, Hyperlink, IconSetKind,
-    PageOrder, PageOrientation, RichTextRun, RowId, SheetId, SheetStore, SheetVisibility,
+    ComparisonOperator, ConditionalFormatKind, CoordHashMap, DataValidationKind, DrawingEdit, Hyperlink, IconSetKind,
+    PageOrder, PageOrientation, RichTextRun, RowId, SheetDrawing, SheetId, SheetStore, SheetVisibility,
     SortOrder, StableRange, StringId, StyleId, TextOperator, ValidationErrorStyle, VisualRect,
     Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
     resolve_stable_range, rule_base_cell,
@@ -35,9 +35,10 @@ use crate::opc::{OpcWriter, ZipCompression};
 use crate::xlsx::comments::{
     CT_COMMENTS, CT_VML_DRAWING, REL_TYPE_VML_DRAWING, plan_sheet_comments,
 };
+use crate::xlsx::chart::{append_anchors, changed_chart_xml, chart_anchor_xml, last_object_id};
 use crate::xlsx::drawing::{
     REL_TYPE_CHART, REL_TYPE_CHART_STRICT, REL_TYPE_DRAWING_STRICT,
-    collect_changed_anchors_for_part, drop_unused_image_rels, rewrite_drawing_xml_anchors,
+    collect_changed_anchors_for_part, drop_unused_rels, rewrite_drawing_xml_anchors,
 };
 use crate::xlsx::metadata::{
     CONTENT_TYPE_CHART, CONTENT_TYPE_DRAWING, CONTENT_TYPE_SHEET_METADATA, CONTENT_TYPE_TABLE,
@@ -1096,6 +1097,13 @@ pub fn write_xlsx_bytes_with_xf0(
             for src_part in distinct_src_parts {
                 let src_lower = src_part.to_ascii_lowercase();
                 if owned_set.contains(&src_lower) {
+                    for d in sh.drawings.iter().filter(|d| d.source_part.as_deref() == Some(&src_part)) {
+                        if let (Some(part), true) = (chart_part_of(d), d.edit != DrawingEdit::Deleted) {
+                            if let Some(xml) = changed_chart_xml(d, &wb.unknown_parts) {
+                                drawing_parts_to_write.insert(part.to_string(), xml.into_bytes());
+                            }
+                        }
+                    }
                     if let Some(updates) = collect_changed_anchors_for_part(sh, &src_part) {
                         if let Some(orig_xml) =
                             find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &src_part)
@@ -1107,7 +1115,7 @@ pub fn write_xlsx_bytes_with_xf0(
                             {
                                 let mut rels = parse_rels_xml(raw)?;
                                 let before = rels.len();
-                                drop_unused_image_rels(&mut rels, &patched);
+                                drop_unused_rels(&mut rels, &patched);
                                 if rels.len() != before {
                                     pictures_dropped = true;
                                     drawing_parts_to_write.insert(rels_path, write_rels_xml(&rels)?);
@@ -1134,7 +1142,7 @@ pub fn write_xlsx_bytes_with_xf0(
                     {
                         let mut drels = parse_rels_xml(orig_drels_raw)?;
                         let before = drels.len();
-                        drop_unused_image_rels(&mut drels, &drawing_parts_to_write[&new_dpath]);
+                        drop_unused_rels(&mut drels, &drawing_parts_to_write[&new_dpath]);
                         pictures_dropped |= drels.len() != before;
                         let src_drawing_dir =
                             src_part.rsplit_once('/').map_or("", |(dir, _)| dir);
@@ -1149,10 +1157,14 @@ pub fn write_xlsx_bytes_with_xf0(
                                     .is_some_and(|m| m.eq_ignore_ascii_case("External"))
                             {
                                 let orig_cpath = resolve_opc_target(src_drawing_dir, &dr.target);
-                                if let Some(orig_cxml) = find_raw_entry_ci(
-                                    &wb.unknown_parts.raw_zip_entries,
-                                    &orig_cpath,
-                                ) {
+                                let changed = sh
+                                    .drawings
+                                    .iter()
+                                    .find(|d| chart_part_of(d).is_some_and(|p| p.eq_ignore_ascii_case(&orig_cpath)))
+                                    .and_then(|d| changed_chart_xml(d, &wb.unknown_parts));
+                                if let Some(orig_cxml) = changed.as_ref().map(String::as_bytes).or_else(|| {
+                                    find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &orig_cpath)
+                                }) {
                                     let new_cpath = alloc_unique_opc_part(
                                         "xl/charts/chart",
                                         ".xml",
@@ -1201,10 +1213,73 @@ pub fn write_xlsx_bytes_with_xf0(
             }
         }
 
+        // 5d. Charts that no opened file has go at the end of the sheet's drawing.
+        let new_charts: Vec<_> = sh
+            .drawings
+            .iter()
+            .filter(|d| d.source_part.is_none() && d.chart.is_some() && d.edit != DrawingEdit::Deleted)
+            .filter_map(|d| Some((d, changed_chart_xml(d, &wb.unknown_parts)?)))
+            .collect();
+        if !new_charts.is_empty() {
+            let is_drawing = |r: &&OpcRelationship| {
+                matches!(r.rel_type.as_str(), REL_TYPE_DRAWING | REL_TYPE_DRAWING_STRICT)
+            };
+            let dpath = match cur_sh_rels.iter().rfind(is_drawing) {
+                Some(rel) => {
+                    let dpath = resolve_opc_target(sheet_dir, &rel.target);
+                    let mut parts = wb.unknown_parts.raw_zip_entries.keys();
+                    parts.find(|p| p.eq_ignore_ascii_case(&dpath)).cloned().unwrap_or(dpath)
+                }
+                None => {
+                    let dpath = alloc_unique_opc_part("xl/drawings/drawing", ".xml", &mut taken_paths);
+                    extra_ct_overrides.push((format!("/{dpath}"), CONTENT_TYPE_DRAWING));
+                    let mut ids: HashSet<String> = cur_sh_rels.iter().map(|r| r.id.clone()).collect();
+                    cur_sh_rels.push(OpcRelationship {
+                        id: alloc_next_rel_id(&mut ids),
+                        rel_type: REL_TYPE_DRAWING.to_string(),
+                        target: relative_opc_target(sheet_dir, &dpath),
+                        target_mode: None,
+                    });
+                    rels_changed = true;
+                    dpath
+                }
+            };
+            let now = |path: &str| {
+                let written = drawing_parts_to_write.get(path).map(Vec::as_slice);
+                written.or_else(|| find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, path))
+            };
+            let rels_path = rels_path_for(&dpath);
+            let mut drels = now(&rels_path).map(parse_rels_xml).transpose()?.unwrap_or_default();
+            let mut ids: HashSet<String> = drels.iter().map(|r| r.id.clone()).collect();
+            let before = now(&dpath).map(String::from_utf8_lossy);
+            let mut object_id = before.as_deref().map_or(1, last_object_id);
+            let drawing_dir = dpath.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let mut anchors = String::new();
+            let mut written = Vec::new();
+            for (drawing, xml) in new_charts {
+                let cpath = alloc_unique_opc_part("xl/charts/chart", ".xml", &mut taken_paths);
+                extra_ct_overrides.push((format!("/{cpath}"), CONTENT_TYPE_CHART));
+                let rel_id = alloc_next_rel_id(&mut ids);
+                object_id = object_id.saturating_add(1);
+                anchors.push_str(&chart_anchor_xml(sh, drawing, object_id, &rel_id));
+                drels.push(OpcRelationship {
+                    id: rel_id,
+                    rel_type: REL_TYPE_CHART.to_string(),
+                    target: relative_opc_target(drawing_dir, &cpath),
+                    target_mode: None,
+                });
+                written.push((cpath, xml.into_bytes()));
+            }
+            written.push((rels_path, write_rels_xml(&drels)?));
+            written.push((dpath, append_anchors(before.as_deref(), &anchors).into_bytes()));
+            drawing_parts_to_write.extend(written);
+        }
+
         planned_sheet_rels.push((sh_rels_path, cur_sh_rels, rels_changed));
     }
 
-    // A deleted picture must not stay behind in the file: leave out media nothing refers to now.
+    // A deleted picture or chart must not stay behind in the file: leave out what nothing refers to
+    // now.
     if pictures_dropped {
         // Nor may the drawings of deleted worksheets hold on to it.
         for ws in all_orig_ws_zip_paths_lower.difference(&used_ws_targets_lower) {
@@ -1219,6 +1294,18 @@ pub fn write_xlsx_bytes_with_xf0(
                     deleted_part_paths_lower.insert(part);
                 }
             }
+        }
+        // A chart keeps its style, colours and data in parts of its own.
+        let mut dropped_charts: Vec<(String, Vec<String>)> = Vec::new();
+        let deleted = |d: &&SheetDrawing| d.edit == DrawingEdit::Deleted;
+        for part in wb.sheets.iter().flat_map(|s| &s.drawings).filter(deleted).filter_map(chart_part_of) {
+            let rels_path = rels_path_for(part);
+            let raw = find_raw_entry_ci(&wb.unknown_parts.raw_zip_entries, &rels_path);
+            let dir = part.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let rels = raw.map(parse_rels_xml).transpose()?.unwrap_or_default();
+            let of_chart = rels.iter().map(|r| resolve_opc_target(dir, &r.target).to_ascii_lowercase());
+            dropped_charts.push((part.to_ascii_lowercase(), of_chart.collect()));
+            deleted_part_paths_lower.insert(rels_path.to_ascii_lowercase());
         }
         let mut used: HashSet<String> = HashSet::new();
         // What an unreadable part refers to is unknown: then all media stays.
@@ -1242,6 +1329,15 @@ pub fn write_xlsx_bytes_with_xf0(
             };
             for rel in rels {
                 used.insert(resolve_opc_target(dir, &rel.target).to_ascii_lowercase());
+            }
+        }
+        for (chart, of_chart) in dropped_charts {
+            if !all_read || used.contains(&chart) {
+                deleted_part_paths_lower.remove(&rels_path_for(&chart).to_ascii_lowercase());
+                used.extend(of_chart);
+            } else {
+                deleted_part_paths_lower.extend(of_chart.into_iter().filter(|p| !used.contains(p)));
+                deleted_part_paths_lower.insert(chart);
             }
         }
         for (_, asset) in wb.media.iter() {
@@ -1644,6 +1740,11 @@ fn write_opc_part(
     opc.add_auto(path, data)?;
     written_paths_lower.insert(path.to_ascii_lowercase());
     Ok(())
+}
+
+/// The chart part of the opened file that a drawing shows.
+fn chart_part_of(drawing: &SheetDrawing) -> Option<&str> {
+    drawing.chart.as_ref()?.part.as_deref()
 }
 
 fn find_raw_entry_ci<'a>(
