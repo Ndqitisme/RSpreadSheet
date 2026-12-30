@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod axis;
+pub mod compact_sort;
 pub mod drawing;
 pub mod features;
 pub mod formula_refs;
@@ -24,6 +25,7 @@ pub use axis::{
     SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX, TABLE_COL_HEADER_HEIGHT_PX,
     TABLE_ROW_HEADER_WIDTH_PX,
 };
+pub use compact_sort::CompactSort;
 pub use drawing::{
     AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
     DrawingPlacement, DrawingVAlign,

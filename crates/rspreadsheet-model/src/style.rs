@@ -280,6 +280,8 @@ impl Hash for CellStyle {
 pub struct StyleTable {
     styles: Vec<CellStyle>,
     index: HashMap<CellStyle, StyleId>,
+    /// The style interned last.
+    last: StyleId,
 }
 
 impl Default for StyleTable {
@@ -308,12 +310,18 @@ impl StyleTable {
         Self {
             styles: vec![default_style],
             index,
+            last: StyleId::DEFAULT,
         }
     }
 
     /// Fallibly interns `style` in `O(1)` average time without panicking when capacity (`65,536`) is full.
     pub fn try_intern(&mut self, style: CellStyle) -> Result<StyleId, StyleTableError> {
+        // One edit mostly gives cell after cell the same style.
+        if *self.get(self.last) == style {
+            return Ok(self.last);
+        }
         if let Some(&id) = self.index.get(&style) {
+            self.last = id;
             return Ok(id);
         }
         let Ok(raw_id) = u16::try_from(self.styles.len()) else {

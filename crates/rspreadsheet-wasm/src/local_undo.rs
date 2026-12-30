@@ -6,14 +6,14 @@
 //! merges, auto-filters, conditional formatting / data validation rules, defined names, page setup,
 //! and lightweight structural/sheet deltas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_calc::ExprAst;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellExtra, CellValue, ColId,
-    ConditionalFormatRule, DataValidationRule, DefinedName, Hyperlink, IndexRun, MergedRegion,
-    PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StyleId,
+    ConditionalFormatRule, CoordHashMap, CoordHashSet, DataValidationRule, DefinedName, Hyperlink, IndexRun,
+    MergedRegion, PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StyleId,
     TableDef, VisualRect, Workbook,
 };
 
@@ -389,12 +389,12 @@ pub(crate) struct LocalDeltaUndo {
     undo_stack: Vec<LocalUndoTx>,
     redo_stack: Vec<LocalUndoTx>,
     active_tx: LocalUndoTx,
-    active_seen: HashSet<UndoTargetKey>,
+    active_seen: CoordHashSet<UndoTargetKey>,
     baseline_entries: Vec<LocalUndoEntry>,
-    baseline_seen: HashSet<UndoTargetKey>,
+    baseline_seen: CoordHashSet<UndoTargetKey>,
     baseline_freezes: HashMap<SheetId, (u32, u32)>,
     init_p0_axes: HashMap<SheetId, (u64, u64)>,
-    init_formula_values: HashMap<CellCoord, CellValue>,
+    init_formula_values: CoordHashMap<CellCoord, CellValue>,
     baseline_dropped: bool,
     next_structural_seq: u64,
     group_depth: u32,
@@ -411,7 +411,7 @@ impl LocalDeltaUndo {
 
     pub(crate) fn from_loaded_workbook(
         wb: &Workbook,
-        init_formula_values: HashMap<CellCoord, CellValue>,
+        init_formula_values: CoordHashMap<CellCoord, CellValue>,
     ) -> Self {
         let mut init_p0_axes = HashMap::with_capacity(wb.sheets.len());
         for sh in &wb.sheets {
@@ -540,7 +540,7 @@ impl LocalDeltaUndo {
     }
 
     #[inline]
-    pub(crate) fn init_formula_values(&self) -> &HashMap<CellCoord, CellValue> {
+    pub(crate) fn init_formula_values(&self) -> &CoordHashMap<CellCoord, CellValue> {
         &self.init_formula_values
     }
 

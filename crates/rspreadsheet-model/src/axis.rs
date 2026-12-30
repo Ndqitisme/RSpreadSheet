@@ -2,7 +2,9 @@
 
 use std::fmt;
 use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::compact_sort::CompactSort;
 use crate::hash::CoordHashMap;
 use crate::ids::{MAX_PEER_ID, MAX_SEQ, StableAxisId};
 
@@ -145,6 +147,30 @@ pub struct AxisIndex<Id: Copy + Eq + Hash> {
     /// Incremented on any length, order, default-size, or per-item metric change (used by spatial
     /// indices to skip redundant Fenwick tree rebuilds on cell-only edits).
     metric_epoch: u64,
+    shared_order: SharedOrder<Id>,
+}
+
+/// Copy of an axis order handed out to everything that has to remember a long stretch of it, with the
+/// layout epoch it was taken at.
+#[derive(Debug)]
+struct SharedOrder<Id>(Mutex<Option<(u64, Arc<[Id]>)>>);
+
+impl<Id> SharedOrder<Id> {
+    fn get(&self) -> MutexGuard<'_, Option<(u64, Arc<[Id]>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<Id> Default for SharedOrder<Id> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<Id> Clone for SharedOrder<Id> {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.get().clone()))
+    }
 }
 
 impl<Id: Copy + Eq + Hash> PartialEq for AxisIndex<Id> {
@@ -171,6 +197,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
             next_seq_by_peer: CoordHashMap::default(),
             layout_epoch: 1,
             metric_epoch: 1,
+            shared_order: SharedOrder::default(),
         }
     }
 
@@ -233,6 +260,24 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     #[inline]
     pub fn as_slice(&self) -> &[Id] {
         &self.order
+    }
+
+    /// The ids up to at least `min_len`, or up to the end, in one allocation that every caller shares
+    /// until existing entries move. With `only_known`, nothing unless such a copy already exists.
+    pub fn shared_order(&self, min_len: u32, only_known: bool) -> Option<Arc<[Id]>> {
+        let mut known = self.shared_order.get();
+        if let Some((epoch, order)) = known.as_ref() {
+            if *epoch == self.layout_epoch && order.len() >= self.order.len().min(min_len as usize) {
+                return Some(Arc::clone(order));
+            }
+        }
+        *known = None;
+        if only_known {
+            return None;
+        }
+        let order: Arc<[Id]> = Arc::from(self.order.as_slice());
+        *known = Some((self.layout_epoch, Arc::clone(&order)));
+        Some(order)
     }
 
     /// Iterates over `(visual_idx, Id)` in visual order.
@@ -302,7 +347,7 @@ impl<Id: Copy + Eq + Hash> AxisIndex<Id> {
     /// The runs the rows or columns `ids` lie in; ids not on this axis are left out.
     pub fn runs_of(&self, ids: &[Id]) -> Vec<IndexRun> {
         let mut at: Vec<u32> = ids.iter().filter_map(|&id| self.index_of(id)).collect();
-        at.sort_unstable();
+        at.compact_sort();
         at.dedup();
         let mut runs: Vec<IndexRun> = Vec::new();
         for i in at {
@@ -494,6 +539,7 @@ impl<Id: StableAxisId> AxisIndex<Id> {
             next_seq_by_peer: CoordHashMap::default(),
             layout_epoch: 1,
             metric_epoch: 1,
+            shared_order: SharedOrder::default(),
         };
         for (idx, &id) in order.iter().enumerate() {
             if pos_of.insert(id, idx as u32).is_some() {

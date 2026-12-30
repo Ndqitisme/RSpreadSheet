@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{CellError, VisualRect};
 
 use crate::eval::{EvalSession, MAX_ARRAY_CELLS};
@@ -200,7 +201,7 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     if !by_col {
         let mut perm: Vec<usize> = (0..arr.rows).collect();
-        perm.sort_by(|&ra, &rb| {
+        perm.compact_sort_by(|&ra, &rb| {
             for (&col_idx, &asc) in sort_indices.iter().zip(&sort_orders) {
                 let ord = excel_sort_cmp(arr.get(ra, col_idx), arr.get(rb, col_idx), asc);
                 if ord != Ordering::Equal {
@@ -218,7 +219,7 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         EvalValue::Array(Array2D::new(arr.rows, arr.cols, out))
     } else {
         let mut perm: Vec<usize> = (0..arr.cols).collect();
-        perm.sort_by(|&ca, &cb| {
+        perm.compact_sort_by(|&ca, &cb| {
             for (&row_idx, &asc) in sort_indices.iter().zip(&sort_orders) {
                 let ord = excel_sort_cmp(arr.get(row_idx, ca), arr.get(row_idx, cb), asc);
                 if ord != Ordering::Equal {
@@ -303,7 +304,7 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let mut perm: Vec<usize> = (0..target_len).collect();
-    perm.sort_by(|&a, &b| {
+    perm.compact_sort_by(|&a, &b| {
         for (kvec, asc) in &keys {
             let ord = excel_sort_cmp(&kvec[a], &kvec[b], *asc);
             if ord != Ordering::Equal {
@@ -1322,7 +1323,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 
     let mut perm: Vec<usize> = (0..arr.rows).collect();
-    perm.sort_by(|&ra, &rb| {
+    perm.compact_sort_by(|&ra, &rb| {
         for (key, asc) in &specs {
             let ord = excel_sort_cmp(
                 sortn_key_at(&arr, key, ra),

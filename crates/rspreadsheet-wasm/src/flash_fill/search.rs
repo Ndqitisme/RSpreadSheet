@@ -1,5 +1,6 @@
 //! Joins pieces and fixed text into the cheapest programs that write every example.
 
+use rspreadsheet_model::CompactSort;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -537,7 +538,7 @@ fn rank(
     let mut rivals: Vec<usize> = (0..programs.len())
         .filter(|&i| i != best && programs[i].1 <= cost + within && differs(i))
         .collect();
-    rivals.sort_by_key(|&i| (programs[i].1, i));
+    rivals.compact_sort_by_key(|&i| (programs[i].1, i));
     let rivals = rivals
         .into_iter()
         .take(MAX_RIVALS)

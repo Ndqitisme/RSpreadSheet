@@ -14,6 +14,7 @@ use rspreadsheet_calc::{
     parse_formula, parse_formula_with_culture,
 };
 use rspreadsheet_layout::{RuleFormulas, RuleValue};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CfValueObject, ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule,
     DataValidationKind, DataValidationRule, DefinedName, DxfStyle, Hyperlink, IconSetKind, RuleId,
@@ -153,7 +154,7 @@ struct ListItem {
 pub(crate) struct CalcRuleFormulas<'a> {
     pub wb: &'a Workbook,
     pub calc: &'a CalcGraph,
-    pub verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
+    pub verbatim_formulas: &'a CoordHashMap<CellCoord, VerbatimFormulaRecord>,
     pub verbatim_fid_to_coord: &'a HashMap<FormulaId, CellCoord>,
 }
 
@@ -165,7 +166,7 @@ impl CalcRuleFormulas<'_> {
         formula: &str,
         base: CellPos,
         at: (CellCoord, CellPos),
-        typed: &HashMap<CellCoord, EvalScalar>,
+        typed: &CoordHashMap<CellCoord, EvalScalar>,
         read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
     ) -> Option<T> {
         self.with_value_and_spills(formula, base, at, typed, None, read)
@@ -176,8 +177,8 @@ impl CalcRuleFormulas<'_> {
         formula: &str,
         base: CellPos,
         at: (CellCoord, CellPos),
-        typed: &HashMap<CellCoord, EvalScalar>,
-        spills: Option<&HashMap<CellCoord, Option<VisualRect>>>,
+        typed: &CoordHashMap<CellCoord, EvalScalar>,
+        spills: Option<&CoordHashMap<CellCoord, Option<VisualRect>>>,
         read: impl FnOnce(&mut EvalSession<'_>, EvalValue) -> T,
     ) -> Option<T> {
         let formula = translate_shared_formula(formula, base, at.1);
@@ -194,7 +195,7 @@ impl RuleFormulas for CalcRuleFormulas<'_> {
             return RuleValue::Invalid;
         };
         let at = (CellCoord::new(sheet, row, col), at);
-        let value = self.with_value(formula, base, at, &HashMap::new(), |session, value| {
+        let value = self.with_value(formula, base, at, &CoordHashMap::default(), |session, value| {
             session.to_scalar(&value)
         });
         match value {
@@ -361,7 +362,7 @@ impl WorkbookEngine {
             return "[]".to_string();
         };
         let mut rules: Vec<_> = store.conditional_formats.iter().collect();
-        rules.sort_by_key(|rule| (rule.priority, rule.id.0));
+        rules.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
         let mut out = String::from("[");
         for rule in rules {
             self.push_format_json(&mut out, store, rule, (row, col));
@@ -474,7 +475,7 @@ impl WorkbookEngine {
     #[must_use]
     pub fn defined_names(&self) -> String {
         let mut names: Vec<_> = self.wb.defined_names.iter().collect();
-        names.sort_by_key(|name| name.name.to_lowercase());
+        names.compact_sort_by_key(|name| name.name.to_lowercase());
         let mut out = String::from("[");
         for name in names {
             let scope = name
@@ -1085,7 +1086,7 @@ impl WorkbookEngine {
             verbatim_formulas: &self.verbatim_formulas,
             verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
-        let none = HashMap::new();
+        let none = CoordHashMap::default();
 
         let is_text = is_explicit_text_style(self.wb.styles.get(store.get_cell(row, col).style));
         let value = match classify_user_input(
@@ -1228,7 +1229,7 @@ impl WorkbookEngine {
             verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
         };
         let place = (CellCoord::new(store.id, row, col), at);
-        let value = formulas.with_value(source, base, place, &HashMap::new(), |_, value| value);
+        let value = formulas.with_value(source, base, place, &CoordHashMap::default(), |_, value| value);
         match value {
             Some(EvalValue::Reference(reference)) => {
                 let mut items = Vec::new();
@@ -1640,7 +1641,7 @@ impl WorkbookEngine {
             existing.priority
         } else {
             let mut existing_rules: Vec<_> = store.conditional_formats.iter().collect();
-            existing_rules.sort_by_key(|rule| (rule.priority, rule.id.0));
+            existing_rules.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
             for (idx, existing) in existing_rules.into_iter().enumerate() {
                 let target_priority = (idx as i32).saturating_add(2);
                 if existing.priority != target_priority {
@@ -1706,7 +1707,7 @@ impl WorkbookEngine {
             .iter()
             .filter(|rule| !seen.contains(&rule.id))
             .collect();
-        rest.sort_by_key(|rule| (rule.priority, rule.id.0));
+        rest.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
         ordered.extend(rest);
         let edits = ordered
             .into_iter()
@@ -1774,7 +1775,7 @@ impl WorkbookEngine {
         if !name.eq_ignore_ascii_case("HYPERLINK") {
             return None;
         }
-        let typed = HashMap::new();
+        let typed = CoordHashMap::default();
         let mut session = self.calc.session_at(&self.wb, at, &typed);
         let address = session.eval_expr(at.sheet, args.first()?, &Default::default());
         let EvalScalar::Text(address) = session.to_scalar(&address) else {

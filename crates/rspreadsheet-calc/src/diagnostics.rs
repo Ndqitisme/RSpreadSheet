@@ -759,7 +759,7 @@ fn diagnose_spill_obstruction(
     let top_r = sheet.rows.index_of(origin.row)?;
     let left_c = sheet.cols.index_of(origin.col)?;
 
-    let empty_overlay = HashMap::new();
+    let empty_overlay = rspreadsheet_model::CoordHashMap::default();
     let empty_env = Arc::new(HashMap::new());
     let mut session = graph.session_at(wb, origin, &empty_overlay);
     let val = session.eval_expr(origin.sheet, ast, &empty_env);

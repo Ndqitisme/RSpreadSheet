@@ -36,162 +36,38 @@ pub fn openxml_function_prefix(upper_name: &str) -> &'static str {
     match upper_name {
         // Functions serialized under `_xlfn._xlws.` per [MS-XLSX] §2.3.2.1
         "FILTER" | "SORT" | "PY" => "_xlfn._xlws.",
-
-        // Post-ECMA-376 (Excel 2010 / 2013 / 2016 / 2019 / 2021 / 2024 / 365) `_xlfn.` functions
-        "XLOOKUP"
-        | "XMATCH"
-        | "SORTBY"
-        | "UNIQUE"
-        | "SEQUENCE"
-        | "RANDARRAY"
-        | "VSTACK"
-        | "HSTACK"
-        | "TOCOL"
-        | "TOROW"
-        | "WRAPROWS"
-        | "WRAPCOLS"
-        | "TAKE"
-        | "DROP"
-        | "CHOOSEROWS"
-        | "CHOOSECOLS"
-        | "EXPAND"
-        | "TRIMRANGE"
-        | "SINGLE"
-        | "ANCHORARRAY"
-        | "FORMULATEXT"
-        | "SHEET"
-        | "SHEETS"
-        | "LET"
-        | "LAMBDA"
-        | "MAP"
-        | "REDUCE"
-        | "SCAN"
-        | "MAKEARRAY"
-        | "BYROW"
-        | "BYCOL"
-        | "ISOMITTED"
-        | "GROUPBY"
-        | "PIVOTBY"
-        | "PERCENTOF"
-        | "TEXTSPLIT"
-        | "TEXTJOIN"
-        | "TEXTBEFORE"
-        | "TEXTAFTER"
-        | "CONCAT"
-        | "NUMBERVALUE"
-        | "UNICHAR"
-        | "UNICODE"
-        | "ARRAYTOTEXT"
-        | "VALUETOTEXT"
-        | "ENCODEURL"
-        | "REGEXTEST"
-        | "REGEXEXTRACT"
-        | "REGEXREPLACE"
-        | "IFS"
-        | "SWITCH"
-        | "XOR"
-        | "IFNA"
-        | "ISFORMULA"
-        | "MINIFS"
-        | "MAXIFS"
-        | "MODE.SNGL"
-        | "MODE.MULT"
-        | "PERCENTILE.INC"
-        | "PERCENTILE.EXC"
-        | "QUARTILE.INC"
-        | "QUARTILE.EXC"
-        | "RANK.EQ"
-        | "RANK.AVG"
-        | "STDEV.S"
-        | "STDEV.P"
-        | "VAR.S"
-        | "VAR.P"
-        | "COVARIANCE.P"
-        | "COVARIANCE.S"
-        | "AGGREGATE"
-        | "CEILING.MATH"
-        | "CEILING.PRECISE"
-        | "FLOOR.MATH"
-        | "FLOOR.PRECISE"
-        | "COT"
-        | "COTH"
-        | "CSC"
-        | "CSCH"
-        | "SEC"
-        | "SECH"
-        | "ACOT"
-        | "ACOTH"
-        | "COMBINA"
-        | "PERMUTATIONA"
-        | "BASE"
-        | "DECIMAL"
-        | "BITAND"
-        | "BITOR"
-        | "BITXOR"
-        | "BITLSHIFT"
-        | "BITRSHIFT"
-        | "MUNIT"
-        | "ARABIC"
-        | "FORECAST.LINEAR"
-        | "NORM.S.DIST"
-        | "NORM.S.INV"
-        | "NORM.DIST"
-        | "NORM.INV"
-        | "BETA.DIST"
-        | "BETA.INV"
-        | "BINOM.DIST"
-        | "BINOM.DIST.RANGE"
-        | "BINOM.INV"
-        | "CHISQ.DIST"
-        | "CHISQ.DIST.RT"
-        | "CHISQ.INV"
-        | "CHISQ.INV.RT"
-        | "CHISQ.TEST"
-        | "CONFIDENCE.NORM"
-        | "CONFIDENCE.T"
-        | "EXPON.DIST"
-        | "F.DIST"
-        | "F.DIST.RT"
-        | "F.INV"
-        | "F.INV.RT"
-        | "F.TEST"
-        | "GAMMA"
-        | "GAMMA.DIST"
-        | "GAMMA.INV"
-        | "GAMMALN.PRECISE"
-        | "GAUSS"
-        | "HYPGEOM.DIST"
-        | "LOGNORM.DIST"
-        | "LOGNORM.INV"
-        | "NEGBINOM.DIST"
-        | "PERCENTRANK.EXC"
-        | "PERCENTRANK.INC"
-        | "PHI"
-        | "POISSON.DIST"
-        | "SKEW.P"
-        | "T.DIST"
-        | "T.DIST.2T"
-        | "T.DIST.RT"
-        | "T.INV"
-        | "T.INV.2T"
-        | "T.TEST"
-        | "WEIBULL.DIST"
-        | "Z.TEST"
-        | "DAYS"
-        | "ISOWEEKNUM"
-        | "PDURATION"
-        | "RRI"
-        | "ERF.PRECISE"
-        | "ERFC.PRECISE"
-        | "IMCOSH"
-        | "IMCOT"
-        | "IMCSC"
-        | "IMCSCH"
-        | "IMSEC"
-        | "IMSECH"
-        | "IMSINH"
-        | "IMTAN" => "_xlfn.",
-
-        _ => "",
+        _ => {
+            // Functions added after ECMA-376 (Excel 2010 to 365), in byte order for the search.
+            const FUTURE_FUNCTIONS: [&str; 153] = [
+                "ACOT", "ACOTH", "AGGREGATE", "ANCHORARRAY", "ARABIC", "ARRAYTOTEXT", "BASE",
+                "BETA.DIST", "BETA.INV", "BINOM.DIST", "BINOM.DIST.RANGE", "BINOM.INV", "BITAND",
+                "BITLSHIFT", "BITOR", "BITRSHIFT", "BITXOR", "BYCOL", "BYROW", "CEILING.MATH",
+                "CEILING.PRECISE", "CHISQ.DIST", "CHISQ.DIST.RT", "CHISQ.INV", "CHISQ.INV.RT",
+                "CHISQ.TEST", "CHOOSECOLS", "CHOOSEROWS", "COMBINA", "CONCAT", "CONFIDENCE.NORM",
+                "CONFIDENCE.T", "COT", "COTH", "COVARIANCE.P", "COVARIANCE.S", "CSC", "CSCH",
+                "DAYS", "DECIMAL", "DROP", "ENCODEURL", "ERF.PRECISE", "ERFC.PRECISE", "EXPAND",
+                "EXPON.DIST", "F.DIST", "F.DIST.RT", "F.INV", "F.INV.RT", "F.TEST", "FLOOR.MATH",
+                "FLOOR.PRECISE", "FORECAST.LINEAR", "FORMULATEXT", "GAMMA", "GAMMA.DIST",
+                "GAMMA.INV", "GAMMALN.PRECISE", "GAUSS", "GROUPBY", "HSTACK", "HYPGEOM.DIST",
+                "IFNA", "IFS", "IMCOSH", "IMCOT", "IMCSC", "IMCSCH", "IMSEC", "IMSECH", "IMSINH",
+                "IMTAN", "ISFORMULA", "ISOMITTED", "ISOWEEKNUM", "LAMBDA", "LET", "LOGNORM.DIST",
+                "LOGNORM.INV", "MAKEARRAY", "MAP", "MAXIFS", "MINIFS", "MODE.MULT", "MODE.SNGL",
+                "MUNIT", "NEGBINOM.DIST", "NORM.DIST", "NORM.INV", "NORM.S.DIST", "NORM.S.INV",
+                "NUMBERVALUE", "PDURATION", "PERCENTILE.EXC", "PERCENTILE.INC", "PERCENTOF",
+                "PERCENTRANK.EXC", "PERCENTRANK.INC", "PERMUTATIONA", "PHI", "PIVOTBY",
+                "POISSON.DIST", "QUARTILE.EXC", "QUARTILE.INC", "RANDARRAY", "RANK.AVG", "RANK.EQ",
+                "REDUCE", "REGEXEXTRACT", "REGEXREPLACE", "REGEXTEST", "RRI", "SCAN", "SEC", "SECH",
+                "SEQUENCE", "SHEET", "SHEETS", "SINGLE", "SKEW.P", "SORTBY", "STDEV.P", "STDEV.S",
+                "SWITCH", "T.DIST", "T.DIST.2T", "T.DIST.RT", "T.INV", "T.INV.2T", "T.TEST", "TAKE",
+                "TEXTAFTER", "TEXTBEFORE", "TEXTJOIN", "TEXTSPLIT", "TOCOL", "TOROW", "TRIMRANGE",
+                "UNICHAR", "UNICODE", "UNIQUE", "VALUETOTEXT", "VAR.P", "VAR.S", "VSTACK",
+                "WEIBULL.DIST", "WRAPCOLS", "WRAPROWS", "XLOOKUP", "XMATCH", "XOR", "Z.TEST",
+            ];
+            if FUTURE_FUNCTIONS.binary_search(&upper_name).is_ok() {
+                "_xlfn."
+            } else {
+                ""
+            }
+        }
     }
 }

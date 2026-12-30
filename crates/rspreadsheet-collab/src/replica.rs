@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
     CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
@@ -931,6 +932,8 @@ struct CellPools {
     /// Index 0 is always `CellStyle::default()`.
     styles: Vec<Arc<CellStyle>>,
     style_to_id: HashMap<Arc<CellStyle>, u32>,
+    /// The style interned last.
+    last_style: u32,
     strings: Vec<Arc<str>>,
     string_to_id: HashMap<Arc<str>, u32>,
 }
@@ -943,6 +946,7 @@ impl Default for CellPools {
         Self {
             styles: vec![def],
             style_to_id,
+            last_style: 0,
             strings: Vec::new(),
             string_to_id: HashMap::new(),
         }
@@ -951,10 +955,15 @@ impl Default for CellPools {
 
 impl CellPools {
     fn intern_style(&mut self, style: &CellStyle) -> u32 {
-        if *style == CellStyle::default() {
+        // One edit mostly gives cell after cell the same style.
+        if *self.style_of(self.last_style) == *style {
+            return self.last_style;
+        }
+        if *style == *self.styles[0] {
             return 0;
         }
         if let Some(&id) = self.style_to_id.get(style) {
+            self.last_style = id;
             return id;
         }
         let id = self.styles.len() as u32;
@@ -965,10 +974,11 @@ impl CellPools {
     }
 
     fn style_of(&self, id: u32) -> &CellStyle {
-        self.styles
-            .get(id as usize)
-            .map(Arc::as_ref)
-            .unwrap_or_else(|| self.styles[0].as_ref())
+        self.style_arc(id)
+    }
+
+    fn style_arc(&self, id: u32) -> &Arc<CellStyle> {
+        self.styles.get(id as usize).unwrap_or(&self.styles[0])
     }
 
     fn intern_str(&mut self, s: &str) -> u32 {
@@ -1547,7 +1557,7 @@ impl CrdtCoreState {
                 .push((coord.col, compact));
         }
         for row_vec in core.cells.values_mut() {
-            row_vec.sort_unstable_by_key(|&(c, _)| c);
+            row_vec.compact_sort_by_key(|&(c, _)| c);
             row_vec.shrink_to_fit();
         }
         core
@@ -2386,7 +2396,7 @@ impl CrdtCoreState {
                 }
             }
         }
-        live.sort_by(|a, b| {
+        live.compact_sort_by(|a, b| {
             a.pos
                 .value
                 .cmp(&b.pos.value)
@@ -2518,7 +2528,7 @@ impl CrdtCoreState {
                         row_cells.push((v_col, cid, reg));
                     }
                 }
-                row_cells.sort_unstable_by_key(|&(vc, _, _)| vc);
+                row_cells.compact_sort_by_key(|&(vc, _, _)| vc);
                 for (_, cid, reg) in row_cells {
                     let val = self.pools.value_to_model(reg.content_value(), &mut wb);
                     let sid_idx = reg.style_id() as usize;
@@ -2580,7 +2590,7 @@ impl CrdtCoreState {
                 }
             }
             // Highest HLC first; tie-break deterministically by visual coordinates.
-            candidate_merges.sort_by(|a, b| {
+            candidate_merges.compact_sort_by(|a, b| {
                 b.0.cmp(&a.0).then_with(|| {
                     (
                         a.2.top_row,
@@ -2602,7 +2612,7 @@ impl CrdtCoreState {
                     accepted.push((region, rect));
                 }
             }
-            accepted.sort_by_key(|&(_, rect)| {
+            accepted.compact_sort_by_key(|&(_, rect)| {
                 (rect.top_row, rect.left_col, rect.bottom_row, rect.right_col)
             });
             store.merges = accepted.into_iter().map(|(m, _)| m).collect();
@@ -2894,6 +2904,12 @@ impl CollabReplica {
         self.oplog.len()
     }
 
+    /// Makes room for an edit of `cells` more cells, so that the logs are not moved as they grow.
+    pub fn reserve_cell_edits(&mut self, cells: usize) {
+        self.oplog.reserve(cells);
+        self.undo_mgr.reserve(cells);
+    }
+
     /// Read-only slice of uncompacted operations in the in-memory `RSOP` op-log.
     #[inline]
     pub fn oplog(&self) -> &[CrdtOp] {
@@ -3135,7 +3151,7 @@ impl CollabReplica {
                 if let Some(prev_rid) = rid_opt.take() {
                     if !vec.is_empty() {
                         let mut taken = std::mem::take(vec);
-                        taken.sort_unstable_by_key(|&(c, _)| c);
+                        taken.compact_sort_by_key(|&(c, _)| c);
                         match cells.entry((sid, prev_rid)) {
                             std::collections::btree_map::Entry::Vacant(e) => {
                                 taken.shrink_to_fit();
@@ -3144,7 +3160,7 @@ impl CollabReplica {
                             std::collections::btree_map::Entry::Occupied(mut e) => {
                                 let dst = e.get_mut();
                                 dst.extend(taken);
-                                dst.sort_unstable_by_key(|&(c, _)| c);
+                                dst.compact_sort_by_key(|&(c, _)| c);
                             }
                         }
                     }
@@ -3526,12 +3542,12 @@ impl CollabReplica {
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
                 self.ensure_local_axes_registered(wb, sheet, Some(row), Some(col), now_ms, dirty)?;
                 let coord = CellCoord::new(sheet, row, col);
-                let (prev_style, prev_hlc) = self
+                let (prev_id, prev_hlc) = self
                     .state
                     .get_cell(coord)
-                    .map(|r| (self.state.pools.style_of(r.style_id()).clone(), r.style_hlc()))
-                    .unwrap_or_else(|| (CellStyle::default(), Hlc::ZERO));
-                if prev_style != style {
+                    .map_or((0, Hlc::ZERO), |r| (r.style_id(), r.style_hlc()));
+                let prev_style = Arc::clone(self.state.pools.style_arc(prev_id));
+                if *prev_style != style {
                     let hlc = self.emit_local_op(
                         now_ms,
                         OpPayload::SetCellStyle {
@@ -3540,6 +3556,12 @@ impl CollabReplica {
                         },
                         dirty,
                     )?;
+                    let style = self
+                        .state
+                        .get_cell(coord)
+                        .map(|r| self.state.pools.style_arc(r.style_id()))
+                        .filter(|pooled| ***pooled == style)
+                        .map_or_else(|| Arc::new(style), Arc::clone);
                     self.undo_mgr.record_local_change(
                         prev_hlc,
                         hlc,
@@ -4104,8 +4126,8 @@ impl CollabReplica {
                         hlc,
                         UndoTransition::AutoFilter {
                             sheet,
-                            prev,
-                            next: filter,
+                            prev: prev.map(Box::new),
+                            next: filter.map(Box::new),
                         },
                     );
                 }
@@ -4631,7 +4653,15 @@ impl CollabReplica {
             };
             let hlc = self.emit_local_op(now_ms, payload, dirty)?;
             self.undo_mgr
-                .record_local_change(prev_hlc, hlc, UndoTransition::Record { key, prev, next });
+                .record_local_change(
+                    prev_hlc,
+                    hlc,
+                    UndoTransition::Record {
+                        key,
+                        prev: prev.map(Box::new),
+                        next: next.map(Box::new),
+                    },
+                );
         }
         Ok(())
     }
@@ -4674,7 +4704,7 @@ impl CollabReplica {
             let payload = Self::build_transition_payload(&rec.transition, true);
             match self.emit_local_op(now_ms, payload, &mut dirty) {
                 Ok(new_hlc) => {
-                    relinks.insert(target, (old_prev_hlc, new_hlc));
+                    relinks.push((target, (old_prev_hlc, new_hlc)));
                     rec.prev_hlc = expected_hlc;
                     rec.applied_hlc = Some(new_hlc);
                     any_emitted = true;
@@ -4777,7 +4807,7 @@ impl CollabReplica {
             let payload = Self::build_transition_payload(&rec.transition, false);
             match self.emit_local_op(now_ms, payload, &mut dirty) {
                 Ok(new_hlc) => {
-                    relinks.insert(target, (old_prev_hlc, new_hlc));
+                    relinks.push((target, (old_prev_hlc, new_hlc)));
                     rec.prev_hlc = expected_hlc;
                     rec.applied_hlc = Some(new_hlc);
                     any_emitted = true;
@@ -4973,7 +5003,7 @@ impl CollabReplica {
             by_id.entry(op.id).or_insert(op);
         }
         let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
-        ops.sort_by_key(|op| (op.hlc, op.id));
+        ops.compact_sort_by_key(|op| (op.hlc, op.id));
         ops
     }
 
@@ -7416,11 +7446,7 @@ impl CollabReplica {
             },
             UndoTransition::CellStyle { coord, prev, next } => OpPayload::SetCellStyle {
                 coord: *coord,
-                style: if revert_to_prev {
-                    prev.clone()
-                } else {
-                    next.clone()
-                },
+                style: CellStyle::clone(if revert_to_prev { prev } else { next }),
             },
             UndoTransition::CellComment { coord, prev, next } => OpPayload::SetCellComment {
                 coord: *coord,
@@ -7432,11 +7458,7 @@ impl CollabReplica {
             },
             UndoTransition::AutoFilter { sheet, prev, next } => OpPayload::SetAutoFilter {
                 sheet: *sheet,
-                filter: if revert_to_prev {
-                    prev.clone()
-                } else {
-                    next.clone()
-                },
+                filter: if revert_to_prev { prev } else { next }.as_deref().cloned(),
             },
             UndoTransition::MergeAlive {
                 sheet,
@@ -7450,11 +7472,7 @@ impl CollabReplica {
             },
             UndoTransition::Record { key, prev, next } => OpPayload::SetRecord {
                 key: key.clone(),
-                record: if revert_to_prev {
-                    prev.clone()
-                } else {
-                    next.clone()
-                },
+                record: if revert_to_prev { prev } else { next }.as_deref().cloned(),
             },
         }
     }
@@ -8345,14 +8363,14 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
     }
 
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
-    ops.sort_by_key(|op| (op.hlc, op.id));
+    ops.compact_sort_by_key(|op| (op.hlc, op.id));
     ops
 }
 
 /// Rows or columns that are not deleted, in the order they are shown.
 fn live_in_order<Id: StableAxisId>(entries: &BTreeMap<Id, AxisEntry<Id>>) -> Vec<&AxisEntry<Id>> {
     let mut live: Vec<_> = entries.values().filter(|e| e.alive.value).collect();
-    live.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+    live.compact_sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
     live
 }
 

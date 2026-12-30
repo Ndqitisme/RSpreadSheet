@@ -47,14 +47,29 @@ codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
-[profile.wasm-release.package.rspreadsheet-locale]
-opt-level = "z"
+# Formulas, cell storage and compression run about 1.5 times faster this way, for a download 18%
+# larger. Level 3 for every crate would make it 52% larger (docs/ARCHITECTURE.md).
+[profile.wasm-release.package.rspreadsheet-calc]
+opt-level = 2
 
-[profile.wasm-release.package.rspreadsheet-layout]
-opt-level = "z"
+[profile.wasm-release.package.rspreadsheet-model]
+opt-level = 2
 
 [profile.wasm-release.package.miniz_oxide]
+opt-level = 3
+
+# The engine of `packages/embed`, whose editor must start with at most 2.2 MiB.
+[profile.wasm-compact]
+inherits = "wasm-release"
+
+[profile.wasm-compact.package.rspreadsheet-calc]
 opt-level = "z"
+
+[profile.wasm-compact.package.rspreadsheet-model]
+opt-level = "z"
+
+[profile.wasm-compact.package.miniz_oxide]
+opt-level = 3
 
 [profile.viewer-wasm]
 inherits = "release"

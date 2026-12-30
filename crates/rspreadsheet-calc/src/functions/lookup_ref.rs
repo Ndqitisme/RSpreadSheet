@@ -378,7 +378,7 @@ fn has_wildcard_chars(needle: &EvalScalar) -> bool {
 /// per-pass hash index of [`EvalSession::lookup_exact_in_local_1d`].
 struct LookupKeys {
     area: Option<(SheetTarget, VisualRect)>,
-    values: Option<Vec<EvalScalar>>,
+    values: Option<std::sync::Arc<Vec<EvalScalar>>>,
     is_vertical: bool,
     /// Number of keys including the cells of `A:A` / `1:1` past the used area, which are not read.
     len: usize,
@@ -404,7 +404,7 @@ impl LookupKeys {
             is_vertical,
             len: values.len(),
             read_len: values.len(),
-            values: Some(values),
+            values: Some(std::sync::Arc::new(values)),
         }
     }
 
@@ -434,25 +434,13 @@ impl LookupKeys {
 
     fn values(&mut self, session: &mut EvalSession<'_>) -> Result<&[EvalScalar], CellError> {
         if self.values.is_none() {
-            let mut read = match &self.area {
-                Some((target, rect)) => {
-                    let area = ResolvedArea {
-                        target: target.clone(),
-                        rect: *rect,
-                        whole_row_span: false,
-                        whole_col_span: false,
-                    };
-                    session.materialize_area(&area)?.values
-                }
-                None => Vec::new(),
-            };
-            if self.len > self.read_len {
-                // One blank stands for all the cells below the used area of the sheet.
-                read.push(EvalScalar::Empty);
-            }
-            self.values = Some(read);
+            let runs_past_used_area = self.len > self.read_len;
+            self.values = Some(match &self.area {
+                Some((target, rect)) => session.searched_values(target, *rect, runs_past_used_area)?,
+                None => std::sync::Arc::default(),
+            });
         }
-        Ok(self.values.as_deref().unwrap_or(&[]))
+        Ok(self.values.as_ref().map_or(&[], |values| values.as_slice()))
     }
 
     /// `XLOOKUP` / `XMATCH` search (see [`search_vector_1d`]).

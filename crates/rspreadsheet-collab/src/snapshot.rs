@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellBorders, CellComment,
     CellCoord, CellExtra, CellStyle, CfValueObject, ColId, ColumnFilter, ColumnFilterKind,
@@ -1834,7 +1835,7 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                     } => {
                         w.write_u8(if dates.is_empty() { 0 } else { 3 });
                         let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
-                        sorted.sort_unstable();
+                        sorted.compact_sort();
                         w.write_var_u32(sorted.len() as u32);
                         for s in sorted {
                             w.write_str(s);

@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::CellError;
 
 use crate::IoError;
@@ -428,7 +429,7 @@ pub(crate) fn plan_rich_error_export(
     {
         let existing_map = parse_rich_value_errors(m, rv, st)?;
         let mut sorted: Vec<(u32, CellError)> = existing_map.into_iter().collect();
-        sorted.sort_unstable_by_key(|&(vm, _)| vm);
+        sorted.compact_sort_by_key(|&(vm, _)| vm);
         for (vm, err) in sorted {
             if err == CellError::Spill && spill_vm.is_none() {
                 spill_vm = Some(vm);

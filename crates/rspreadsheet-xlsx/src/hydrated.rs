@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AnchorPoint, AutoFilterState, AxisIndex, AxisMetric, BorderEdge, BorderStyle, CellBorders,
     CellComment, CellCoord, CellError, CellExtra, CellProtection, CellStyle, CellValue,
@@ -162,7 +163,7 @@ pub fn encode_hydrated_xlsx_bundle_into<W: Write>(
                 stored_rows.push((vr, rid));
             }
         }
-        stored_rows.sort_unstable_by_key(|&(vr, _)| vr);
+        stored_rows.compact_sort_by_key(|&(vr, _)| vr);
 
         let cols_slice = sheet.cols.as_slice();
         write_u32_to(out, stored_rows.len() as u32)?;

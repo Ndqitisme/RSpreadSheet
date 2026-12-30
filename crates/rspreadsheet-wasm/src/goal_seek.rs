@@ -1,5 +1,6 @@
 //! Goal Seek: the input for which a formula gives a wanted result.
 
+use rspreadsheet_model::CompactSort;
 use super::*;
 
 /// How close the result must come, as in Excel ("Maximum Change").
@@ -130,7 +131,7 @@ fn solve(start: f64, mut off: impl FnMut(f64) -> Option<f64>) -> Option<f64> {
         // Collect all adjacent sign-change intervals sorted by proximity to zero so real roots
         // are refined ahead of poles (e.g. `=1/(A1-10)` where `[8, 16]` crosses a pole while
         // `[16, 32]` brackets the true root `20`).
-        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        samples.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
         samples.dedup_by(|a, b| a.0 == b.0);
         let mut brackets: Vec<(f64, f64, f64, f64)> = Vec::new();
         for w in samples.windows(2) {
@@ -140,7 +141,7 @@ fn solve(start: f64, mut off: impl FnMut(f64) -> Option<f64>) -> Option<f64> {
                 brackets.push((xa, ya, xb, yb));
             }
         }
-        brackets.sort_by(|a, b| {
+        brackets.compact_sort_by(|a, b| {
             let sa = a.1.abs().min(a.3.abs());
             let sb = b.1.abs().min(b.3.abs());
             sa.total_cmp(&sb)
