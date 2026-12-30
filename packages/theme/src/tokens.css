@@ -1,5 +1,5 @@
 /*
- * @rspreadsheet/theme — Warm Stone Design Tokens
+ * @rspreadsheet/theme — Design Tokens
  * Licensed under MIT OR Apache-2.0.
  * Mirrors docs/DESIGN.md verbatim (Light & Dark designed independently, WCAG 2.1 AA verified).
  */
@@ -69,63 +69,70 @@
   --rs-hit-target-mouse: 24px;
   --rs-hit-target-touch: 44px;
 
-  /* Surfaces (Crisp Neutral Studio Light — Google Sheets / Excel clarity) */
-  --rs-bg-page: #F8F9FA;
+  /* Surfaces (white paper; every grey leans to the accent's hue) */
+  --rs-bg-page: #F1F4F7;
   --rs-bg-surface: #FFFFFF;
-  --rs-bg-header: #F8F9FA;
-  --rs-bg-subtle: #F8F9FA;
-  --rs-bg-hover: #EDF2FA;
-  --rs-bg-active: #E4E7EB;
+  --rs-bg-header: #F4F7F9;
+  --rs-bg-subtle: #F7F9FA;
+  --rs-bg-hover: #E8F0F5;
+  --rs-bg-active: #DAE5EE;
 
   /* Text */
-  --rs-text-primary: #1F1F1F;
-  --rs-text-label: #30343A;
-  --rs-text-secondary: #444746;
-  --rs-text-muted: #3C4043;
-  --rs-text-disabled: #80868B;
+  --rs-text-primary: #1A2026;
+  --rs-text-label: #313941;
+  --rs-text-secondary: #454E58;
+  --rs-text-muted: #3E4751;
+  --rs-text-disabled: #868D95;
 
   /* Gridlines & Borders */
-  --rs-gridline: #DCDFE4;
-  --rs-border: #C7CBD1;
-  --rs-border-strong: #B8BEC6;
-  --rs-border-control: #747775;
-  --rs-separator: #E1E3E6;
+  --rs-gridline: #DCE0E4;
+  --rs-border: #C9D0D6;
+  --rs-border-strong: #B2BCC4;
+  --rs-border-control: #6D7982;
+  --rs-separator: #E1E5E9;
 
   /* Single Accent */
-  --rs-accent: #1A73E8;
-  --rs-accent-strong: #1557B0;
-  --rs-accent-strong-hover: #174EA6;
-  --rs-accent-text: #0B57D0;
-  --rs-accent-indicator: #1A73E8;
-  --rs-accent-soft: #D3E3FD;
+  --rs-accent: #107EB7;
+  --rs-accent-strong: #026392;
+  --rs-accent-strong-hover: #00547E;
+  --rs-accent-text: #005D8C;
+  --rs-accent-indicator: #107EB7;
+  --rs-accent-soft: #CFEAFA;
   --rs-on-accent: #FFFFFF;
 
+  /* Ember: the logo's rust, kept for brief signals (unsaved dot, loading edge), never for controls */
+  --rs-ember: #D75A21;
+
+  /* Desk behind paper previews, and the veil behind a dialog */
+  --rs-desk: #DFE5EA;
+  --rs-scrim: rgba(18, 32, 44, 0.36);
+
   /* Semantic Status */
-  --rs-success: #137333;
-  --rs-success-soft: #E6F4EA;
-  --rs-warning: #8C5E08;
-  --rs-warning-soft: #FEF7E0;
-  --rs-error: #C5221F;
-  --rs-error-soft: #FCE8E6;
-  --rs-highlight-bg: #FEF3C7;
-  --rs-highlight-text: #92400E;
+  --rs-success: #1F6B41;
+  --rs-success-soft: #E0F7E9;
+  --rs-warning: #84550F;
+  --rs-warning-soft: #FEF2D9;
+  --rs-error: #B32E2F;
+  --rs-error-soft: #FFEBEA;
+  --rs-highlight-bg: #FDF1C3;
+  --rs-highlight-text: #804810;
 
   /* Spreadsheet Canvas Specific */
-  --rs-selection-fill: rgba(26, 115, 232, 0.11);
+  --rs-selection-fill: rgba(16, 126, 183, 0.10);
   --rs-fill-handle-border: #FFFFFF;
-  --rs-marching-ants: #1F1F1F;
+  --rs-marching-ants: #1A2026;
   --rs-marching-ants-gap: #FFFFFF;
-  --rs-frozen-shadow: rgba(31, 31, 31, 0.14);
+  --rs-frozen-shadow: rgba(26, 32, 38, 0.14);
   --rs-scrollbar-gutter: 14px;
-  --rs-scroll-track: #F8F9FA;
-  --rs-scroll-track-border: #E1E3E1;
-  --rs-scroll-thumb: #C4C7C5;
-  --rs-scroll-thumb-hover: #9AA0A6;
-  --rs-scroll-thumb-active: #80868B;
-  --rs-lead-triangle: #B8BEC6;
-  --rs-find-match-wash: rgba(245, 158, 11, 0.19);
-  --rs-find-match-active-wash: rgba(245, 158, 11, 0.34);
-  --rs-find-match-border: #D97706;
+  --rs-scroll-track: #F7F9FA;
+  --rs-scroll-track-border: #E1E5E9;
+  --rs-scroll-thumb: #BAC2C8;
+  --rs-scroll-thumb-hover: #929DA6;
+  --rs-scroll-thumb-active: #737F88;
+  --rs-lead-triangle: #B2BCC4;
+  --rs-find-match-wash: rgba(232, 164, 40, 0.20);
+  --rs-find-match-active-wash: rgba(232, 164, 40, 0.38);
+  --rs-find-match-border: #B7791F;
 
   /* Peer Presence (12 slots — border matches active theme, tagFill >= 4.55:1 with #FFFFFF) */
   --rs-peer-0: #E53935;
@@ -165,20 +172,22 @@
   --rs-peer-11-tag: #D81B60;
   --rs-peer-11-fill: rgba(216, 27, 96, 0.14);
 
-  /* Elevation Shadows (warm-neutral downward light) */
-  --rs-shadow-e1: 0 1px 3px rgba(34, 30, 26, 0.08), 0 1px 2px rgba(34, 30, 26, 0.04);
-  --rs-shadow-e2: 0 8px 24px rgba(34, 30, 26, 0.14), 0 1px 4px rgba(34, 30, 26, 0.07);
-  --rs-shadow-e3: 0 16px 40px rgba(34, 30, 26, 0.18), 0 2px 8px rgba(34, 30, 26, 0.08);
+  /* Elevation Shadows (light from above, tinted like the neutrals) */
+  --rs-shadow-e1: 0 1px 2px rgba(15, 35, 50, 0.07);
+  --rs-shadow-e2: 0 10px 28px rgba(15, 35, 50, 0.14), 0 2px 6px rgba(15, 35, 50, 0.07);
+  --rs-shadow-e3: 0 20px 48px rgba(15, 35, 50, 0.18), 0 4px 10px rgba(15, 35, 50, 0.08);
 
   /* Motion Tokens (0ms for high-frequency grid ops; GPU-only transform/opacity) */
   --rs-duration-instant: 0ms;
-  --rs-duration-press: 90ms;
-  --rs-duration-hover: 140ms;
-  --rs-duration-popup-in: 160ms;
-  --rs-duration-popup-out: 110ms;
+  --rs-duration-press: 80ms;
+  --rs-duration-hover: 120ms;
+  --rs-duration-glide: 160ms;
+  --rs-duration-popup-in: 150ms;
+  --rs-duration-popup-out: 100ms;
   --rs-duration-dialog-in: 220ms;
-  --rs-duration-dialog-out: 160ms;
+  --rs-duration-dialog-out: 140ms;
   --rs-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --rs-ease-pop: cubic-bezier(0.34, 1.4, 0.64, 1);
   --rs-ease-in: cubic-bezier(0.4, 0, 1, 1);
   --rs-marching-ants-state: running;
 }
@@ -186,63 +195,70 @@
 [data-rs-theme="dark"] {
   color-scheme: dark;
 
-  /* Surfaces (Crisp Neutral Charcoal Dark — designed independently, never inverted) */
-  --rs-bg-page: #181A1D;
-  --rs-bg-surface: #1E2024;
-  --rs-bg-header: #26292E;
-  --rs-bg-subtle: #1B1D21;
-  --rs-bg-hover: #2A2E35;
-  --rs-bg-active: #32363E;
+  /* Surfaces (charcoal of the same hue — designed independently, never inverted) */
+  --rs-bg-page: #13171A;
+  --rs-bg-surface: #1A1F23;
+  --rs-bg-header: #22282D;
+  --rs-bg-subtle: #161A1F;
+  --rs-bg-hover: #283038;
+  --rs-bg-active: #303A44;
 
   /* Text */
-  --rs-text-primary: #F1F3F5;
-  --rs-text-label: #D5D8DF;
-  --rs-text-secondary: #B8BCC4;
-  --rs-text-muted: #C4C7CE;
-  --rs-text-disabled: #6E737D;
+  --rs-text-primary: #EEF0F3;
+  --rs-text-label: #D1D7DC;
+  --rs-text-secondary: #B4BCC3;
+  --rs-text-muted: #BCC3CB;
+  --rs-text-disabled: #6A737B;
 
   /* Gridlines & Borders */
-  --rs-gridline: #32363E;
-  --rs-border: #383D47;
-  --rs-border-strong: #484E5A;
-  --rs-border-control: #828894;
-  --rs-separator: #2F333B;
+  --rs-gridline: #2D3339;
+  --rs-border: #373E45;
+  --rs-border-strong: #454E58;
+  --rs-border-control: #808B95;
+  --rs-separator: #2C3238;
 
   /* Single Accent */
-  --rs-accent: #4C8DF6;
-  --rs-accent-strong: #1557B0;
-  --rs-accent-strong-hover: #174EA6;
-  --rs-accent-text: #8AB4F8;
-  --rs-accent-indicator: #669DF6;
-  --rs-accent-soft: #1F3047;
+  --rs-accent: #44A2D9;
+  --rs-accent-strong: #0C6797;
+  --rs-accent-strong-hover: #025884;
+  --rs-accent-text: #7EC8F2;
+  --rs-accent-indicator: #55AFE3;
+  --rs-accent-soft: #1C3A4E;
   --rs-on-accent: #FFFFFF;
 
+  /* Ember: the logo's rust, kept for brief signals (unsaved dot, loading edge), never for controls */
+  --rs-ember: #F18D57;
+
+  /* Desk behind paper previews, and the veil behind a dialog */
+  --rs-desk: #101418;
+  --rs-scrim: rgba(4, 8, 12, 0.56);
+
   /* Semantic Status */
-  --rs-success: #4CC38A;
-  --rs-success-soft: #162B21;
-  --rs-warning: #E2B93B;
-  --rs-warning-soft: #2E2617;
-  --rs-error: #F28B82;
-  --rs-error-soft: #362122;
-  --rs-highlight-bg: #3A2E18;
-  --rs-highlight-text: #FDD663;
+  --rs-success: #67CC95;
+  --rs-success-soft: #1E3328;
+  --rs-warning: #E4BB5F;
+  --rs-warning-soft: #3A2E1B;
+  --rs-error: #F1938C;
+  --rs-error-soft: #422626;
+  --rs-highlight-bg: #443416;
+  --rs-highlight-text: #F3D173;
 
   /* Spreadsheet Canvas Specific */
-  --rs-selection-fill: rgba(76, 141, 246, 0.18);
-  --rs-fill-handle-border: #1E2024;
-  --rs-marching-ants: #F1F3F5;
-  --rs-marching-ants-gap: #1E2024;
+  --rs-selection-fill: rgba(68, 162, 217, 0.17);
+  --rs-fill-handle-border: #1A1F23;
+  --rs-marching-ants: #EEF0F3;
+  --rs-marching-ants-gap: #1A1F23;
   --rs-frozen-shadow: rgba(0, 0, 0, 0.44);
   --rs-scrollbar-gutter: 14px;
-  --rs-scroll-track: #1B1F24;
-  --rs-scroll-track-border: #2D333B;
-  --rs-scroll-thumb: #5F6368;
-  --rs-scroll-thumb-hover: #80868B;
-  --rs-scroll-thumb-active: #BDC1C6;
-  --rs-lead-triangle: #484E5A;
-  --rs-find-match-wash: rgba(253, 214, 99, 0.22);
-  --rs-find-match-active-wash: rgba(253, 214, 99, 0.38);
-  --rs-find-match-border: #FDD663;
+  --rs-scroll-track: #161A1F;
+  --rs-scroll-track-border: #2C3238;
+  --rs-scroll-thumb: #535C65;
+  --rs-scroll-thumb-hover: #77828C;
+  --rs-scroll-thumb-active: #A9B2BB;
+  --rs-lead-triangle: #454E58;
+  --rs-find-match-wash: rgba(243, 209, 115, 0.22);
+  --rs-find-match-active-wash: rgba(243, 209, 115, 0.38);
+  --rs-find-match-border: #F3D173;
 
   /* Peer Presence Dark Borders (>= 3.50:1 on #2B2724) */
   --rs-peer-0: #E53935;
@@ -259,9 +275,9 @@
   --rs-peer-11: #DD3B76;
 
   /* Elevation Shadows */
-  --rs-shadow-e1: 0 1px 3px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.20);
-  --rs-shadow-e2: 0 8px 24px rgba(0, 0, 0, 0.45), 0 1px 4px rgba(0, 0, 0, 0.25);
-  --rs-shadow-e3: 0 16px 40px rgba(0, 0, 0, 0.50), 0 2px 8px rgba(0, 0, 0, 0.30);
+  --rs-shadow-e1: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --rs-shadow-e2: 0 10px 28px rgba(0, 0, 0, 0.46), 0 2px 6px rgba(0, 0, 0, 0.26);
+  --rs-shadow-e3: 0 20px 48px rgba(0, 0, 0, 0.52), 0 4px 10px rgba(0, 0, 0, 0.30);
 }
 
 /* Numeric alignment utility for row headers, numeric columns, status bar totals, and filter counts */
@@ -301,10 +317,11 @@
   [data-rs-theme="dark"] {
     --rs-duration-press: 0ms;
     --rs-duration-hover: 0ms;
-    --rs-duration-popup-in: 120ms;
-    --rs-duration-popup-out: 100ms;
-    --rs-duration-dialog-in: 120ms;
-    --rs-duration-dialog-out: 100ms;
+    --rs-duration-glide: 0ms;
+    --rs-duration-popup-in: 110ms;
+    --rs-duration-popup-out: 90ms;
+    --rs-duration-dialog-in: 110ms;
+    --rs-duration-dialog-out: 90ms;
     --rs-marching-ants-state: paused;
   }
 

@@ -111,10 +111,10 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   assert.equal(uiDiagnostics.baseAlpha, false, 'baseLayerCanvas MUST be opaque (alpha: false) for Windows ClearType Subpixel AA');
   assert.equal(uiDiagnostics.hasTransparentFgLayer, false, 'transparent fgLayerCanvas must be eliminated');
   assert.equal(uiDiagnostics.cellBg.toUpperCase(), '#FFFFFF');
-  assert.equal(uiDiagnostics.headerBg.toUpperCase(), '#F8F9FA');
-  assert.equal(uiDiagnostics.cellText.toUpperCase(), '#1F1F1F');
-  assert.equal(uiDiagnostics.scrollThumb.toUpperCase(), '#C4C7C5');
-  assert.equal(uiDiagnostics.scrollTrack.toUpperCase(), '#F8F9FA');
+  assert.equal(uiDiagnostics.headerBg.toUpperCase(), '#F4F7F9');
+  assert.equal(uiDiagnostics.cellText.toUpperCase(), '#1A2026');
+  assert.equal(uiDiagnostics.scrollThumb.toUpperCase(), '#BAC2C8');
+  assert.equal(uiDiagnostics.scrollTrack.toUpperCase(), '#F7F9FA');
 
   // --- Bug 1: Ctrl+E Flash Fill smart overwrite of pre-populated "0001" column ---
   await s.fill([

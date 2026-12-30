@@ -1615,9 +1615,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let protocol_ipc_token = router.ipc_token().to_string();
     let protocol_rt = router.tokio_handle();
 
-    // Crisp Neutral Studio Light page background `(248, 249, 250, 255)` = `#F8F9FA` prevents white flash.
+    // Light page background `(241, 244, 247, 255)` = `#F1F4F7` prevents white flash.
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_background_color((248, 249, 250, 255))
+        .with_background_color((241, 244, 247, 255))
         .with_clipboard(true)
         .with_asynchronous_custom_protocol(
             CUSTOM_PROTOCOL_NAME.to_string(),
@@ -2971,8 +2971,8 @@ fn apply_dispatch_outcome(
 
         HostSideEffect::SetWindowTheme { theme } => {
             let (bg, tao_theme) = match theme {
-                ActiveUiTheme::Light => ((248, 249, 250, 255), TaoTheme::Light), // #F8F9FA
-                ActiveUiTheme::Dark => ((24, 26, 29, 255), TaoTheme::Dark),      // #181A1D
+                ActiveUiTheme::Light => ((241, 244, 247, 255), TaoTheme::Light), // #F1F4F7
+                ActiveUiTheme::Dark => ((19, 23, 26, 255), TaoTheme::Dark),      // #13171A
             };
             window.set_theme(Some(tao_theme));
             let _ = webview.set_background_color(bg);

@@ -224,16 +224,16 @@ test('Bug 3 (T1b): 14px Google Sheets Docked Scrollbar Geometry, 40px/48px Min P
         o.y === sbIdle.headerHCss &&
         o.fillStyle.toUpperCase() === LIGHT_CANVAS_TOKENS.scrollTrack,
     ),
-    'vertical docked scrollbar track must paint #F8F9FA starting strictly below colHeaderHeightPx',
+    'vertical docked scrollbar track must paint scrollTrack starting strictly below colHeaderHeightPx',
   );
   assert.ok(
     main.ops.some(
       (o) => o.op === 'fill' && o.fillStyle.toUpperCase() === LIGHT_CANVAS_TOKENS.scrollThumb,
     ),
-    'idle pill thumb must paint #C4C7C5',
+    'idle pill thumb must paint scrollThumb',
   );
 
-  // 2. Hover expands pill from 8px -> 10px (#9AA0A6) and Active Drag -> 10px (#80868B) without busting grid cache!
+  // 2. Hover expands pill from 8px -> 10px (scrollThumbHover) and Active Drag -> 10px (scrollThumbActive) without busting grid cache!
   main.ops.length = 0;
   renderer.setHoveredScrollbar('y');
   renderer.renderNow();
@@ -243,7 +243,7 @@ test('Bug 3 (T1b): 14px Google Sheets Docked Scrollbar Geometry, 40px/48px Min P
     main.ops.some(
       (o) => o.op === 'fill' && o.fillStyle.toUpperCase() === LIGHT_CANVAS_TOKENS.scrollThumbHover,
     ),
-    'hovered pill thumb must paint #9AA0A6',
+    'hovered pill thumb must paint scrollThumbHover',
   );
 
   main.ops.length = 0;
@@ -253,7 +253,7 @@ test('Bug 3 (T1b): 14px Google Sheets Docked Scrollbar Geometry, 40px/48px Min P
     main.ops.some(
       (o) => o.op === 'fill' && o.fillStyle.toUpperCase() === LIGHT_CANVAS_TOKENS.scrollThumbActive,
     ),
-    'active-drag pill thumb must paint #80868B',
+    'active-drag pill thumb must paint scrollThumbActive',
   );
 
   // 3. Dark Mode tokens (#1B1F24 track, #2D333B border, #BDC1C6 active drag)

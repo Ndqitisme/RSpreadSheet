@@ -176,19 +176,19 @@ test('Hex <-> ARGB u32 conversion matches Rust CellInkMap/FrameEncoder 0xAARRGGB
   assert.deepEqual(toRustThemeArgs(LIGHT_CANVAS_TOKENS), {
     darkMode: false,
     cellBack: 0xffffffff,
-    cellText: 0xff1f1f1f,
-    darkInk: 0xff1f1f1f,
-    lightInk: 0xfff1f3f5,
-    gridLine: 0xffdcdfe4,
+    cellText: 0xff1a2026,
+    darkInk: 0xff1a2026,
+    lightInk: 0xffeef0f3,
+    gridLine: 0xffdce0e4,
   });
 
   assert.deepEqual(toRustThemeArgs(DARK_CANVAS_TOKENS), {
     darkMode: true,
-    cellBack: 0xff1e2024,
-    cellText: 0xfff1f3f5,
-    darkInk: 0xff1f1f1f,
-    lightInk: 0xfff1f3f5,
-    gridLine: 0xff32363e,
+    cellBack: 0xff1a1f23,
+    cellText: 0xffeef0f3,
+    darkInk: 0xff1a2026,
+    lightInk: 0xffeef0f3,
+    gridLine: 0xff2d3339,
   });
 });
 
@@ -199,11 +199,11 @@ test('WCAG luminance and alpha-composited contrast math matches W3C reference va
   assert.equal(Number(wcagContrastRatio('#22252A', '#FFFFFF').toFixed(2)), 15.37);
   assert.equal(
     Number(wcagContrastRatio(LIGHT_CANVAS_TOKENS.cellText, LIGHT_CANVAS_TOKENS.cellBg).toFixed(2)),
-    16.48,
+    16.43,
   );
   assert.equal(
     Number(wcagContrastRatio(DARK_CANVAS_TOKENS.cellText, DARK_CANVAS_TOKENS.cellBg).toFixed(2)),
-    14.67,
+    14.55,
   );
   // Translucent black (50%) over white composites to ~#808080 -> ~3.95:1
   const semiBlackRatio = wcagContrastRatio('rgba(0, 0, 0, 0.5)', '#FFFFFF');
@@ -218,8 +218,8 @@ test('resolveThemeTokens merges overrides cleanly without mutating presets', () 
   assert.equal(custom.mode, 'dark');
   assert.equal(custom.accent, '#58A6FF');
   assert.equal(custom.cellBg, '#282421');
-  assert.equal(DARK_CANVAS_TOKENS.accent, '#4C8DF6');
-  assert.equal(DARK_CANVAS_TOKENS.cellBg, '#1E2024');
+  assert.equal(DARK_CANVAS_TOKENS.accent, '#44A2D9');
+  assert.equal(DARK_CANVAS_TOKENS.cellBg, '#1A1F23');
 });
 
 test('getPeerPresenceColor wraps slots and hashes identities deterministically', () => {
