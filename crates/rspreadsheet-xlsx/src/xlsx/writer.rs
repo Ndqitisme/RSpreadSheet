@@ -604,12 +604,14 @@ pub fn write_xlsx_bytes_with_xf0(
 
     // 2. Pre-resolve exported formulas across all worksheets without materializing a full-sheet
     //    populated-cells `Vec` (zero intermediate cell copies on multi-million-cell workbooks!).
-    let mut resolved_formulas: CoordHashMap<CellCoord, FormulaExport> = CoordHashMap::default();
+    let mut resolved_formulas: Vec<Vec<(CellCoord, FormulaExport)>> =
+        Vec::with_capacity(wb.sheets.len());
     let mut any_dynamic_array = false;
     let mut any_spill_error = false;
     let mut any_calc_error = false;
 
     for sh in &wb.sheets {
+        let mut sheet_formulas = Vec::new();
         sh.for_each_populated_cell(|_, _, rid, cid, cell| {
             match cell.value {
                 CellValue::Error(CellError::Spill) => any_spill_error = true,
@@ -623,10 +625,11 @@ pub fn write_xlsx_bytes_with_xf0(
                     if fe.is_dynamic_array {
                         any_dynamic_array = true;
                     }
-                    resolved_formulas.insert(coord, fe);
+                    sheet_formulas.push((coord, fe));
                 }
             }
         });
+        resolved_formulas.push(sheet_formulas);
     }
 
     // 3. Build or non-destructively merge `xl/metadata.xml` (`XLDAPR` + `XLRICHVALUE`) and
@@ -1455,7 +1458,7 @@ pub fn write_xlsx_bytes_with_xf0(
             &style_to_xf,
             &dxf_index_map,
             &filter_color_dxf_map,
-            &resolved_formulas,
+            &resolved_formulas[idx],
             xldapr_cm_idx,
             rich_error_vms,
             sh_cell_meta,
@@ -2115,7 +2118,7 @@ fn write_worksheet_xml_to<W: Write>(
     style_to_xf: &[u32],
     dxf_index_map: &HashMap<usize, u32>,
     filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
-    resolved_formulas: &CoordHashMap<CellCoord, FormulaExport>,
+    resolved_formulas: &[(CellCoord, FormulaExport)],
     xldapr_cm_idx: Option<u32>,
     rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
@@ -2705,6 +2708,37 @@ fn collect_custom_col_runs(sh: &SheetStore) -> Vec<(u32, u32, rspreadsheet_model
     runs
 }
 
+/// Finds the formulas of a sheet, which are asked for in the order they are listed in. An index is
+/// only built once a cell is out of that order.
+struct FormulaCursor<'a> {
+    list: &'a [(CellCoord, FormulaExport)],
+    next: usize,
+    index: Option<CoordHashMap<CellCoord, usize>>,
+}
+
+impl<'a> FormulaCursor<'a> {
+    fn new(list: &'a [(CellCoord, FormulaExport)]) -> Self {
+        Self {
+            list,
+            next: 0,
+            index: None,
+        }
+    }
+
+    fn find(&mut self, coord: CellCoord) -> Option<&'a FormulaExport> {
+        let list = self.list;
+        if !list.get(self.next).is_some_and(|(c, _)| *c == coord) {
+            let index = self.index.get_or_insert_with(|| {
+                list.iter().enumerate().map(|(i, (c, _))| (*c, i)).collect()
+            });
+            self.next = *index.get(&coord)?;
+        }
+        let (_, export) = list.get(self.next)?;
+        self.next += 1;
+        Some(export)
+    }
+}
+
 fn push_uint(out: &mut String, mut n: u64) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
@@ -2783,7 +2817,7 @@ fn write_sheet_data_section<W: Write>(
     wb: &Workbook,
     sh: &SheetStore,
     style_to_xf: &[u32],
-    resolved_formulas: &CoordHashMap<CellCoord, FormulaExport>,
+    resolved_formulas: &[(CellCoord, FormulaExport)],
     xldapr_cm_idx: Option<u32>,
     rich_error_vms: RichErrorVmIndices,
     sh_cell_meta: Option<&HashMap<(RowId, ColId), PreservedCellMeta>>,
@@ -2816,8 +2850,8 @@ fn write_sheet_data_section<W: Write>(
     // written as inline formula strings (`t="str"`) rather than Shared Strings (`t="s"`), matching
     // Excel's cached spill representation and avoiding `#VALUE!` in manual calculation mode.
     let mut spill_rects: Vec<VisualRect> = Vec::new();
-    for (coord, fe) in resolved_formulas {
-        if coord.sheet == sh.id && (fe.is_dynamic_array || fe.spill_ref.is_some()) {
+    for (_, fe) in resolved_formulas {
+        if fe.is_dynamic_array || fe.spill_ref.is_some() {
             if let Some(ref sref) = fe.spill_ref {
                 if let Some(rect) = parse_a1_range_or_cell(sref) {
                     if !rect.is_single_cell() {
@@ -2864,6 +2898,7 @@ fn write_sheet_data_section<W: Write>(
     }
 
     let mut row_cells: Vec<(u32, ColId, CellView)> = Vec::new();
+    let mut formulas = FormulaCursor::new(resolved_formulas);
     // Each row is put together here and handed over whole: a cell holds only names, digits and
     // escaped text, which needs neither the XML writer nor `write!`.
     let mut line = String::with_capacity(4096);
@@ -2958,9 +2993,7 @@ fn write_sheet_data_section<W: Write>(
             }
 
             let coord = CellCoord::new(sh.id, crid, ccid);
-            let f_export = cell_view
-                .formula
-                .and_then(|_| resolved_formulas.get(&coord));
+            let f_export = cell_view.formula.and_then(|_| formulas.find(coord));
             let header_override = table_header_overrides
                 .and_then(|m| m.get(&(vr, vc)))
                 .filter(|_| f_export.is_none());
