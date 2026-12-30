@@ -15,6 +15,7 @@ pub mod functions;
 pub mod graph;
 pub mod parser;
 pub mod value;
+mod watchers;
 pub mod xlfn;
 
 pub use ast::{

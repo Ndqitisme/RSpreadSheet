@@ -820,23 +820,25 @@ fn adjust_pending_tail_over_slice<Id: StableAxisId>(
     Some(target)
 }
 
-/// Retains the exact `StableId` span for materialized range coordinates via shared `Arc<[Id]>`,
+/// Retains the exact `StableId` span for materialized range coordinates via shared `Arc<[Id]>`
+/// (one copy of the axis for all the long ranges on it, see [`AxisIndex::shared_order`]),
 /// so deleting boundary rows or columns directly on `SheetStore` (whether 80 rows or 2,500+ rows
 /// on `> 4,096`-row spans!) shrinks `A101:A5100 -> A36:A2900` and `A1:A5000 -> A1:A2870`
 /// without ever expanding outward past the original range boundaries, turning into `#REF!`
 /// only when the entire span is deleted.
 #[derive(Clone, Debug)]
 pub struct AxisSpanWitness<Id> {
-    pub head: Arc<[Id]>,
-    pub tail: Arc<[Id]>,
+    order: Arc<[Id]>,
+    /// The span within `order`, without its end.
+    span: (u32, u32),
     captured_epoch: u64,
 }
 
 impl<Id> Default for AxisSpanWitness<Id> {
     fn default() -> Self {
         Self {
-            head: Arc::from([]),
-            tail: Arc::from([]),
+            order: Arc::from([]),
+            span: (0, 0),
             captured_epoch: 0,
         }
     }
@@ -859,6 +861,8 @@ impl<Id> Hash for AxisSpanWitness<Id> {
 impl<Id: StableAxisId> AxisSpanWitness<Id> {
     /// Legacy window constant preserved for API compatibility.
     pub const CAP: usize = 2048;
+    /// Spans up to this many entries always get a copy of their own.
+    const SHORT: u32 = 64;
 
     /// Captures all materialized `StableId`s across `[idx1.min(idx2) ..= idx1.max(idx2)]`.
     pub fn capture(axis: Option<&AxisIndex<Id>>, idx1: u32, idx2: u32) -> Self {
@@ -874,11 +878,19 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
             return Self::default();
         }
         let clamped_hi = hi.min(ax.len() - 1);
-        let full = ax.as_slice();
-        let slice = &full[lo as usize..=clamped_hi as usize];
+        let len = clamped_hi - lo + 1;
+        // A shared copy lives as long as any range that uses it, so a range much shorter than the
+        // axis takes one only if it is there already.
+        let shared = (len > Self::SHORT)
+            .then(|| ax.shared_order(clamped_hi + 1, len < ax.len() / 4))
+            .flatten();
+        let (order, span) = match shared {
+            Some(order) => (order, (lo, clamped_hi + 1)),
+            None => (Arc::from(&ax.as_slice()[lo as usize..=clamped_hi as usize]), (0, len)),
+        };
         Self {
-            head: Arc::from(slice),
-            tail: Arc::from([]),
+            order,
+            span,
             captured_epoch: ax.layout_epoch(),
         }
     }
@@ -891,21 +903,24 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
             return false;
         }
         if ax.is_empty() {
-            return self.head.is_empty();
+            return self.is_empty();
         }
         let lo = idx1.min(idx2);
         let hi = idx1.max(idx2);
         if lo >= ax.len() {
-            return self.head.is_empty();
+            return self.is_empty();
         }
         let clamped_hi = hi.min(ax.len() - 1);
-        let expected_len = (clamped_hi - lo + 1) as usize;
-        self.head.len() == expected_len && self.tail.is_empty()
+        self.span.1 - self.span.0 == clamped_hi - lo + 1
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.tail.is_empty()
+        self.span.0 == self.span.1
+    }
+
+    fn ids(&self) -> &[Id] {
+        &self.order[self.span.0 as usize..self.span.1 as usize]
     }
 
     fn min_max_alive(&self, ax: &AxisIndex<Id>) -> Option<(u32, u32)> {
@@ -913,14 +928,7 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
         let mut max_v = 0u32;
         let mut any_alive = false;
 
-        for &id in self.head.iter() {
-            if let Some(v) = ax.index_of(id) {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-                any_alive = true;
-            }
-        }
-        for &id in self.tail.iter() {
+        for &id in self.ids() {
             if let Some(v) = ax.index_of(id) {
                 min_v = min_v.min(v);
                 max_v = max_v.max(v);

@@ -24,6 +24,7 @@ use crate::eval::{
 use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
 use crate::value::{Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv};
+use crate::watchers::WatcherList;
 
 /// Bound range watched by a formula cell so insertions/edits anywhere inside the live rectangle
 /// mark the dependent formula dirty in `O(watchers_on_sheet)` without expanding `1,048,576` point edges.
@@ -797,9 +798,9 @@ pub struct CalcGraph {
     /// Reverse point-dependency edges: `precedent -> {dependent_formulas}`.
     point_dependents: CoordHashMap<CellCoord, SmallDepSet>,
     /// Per-sheet static range watchers: `sheet_id -> [(dependent_formula, watched_range)]`.
-    range_watchers: HashMap<SheetId, Vec<(CellCoord, WatchedBoundRange)>>,
+    range_watchers: HashMap<SheetId, WatcherList<WatchedBoundRange>>,
     /// Per-sheet runtime dynamic range watchers (`INDIRECT` / `OFFSET` / `SUMIF` / `AVERAGEIF`): `sheet_id -> [(dependent, rect)]`.
-    dynamic_watchers: HashMap<SheetId, Vec<(CellCoord, VisualRect)>>,
+    dynamic_watchers: HashMap<SheetId, WatcherList<VisualRect>>,
     /// Spill-reference watchers (`A1#`): `spill_anchor -> {dependent_formulas}`.
     spill_dependents: CoordHashMap<CellCoord, SmallDepSet>,
     /// Formulas invoking volatile functions (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
@@ -1700,6 +1701,9 @@ impl CalcGraph {
         for fid in fids {
             let owner = self.formulas[&fid].owner;
             let orig_arc = Arc::clone(&self.formulas[&fid].ast);
+            if !removal_may_change_ast(wb, owner.sheet, target_sheet, sheet, true, runs, &orig_arc) {
+                continue;
+            }
             let mut ast_clone = (*orig_arc).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
@@ -1722,7 +1726,7 @@ impl CalcGraph {
             );
             if changed {
                 captured.push((owner, orig_arc));
-                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+                self.replace_entry_ast_and_static_edges(wb, fid, Arc::new(ast_clone));
             }
         }
         captured
@@ -1761,6 +1765,9 @@ impl CalcGraph {
         for fid in fids {
             let owner = self.formulas[&fid].owner;
             let orig_arc = Arc::clone(&self.formulas[&fid].ast);
+            if !removal_may_change_ast(wb, owner.sheet, target_sheet, sheet, false, runs, &orig_arc) {
+                continue;
+            }
             let mut ast_clone = (*orig_arc).clone();
             let mut changed = false;
             upgrade_ast_pending_tails_on_sheet(
@@ -1783,7 +1790,7 @@ impl CalcGraph {
             );
             if changed {
                 captured.push((owner, orig_arc));
-                self.replace_entry_ast_and_static_edges(wb, fid, ast_clone);
+                self.replace_entry_ast_and_static_edges(wb, fid, Arc::new(ast_clone));
             }
         }
         captured
@@ -1802,7 +1809,7 @@ impl CalcGraph {
                 if let Some(entry) = self.formulas.get(&fid) {
                     inverse.push((coord, Arc::clone(&entry.ast)));
                 }
-                self.replace_entry_ast_and_static_edges(wb, fid, (*target_ast).clone());
+                self.replace_entry_ast_and_static_edges(wb, fid, target_ast);
             }
         }
         inverse
@@ -1856,37 +1863,30 @@ impl CalcGraph {
         &mut self,
         wb: &Workbook,
         fid: FormulaId,
-        new_ast: ExprAst,
+        new_ast: Arc<ExprAst>,
     ) {
-        let Some(old_entry) = self.formulas.get(&fid).cloned() else {
+        // Out of the table while its edges change, so that neither the entry nor its AST is copied.
+        let Some(mut entry) = self.formulas.remove(&fid) else {
             return;
         };
-        self.detach_static_edges(&old_entry);
+        self.detach_static_edges(&entry);
         let mut pts = Vec::new();
         let mut rngs = Vec::new();
         let mut sps = Vec::new();
-        let split = collect_static_precedents(
-            wb,
-            old_entry.owner,
-            &new_ast,
-            &mut pts,
-            &mut rngs,
-            &mut sps,
-        );
+        let split =
+            collect_static_precedents(wb, entry.owner, &new_ast, &mut pts, &mut rngs, &mut sps);
         if ast_has_pending_tail_or_named_sheet(&new_ast) {
             self.pending_tail_fids.insert(fid);
         } else {
             self.pending_tail_fids.remove(&fid);
         }
-        if let Some(entry_mut) = self.formulas.get_mut(&fid) {
-            entry_mut.ast = Arc::new(new_ast);
-            entry_mut.uncond_points_len = split.uncond_points_u16(pts.len());
-            entry_mut.has_conditional_branch = split.has_conditional_branch;
-            entry_mut.static_point_precedents = pts.into_boxed_slice();
-            entry_mut.set_static_rare(rngs, split.uncond_ranges_len, sps, split.uncond_spills_len);
-        }
-        let updated = self.formulas[&fid].clone();
-        self.attach_static_edges(&updated);
+        entry.ast = new_ast;
+        entry.uncond_points_len = split.uncond_points_u16(pts.len());
+        entry.has_conditional_branch = split.has_conditional_branch;
+        entry.static_point_precedents = pts.into_boxed_slice();
+        entry.set_static_rare(rngs, split.uncond_ranges_len, sps, split.uncond_spills_len);
+        self.attach_static_edges(&entry);
+        self.formulas.insert(fid, entry);
     }
 
     /// Returns the active [`VisualRect`] of a spilled dynamic-array anchor cell (if currently spilled without `#SPILL!`).
@@ -2146,6 +2146,21 @@ impl CalcGraph {
         fid
     }
 
+    /// Whether binding the same AST to `owner` again would change nothing: the formula neither
+    /// spills nor takes part in a cycle, and its last calculation added no ranges of its own.
+    pub fn is_settled_binding(&self, owner: CellCoord, fid: FormulaId) -> bool {
+        self.cell_to_fid.get(&owner) == Some(&fid)
+            && !self.active_circulars.contains(&owner)
+            && !self.spills.contains_key(&owner)
+            && !self.circular_spill_ghosts.contains_key(&owner)
+            && self.formulas.get(&fid).is_some_and(|entry| {
+                entry.dynamic_deps().is_empty()
+                    && entry.dynamic_spills().is_empty()
+                    && !entry.last_was_dynamic_array
+                    && !entry.ast.is_static_dynamic_array()
+            })
+    }
+
     /// Cells to calculate again because rows were hidden or shown since the last call.
     pub fn take_hidden_row_readers(&mut self, wb: &Workbook) -> Vec<(SheetId, RowId, ColId)> {
         if self.hidden_row_readers.is_empty() {
@@ -2187,7 +2202,7 @@ impl CalcGraph {
         if let Some(known) = known.filter(|k| k.axes == axes) {
             return known;
         }
-        let watchers = self.range_watchers.get(&sheet.id).map_or(&[][..], Vec::as_slice);
+        let watchers = self.range_watchers.get(&sheet.id).map_or(&[][..], |list| &list[..]);
         let resolved = Arc::new(WatchedRects::build(axes, sheet, watchers));
         if let Ok(mut all) = self.watched_rects.write() {
             all.insert(sheet.id, Arc::clone(&resolved));
@@ -2229,7 +2244,7 @@ impl CalcGraph {
         }
         for (sid, _) in entry.static_ranges() {
             if let Some(vec) = self.range_watchers.get_mut(sid) {
-                vec.retain(|(dep, _)| *dep != entry.owner);
+                vec.remove_owner(&entry.owner);
             }
         }
         for sp in entry.static_spills() {
@@ -2245,7 +2260,7 @@ impl CalcGraph {
     fn detach_dynamic_edges(&mut self, entry: &FormulaEntry) {
         for dep in entry.dynamic_deps() {
             if let Some(vec) = self.dynamic_watchers.get_mut(&dep.sheet) {
-                vec.retain(|(owner, _)| *owner != entry.owner);
+                vec.remove_owner(&entry.owner);
             }
         }
         for sp in entry.dynamic_spills() {
@@ -2277,7 +2292,7 @@ impl CalcGraph {
         let old_spills: Vec<CellCoord> = entry.dynamic_spills().to_vec();
         for dep in &old_dyn {
             if let Some(vec) = self.dynamic_watchers.get_mut(&dep.sheet) {
-                vec.retain(|(ow, _)| *ow != owner);
+                vec.remove_owner(&owner);
             }
         }
         for sp in &old_spills {
@@ -5311,7 +5326,7 @@ impl CalcGraph {
                 self.pending_tail_fids.remove(&fid);
             }
             if changed || has_struct_ref {
-                let updated_ast = (*self.formulas[&fid].ast).clone();
+                let updated_ast = Arc::clone(&self.formulas[&fid].ast);
                 self.replace_entry_ast_and_static_edges(wb, fid, updated_ast);
             }
         }
@@ -6176,6 +6191,54 @@ fn upgrade_ast_axes(
             _ => {}
         }
     }
+}
+
+/// Whether removing `runs` from `target_sheet` can change this formula: it holds a range there, a
+/// reference past the end of the grid, or one into the removed rows (`rows_axis`) or columns.
+fn removal_may_change_ast(
+    wb: &Workbook,
+    owner_sheet: SheetId,
+    target_sheet: SheetId,
+    st: &rspreadsheet_model::SheetStore,
+    rows_axis: bool,
+    runs: &[IndexRun],
+    root_ast: &ExprAst,
+) -> bool {
+    let removed = |at: Option<u32>| at.map_or(true, |at| surviving_span(runs, at, at).is_none());
+    let mut stack = vec![root_ast];
+    while let Some(ast) = stack.pop() {
+        match ast {
+            ExprAst::CellRef(cr) => {
+                let removed = match (rows_axis, &cr.row, &cr.col) {
+                    (true, BoundAxis::Live { id, .. }, _) => removed(st.rows.index_of(*id)),
+                    (false, _, BoundAxis::Live { id, .. }) => removed(st.cols.index_of(*id)),
+                    _ => true,
+                };
+                if removed && resolve_local_sheet_id(wb, owner_sheet, &cr.sheet) == Some(target_sheet)
+                {
+                    return true;
+                }
+            }
+            ExprAst::RangeRef(rr) => {
+                if resolve_local_sheet_id(wb, owner_sheet, &rr.sheet) == Some(target_sheet) {
+                    return true;
+                }
+            }
+            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
+            ExprAst::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            ExprAst::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(c) = func {
+                    stack.push(c);
+                }
+                stack.extend(args);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Checkpoints any `PendingTail` coordinates targeting `target_sheet` immediately BEFORE
