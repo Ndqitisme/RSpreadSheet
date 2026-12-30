@@ -28,6 +28,7 @@ use crate::document_manager::{
     MAX_DESKTOP_OPEN_FILE_BYTES, PreparedFileOpen, PreparedLanReload, TabId, execute_disk_save,
     execute_lan_session_restore, execute_recovery_restore, prepare_file_for_open,
     prepare_file_for_open_hydrated, prepare_lan_reload_from_disk, resolve_default_app_data_dir,
+    same_file_path,
 };
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
@@ -953,25 +954,52 @@ impl DialogLifecycleGuard {
 ///
 /// Ensures a slower earlier background open finishing after a newer open or manual tab switch
 /// commits its tab in the background (`activate = false`) without stealing `active_tab_id`.
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub struct AsyncOpenTracker {
     latest_gen: u64,
+    last_issued_gen: u64,
+    /// Files being read right now, by the generation that reads them.
+    in_flight: Vec<(u64, PathBuf)>,
 }
 
 impl AsyncOpenTracker {
     /// Allocates a new generation token when starting an async background file open.
     #[inline]
     pub fn begin_async_open(&mut self) -> u64 {
-        self.latest_gen = self.latest_gen.saturating_add(1);
+        self.last_issued_gen = self.last_issued_gen.saturating_add(1);
+        self.latest_gen = self.last_issued_gen;
         self.latest_gen
+    }
+
+    /// Records the files that `open_gen` is reading, until [`Self::finish_async_open`].
+    pub fn track_paths(&mut self, open_gen: u64, paths: &[PathBuf]) {
+        self.in_flight
+            .extend(paths.iter().map(|path| (open_gen, path.clone())));
+    }
+
+    /// When `path` is already being read, gives the focus back to that read and returns `true`: a
+    /// second click must not read the file twice.
+    pub fn join_in_flight(&mut self, path: &Path) -> bool {
+        let joined = self
+            .in_flight
+            .iter()
+            .find(|(_, reading)| same_file_path(reading, path))
+            .map(|(open_gen, _)| *open_gen);
+        if let Some(open_gen) = joined {
+            self.latest_gen = open_gen;
+        }
+        joined.is_some()
+    }
+
+    pub fn finish_async_open(&mut self, open_gen: u64) {
+        self.in_flight.retain(|(reading, _)| *reading != open_gen);
     }
 
     /// Invalidates activation for any in-flight async file opens when the user explicitly
     /// creates, switches, closes, or restores a tab before those opens complete.
     #[inline]
     pub fn notify_manual_tab_focus_change(&mut self) -> u64 {
-        self.latest_gen = self.latest_gen.saturating_add(1);
-        self.latest_gen
+        self.begin_async_open()
     }
 
     /// Returns `true` iff `open_gen` is still the most recent focus-claiming action.
@@ -1521,6 +1549,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         None
     } else {
         let cli_open_gen = initial_async_tracker.begin_async_open();
+        initial_async_tracker.track_paths(cli_open_gen, &initial_files);
         let first_name = initial_files
             .first()
             .and_then(|p| p.file_name())
@@ -2009,9 +2038,14 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             // Push active initial tab bytes right after UI bootstraps
                             let active_opt = {
                                 let mut r = router_rc.borrow_mut();
-                                r.docs
-                                    .active_tab_id()
-                                    .and_then(|id| r.docs.switch_tab(id).ok())
+                                let hydrated = r.use_shared_buffer_transport;
+                                r.docs.active_tab_id().and_then(|id| {
+                                    if hydrated {
+                                        r.docs.switch_tab_hydrated(id).ok()
+                                    } else {
+                                        r.docs.switch_tab(id).ok()
+                                    }
+                                })
                             };
                             if let Some(opened) = active_opt {
                                 deliver_opened_tab_to_ui(
@@ -3439,7 +3473,25 @@ fn spawn_async_open_files(
     is_open_path_rpc: bool,
     replace_clean_initial_blank: bool,
 ) {
+    let mut open_tab = None;
+    let mut unread = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Some(tab_id) = router_rc.borrow_mut().docs.reopen_file_tab(&path) {
+            open_tab = Some(tab_id);
+        } else if !async_open_tracker_rc.borrow_mut().join_in_flight(&path) {
+            unread.push(path);
+        }
+    }
+    let paths = unread;
+    if paths.is_empty() {
+        focus_already_open_file(webview, router_rc, open_tab, request_id);
+        return;
+    }
+
     let open_gen = async_open_tracker_rc.borrow_mut().begin_async_open();
+    async_open_tracker_rc
+        .borrow_mut()
+        .track_paths(open_gen, &paths);
     let first_name = paths
         .first()
         .and_then(|p| p.file_name())
@@ -3475,6 +3527,48 @@ fn spawn_async_open_files(
             results,
         });
     });
+}
+
+/// Answers an open request that has nothing left to read: every file already has a tab, or is being
+/// read for an earlier request. The page switches to the tab itself, so a live tab keeps its unsaved
+/// edits and Undo history.
+fn focus_already_open_file(
+    webview: &WebView,
+    router_rc: &Rc<RefCell<IpcRouter>>,
+    open_tab: Option<TabId>,
+    request_id: Option<String>,
+) {
+    // The response goes first: the page ignores tab switches while its open dialog is pending.
+    if let Some(rid) = request_id {
+        let (tabs, active_id) = {
+            let r = router_rc.borrow();
+            (r.docs.list_tabs(), r.docs.active_tab_id().map(|t| t.0))
+        };
+        let resp = IpcResponse::ok(
+            rid,
+            json!({
+                "cancelled": false,
+                "openedCount": 0,
+                "tabs": tabs,
+                "activeTabId": active_id,
+                "delivery": "already-open",
+            }),
+        );
+        if let Ok(s) = serde_json::to_string(&resp) {
+            let _ = post_json_to_webview(webview, &s);
+        }
+    }
+    if let Some(tab_id) = open_tab {
+        let focus_ev = json!({
+            "type": "event",
+            "event": "desktop-focus-tab",
+            "payload": {
+                "tabId": tab_id.0,
+                "recentFiles": router_rc.borrow().docs.list_recent_files(),
+            }
+        });
+        let _ = post_json_to_webview(webview, &focus_ev.to_string());
+    }
 }
 
 fn emit_desktop_load_end(webview: &WebView) {
@@ -3527,6 +3621,9 @@ fn handle_prepared_external_files(
     results: Vec<(PathBuf, Result<PreparedFileOpen, DocumentError>)>,
 ) {
     let activate = async_open_tracker_rc.borrow().should_activate(open_gen);
+    async_open_tracker_rc
+        .borrow_mut()
+        .finish_async_open(open_gen);
 
     if is_open_path_rpc {
         let Some(rid) = request_id else {

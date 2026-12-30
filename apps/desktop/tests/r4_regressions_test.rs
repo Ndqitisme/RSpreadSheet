@@ -354,6 +354,21 @@ fn l4_5_async_open_tracker_and_background_commit_prevent_stale_focus_steal() {
         "manual tab switch/new/close/restore must prevent in-flight async open from stealing focus"
     );
 
+    // 2b. A second click on a file that is still being read joins that read instead of starting another
+    let report = std::path::PathBuf::from("C:\\Data\\Report.xlsx");
+    let gen_report = tracker.begin_async_open();
+    tracker.track_paths(gen_report, std::slice::from_ref(&report));
+    let gen_other = tracker.begin_async_open();
+    assert!(!tracker.should_activate(gen_report));
+    assert!(tracker.join_in_flight(std::path::Path::new("c:/data/REPORT.xlsx")));
+    assert!(
+        tracker.should_activate(gen_report) && !tracker.should_activate(gen_other),
+        "the file clicked last takes the focus"
+    );
+    assert!(tracker.begin_async_open() > gen_other, "generations are never reused");
+    tracker.finish_async_open(gen_report);
+    assert!(!tracker.join_in_flight(&report), "a finished read cannot be joined");
+
     // 3. `commit_prepared_file_with_activation(..., activate = false)` adds tab in background
     //    without changing `active_tab_id`, and `SendSharedBuffer.from_async_open` distinguishes
     //    async file opens (`true`) from synchronous tab switches (`false`).

@@ -6,7 +6,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { dataDir, startApp } from './app.mjs';
@@ -249,6 +249,38 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   );
   assert.equal(await s.show(0, 0), 'Mã đơn', 'closing Tab 2 returns to live Tab 1 with 0 reload');
   assert.equal(await s.show(3, 2), '0003', 'Tab 1 Flash Fill results remain intact');
+});
+
+test('opening a file twice reads it once, and opening an open file keeps its unsaved edits', async (t) => {
+  const data = dataDir('desktop-open-twice');
+  const path = `${data}\\hai-lan.csv`;
+  writeFileSync(path, 'mã,số\nA,1\n');
+  mkdirSync(`${data}/RSpreadsheet`, { recursive: true });
+  const recent = { path, title: 'hai-lan.csv', folderDisplay: 'data', formatBadge: 'CSV', lastOpenedUnixMs: 1 };
+  writeFileSync(`${data}/RSpreadsheet/recent-files.json`, JSON.stringify([recent]));
+  const s = await startApp(t, `"${exe}"`, data, { stayOnStartScreen: true });
+  await s.page.evaluate(() => {
+    window.__deliveries = 0;
+    window.chrome.webview.addEventListener('sharedbufferreceived', () => (window.__deliveries += 1));
+  });
+  const openRecent = s.page.locator('#rs-recent-list .rs-recent-open-btn').first();
+  await openRecent.dblclick();
+  await s.page.waitForFunction(() => document.querySelectorAll('.rs-doc-tab').length === 1);
+  await tabMounted(s.page);
+  assert.equal(await s.show(1, 0), 'A');
+  await s.click(3, 0);
+  await s.type('chưa lưu');
+
+  await s.page.locator('#btn-template-gallery').click();
+  await openRecent.click();
+  await s.page.waitForFunction(() => document.getElementById('rs-start-screen')?.hidden === true);
+  await s.page.waitForTimeout(1000);
+  assert.equal(await s.show(3, 0), 'chưa lưu');
+  assert.equal(await s.page.locator('.rs-doc-tab').count(), 1);
+  assert.equal(await s.page.evaluate(() => window.__deliveries), 1, 'the workbook is sent to the page once');
+  await s.keys.press('Control+z');
+  await s.settle();
+  assert.equal(await s.show(3, 0), '', 'Undo history survives');
 });
 
 test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent persistence, last-tab close, and CLI file open', async (t) => {

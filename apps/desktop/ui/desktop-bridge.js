@@ -5241,6 +5241,15 @@ async function bootstrap() {
         case 'desktop-load-end':
           releaseHostLoadingIndicator(false);
           break;
+        case 'desktop-focus-tab':
+          if (Array.isArray(msg.payload?.recentFiles)) {
+            recentFiles = msg.payload.recentFiles;
+            renderRecentFilesList();
+          }
+          startScreenOverlayOpen = false;
+          syncWorkspaceChromeState();
+          void switchToTab(msg.payload?.tabId);
+          break;
         case 'desktop-tabs-changed':
           syncTabStateFromResult(msg.payload);
           break;

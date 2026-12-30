@@ -1141,6 +1141,15 @@ fn clean_windows_path_string(raw: &str) -> String {
     out
 }
 
+/// Whether two paths name the same file, ignoring letter case, separators and `\\?\` prefixes.
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    let key = |path: &Path| {
+        let absolute = make_absolute_best_effort(path).unwrap_or_else(|_| path.to_path_buf());
+        normalize_path_for_compare(&absolute)
+    };
+    key(a) == key(b)
+}
+
 fn normalize_path_for_compare(path: &Path) -> String {
     let cleaned = clean_windows_path_string(&path.to_string_lossy());
     let raw = if cleaned.is_empty() {
@@ -1984,6 +1993,18 @@ impl DocumentManager {
         Ok(self.commit_prepared_file(prepared, false))
     }
 
+    /// The tab that already has `path` open, if any. Moves the file to the top of the recent list.
+    pub fn reopen_file_tab(&mut self, path: &Path) -> Option<TabId> {
+        let abs_path = make_absolute_best_effort(path).ok()?;
+        let norm_target = normalize_path_for_compare(&abs_path);
+        let (tab_id, format) = self.tabs.iter().find_map(|(&id, entry)| {
+            let open_path = entry.file_path.as_ref()?;
+            (normalize_path_for_compare(open_path) == norm_target).then_some((id, entry.format))
+        })?;
+        self.record_recent_file_with_format(&abs_path, Some(format));
+        Some(tab_id)
+    }
+
     /// Allocates a guaranteed-unique per-session WAL directory under `lan-collab/` so a fresh LAN
     /// collaboration session started from an authoritative in-memory workbook can never replay a
     /// stale `.rswal` left over from an earlier session or another workbook sharing the same name.
@@ -2028,12 +2049,19 @@ impl DocumentManager {
                 if activate || self.active_tab.is_none() {
                     self.active_tab = Some(existing_id);
                 }
+                // A `.xlsx` sent as is takes the page about four times as long to open.
+                let hydrated = prepared.transfer_xlsx_bytes.starts_with(&RSWB_MAGIC);
                 let (payload, fmt) = {
                     let entry = &self.tabs[&existing_id];
+                    let transfer_xlsx_bytes = if hydrated {
+                        entry.load_hydrated_or_xlsx_transfer_bytes()
+                    } else {
+                        entry.load_xlsx_snapshot_bytes()
+                    };
                     (
                         OpenedTabPayload {
                             info: entry.to_info(),
-                            transfer_xlsx_bytes: entry.load_xlsx_snapshot_bytes().unwrap_or_default(),
+                            transfer_xlsx_bytes: transfer_xlsx_bytes.unwrap_or_default(),
                             journal_ops: entry.raw_journal_ops(),
                         },
                         entry.format,
