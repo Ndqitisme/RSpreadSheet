@@ -647,12 +647,62 @@ pub enum LambdaCallable {
         owner_sheet: SheetId,
     },
     EtaBuiltin(String),
+    /// Several aggregations side by side: `HSTACK(SUM, AVERAGE)` as the function of `GROUPBY` / `PIVOTBY`,
+    /// each with the label of its result column.
+    Row(Vec<(Arc<str>, LambdaCallable)>),
+}
+
+/// Splits a `LAMBDA` parameter as kept in the AST into its name and whether it is optional (`[b]`).
+pub(crate) fn split_lambda_param(declared: &str) -> (&str, bool) {
+    match declared.strip_prefix('[').and_then(|p| p.strip_suffix(']')) {
+        Some(name) => (name, true),
+        None => (declared, false),
+    }
+}
+
+impl LambdaCallable {
+    /// Whether a call with `count` arguments fits the parameters.
+    pub(crate) fn accepts(&self, count: usize) -> bool {
+        match self {
+            Self::Closure { params, .. } => {
+                count <= params.len()
+                    && params[count..].iter().all(|declared| split_lambda_param(declared).1)
+            }
+            Self::EtaBuiltin(_) => true,
+            Self::Row(_) => false,
+        }
+    }
+
+    /// Scope of a call of this closure's body: every parameter bound to its argument, or to
+    /// [`EvalValue::Omitted`] for an optional one that was left out. `#VALUE!` for a missing required
+    /// argument or one too many.
+    pub(crate) fn bind_args(
+        params: &[String],
+        args: &[EvalValue],
+        env: &LexicalEnv,
+    ) -> Result<LexicalEnv, CellError> {
+        if args.len() > params.len() {
+            return Err(CellError::Value);
+        }
+        let mut scope = (**env).clone();
+        for (idx, declared) in params.iter().enumerate() {
+            let (name, optional) = split_lambda_param(declared);
+            let val = match args.get(idx) {
+                Some(v) => v.clone(),
+                None if optional => EvalValue::Omitted,
+                None => return Err(CellError::Value),
+            };
+            scope.insert(name.to_lowercase(), val);
+        }
+        Ok(Arc::new(scope))
+    }
 }
 
 impl PartialEq for LambdaCallable {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::EtaBuiltin(a), Self::EtaBuiltin(b)) => a == b,
+            (Self::Row(a), Self::Row(b)) => a == b,
             (
                 Self::Closure {
                     params: p1,
