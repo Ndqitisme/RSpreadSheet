@@ -558,73 +558,76 @@ pub fn remap_workbook_to_checkpoint(
         new_sheet.show_formulas = old_sheet.show_formulas;
 
         let (remapped_merges, remapped_cfs, remapped_dvs, remapped_af, remapped_tables, remapped_drawings, remapped_ps) = {
-            let map_row = |r: RowId| -> RowId {
+            let try_map_row = |r: RowId| -> Option<RowId> {
                 if r == RowId::FIRST || r == RowId::LAST {
-                    r
+                    Some(r)
                 } else {
                     old_sheet
                         .rows
                         .index_of(r)
                         .and_then(|vr| new_sheet.rows.id_at(vr))
-                        .unwrap_or(r)
                 }
             };
-            let map_col = |c: ColId| -> ColId {
+            let try_map_col = |c: ColId| -> Option<ColId> {
                 if c == ColId::FIRST || c == ColId::LAST {
-                    c
+                    Some(c)
                 } else {
                     old_sheet
                         .cols
                         .index_of(c)
                         .and_then(|vc| new_sheet.cols.id_at(vc))
-                        .unwrap_or(c)
                 }
             };
+            let map_row = |r: RowId| -> RowId { try_map_row(r).unwrap_or(r) };
+            let map_col = |c: ColId| -> Option<ColId> { try_map_col(c) };
 
             if let Some(indices) = deferred_by_old_sheet.get(&old_sid) {
                 for &d_idx in indices {
                     let c = deferred[d_idx].coord;
-                    deferred[d_idx].coord = CellCoord::new(new_sid, map_row(c.row), map_col(c.col));
+                    if let (Some(nr), Some(nc)) = (try_map_row(c.row), try_map_col(c.col)) {
+                        deferred[d_idx].coord = CellCoord::new(new_sid, nr, nc);
+                    }
                 }
             }
 
             let merges = old_sheet
                 .merges
                 .iter()
-                .map(|m| {
-                    MergedRegion::new(
-                        map_row(m.top_row),
-                        map_col(m.left_col),
-                        map_row(m.bottom_row),
-                        map_col(m.right_col),
-                    )
+                .filter_map(|m| {
+                    Some(MergedRegion::new(
+                        try_map_row(m.top_row)?,
+                        try_map_col(m.left_col)?,
+                        try_map_row(m.bottom_row)?,
+                        try_map_col(m.right_col)?,
+                    ))
                 })
                 .collect();
             let cfs = old_sheet
                 .conditional_formats
                 .iter()
-                .map(|cf| remap_conditional_format(cf, &map_row, &map_col))
+                .filter_map(|cf| remap_conditional_format(cf, &try_map_row, &try_map_col))
                 .collect();
             let dvs = old_sheet
                 .data_validations
                 .iter()
-                .map(|dv| remap_data_validation(dv, &map_row, &map_col))
+                .filter_map(|dv| remap_data_validation(dv, &try_map_row, &try_map_col))
                 .collect();
             let af = old_sheet
                 .auto_filter
                 .as_ref()
-                .map(|af| remap_auto_filter(af, &map_row, &map_col));
+                .and_then(|af| remap_auto_filter(af, &try_map_row, &try_map_col));
+            let map_col_lossy = |c: ColId| -> ColId { map_col(c).unwrap_or(c) };
             let tables = old_sheet
                 .tables
                 .iter()
-                .map(|t| remap_table(t, &map_row, &map_col))
+                .filter_map(|t| remap_table(t, &try_map_row, &try_map_col))
                 .collect();
             let drawings = old_sheet
                 .drawings
                 .iter()
-                .map(|d| remap_drawing(d, &map_row, &map_col))
+                .map(|d| remap_drawing(d, &map_row, &map_col_lossy))
                 .collect();
-            let ps = remap_page_setup(&old_sheet.page_setup, &map_row, &map_col);
+            let ps = remap_page_setup(&old_sheet.page_setup, &try_map_row, &try_map_col);
             (merges, cfs, dvs, af, tables, drawings, ps)
         };
 
@@ -998,95 +1001,109 @@ fn is_standard_bootstrap_slice<Id: StableAxisId>(slice: &[Id]) -> bool {
         .all(|(idx, id)| id.peer_id() == BOOTSTRAP_PEER_ID && id.seq() == (idx as u64) + 1)
 }
 
-fn remap_stable_range<FR, FC>(r: &StableRange, map_row: &FR, map_col: &FC) -> StableRange
+fn remap_stable_range<FR, FC>(r: &StableRange, map_row: &FR, map_col: &FC) -> Option<StableRange>
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
-    StableRange {
-        start_row: map_row(r.start_row),
-        start_col: map_col(r.start_col),
-        end_row: map_row(r.end_row),
-        end_col: map_col(r.end_col),
-    }
+    Some(StableRange {
+        start_row: map_row(r.start_row)?,
+        start_col: map_col(r.start_col)?,
+        end_row: map_row(r.end_row)?,
+        end_col: map_col(r.end_col)?,
+    })
 }
 
 fn remap_conditional_format<FR, FC>(
     cf: &ConditionalFormatRule,
     map_row: &FR,
     map_col: &FC,
-) -> ConditionalFormatRule
+) -> Option<ConditionalFormatRule>
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
     let mut out = cf.clone();
     out.ranges = cf
         .ranges
         .iter()
-        .map(|r| remap_stable_range(r, map_row, map_col))
+        .filter_map(|r| remap_stable_range(r, map_row, map_col))
         .collect();
-    out
+    (!out.ranges.is_empty()).then_some(out)
 }
 
 fn remap_data_validation<FR, FC>(
     dv: &DataValidationRule,
     map_row: &FR,
     map_col: &FC,
-) -> DataValidationRule
+) -> Option<DataValidationRule>
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
     let mut out = dv.clone();
     out.ranges = dv
         .ranges
         .iter()
-        .map(|r| remap_stable_range(r, map_row, map_col))
+        .filter_map(|r| remap_stable_range(r, map_row, map_col))
         .collect();
-    out
+    (!out.ranges.is_empty()).then_some(out)
 }
 
 fn remap_auto_filter<FR, FC>(
     af: &AutoFilterState,
     map_row: &FR,
     map_col: &FC,
-) -> AutoFilterState
+) -> Option<AutoFilterState>
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
     let mut out = af.clone();
-    out.range = remap_stable_range(&af.range, map_row, map_col);
-    for cf in &mut out.column_filters {
-        cf.col = map_col(cf.col);
-    }
-    for ss in &mut out.sort_specs {
-        ss.col = map_col(ss.col);
-    }
-    out
+    out.range = remap_stable_range(&af.range, map_row, map_col)?;
+    out.column_filters = af
+        .column_filters
+        .iter()
+        .filter_map(|cf| {
+            let mut next = cf.clone();
+            next.col = map_col(cf.col)?;
+            Some(next)
+        })
+        .collect();
+    out.sort_specs = af
+        .sort_specs
+        .iter()
+        .filter_map(|ss| {
+            let mut next = *ss;
+            next.col = map_col(ss.col)?;
+            Some(next)
+        })
+        .collect();
+    Some(out)
 }
 
-fn remap_table<FR, FC>(tbl: &TableDef, map_row: &FR, map_col: &FC) -> TableDef
+fn remap_table<FR, FC>(tbl: &TableDef, map_row: &FR, map_col: &FC) -> Option<TableDef>
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
     let mut out = tbl.clone();
-    out.range = remap_stable_range(&tbl.range, map_row, map_col);
+    out.range = remap_stable_range(&tbl.range, map_row, map_col)?;
     out.columns = tbl
         .columns
         .iter()
-        .map(|c| TableColumnDef {
-            col: map_col(c.col),
-            ..c.clone()
+        .filter_map(|c| {
+            Some(TableColumnDef {
+                col: map_col(c.col)?,
+                ..c.clone()
+            })
         })
         .collect();
     out.auto_filter = tbl
         .auto_filter
         .as_ref()
-        .map(|af| remap_auto_filter(af, map_row, map_col));
-    out
+        .and_then(|af| remap_auto_filter(af, map_row, map_col));
+    Some(out)
 }
 
 fn remap_anchor_point<FR, FC>(pt: AnchorPoint, map_row: &FR, map_col: &FC) -> AnchorPoint
@@ -1130,22 +1147,32 @@ where
 
 fn remap_page_setup<FR, FC>(ps: &PageSetup, map_row: &FR, map_col: &FC) -> PageSetup
 where
-    FR: Fn(RowId) -> RowId,
-    FC: Fn(ColId) -> ColId,
+    FR: Fn(RowId) -> Option<RowId>,
+    FC: Fn(ColId) -> Option<ColId>,
 {
     let mut out = ps.clone();
     out.print_area = ps
         .print_area
         .as_ref()
-        .map(|r| remap_stable_range(r, map_row, map_col));
+        .and_then(|r| remap_stable_range(r, map_row, map_col));
     out.print_title_rows = ps
         .print_title_rows
-        .map(|(r1, r2)| (map_row(r1), map_row(r2)));
+        .and_then(|(r1, r2)| Some((map_row(r1)?, map_row(r2)?)));
     out.print_title_cols = ps
         .print_title_cols
-        .map(|(c1, c2)| (map_col(c1), map_col(c2)));
-    out.manual_row_breaks = ps.manual_row_breaks.iter().copied().map(map_row).collect();
-    out.manual_col_breaks = ps.manual_col_breaks.iter().copied().map(map_col).collect();
+        .and_then(|(c1, c2)| Some((map_col(c1)?, map_col(c2)?)));
+    out.manual_row_breaks = ps
+        .manual_row_breaks
+        .iter()
+        .copied()
+        .filter_map(map_row)
+        .collect();
+    out.manual_col_breaks = ps
+        .manual_col_breaks
+        .iter()
+        .copied()
+        .filter_map(map_col)
+        .collect();
     out
 }
 
@@ -1589,5 +1616,67 @@ fn decode_axis_checkpoint<Id: StableAxisId>(
             Some(AxisCheckpoint::Explicit { live, tombstoned })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bug3_checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn bug3_remap_page_setup_filters_dead_ids_without_colliding_with_renumbered_live_axes() {
+        let mut old_sheet = SheetStore::with_dimensions(SheetId(0), "S1", 10, 5);
+        let dead_r3 = old_sheet.rows.id_at(2).unwrap(); // RowId(0, 3)
+        let live_r5 = old_sheet.rows.id_at(4).unwrap(); // RowId(0, 5)
+        let dead_c2 = old_sheet.cols.id_at(1).unwrap(); // ColId(0, 2)
+        // Remove RowId(0, 3) directly from `old_sheet.rows` while leaving stale IDs in `page_setup`
+        old_sheet.rows.remove_id(dead_r3);
+        old_sheet.cols.remove_id(dead_c2);
+
+        let ps = PageSetup {
+            manual_row_breaks: vec![dead_r3, live_r5],
+            manual_col_breaks: vec![dead_c2],
+            print_title_rows: Some((dead_r3, dead_r3)), // completely dead 1-row title
+            ..Default::default()
+        };
+
+        // `new_sheet` has freshly renumbered `RowId(0, 1)..RowId(0, 9)` (which INCLUDES `RowId(0, 3)`!).
+        let new_sheet =
+            SheetStore::with_dimensions(SheetId(0), "S1", old_sheet.rows.len(), old_sheet.cols.len());
+        assert!(
+            new_sheet.rows.contains(RowId::new(0, 3)),
+            "new_sheet contains renumbered RowId(0, 3)"
+        );
+
+        let try_map_row = |r: RowId| -> Option<RowId> {
+            if r == RowId::FIRST || r == RowId::LAST {
+                Some(r)
+            } else {
+                old_sheet
+                    .rows
+                    .index_of(r)
+                    .and_then(|vr| new_sheet.rows.id_at(vr))
+            }
+        };
+        let try_map_col = |c: ColId| -> Option<ColId> {
+            if c == ColId::FIRST || c == ColId::LAST {
+                Some(c)
+            } else {
+                old_sheet
+                    .cols
+                    .index_of(c)
+                    .and_then(|vc| new_sheet.cols.id_at(vc))
+            }
+        };
+
+        let remapped = remap_page_setup(&ps, &try_map_row, &try_map_col);
+        assert_eq!(
+            remapped.manual_row_breaks,
+            vec![new_sheet.rows.id_at(3).unwrap()],
+            "dead RowId(0, 3) must be filtered out instead of colliding with renumbered RowId(0, 3)"
+        );
+        assert!(remapped.manual_col_breaks.is_empty());
+        assert_eq!(remapped.print_title_rows, None);
     }
 }

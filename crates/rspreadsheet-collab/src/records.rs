@@ -14,8 +14,9 @@ use std::collections::BTreeMap;
 use rspreadsheet_model::formula_refs::{split_formula_refs, AxisRef, FormulaPiece};
 use rspreadsheet_model::{
     quote_sheet_name, resolve_stable_range, rule_base_cell, AxisIndex, CellCoord, ColId,
-    ConditionalFormatRule, DataValidationRule, DefinedName, Hyperlink, RowId, RuleId, SheetId,
-    SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
+    ConditionalFormatRule, DataValidationRule, DefinedName, Hyperlink, PageSetup, RowId, RuleId,
+    SheetId, SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS,
+    EXCEL_MAX_ROWS,
 };
 
 use crate::error::CollabError;
@@ -24,7 +25,8 @@ use crate::oplog::{decode_coord, encode_coord, VarReader, VarWriter};
 use crate::replica::{AxisEntry, LwwReg, SheetCrdt};
 use crate::snapshot::{
     decode_conditional_format, decode_data_validation, decode_defined_name, decode_hyperlink,
-    encode_conditional_format, encode_data_validation, encode_defined_name, encode_hyperlink,
+    decode_page_setup, encode_conditional_format, encode_data_validation, encode_defined_name,
+    encode_hyperlink, encode_page_setup,
 };
 
 /// What a [`Record`] is attached to.
@@ -35,6 +37,7 @@ pub enum RecordKey {
     Hyperlink(CellCoord),
     /// Scope and lowercase name.
     DefinedName(Option<SheetId>, String),
+    PageSetup(SheetId),
 }
 
 impl RecordKey {
@@ -46,7 +49,9 @@ impl RecordKey {
     /// Worksheet the record lives on; `None` for a workbook-wide name.
     pub fn sheet(&self) -> Option<SheetId> {
         match *self {
-            Self::ConditionalFormat(sheet, _) | Self::DataValidation(sheet, _) => Some(sheet),
+            Self::ConditionalFormat(sheet, _)
+            | Self::DataValidation(sheet, _)
+            | Self::PageSetup(sheet) => Some(sheet),
             Self::Hyperlink(coord) => Some(coord.sheet),
             Self::DefinedName(scope, _) => scope,
         }
@@ -59,6 +64,7 @@ pub enum Record {
     DataValidation(DataValidationRule),
     Hyperlink(Hyperlink),
     DefinedName(DefinedName),
+    PageSetup(Box<PageSetup>),
 }
 
 pub type Records = BTreeMap<RecordKey, LwwReg<Option<Record>>>;
@@ -95,6 +101,10 @@ pub(crate) fn encode_record_key(w: &mut VarWriter, key: &RecordKey) {
             w.write_u16_le(sheet.0);
             w.write_str(name);
         }
+        RecordKey::PageSetup(sheet) => {
+            w.write_u8(5);
+            w.write_u16_le(sheet.0);
+        }
     }
 }
 
@@ -115,6 +125,7 @@ pub(crate) fn decode_record_key(r: &mut VarReader<'_>) -> Result<RecordKey, Coll
             Some(SheetId(r.read_u16_le("RecordKey.sheet")?)),
             r.read_str("RecordKey.name")?,
         ),
+        5 => RecordKey::PageSetup(SheetId(r.read_u16_le("RecordKey.sheet")?)),
         _ => {
             return Err(CollabError::CorruptedPayload {
                 context: "RecordKey.tag",
@@ -131,6 +142,7 @@ pub(crate) fn encode_opt_record(w: &mut VarWriter, record: Option<&Record>) {
         Some(Record::DataValidation(rule)) => encode_data_validation(w, rule),
         Some(Record::Hyperlink(link)) => encode_hyperlink(w, link),
         Some(Record::DefinedName(name)) => encode_defined_name(w, name),
+        Some(Record::PageSetup(ps)) => encode_page_setup(w, ps),
     }
 }
 
@@ -149,6 +161,7 @@ pub(crate) fn decode_opt_record(
         RecordKey::DataValidation(_, id) => Record::DataValidation(decode_data_validation(r, id)?),
         RecordKey::Hyperlink(_) => Record::Hyperlink(decode_hyperlink(r)?),
         RecordKey::DefinedName(..) => Record::DefinedName(decode_defined_name(r)?),
+        RecordKey::PageSetup(_) => Record::PageSetup(Box::new(decode_page_setup(r)?)),
     }))
 }
 
@@ -174,6 +187,47 @@ pub(crate) fn anchor_record(
         Record::Hyperlink(_) => {
             if let RecordKey::Hyperlink(at) = key {
                 used.push((at.sheet, Some(at.row), Some(at.col)));
+            }
+            return record;
+        }
+        Record::PageSetup(ps) => {
+            if let Some(sid) = key.sheet() {
+                if let Some(pa) = ps.print_area {
+                    for row in [pa.start_row, pa.end_row] {
+                        if row != RowId::FIRST && row != RowId::LAST {
+                            used.push((sid, Some(row), None));
+                        }
+                    }
+                    for col in [pa.start_col, pa.end_col] {
+                        if col != ColId::FIRST && col != ColId::LAST {
+                            used.push((sid, None, Some(col)));
+                        }
+                    }
+                }
+                if let Some((r1, r2)) = ps.print_title_rows {
+                    for row in [r1, r2] {
+                        if row != RowId::FIRST && row != RowId::LAST {
+                            used.push((sid, Some(row), None));
+                        }
+                    }
+                }
+                if let Some((c1, c2)) = ps.print_title_cols {
+                    for col in [c1, c2] {
+                        if col != ColId::FIRST && col != ColId::LAST {
+                            used.push((sid, None, Some(col)));
+                        }
+                    }
+                }
+                for &row in &ps.manual_row_breaks {
+                    if row != RowId::FIRST && row != RowId::LAST {
+                        used.push((sid, Some(row), None));
+                    }
+                }
+                for &col in &ps.manual_col_breaks {
+                    if col != ColId::FIRST && col != ColId::LAST {
+                        used.push((sid, None, Some(col)));
+                    }
+                }
             }
             return record;
         }
@@ -211,7 +265,7 @@ pub(crate) fn retarget_record_sheet(record: &mut Record, from: SheetId, to: Shee
             }
             vec![&mut name.formula]
         }
-        Record::Hyperlink(_) => return,
+        Record::Hyperlink(_) | Record::PageSetup(_) => return,
     };
     for formula in formulas {
         *formula = retarget_anchored_formula(formula, from, to);
@@ -561,6 +615,34 @@ fn project_ranges(
         .collect()
 }
 
+/// Projects `PageSetup` ranges (`print_area`, `print_title_rows`, `print_title_cols`) and filters
+/// tombstoned manual page breaks onto live `sheet` axes without mutating the underlying CRDT record
+/// or baseline, so boundary row/column deletions shrink cleanly and `undo()` restores 100%.
+fn project_page_setup(state: &SheetCrdt, sheet: &SheetStore, ps: &PageSetup) -> PageSetup {
+    let mut out = ps.clone();
+    let (rows, cols) = axes(state, sheet);
+    out.print_area = ps
+        .print_area
+        .and_then(|pa| project_ranges(state, sheet, &[pa]).into_iter().next());
+    out.print_title_rows = ps.print_title_rows.and_then(|(r1, r2)| {
+        if r1 == RowId::FIRST && r2 == RowId::LAST {
+            return Some((r1, r2));
+        }
+        let (start, end) = rows.span(r1, r2)?;
+        Some((sheet.rows.id_at(start)?, sheet.rows.id_at(end)?))
+    });
+    out.print_title_cols = ps.print_title_cols.and_then(|(c1, c2)| {
+        if c1 == ColId::FIRST && c2 == ColId::LAST {
+            return Some((c1, c2));
+        }
+        let (start, end) = cols.span(c1, c2)?;
+        Some((sheet.cols.id_at(start)?, sheet.cols.id_at(end)?))
+    });
+    out.manual_row_breaks.retain(|&r| sheet.rows.contains(r));
+    out.manual_col_breaks.retain(|&c| sheet.cols.contains(c));
+    out
+}
+
 /// Rebuilds the conditional formats, data validations and defined names of `wb`.
 pub(crate) fn project_rules(
     records: &Records,
@@ -570,6 +652,7 @@ pub(crate) fn project_rules(
     let mut names = Vec::new();
     let mut formats: BTreeMap<SheetId, Vec<ConditionalFormatRule>> = BTreeMap::new();
     let mut validations: BTreeMap<SheetId, Vec<(Hlc, DataValidationRule)>> = BTreeMap::new();
+    let mut page_setups: BTreeMap<SheetId, PageSetup> = BTreeMap::new();
     for (key, reg) in records {
         let Some(record) = &reg.value else { continue };
         let home = key
@@ -599,6 +682,10 @@ pub(crate) fn project_rules(
                 let mut name = name.clone();
                 name.formula = project_formula(sheets, wb, None, &name.formula);
                 names.push(name);
+            }
+            (Record::PageSetup(ps), Some((state, sheet))) => {
+                let projected = project_page_setup(state, sheet, ps);
+                page_setups.insert(sheet.id, projected);
             }
             _ => {}
         }
@@ -630,6 +717,11 @@ pub(crate) fn project_rules(
     for sheet in &mut wb.sheets {
         sheet.conditional_formats = formats.remove(&sheet.id).unwrap_or_default();
         sheet.data_validations = ready.remove(&sheet.id).unwrap_or_default();
+        if let Some(ps) = page_setups.remove(&sheet.id) {
+            sheet.page_setup = ps;
+        } else if let Some(sc) = sheets.get(&sheet.id) {
+            sheet.page_setup = project_page_setup(sc, sheet, &sc.baseline.page_setup);
+        }
     }
 }
 
@@ -690,6 +782,136 @@ mod utf8_tests {
         assert_eq!(
             retarget_anchored_formula(&valid, SheetId(0), SheetId(7)),
             format!("SUM({MARK}C!7,r1,c1,{MARK})")
+        );
+    }
+
+    #[test]
+    fn bug3_project_rules_shrinks_baseline_and_record_page_setup_and_restores_on_undo() {
+        use crate::{CollabReplica, LocalMutation, Record, RecordKey};
+        use rspreadsheet_model::{SheetStore, VisualRect, Workbook, resolve_stable_range};
+
+        // 1. Baseline PageSetup (loaded from .xlsx without Record::PageSetup): A1:H40 + repeatHeaderRows = 3
+        let mut wb = Workbook::empty();
+        let mut sh = SheetStore::with_dimensions(SheetId(0), "Sheet1", 45, 10);
+        sh.page_setup.print_area = sh.stable_range(VisualRect::normalized(0, 0, 39, 7));
+        sh.page_setup.print_title_rows =
+            Some((sh.rows.id_at(0).unwrap(), sh.rows.id_at(2).unwrap()));
+        sh.page_setup.manual_row_breaks = vec![sh.rows.id_at(10).unwrap(), sh.rows.id_at(39).unwrap()];
+        wb.push_sheet(sh).unwrap();
+
+        let mut rep = CollabReplica::new(1);
+        rep.bootstrap_from_workbook(&wb, 0);
+
+        let r39 = wb.sheets[0].rows.id_at(39).unwrap();
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::DeleteRows {
+                sheet: SheetId(0),
+                rows: vec![r39],
+            },
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(
+            wb.sheets[0]
+                .page_setup
+                .print_area
+                .as_ref()
+                .and_then(|pa| resolve_stable_range(pa, &wb.sheets[0].rows, &wb.sheets[0].cols)),
+            Some(VisualRect::normalized(0, 0, 38, 7)),
+            "baseline print_area A1:H40 must shrink to A1:H39 when row 40 is deleted"
+        );
+        assert_eq!(wb.sheets[0].page_setup.manual_row_breaks.len(), 1);
+
+        let r0 = wb.sheets[0].rows.id_at(0).unwrap();
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::DeleteRows {
+                sheet: SheetId(0),
+                rows: vec![r0],
+            },
+            20,
+        )
+        .unwrap();
+
+        let (tr0, tr1) = wb.sheets[0]
+            .page_setup
+            .print_title_rows
+            .expect("baseline print_title_rows 0..=2 must shrink to 2 rows, not None");
+        assert_eq!(
+            (
+                wb.sheets[0].rows.index_of(tr0),
+                wb.sheets[0].rows.index_of(tr1)
+            ),
+            (Some(0), Some(1))
+        );
+
+        // Undo both row deletions -> restores repeatHeaderRows = 3 and printArea = A1:H40!
+        let _ = rep.undo(&mut wb, 30);
+        let (utr0, utr1) = wb.sheets[0].page_setup.print_title_rows.unwrap();
+        assert_eq!(
+            (
+                wb.sheets[0].rows.index_of(utr0),
+                wb.sheets[0].rows.index_of(utr1)
+            ),
+            (Some(0), Some(2))
+        );
+        let _ = rep.undo(&mut wb, 40);
+        assert_eq!(
+            wb.sheets[0]
+                .page_setup
+                .print_area
+                .as_ref()
+                .and_then(|pa| resolve_stable_range(pa, &wb.sheets[0].rows, &wb.sheets[0].cols)),
+            Some(VisualRect::normalized(0, 0, 39, 7))
+        );
+        assert_eq!(wb.sheets[0].page_setup.manual_row_breaks.len(), 2);
+
+        // 2. Explicit Record::PageSetup also shrinks print_title_rows/cols and manual breaks, and restores on undo!
+        let mut ps = wb.sheets[0].page_setup.clone();
+        ps.print_title_cols = Some((
+            wb.sheets[0].cols.id_at(0).unwrap(),
+            wb.sheets[0].cols.id_at(1).unwrap(),
+        ));
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::SetRecord {
+                key: RecordKey::PageSetup(SheetId(0)),
+                record: Some(Record::PageSetup(Box::new(ps))),
+            },
+            50,
+        )
+        .unwrap();
+        let c0 = wb.sheets[0].cols.id_at(0).unwrap();
+        rep.try_apply_local_mutation(
+            &mut wb,
+            LocalMutation::DeleteCols {
+                sheet: SheetId(0),
+                cols: vec![c0],
+            },
+            60,
+        )
+        .unwrap();
+        let (tc0, tc1) = wb.sheets[0]
+            .page_setup
+            .print_title_cols
+            .expect("Record::PageSetup print_title_cols must shrink from 2 cols to 1 col");
+        assert_eq!(
+            (
+                wb.sheets[0].cols.index_of(tc0),
+                wb.sheets[0].cols.index_of(tc1)
+            ),
+            (Some(0), Some(0))
+        );
+        let _ = rep.undo(&mut wb, 70);
+        let (utc0, utc1) = wb.sheets[0].page_setup.print_title_cols.unwrap();
+        assert_eq!(
+            (
+                wb.sheets[0].cols.index_of(utc0),
+                wb.sheets[0].cols.index_of(utc1)
+            ),
+            (Some(0), Some(1))
         );
     }
 }

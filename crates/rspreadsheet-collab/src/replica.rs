@@ -2106,12 +2106,8 @@ impl CrdtCoreState {
                     // Project source tables onto live `(FracKey, Id)` bounds BEFORE copying so
                     // inserted rows/cols remain inside the copied table even if an original
                     // boundary row or column was tombstoned on `from`.
-                    let mut live_rows: Vec<&AxisEntry<RowId>> =
-                        source_sc.rows.values().filter(|r| r.alive.value).collect();
-                    live_rows.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
-                    let mut live_cols: Vec<&AxisEntry<ColId>> =
-                        source_sc.cols.values().filter(|c| c.alive.value).collect();
-                    live_cols.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+                    let live_rows = live_in_order(&source_sc.rows);
+                    let live_cols = live_in_order(&source_sc.cols);
                     baseline.tables = project_sheet_tables(source_sc, &live_rows, &live_cols);
 
                     let next_table = self
@@ -2491,9 +2487,7 @@ impl CrdtCoreState {
                 .collect();
 
             // Live rows sorted by `(FracKey, RowId)`.
-            let mut live_rows: Vec<&AxisEntry<RowId>> =
-                sc.rows.values().filter(|r| r.alive.value).collect();
-            live_rows.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+            let live_rows = live_in_order(&sc.rows);
             for (idx, r_entry) in live_rows.iter().enumerate() {
                 store.rows.insert_with_id(idx as u32, r_entry.id);
                 store.rows.set_metric(r_entry.id, r_entry.metric.value);
@@ -2503,9 +2497,7 @@ impl CrdtCoreState {
             }
 
             // Live columns sorted by `(FracKey, ColId)`.
-            let mut live_cols: Vec<&AxisEntry<ColId>> =
-                sc.cols.values().filter(|c| c.alive.value).collect();
-            live_cols.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+            let live_cols = live_in_order(&sc.cols);
             for (idx, c_entry) in live_cols.iter().enumerate() {
                 store.cols.insert_with_id(idx as u32, c_entry.id);
                 store.cols.set_metric(c_entry.id, c_entry.metric.value);
@@ -4397,21 +4389,36 @@ impl CollabReplica {
                     .cloned()
                     .ok_or(CollabError::Workbook(WorkbookError::SheetNotFound(from)))?;
                 let mut ops = Vec::new();
-                for row in source.rows.values().filter(|r| r.alive.value) {
+                // Deleted rows and columns come along: formulas and rules may be anchored to them.
+                for row in source.rows.values() {
                     ops.push(OpPayload::UpsertRow {
                         sheet: to,
                         row: row.id,
                         pos: row.pos.value.clone(),
                         metric: row.metric.value,
                     });
+                    if !row.alive.value {
+                        ops.push(OpPayload::SetRowAlive {
+                            sheet: to,
+                            row: row.id,
+                            alive: false,
+                        });
+                    }
                 }
-                for col in source.cols.values().filter(|c| c.alive.value) {
+                for col in source.cols.values() {
                     ops.push(OpPayload::UpsertCol {
                         sheet: to,
                         col: col.id,
                         pos: col.pos.value.clone(),
                         metric: col.metric.value,
                     });
+                    if !col.alive.value {
+                        ops.push(OpPayload::SetColAlive {
+                            sheet: to,
+                            col: col.id,
+                            alive: false,
+                        });
+                    }
                 }
                 let lo = (from, RowId(0));
                 let hi = (from, RowId(u64::MAX));
@@ -4473,6 +4480,7 @@ impl CollabReplica {
                         RecordKey::DefinedName(Some(sheet), name_lower) if *sheet == from => {
                             RecordKey::DefinedName(Some(to), name_lower.clone())
                         }
+                        RecordKey::PageSetup(sheet) if *sheet == from => RecordKey::PageSetup(to),
                         _ => continue,
                     };
                     if let Some(mut record) = reg.value.clone() {
@@ -5781,16 +5789,9 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return Vec::new();
         };
-        let mut live_refs: Vec<(RowId, &FracKey)> = sc
-            .rows
-            .values()
-            .filter(|r| r.alive.value)
-            .map(|r| (r.id, &r.pos.value))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        live_refs
+        live_in_order(&sc.rows)
             .into_iter()
-            .map(|(id, k)| (id, k.clone()))
+            .map(|e| (e.id, e.pos.value.clone()))
             .collect()
     }
 
@@ -5804,26 +5805,7 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return (0, None, None, false);
         };
-        let mut live_refs: Vec<(RowId, &FracKey)> = sc
-            .rows
-            .values()
-            .filter(|r| r.alive.value)
-            .map(|r| (r.id, &r.pos.value))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        let len = live_refs.len();
-        let idx = (at_visual_idx as usize).min(len);
-        let left = if idx == 0 {
-            None
-        } else {
-            Some(live_refs[idx - 1].1.clone())
-        };
-        let right = live_refs.get(idx).map(|(_, k)| (*k).clone());
-        let tied = match (&left, &right) {
-            (Some(l), Some(r)) => l >= r,
-            _ => false,
-        };
-        (len, left, right, tied)
+        insert_bounds(&live_in_order(&sc.rows), at_visual_idx)
     }
 
     fn col_insert_bounds(
@@ -5834,42 +5816,16 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return (0, None, None, false);
         };
-        let mut live_refs: Vec<(ColId, &FracKey)> = sc
-            .cols
-            .values()
-            .filter(|c| c.alive.value)
-            .map(|c| (c.id, &c.pos.value))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        let len = live_refs.len();
-        let idx = (at_visual_idx as usize).min(len);
-        let left = if idx == 0 {
-            None
-        } else {
-            Some(live_refs[idx - 1].1.clone())
-        };
-        let right = live_refs.get(idx).map(|(_, k)| (*k).clone());
-        let tied = match (&left, &right) {
-            (Some(l), Some(r)) => l >= r,
-            _ => false,
-        };
-        (len, left, right, tied)
+        insert_bounds(&live_in_order(&sc.cols), at_visual_idx)
     }
 
     fn live_cols(&self, sheet: SheetId) -> Vec<(ColId, FracKey)> {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return Vec::new();
         };
-        let mut live_refs: Vec<(ColId, &FracKey)> = sc
-            .cols
-            .values()
-            .filter(|c| c.alive.value)
-            .map(|c| (c.id, &c.pos.value))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        live_refs
+        live_in_order(&sc.cols)
             .into_iter()
-            .map(|(id, k)| (id, k.clone()))
+            .map(|e| (e.id, e.pos.value.clone()))
             .collect()
     }
 
@@ -6442,16 +6398,9 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return Vec::new();
         };
-        let mut live_refs: Vec<(RowId, &FracKey, u32)> = sc
-            .rows
-            .values()
-            .filter(|r| r.alive.value)
-            .map(|r| (r.id, &r.pos.value, r.pos.origin_op.peer_id))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        live_refs
+        live_in_order(&sc.rows)
             .into_iter()
-            .map(|(id, k, owner)| (id, k.clone(), owner))
+            .map(|e| (e.id, e.pos.value.clone(), e.pos.origin_op.peer_id))
             .collect()
     }
 
@@ -6459,16 +6408,9 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return Vec::new();
         };
-        let mut live_refs: Vec<(ColId, &FracKey, u32)> = sc
-            .cols
-            .values()
-            .filter(|c| c.alive.value)
-            .map(|c| (c.id, &c.pos.value, c.pos.origin_op.peer_id))
-            .collect();
-        live_refs.sort_by(|a, b| a.1.cmp_with_id(a.0, b.1, b.0));
-        live_refs
+        live_in_order(&sc.cols)
             .into_iter()
-            .map(|(id, k, owner)| (id, k.clone(), owner))
+            .map(|e| (e.id, e.pos.value.clone(), e.pos.origin_op.peer_id))
             .collect()
     }
 
@@ -8427,6 +8369,25 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
     ops.sort_by_key(|op| (op.hlc, op.id));
     ops
+}
+
+/// Rows or columns that are not deleted, in the order they are shown.
+fn live_in_order<Id: StableAxisId>(entries: &BTreeMap<Id, AxisEntry<Id>>) -> Vec<&AxisEntry<Id>> {
+    let mut live: Vec<_> = entries.values().filter(|e| e.alive.value).collect();
+    live.sort_by(|a, b| a.pos.value.cmp_with_id(a.id, &b.pos.value, b.id));
+    live
+}
+
+/// Number of live entries, the positions on both sides of `at`, and whether those two are tied.
+fn insert_bounds<Id: StableAxisId>(
+    live: &[&AxisEntry<Id>],
+    at: u32,
+) -> (usize, Option<FracKey>, Option<FracKey>, bool) {
+    let idx = (at as usize).min(live.len());
+    let left = idx.checked_sub(1).map(|i| live[i].pos.value.clone());
+    let right = live.get(idx).map(|e| e.pos.value.clone());
+    let tied = matches!((&left, &right), (Some(l), Some(r)) if l >= r);
+    (live.len(), left, right, tied)
 }
 
 #[cfg(test)]

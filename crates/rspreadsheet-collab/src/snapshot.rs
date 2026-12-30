@@ -699,7 +699,7 @@ fn decode_sheet_crdt(
     })
 }
 
-fn encode_page_setup(w: &mut VarWriter, ps: &PageSetup) {
+pub(crate) fn encode_page_setup(w: &mut VarWriter, ps: &PageSetup) {
     if *ps == PageSetup::default() {
         w.write_u8(0);
         return;
@@ -788,7 +788,7 @@ fn encode_page_setup(w: &mut VarWriter, ps: &PageSetup) {
     w.write_opt_str(ps.header_footer.first_footer.as_deref());
 }
 
-fn decode_page_setup(r: &mut VarReader<'_>) -> Result<PageSetup, CollabError> {
+pub(crate) fn decode_page_setup(r: &mut VarReader<'_>) -> Result<PageSetup, CollabError> {
     match r.read_u8("PageSetup.flag")? {
         0 => Ok(PageSetup::default()),
         1 => {
