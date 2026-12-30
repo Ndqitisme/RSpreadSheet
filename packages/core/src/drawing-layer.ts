@@ -30,6 +30,7 @@ import type {
   SheetDrawingShape,
 } from './backend.js';
 import type { Canvas2DContextLike } from './canvas-renderer.js';
+import { splitCjkTextRuns, wrapText } from './text-wrap.js';
 
 export type { MediaAsset, SheetDrawingCrop, SheetDrawingItem, SheetDrawingShape };
 
@@ -43,33 +44,6 @@ function crispDrawingLine(coordPx: number, dpr: number): number {
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
   return (Math.round(coordPx * safeDpr) + 0.5) / safeDpr;
 }
-
-function splitDrawingCjkRuns(
-  text: string,
-): readonly { readonly text: string; readonly isCjk: boolean }[] {
-  if (text.length === 0) return [];
-  if (!CJK_CHAR_RE.test(text)) {
-    return [{ text, isCjk: false }];
-  }
-  const runs: { readonly text: string; readonly isCjk: boolean }[] = [];
-  let current = '';
-  let currentCjk = CJK_CHAR_RE.test(text[0]!);
-  for (const ch of text) {
-    const chIsCjk = CJK_CHAR_RE.test(ch);
-    if (chIsCjk !== currentCjk && current.length > 0) {
-      runs.push({ text: current, isCjk: currentCjk });
-      current = ch;
-      currentCjk = chIsCjk;
-    } else {
-      current += ch;
-    }
-  }
-  if (current.length > 0) {
-    runs.push({ text: current, isCjk: currentCjk });
-  }
-  return runs;
-}
-
 
 export interface DecodedDrawingImage {
   readonly image: unknown;
@@ -152,9 +126,6 @@ export const DEFAULT_PREFETCH_SPAN_MULTIPLIER = 1.5;
 
 const PX_PER_PT = 12 / 11;
 const DEG_TO_RAD = Math.PI / 180;
-const CJK_CHAR_RE =
-  /[\u2E80-\u2EFF\u3000-\u303F\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/;
-
 const BROWSER_SUPPORTED_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -1683,7 +1654,7 @@ export class DrawingLayer {
     ctx.rect(boxX, boxY, boxW, boxH);
     ctx.clip();
 
-    const lines = this.wrapShapeTextLines(ctx, shape.text, boxW, uiFont, cjkFont);
+    const lines = wrapText(shape.text, boxW, (piece) => this.measureMixedLine(ctx, piece, uiFont, cjkFont));
     const totalH = lines.length * lineHeightPx;
 
     let startCenterY: number;
@@ -1707,7 +1678,7 @@ export class DrawingLayer {
         continue;
       }
 
-      const runs = splitDrawingCjkRuns(line);
+      const runs = splitCjkTextRuns(line);
       let lineW = 0;
       const runWidths: number[] = [];
       for (const run of runs) {
@@ -1826,72 +1797,13 @@ export class DrawingLayer {
     cjkFont: string,
   ): number {
     if (text.length === 0) return 0;
-    const runs = splitDrawingCjkRuns(text);
+    const runs = splitCjkTextRuns(text);
     let total = 0;
     for (const run of runs) {
       ctx.font = run.isCjk ? cjkFont : uiFont;
       total += ctx.measureText(run.text).width;
     }
     return total;
-  }
-
-  private wrapShapeTextLines(
-    ctx: Canvas2DContextLike,
-    raw: string,
-    maxWidth: number,
-    uiFont: string,
-    cjkFont: string,
-  ): string[] {
-    const paragraphs = raw.split(/\r?\n/);
-    const lines: string[] = [];
-
-    for (const para of paragraphs) {
-      if (para.length === 0) {
-        lines.push('');
-        continue;
-      }
-
-      // Tokenize into words/whitespace while letting CJK ideographs break cleanly per character
-      const tokens: string[] = [];
-      let buf = '';
-      for (const ch of para) {
-        if (/\s/.test(ch)) {
-          if (buf.length > 0) {
-            tokens.push(buf);
-            buf = '';
-          }
-          tokens.push(ch);
-        } else if (CJK_CHAR_RE.test(ch)) {
-          if (buf.length > 0) {
-            tokens.push(buf);
-            buf = '';
-          }
-          tokens.push(ch);
-        } else {
-          buf += ch;
-        }
-      }
-      if (buf.length > 0) tokens.push(buf);
-
-      let current = '';
-      for (const token of tokens) {
-        const candidate = current + token;
-        if (
-          current.length > 0 &&
-          this.measureMixedLine(ctx, candidate, uiFont, cjkFont) > maxWidth
-        ) {
-          lines.push(current.trimEnd());
-          current = token.trimStart();
-        } else {
-          current = candidate;
-        }
-      }
-      if (current.length > 0) {
-        lines.push(current);
-      }
-    }
-
-    return lines.length > 0 ? lines : [''];
   }
 
   private truncateWithEllipsis(

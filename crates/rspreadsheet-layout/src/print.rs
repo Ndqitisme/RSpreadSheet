@@ -18,8 +18,8 @@ use rspreadsheet_model::{
 };
 
 use crate::encoder::{
-    format_cell_for_display, pack_style_flags, resolve_cell_borders, resolve_h_align,
-    resolve_v_align,
+    format_cell_for_display, free_run, pack_style_flags, resolve_cell_borders, resolve_h_align,
+    resolve_v_align, text_may_spill,
 };
 use crate::ink_map::{unpack_argb, CellInkMap, ThemePalette};
 use crate::look::{CellLookProvider, RuleContext, SheetConditionalLookEvaluator};
@@ -61,6 +61,8 @@ pub struct PrintCellLayout {
     pub borders: CellBorders,
     /// Formatted display text (`rspreadsheet_locale`).
     pub text: String,
+    /// Scaled room left and right of the cell that its one-line text may run into.
+    pub text_room: Option<(f32, f32)>,
     /// `Some(checked)` when rendered as a vector checkbox widget.
     pub checkbox: Option<bool>,
 }
@@ -1689,6 +1691,26 @@ fn layout_page_cells_light_only(
                 None
             };
 
+            let is_free = |j: usize| {
+                !covered_slots.contains(&(ri, j))
+                    && !merge_spans_on_page.iter().any(|m| m.r0 == ri && m.c0 == j)
+                    && sheet
+                        .cell_ids_at(r, all_cols[j])
+                        .map_or(true, |(rid, cid)| {
+                            matches!(sheet.get_cell(rid, cid).value, CellValue::Empty)
+                        })
+            };
+            let text_room = (merge_rect.is_none()
+                && !is_checkbox
+                && text_may_spill(&cell_view.value, style, &formatted, w_unscaled))
+            .then(|| free_run(ci, all_cols.len(), h_align, is_free))
+            .filter(|(lo, hi)| lo < hi)
+            .map(|(lo, hi)| {
+                let left = col_x_unscaled[ci] - col_x_unscaled[lo];
+                let right = col_x_unscaled[hi] + col_w_unscaled[hi] - col_x_unscaled[ci] - w_unscaled;
+                (left * scale, right * scale)
+            });
+
             cells.push(PrintCellLayout {
                 visual_row: anchor_r,
                 visual_col: anchor_c,
@@ -1703,6 +1725,7 @@ fn layout_page_cells_light_only(
                 style_flags,
                 borders,
                 text: formatted.into_owned(),
+                text_room,
                 checkbox,
             });
         }

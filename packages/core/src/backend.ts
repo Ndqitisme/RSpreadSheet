@@ -115,6 +115,7 @@ import {
   fallbackRemoveBlankRows,
   fallbackTrimWhitespace,
 } from './smart-data-ops.js';
+import { textUnits } from './text-wrap.js';
 
 
 /** 8-byte OLE2 Compound File Binary magic header (`D0 CF 11 E0 A1 B1 1A E1`) for `.xls` BIFF8/BIFF5. */
@@ -8090,7 +8091,7 @@ export class StandaloneLightBackend implements SheetBackend {
     for (let r = 0; r <= sheet.maxUsedRow; r++) {
       const snap = this.getCellSnapshot(sheetIdx, r, col);
       for (const line of snap.displayText.split('\n')) {
-        if (line.length > maxChars) maxChars = line.length;
+        maxChars = Math.max(maxChars, textUnits(line));
       }
     }
     const filterPad =
@@ -8119,7 +8120,7 @@ export class StandaloneLightBackend implements SheetBackend {
       const lines = rec.style.wrap
         ? text
             .split('\n')
-            .reduce((acc, ln) => acc + Math.max(1, Math.ceil(ln.length / perLine)), 0)
+            .reduce((acc, ln) => acc + Math.max(1, Math.ceil(textUnits(ln) / perLine)), 0)
         : 1;
       const first = Math.max(DEFAULT_ROW_HEIGHT_PX, Math.ceil(pt * 1.85 + 6));
       const more = Math.ceil(pt * (12 / 11) * 1.5);

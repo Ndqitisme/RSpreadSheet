@@ -603,6 +603,18 @@ fn render_page_table_html(out: &mut String, wb: &Workbook, sheet: &SheetStore, p
                 out.push_str("\">");
                 if let Some(checked) = cell.checkbox {
                     append_checkbox_svg(out, checked, page.scale);
+                } else if let Some((left, right)) = cell.text_room {
+                    out.push_str("<div style=\"overflow:hidden;margin:0 -");
+                    push_f2(out, f64::from(right));
+                    out.push_str("px 0 -");
+                    push_f2(out, f64::from(left));
+                    // Keeps centred text on the middle of its cell when one side has more room.
+                    out.push_str("px;text-indent:");
+                    let centred = cell.style_flags & STYLE_FLAG_H_ALIGN_MASK == Rsf1HAlign::Center as u16;
+                    push_f2(out, f64::from(if centred { left - right } else { 0.0 }));
+                    out.push_str("px\">");
+                    push_esc(out, &cell.text);
+                    out.push_str("</div>");
                 } else {
                     push_esc(out, &cell.text);
                 }
@@ -686,6 +698,8 @@ fn build_laid_out_cell_css(
     css.push_str(v_align);
     css.push_str(if (cell.style_flags & STYLE_FLAG_WRAP) != 0 {
         ";white-space:pre-wrap;overflow-wrap:anywhere"
+    } else if cell.text_room.is_some() {
+        ";white-space:nowrap;overflow:visible"
     } else {
         ";white-space:nowrap;overflow-wrap:normal;overflow:hidden;text-overflow:clip"
     });

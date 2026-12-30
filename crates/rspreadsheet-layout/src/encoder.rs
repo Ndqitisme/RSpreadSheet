@@ -95,6 +95,45 @@ pub const RSF1_BORDER_STRIDE: usize = 24;
 pub const RSF1_OVERLAY_STRIDE: usize = 32;
 /// Font size of the UI, which cells without an explicit size use.
 const DEFAULT_FONT_SIZE_PT: f32 = 11.0;
+/// Farthest a text is followed past its own cell.
+const MAX_TEXT_REACH_PX: f32 = 4096.0;
+
+/// Column of a pane: visual index, id, width and left edge in pixels.
+type LaneCol = (u32, ColId, f32, f32);
+
+/// Width no one-line text of this size exceeds, up to [`MAX_TEXT_REACH_PX`].
+fn text_reach_px(text: &str, font_size_pt: f32) -> f32 {
+    (text.chars().count() as f32 * font_size_pt * 1.6).min(MAX_TEXT_REACH_PX)
+}
+
+/// Whether a cell shows its text on one line that could be wider than `w_px`.
+pub(crate) fn text_may_spill(value: &CellValue, style: &CellStyle, text: &str, w_px: f32) -> bool {
+    matches!(value, CellValue::Text(_))
+        && !style.wrap_text
+        && !matches!(
+            style.h_align,
+            HorizontalAlign::Fill | HorizontalAlign::Justify | HorizontalAlign::Distributed
+        )
+        && text.len() as f32 * style.font_size_pt * 0.25 > w_px - 24.0
+}
+
+/// First and last column, out of `len`, that the text of column `k` can use on its open sides.
+pub(crate) fn free_run(
+    k: usize,
+    len: usize,
+    h_align: Rsf1HAlign,
+    is_free: impl Fn(usize) -> bool,
+) -> (usize, usize) {
+    let (mut lo, mut hi) = (k, k);
+    while h_align != Rsf1HAlign::Left && lo > 0 && is_free(lo - 1) {
+        lo -= 1;
+    }
+    while h_align != Rsf1HAlign::Right && hi + 1 < len && is_free(hi + 1) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
 /// Safety upper bound accepted by [`decode_rsf1_frame`] (`128 MiB`).
 pub const MAX_RSF1_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 
@@ -312,6 +351,8 @@ pub enum OverlayKind {
     DataBar = 13,
     CellFont = 14,
     CellIcon = 15,
+    /// Room the one-line text of cell `aux` has: the cell and the blank cells beside it (`x_px..+w_px`).
+    TextRoom = 16,
 }
 
 impl OverlayKind {
@@ -333,6 +374,7 @@ impl OverlayKind {
             13 => Some(Self::DataBar),
             14 => Some(Self::CellFont),
             15 => Some(Self::CellIcon),
+            16 => Some(Self::TextRoom),
             _ => None,
         }
     }
@@ -1137,31 +1179,47 @@ impl FrameEncoder {
                     bottom_row: r_end,
                     right_col: c_end,
                 };
-                let pane_merges: Vec<VisualRect> = all_merges
+                let row_merges: Vec<VisualRect> = all_merges
                     .iter()
                     .map(|&(_, rect)| rect)
+                    .filter(|rect| rect.top_row <= r_end && rect.bottom_row >= r_start)
+                    .collect();
+                let pane_merges: Vec<VisualRect> = row_merges
+                    .iter()
+                    .copied()
                     .filter(|rect| rect.intersects(pane_visual_rect))
                     .collect();
 
-                // Precompute visible columns `(c, cid, col_w_px, col_x_px)` ONCE per pane instead
-                // of running `O(log C)` Fenwick prefix queries on every `(r, c)` cell!
-                let mut visible_cols: Vec<(u32, rspreadsheet_model::ColId, f32, f32)> =
-                    Vec::with_capacity((c_end - c_start + 1) as usize);
-                for c in c_start..=c_end {
+                // Precompute columns `(c, cid, col_w_px, col_x_px)` ONCE per pane instead of running
+                // `O(log C)` Fenwick prefix queries on every `(r, c)` cell! Columns just outside the
+                // pane are kept too: their text can reach into it.
+                let column = |c: u32| {
                     let col_w = ctx.spatial.col_width_px(c);
-                    if col_w == 0 {
-                        continue;
-                    }
-                    let Some(cid) = sheet.cols.id_at(c) else {
-                        continue;
-                    };
+                    let cid = (col_w > 0).then(|| sheet.cols.id_at(c)).flatten()?;
                     let cx = project_axis_px(
                         origin_x,
                         ctx.spatial.col_offset_px(c),
                         pane_slice.scroll_off_x,
                     );
-                    visible_cols.push((c, cid, col_w as f32, cx));
-                }
+                    Some((c, cid, col_w as f32, cx))
+                };
+                let near = |cols: &mut dyn Iterator<Item = u32>| {
+                    let mut left = MAX_TEXT_REACH_PX;
+                    let mut out: Vec<LaneCol> = Vec::new();
+                    while left > 0.0 {
+                        let Some(c) = cols.next() else { break };
+                        let Some(col) = column(c) else { continue };
+                        left -= col.2;
+                        out.push(col);
+                    }
+                    out
+                };
+                let mut lane = near(&mut (0..c_start).rev());
+                lane.reverse();
+                let first = lane.len();
+                lane.extend((c_start..=c_end).filter_map(column));
+                let visible = first..lane.len();
+                lane.extend(near(&mut (c_end + 1..ctx.spatial.col_count())));
 
                 for r in r_start..=r_end {
                     let row_h = ctx.spatial.row_height_px(r);
@@ -1187,7 +1245,38 @@ impl FrameEncoder {
                             .any(|rect| r >= rect.top_row && r <= rect.bottom_row);
                     let row_h_f32 = row_h as f32;
 
-                    for &(c, col_cid, col_w_f32, col_x) in &visible_cols {
+                    // Blank cells give their room to the text beside them.
+                    let is_free = |k: usize| {
+                        let (c, cid, ..) = lane[k];
+                        matches!(row_view.get_value(cid), CellValue::Empty)
+                            && !row_merges.iter().any(|m| m.contains(r, c))
+                    };
+                    let reaches = |k: usize, edge: usize| {
+                        let (c, cid, w, x) = lane[k];
+                        let view = row_view.get_cell(cid);
+                        let CellValue::Text(sid) = view.value else {
+                            return false;
+                        };
+                        let gap = (lane[edge].3 - x - w).max(x - lane[edge].3 - lane[edge].2);
+                        let pt = ctx.wb.styles.get(view.style).font_size_pt;
+                        text_reach_px(ctx.wb.strings.get(sid), pt) > gap
+                            && !row_merges.iter().any(|m| m.contains(r, c))
+                    };
+                    let (mut before, mut after) = (None, None);
+                    if !visible.is_empty() {
+                        let (start, end) = (visible.start, visible.end - 1);
+                        if is_free(start) {
+                            before = (0..start).rev().find(|&k| !is_free(k));
+                        }
+                        if is_free(end) {
+                            after = (end + 1..lane.len()).find(|&k| !is_free(k));
+                        }
+                        before = before.filter(|&k| reaches(k, start));
+                        after = after.filter(|&k| reaches(k, end));
+                    }
+
+                    for k in before.into_iter().chain(visible.clone()).chain(after) {
+                        let (c, col_cid, col_w_f32, col_x) = lane[k];
                         let covering_merge = if row_has_merge {
                             pane_merges.iter().copied().find(|rect| rect.contains(r, c))
                         } else {
@@ -1435,6 +1524,32 @@ impl FrameEncoder {
                                 str_byte_len: font_len,
                                 aux: cell_index as u16,
                             });
+                        }
+
+                        if cell_index <= u16::MAX as usize
+                            && covering_merge.is_none()
+                            && !(showing_formula || is_checkbox || has_filter_btn)
+                            && text_may_spill(&cell_view.value, style, &formatted_str, w_px)
+                        {
+                            let reach = text_reach_px(&formatted_str, style.font_size_pt);
+                            let (lo, hi) = free_run(k, lane.len(), h_align, |j| {
+                                (lane[j].3 - x_px).abs() < reach && is_free(j)
+                            });
+                            if lo < hi {
+                                self.overlays_scratch.push(OverlayCmd {
+                                    kind: OverlayKind::TextRoom,
+                                    pane: pane_u8,
+                                    flags: 0,
+                                    x_px: lane[lo].3,
+                                    y_px,
+                                    w_px: lane[hi].3 + lane[hi].2 - lane[lo].3,
+                                    h_px,
+                                    color_argb: 0,
+                                    str_offset: 0,
+                                    str_byte_len: 0,
+                                    aux: cell_index as u16,
+                                });
+                            }
                         }
 
                         if ctx.emit_cell_coord_tags && cell_index <= u16::MAX as usize {

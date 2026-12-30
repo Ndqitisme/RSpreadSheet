@@ -12,7 +12,7 @@ use super::*;
 #[cfg(feature = "collab")]
 use crate::local_undo::{swap_rule_texts, LocalUndoEntry, RuleOwner, RuleTexts};
 
-/// Average width of a character at the default font size, and the text padding inside a cell.
+/// Width of a lower-case letter or digit at the default font size, and the text padding inside a cell.
 const CHAR_WIDTH_PX: f64 = 7.5;
 const CELL_PADDING_PX: f64 = 20.0;
 
@@ -338,8 +338,8 @@ impl WorkbookEngine {
                 if text.is_empty() || merged.iter().any(|m| m.contains(row, col)) {
                     return;
                 }
-                let chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
-                let mut px = chars as f64 * self.char_width_px(&view) + CELL_PADDING_PX;
+                let units = text.lines().map(text_units).fold(0.0, f64::max);
+                let mut px = units * self.char_width_px(&view) + CELL_PADDING_PX;
                 if filter.is_some_and(|f| (f.left_col..=f.right_col).contains(&col)) {
                     px += 24.0;
                 }
@@ -375,7 +375,7 @@ impl WorkbookEngine {
                 let style = self.wb.styles.get(view.style);
                 let width = f64::from(store.cols.metric_of(cid).size_px) - CELL_PADDING_PX;
                 let lines = if style.wrap_text {
-                    let per_line = (width / self.char_width_px(&view)).max(1.0) as usize;
+                    let per_line = (width / self.char_width_px(&view)).max(1.0);
                     text.lines().map(|l| wrapped_lines(l, per_line)).sum()
                 } else {
                     1
@@ -1532,20 +1532,66 @@ impl FormulaShift<'_> {
     }
 }
 
-/// Lines one paragraph takes at `per_line` characters, breaking between words.
-fn wrapped_lines(paragraph: &str, per_line: usize) -> usize {
+/// Characters as wide as they are tall: Chinese, Japanese and Korean, and full-width forms.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Punctuation that never starts a line.
+fn closes(c: char) -> bool {
+    "、。〉》」』】！），：；？".contains(c)
+}
+
+/// Width of a character next to a lower-case letter, on the wide side of Segoe UI and Arial.
+fn char_units(c: char) -> f64 {
+    match c {
+        c if is_cjk(c) => 1.87,
+        'M' | 'W' | '@' | '%' => 1.75,
+        c if c.is_uppercase() => 1.3,
+        _ => 1.0,
+    }
+}
+
+fn text_units(text: &str) -> f64 {
+    text.chars().map(char_units).sum()
+}
+
+/// Lines one paragraph takes at a width of `per_line` lower-case letters, breaking between words and
+/// after any CJK character.
+fn wrapped_lines(paragraph: &str, per_line: f64) -> usize {
     let mut lines = 1;
-    let mut used = 0;
-    for word in paragraph.split(' ') {
-        let len = word.chars().count();
-        let needed = if used == 0 { len } else { used + 1 + len };
-        if needed <= per_line {
-            used = needed;
+    let mut used = 0.0;
+    let mut gap = 0.0;
+    let mut rest = paragraph;
+    while let Some(first) = rest.chars().next() {
+        let end = if first == ' ' {
+            1
+        } else if is_cjk(first) {
+            let after = &rest[first.len_utf8()..];
+            rest.len() - after.trim_start_matches(closes).len()
+        } else {
+            rest.find(|c| c == ' ' || is_cjk(c)).unwrap_or(rest.len())
+        };
+        let (piece, after) = rest.split_at(end);
+        rest = after;
+        let mut width = text_units(piece);
+        if piece == " " {
+            gap += width;
             continue;
         }
-        // A word longer than the line is broken across lines.
-        lines += usize::from(used > 0) + len.saturating_sub(1) / per_line;
-        used = (len.max(1) - 1) % per_line + 1;
+        if used + gap + width <= per_line {
+            used += gap + width;
+        } else {
+            lines += usize::from(used > 0.0);
+            // A word longer than the line is broken across lines.
+            while width > per_line {
+                lines += 1;
+                width -= per_line;
+            }
+            used = width;
+        }
+        gap = 0.0;
     }
     lines
 }
@@ -1556,11 +1602,14 @@ mod tests {
 
     #[test]
     fn text_wraps_between_words_and_breaks_long_ones() {
-        assert_eq!(wrapped_lines("", 10), 1);
-        assert_eq!(wrapped_lines("một hai ba", 10), 1);
-        assert_eq!(wrapped_lines("một hai ba bốn", 10), 2);
-        assert_eq!(wrapped_lines("abcdefghijkl", 5), 3);
-        assert_eq!(wrapped_lines("ab abcdefghij c", 5), 4);
+        assert_eq!(wrapped_lines("", 10.0), 1);
+        assert_eq!(wrapped_lines("một hai ba", 10.0), 1);
+        assert_eq!(wrapped_lines("một hai ba bốn", 10.0), 2);
+        assert_eq!(wrapped_lines("abcdefghijkl", 5.0), 3);
+        assert_eq!(wrapped_lines("ab abcdefghij c", 5.0), 4);
+        assert_eq!(wrapped_lines("越南赐昌FREETREND", 14.0), 2);
+        assert_eq!(wrapped_lines("越南赐昌越南", 6.0), 2);
+        assert_eq!(wrapped_lines("越南，赐昌", 4.0), 3);
     }
 
     #[cfg(not(feature = "collab"))]

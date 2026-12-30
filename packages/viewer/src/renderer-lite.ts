@@ -482,6 +482,7 @@ export function paintViewerFrame(params: PaintFrameParams): void {
   const cellFonts = new Map<number, { sizePx: number; family: string }>();
   const contentOvs = new Map<number, Rsf1OverlayItem[]>();
   const topOvs = new Map<number, Rsf1OverlayItem[]>();
+  const textRooms = new Map<number, Rsf1OverlayItem>();
 
   for (let i = 0; i < frame.header.overlayCount; i++) {
     const ov = frame.readOverlay(i);
@@ -492,6 +493,8 @@ export function paintViewerFrame(params: PaintFrameParams): void {
         sizePx: resolveViewerFontSizePx(ov.colorArgb),
         family: ov.label.replace(/["\\]/g, ''),
       });
+    } else if (ov.kind === Rsf1Overlay.TextRoom) {
+      textRooms.set(ov.aux, ov);
     } else if (ov.kind === Rsf1Overlay.CellCoordTag) {
       // unused in viewer
     } else if (
@@ -620,6 +623,16 @@ export function paintViewerFrame(params: PaintFrameParams): void {
       }
     }
 
+    const spills = new Map<number, ViewerTextSpill>();
+    for (const [i, room] of textRooms) {
+      if (i < slice.start || i >= end) continue;
+      const c = frame.readCell(i, cellScratch);
+      const text = frame.decodeString(c.strOffset, c.strByteLen);
+      const spill = measureTextSpill(ctx, c, text, cellFonts.get(i), room);
+      if (spill) spills.set(i, spill);
+    }
+    const spillList = [...spills.values()];
+
     // Pass C: Coalesced crisp hairline gridlines
     if (!hideGridlines && slice.count > 0) {
       ctx.strokeStyle = pal.gridLine;
@@ -633,6 +646,9 @@ export function paintViewerFrame(params: PaintFrameParams): void {
         const by = crisp(c.yPx + c.hPx, effScale);
         ctx.moveTo(c.xPx, by);
         ctx.lineTo(c.xPx + c.wPx, by);
+        // Text running over a cell boundary hides the line there, like Excel.
+        const right = c.xPx + c.wPx;
+        if (spillList.some((s) => s.yPx === c.yPx && s.x1 < right - 1 && s.x2 > right + 1)) continue;
         ctx.moveTo(rx, c.yPx);
         ctx.lineTo(rx, c.yPx + c.hPx);
       }
@@ -673,6 +689,7 @@ export function paintViewerFrame(params: PaintFrameParams): void {
         c,
         text,
         cellFonts.get(i),
+        spills.get(i),
         lastFont,
         lastFill,
         effScale,
@@ -901,11 +918,79 @@ function splitViewerCjkRuns(text: string): Array<{ text: string; isCjk: boolean 
   return out;
 }
 
+interface ViewerCellFont {
+  sizePx: number;
+  family: string;
+}
+
+interface ViewerTextSpill {
+  yPx: number;
+  dx: number;
+  x1: number;
+  x2: number;
+}
+
+interface ViewerTextSpec {
+  boxX: number;
+  boxW: number;
+  filterPad: number;
+  sizePx: number;
+  uiFont: string;
+  cjkFont: string;
+}
+
+function cellTextSpec(cell: Rsf1CellScratch, cellFont: ViewerCellFont | undefined): ViewerTextSpec {
+  const f = cell.styleFlags;
+  const padX = 6;
+  const indent = ((f >>> 12) & 0xf) * 10;
+  const filterPad = (f & (1 << 10)) !== 0 ? 20 : 0;
+  const sizePx = cellFont?.sizePx ?? DEFAULT_FONT_SIZE_PX;
+  const uiFam = normalizeViewerFontFamily(cellFont?.family, false);
+  const cjkFam = normalizeViewerFontFamily(cellFont?.family, true);
+  const pre = `${(f & (1 << 5)) !== 0 ? 'italic ' : ''}${(f & (1 << 4)) !== 0 ? '600' : '400'} ${sizePx}px `;
+  return {
+    boxX: cell.xPx + padX + indent,
+    boxW: Math.max(0, cell.wPx - padX * 2 - indent - filterPad),
+    filterPad,
+    sizePx,
+    uiFont: `${pre}${uiFam ? `"${uiFam}",` : ''}${UI_FONT}`,
+    cjkFont: `${pre}${cjkFam ? `"${cjkFam}",` : ''}${CJK_FONT},${UI_FONT}`,
+  };
+}
+
+const toSingleLine = (text: string): string => text.replace(/\r?\n|\r/g, ' ');
+
+/** Where text wider than its cell shows over the blank cells beside it. */
+function measureTextSpill(
+  ctx: CanvasRenderingContext2D,
+  cell: Rsf1CellScratch,
+  text: string,
+  cellFont: ViewerCellFont | undefined,
+  room: Rsf1OverlayItem,
+): ViewerTextSpill | null {
+  const spec = cellTextSpec(cell, cellFont);
+  let width = 0;
+  for (const run of splitViewerCjkRuns(toSingleLine(text))) {
+    ctx.font = run.isCjk ? spec.cjkFont : spec.uiFont;
+    width += ctx.measureText(run.text).width;
+  }
+  const extra = width - spec.boxW;
+  if (extra <= 0 || spec.boxW <= 1) return null;
+  const dx = spec.boxX - extra * ([0, 0.5, 1][cell.styleFlags & 3] ?? 0);
+  return {
+    yPx: cell.yPx,
+    dx,
+    x1: Math.max(room.xPx, Math.min(cell.xPx, dx)),
+    x2: Math.min(room.xPx + room.wPx, Math.max(cell.xPx + cell.wPx, dx + width)),
+  };
+}
+
 function paintCellText(
   ctx: CanvasRenderingContext2D,
   cell: Rsf1CellScratch,
   text: string,
-  cellFont: { sizePx: number; family: string } | undefined,
+  cellFont: ViewerCellFont | undefined,
+  spill: ViewerTextSpill | undefined,
   lastFont: string,
   lastFill: string,
   scale: number,
@@ -913,29 +998,13 @@ function paintCellText(
   const f = cell.styleFlags;
   const hAlign = f & 3;
   const vAlign = (f >>> 2) & 3;
-  const bold = (f & (1 << 4)) !== 0;
-  const italic = (f & (1 << 5)) !== 0;
   const underline = (f & (1 << 6)) !== 0;
   const strike = (f & (1 << 7)) !== 0;
   const wrap = (f & (1 << 8)) !== 0;
-  const hasFilter = (f & (1 << 10)) !== 0;
-  const indent = (f >>> 12) & 0xf;
-
-  const padX = 6;
-  const filterPad = hasFilter ? 20 : 0;
-  const boxX = cell.xPx + padX + indent * 10;
-  const boxW = Math.max(0, cell.wPx - padX * 2 - indent * 10 - filterPad);
+  const { boxX, boxW, filterPad, sizePx, uiFont: uiFontSpec, cjkFont: cjkFontSpec } = cellTextSpec(cell, cellFont);
   if (boxW <= 1) return { lastFont, lastFill };
 
-  const sizePx = cellFont?.sizePx ?? DEFAULT_FONT_SIZE_PX;
   const lineH = sizePx <= 14 ? 18 : Math.round(sizePx * 1.4);
-  const cleanUiFam = normalizeViewerFontFamily(cellFont?.family, false);
-  const cleanCjkFam = normalizeViewerFontFamily(cellFont?.family, true);
-  const uiPrefix = cleanUiFam ? `"${cleanUiFam}",` : '';
-  const cjkPrefix = cleanCjkFam ? `"${cleanCjkFam}",` : '';
-  const stylePre = `${italic ? 'italic ' : ''}${bold ? '600' : '400'} ${sizePx}px `;
-  const uiFontSpec = `${stylePre}${uiPrefix}${UI_FONT}`;
-  const cjkFontSpec = `${stylePre}${cjkPrefix}${CJK_FONT},${UI_FONT}`;
   const fgCss = argbToCss(cell.fgArgb);
 
   if (uiFontSpec !== lastFont) {
@@ -951,7 +1020,7 @@ function paintCellText(
   if (wrap) {
     lines = wrapCellLines(ctx, text, boxW);
   } else {
-    lines = [text.includes('\n') || text.includes('\r') ? text.replace(/\r?\n|\r/g, ' ') : text];
+    lines = [toSingleLine(text)];
   }
 
   const totalH = lines.length * lineH;
@@ -991,7 +1060,9 @@ function paintCellText(
   if (needsClip) {
     ctx.save();
     ctx.beginPath();
-    ctx.rect(cell.xPx + 1, cell.yPx + 1, Math.max(0, cell.wPx - 2 - filterPad), Math.max(0, cell.hPx - 2));
+    const left = spill ? spill.x1 : cell.xPx;
+    const right = spill ? spill.x2 : cell.xPx + cell.wPx - filterPad;
+    ctx.rect(left + 1, cell.yPx + 1, Math.max(0, right - left - 2), Math.max(0, cell.hPx - 2));
     ctx.clip();
   }
 
@@ -999,7 +1070,8 @@ function paintCellText(
     const m = i === 0 && firstMeasured ? firstMeasured : measureRuns(lines[i]!);
     const lw = m.total;
     let dx = boxX;
-    if (hAlign === 1) dx = boxX + Math.max(0, (boxW - lw) / 2);
+    if (spill) dx = spill.dx;
+    else if (hAlign === 1) dx = boxX + Math.max(0, (boxW - lw) / 2);
     else if (hAlign === 2) dx = boxX + Math.max(0, boxW - lw);
     const cy = snapText(startY + i * lineH, scale);
     let curX = dx;
@@ -1016,7 +1088,7 @@ function paintCellText(
     if (underline || strike) {
       ctx.strokeStyle = fgCss;
       ctx.lineWidth = 1;
-      const uw = Math.min(boxW, lw);
+      const uw = spill ? lw : Math.min(boxW, lw);
       if (underline) {
         ctx.beginPath();
         ctx.moveTo(dx, cy + sizePx * 0.45);

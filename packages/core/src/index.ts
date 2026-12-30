@@ -141,15 +141,15 @@ export {
   crispLine,
   normalizeDisplayFontFamily,
   snapTextCoord,
-  splitCjkTextRuns,
   type Canvas2DContextLike,
   type CanvasElementLike,
   type CanvasRendererOptions,
   type FocusWindowLike,
-  type TextRunSegment,
   type ViewportScrollState,
   type VisibilityDocumentLike,
 } from './canvas-renderer.js';
+
+export { splitCjkTextRuns, type TextRunSegment } from './text-wrap.js';
 
 export {
   SCROLLBAR_GUTTER_PX,

@@ -2854,3 +2854,63 @@ fn show_formulas_suppresses_cf_databar_and_cell_icon_overlays_on_formula_cells()
         2
     );
 }
+
+/// Columns are 120px wide, so column `c` spans `120 * c` on, after the row header.
+#[test]
+fn long_text_gets_the_blank_cells_beside_it_and_stops_at_the_next_filled_one() {
+    let long = "Một đoạn chữ dài hơn hẳn bề rộng của ô chứa nó và còn dài thêm nữa";
+    let mut wb = Workbook::new();
+    let sid = wb.active_sheet;
+    let center = wb.styles.intern(CellStyle { h_align: HorizontalAlign::Center, ..CellStyle::default() });
+    let right = wb.styles.intern(CellStyle { h_align: HorizontalAlign::Right, ..CellStyle::default() });
+    let wrapped = wb.styles.intern(CellStyle { wrap_text: true, ..CellStyle::default() });
+    let [long, x, full, short] = [long, "x", "đầy", "ngắn"].map(|s| CellValue::Text(wb.strings.intern(s)));
+    let sheet = wb.sheet_mut(sid).unwrap();
+    let mut put = |row, col, value: CellValue, style| {
+        let (r, c) = sheet.ensure_cell_ids(row, col).unwrap();
+        sheet.set_value(r, c, value);
+        if let Some(style) = style {
+            sheet.set_style(r, c, style);
+        }
+    };
+    put(0, 0, long.clone(), None);
+    put(0, 3, CellValue::Number(1.0), None);
+    put(1, 2, long.clone(), Some(center));
+    put(2, 3, long.clone(), Some(right));
+    put(2, 1, x, None);
+    put(3, 0, long.clone(), Some(wrapped));
+    put(4, 0, long.clone(), None);
+    put(4, 1, full, None);
+    put(5, 0, CellValue::Number(123_456_789_012.0), None);
+    put(6, 0, short, None);
+
+    let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
+    let mut encoder = FrameEncoder::new();
+    let mut rooms = |scroll_x: f64| {
+        let ctx = RenderFrameInput::new(&wb, sid, &spatial, scroll_x, 0.0, 900.0, 400.0);
+        let frame = decode_rsf1_frame(encoder.encode_viewport_frame(&ctx)).unwrap();
+        let header = frame.header.frozen_x_px;
+        let cells = &frame.cells;
+        frame
+            .overlays
+            .iter()
+            .map(|o| &o.cmd)
+            .filter(|o| o.kind == OverlayKind::TextRoom)
+            .map(|o| {
+                let row = (cells[o.aux as usize].cmd.y_px - cells[0].cmd.y_px) / 30.0;
+                let from = (o.x_px - header + scroll_x as f32) / 120.0;
+                (row, from, from + o.w_px / 120.0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let near = |got: &[(f32, f32, f32)], row: f32| got.iter().copied().find(|r| r.0 == row);
+    let at_home = rooms(0.0);
+    assert_eq!(near(&at_home, 0.0), Some((0.0, 0.0, 3.0)), "{at_home:?}");
+    let (_, from, to) = near(&at_home, 1.0).expect("centred text spreads both ways");
+    assert!(from < 2.0 && to > 3.0, "{at_home:?}");
+    assert_eq!(near(&at_home, 2.0), Some((2.0, 2.0, 4.0)), "{at_home:?}");
+    assert!((3..7).all(|row| near(&at_home, row as f32).is_none()), "{at_home:?}");
+
+    // Column A is off the screen: what its text covers of B and C still shows.
+    assert_eq!(near(&rooms(130.0), 0.0), Some((0.0, 0.0, 3.0)));
+}

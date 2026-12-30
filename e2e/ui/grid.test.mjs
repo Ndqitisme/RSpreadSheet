@@ -335,6 +335,34 @@ test('a hundred thousand rows open and scroll to the end', async (t) => {
   assert.ok(texts.includes('dòng 100000'), texts.slice(-20).join());
 });
 
+test('Chinese text and capital letters fit after a double click on the column edge, and wrap inside the cell', async (t) => {
+  const s = await open(t);
+  await s.fill([['状态', '客户'], ['已审核', '越南赐昌FREETREND'], ['已审核', 'CONG TY TNHH VMC HOANG GIA']]);
+  const width = (text) =>
+    s.host.evaluate((_, value) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = '14px "Segoe UI", Arial, "Microsoft YaHei UI", "Noto Sans SC", sans-serif';
+      return ctx.measureText(value).width;
+    }, text);
+  const fit = async (col) => {
+    const cell = await s.box(0, col);
+    await s.page.mouse.dblclick(cell.x + cell.width - 1, cell.y - 12);
+    await s.settle();
+    return (await s.box(0, col)).width;
+  };
+  assert.ok((await fit(0)) >= (await width('已审核')) + 12);
+  assert.ok((await fit(1)) >= (await width('CONG TY TNHH VMC HOANG GIA')) + 12);
+
+  await s.host.evaluate((el) => {
+    el.backend.setColWidth(0, 1, 100);
+    el.backend.setRangeStyle(0, { startRow: 1, startCol: 1, endRow: 2, endCol: 1 }, { wrap: true });
+  });
+  await s.settle();
+  const texts = await s.drawnTexts();
+  assert.ok(texts.includes('越南赐昌') && !texts.includes('越南赐昌FREETREND'), texts.join('|'));
+  assert.ok((await s.box(1, 1)).height >= 36, 'the row is tall enough for two lines');
+});
+
 test('a column can be inserted on a sheet that already has all 16,384 columns', async (t) => {
   const s = await open(t);
   await s.fill([['a', 'b']]);
@@ -348,5 +376,47 @@ test('a column can be inserted on a sheet that already has all 16,384 columns', 
   await s.page.keyboard.press('Control+z');
   await s.settle();
   assert.deepEqual([await s.show(0, 1), await s.show(0, 2)], ['b', '']);
+});
+
+/** Whether anything dark is drawn in the middle of a cell. */
+async function hasInk(s, row, col) {
+  const { x, y, width, height } = await s.box(row, col);
+  const clip = { x: x + 4, y: y + 5, width: width - 8, height: height - 10 };
+  const shot = await s.page.screenshot({ clip });
+  return s.page.evaluate(async (b64) => {
+    const image = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+    const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    return ctx.getImageData(0, 0, image.width, image.height).data.some((v, i) => i % 4 === 0 && v < 90);
+  }, shot.toString('base64'));
+}
+
+test('long text runs over the blank cells beside it, up to the next filled one', async (t) => {
+  const s = await open(t);
+  const long = 'CONG TY TNHH VMC HOANG GIA chi nhanh Dong Nai';
+  await s.fill([[long], ['', '', '', long], [long, '', 'x']]);
+  await s.call('setRangeStyle', 0, { startRow: 1, startCol: 3, endRow: 1, endCol: 3 }, { hAlign: 'right' });
+  await s.click(6, 5);
+  await s.settle();
+  const ink = async (row) => {
+    const cells = [];
+    for (let col = 0; col < 5; col++) cells.push(await hasInk(s, row, col));
+    return cells;
+  };
+  assert.deepEqual(await ink(0), [true, true, true, false, false]);
+  assert.deepEqual(await ink(1), [false, true, true, true, false]);
+
+  await s.call('setCellInput', 0, 0, 1, 'đầy');
+  await s.host.evaluate((el) => el.renderer.invalidate());
+  await s.settle();
+  assert.deepEqual(await ink(0), [true, true, false, false, false]);
+
+  await s.click(2, 0);
+  await s.keys.type('a');
+  await s.settle();
+  assert.equal(await hasInk(s, 2, 1), false, 'the old text does not show beside the editor');
+  await s.keys.press('Escape');
+  await s.settle();
+  assert.equal(await hasInk(s, 2, 1), true);
 });
 

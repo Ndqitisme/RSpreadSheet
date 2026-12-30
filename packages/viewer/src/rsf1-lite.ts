@@ -34,6 +34,8 @@ export const Rsf1Overlay = {
   DataBar: 13,
   CellFont: 14,
   CellIcon: 15,
+  /** Cells the text of cell `aux` may run over. */
+  TextRoom: 16,
 } as const;
 
 export const Rsf1BorderStyle = {

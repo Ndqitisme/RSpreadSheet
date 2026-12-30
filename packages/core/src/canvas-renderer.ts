@@ -122,6 +122,7 @@ import {
   type ScrollbarAxis,
   type SmartUsedSpanOffsets,
 } from './scrollbar.js';
+import { CJK_CHAR_RE, splitCjkTextRuns, wrapText, type TextRunSegment } from './text-wrap.js';
 
 export {
   CJK_FONT_STACK,
@@ -180,43 +181,6 @@ function getFilterIconPath(): Path2D | null {
   if (cachedFilterIconPath !== undefined) return cachedFilterIconPath;
   cachedFilterIconPath = typeof Path2D !== 'undefined' ? new Path2D(ICONS.filter) : null;
   return cachedFilterIconPath;
-}
-
-export interface TextRunSegment {
-  readonly text: string;
-  readonly isCjk: boolean;
-}
-
-const CJK_CODEPOINT_RE =
-  /[\u2E80-\u2EFF\u3000-\u303F\u3040-\u30FF\u3100-\u312F\u3130-\u318F\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/;
-
-/**
- * Splits cell text into contiguous non-CJK (Latin/Vietnamese) and CJK runs so CJK characters
- * render with `CJK_FONT_STACK` at the exact same font size and baseline (ReoGrid `CellTextFallback.cs`).
- */
-export function splitCjkTextRuns(text: string): readonly TextRunSegment[] {
-  if (text.length === 0) return [];
-  if (!CJK_CODEPOINT_RE.test(text)) {
-    return [{ text, isCjk: false }];
-  }
-  const runs: TextRunSegment[] = [];
-  let current = '';
-  let currentCjk = CJK_CODEPOINT_RE.test(text[0]!);
-
-  for (const ch of text) {
-    const chIsCjk = CJK_CODEPOINT_RE.test(ch);
-    if (chIsCjk !== currentCjk && current.length > 0) {
-      runs.push({ text: current, isCjk: currentCjk });
-      current = ch;
-      currentCjk = chIsCjk;
-    } else {
-      current += ch;
-    }
-  }
-  if (current.length > 0) {
-    runs.push({ text: current, isCjk: currentCjk });
-  }
-  return runs;
 }
 
 /** Portable structural 2D context interface (works with real HTMLCanvasElement & headless Node test mocks). */
@@ -366,6 +330,32 @@ interface TextPaintState {
   lastFillStyle: string;
 }
 
+interface CellTextSpec {
+  readonly boxX: number;
+  readonly boxW: number;
+  readonly filterRightPad: number;
+  readonly uiFont: string;
+  readonly cjkFont: string;
+}
+
+interface MeasuredRuns {
+  readonly runs: readonly TextRunSegment[];
+  readonly widths: readonly number[];
+  readonly total: number;
+}
+
+interface TextSpill {
+  readonly yPx: number;
+  readonly drawX: number;
+  readonly x1: number;
+  readonly x2: number;
+}
+
+/** Without wrapping a line break shows as a space, so the canvas never draws a control glyph. */
+function toSingleLine(text: string): string {
+  return /[\r\n]/.test(text) ? text.replace(/\r?\n|\r/g, ' ') : text;
+}
+
 interface VisibleAxisEntry {
   readonly index: number;
   readonly offsetPx: number;
@@ -494,6 +484,9 @@ export class CanvasViewportRenderer {
   private formulaRefHighlights: readonly FormulaRefHighlight[] = [];
   private pageBreakOverlay: PageBreakGridOverlay | null = null;
   private dragMovePreview: DragMovePreviewOverlay | null = null;
+  private editedCell: (CellCoord & { readonly sheetIndex: number }) | null = null;
+  private editedCellAt: { readonly x: number; readonly y: number } | null = null;
+  private gridHasSpills = false;
   private listDvCache: { readonly key: string; readonly rules: readonly DataValidation[] } | null = null;
   private readonly drawingLayer: DrawingLayer;
   private lastDrawingSheetIdx = -1;
@@ -821,6 +814,15 @@ export class CanvasViewportRenderer {
     if (this.dragMovePreview === null && preview === null) return;
     this.dragMovePreview = preview;
     this.invalidateOverlay();
+  }
+
+  /** While a cell is edited its old text does not run on beside the editor. */
+  setEditedCell(cell: (CellCoord & { readonly sheetIndex: number }) | null): void {
+    if (this.editedCell === null && cell === null) return;
+    this.editedCell = cell;
+    if (!this.gridHasSpills) return;
+    this.invalidateGridLayerCache();
+    this.invalidate();
   }
 
   setViewport(next: Partial<ViewportScrollState>, renderSync = false): void {
@@ -1252,6 +1254,18 @@ export class CanvasViewportRenderer {
         ? this.getVisibleAxes(sheetIdx, contentVersion, metrics, frozenXPre, frozenYPre, gridLogicalW, gridLogicalH)
         : null;
     const prefetchedFg = { viewFlags, listDvRules, dvAxes };
+    const edited = this.editedCell?.sheetIndex === sheetIdx ? this.editedCell : null;
+    this.gridHasSpills = false;
+    this.editedCellAt = edited && {
+      x:
+        metrics.rowHeaderWidthPx +
+        this.backend.getColOffsetPx(sheetIdx, edited.col) -
+        (edited.col < metrics.frozenCols ? 0 : this.scrollX),
+      y:
+        metrics.colHeaderHeightPx +
+        this.backend.getRowOffsetPx(sheetIdx, edited.row) -
+        (edited.row < metrics.frozenRows ? 0 : this.scrollY),
+    };
 
     const rawBuffer = this.backend.renderViewportFrame(
       sheetIdx,
@@ -3077,8 +3091,18 @@ export class CanvasViewportRenderer {
     // Pass C: Coalesced Crisp 1px Physical Hairline Gridlines (honors RSF1 flag & backend view flags; keeps explicit borders!)
     const viewFlags = prefetchedFg ? prefetchedFg.viewFlags : this.backend.getSheetViewFlags?.(sheetIdx);
     const hideGridlines = frame.header.hideGridlines || viewFlags?.showGridlines === false;
+    const textState: TextPaintState = { lastFont: '', lastFillStyle: '' };
+    const spills = this.measureTextSpills(
+      ctx,
+      frame,
+      contentOverlays,
+      (i) => resolvedLooks?.get(i)?.look,
+      cellFonts,
+      padX,
+      textState,
+    );
     if (!hideGridlines && cellCount > 0) {
-      this.paintCoalescedGridlines(ctx, frame, cellStart, cellEnd, dpr);
+      this.paintCoalescedGridlines(ctx, frame, cellStart, cellEnd, [...spills.values()], dpr);
     }
 
     // Pass D: Batched Custom Cell Borders grouped by (colorArgb, widthPx, lineStyle)
@@ -3109,7 +3133,7 @@ export class CanvasViewportRenderer {
     // Pass E: Cell Text, DV List Colored Chips, Spill Ghost Borders, Comment Dots
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    const textState: TextPaintState = { lastFont: '', lastFillStyle: '' };
+    textState.lastFont = '';
     const coordOf = (cell: Rsf1CellCmd): CellCoord => ({
       row: this.backend.rowAtContentY(sheetIdx, cell.yPx - metrics.colHeaderHeightPx + paneOffY + 1).row,
       col: this.backend.colAtContentX(sheetIdx, cell.xPx - metrics.rowHeaderWidthPx + paneOffX + 1).col,
@@ -3202,6 +3226,7 @@ export class CanvasViewportRenderer {
         dpr,
         occupiedContentBoxes,
         coordOf,
+        spills.get(i),
       );
     }
 
@@ -3363,6 +3388,7 @@ export class CanvasViewportRenderer {
     frame: Rsf1FrameView,
     cellStart: number,
     cellEnd: number,
+    spills: readonly TextSpill[],
     dpr: number,
   ): void {
     ctx.strokeStyle = this.tokens.gridLine;
@@ -3402,6 +3428,9 @@ export class CanvasViewportRenderer {
         hX1 = x1;
         hX2 = x2;
       }
+
+      // Text running over a cell boundary hides the line there, like Excel.
+      if (spills.some((s) => s.yPx === y1 && s.x1 < x2 - 1 && s.x2 > x2 + 1)) continue;
 
       // Coalesce contiguous vertical right edges down each column
       const rxKey = Math.round(rx * 16);
@@ -3772,6 +3801,7 @@ export class CanvasViewportRenderer {
     raw: string,
     maxWidth: number,
     font: string,
+    cjkFont: string,
     state: TextPaintState,
   ): readonly string[] {
     const key = `${font}\0${Math.round(maxWidth * 2)}\0${raw}`;
@@ -3780,31 +3810,9 @@ export class CanvasViewportRenderer {
       return hit;
     }
 
-    const paragraphs = raw.split(/\r?\n/);
-    const lines: string[] = [];
-
-    for (const para of paragraphs) {
-      if (para.length === 0) {
-        lines.push('');
-        continue;
-      }
-      const words = para.split(/(\s+)/);
-      let current = '';
-      for (const token of words) {
-        const candidate = current + token;
-        if (current.length > 0 && this.measureTextCached(ctx, font, candidate, state) > maxWidth) {
-          lines.push(current.trimEnd());
-          current = token.trimStart();
-        } else {
-          current = candidate;
-        }
-      }
-      if (current.length > 0) {
-        lines.push(current);
-      }
-    }
-
-    const result = lines.length > 0 ? lines : [''];
+    const result = wrapText(raw, maxWidth, (piece) =>
+      this.measureTextCached(ctx, CJK_CHAR_RE.test(piece) ? cjkFont : font, piece, state),
+    );
     if (this.wrappedLinesCache.size >= WRAPPED_LINES_CACHE_MAX) {
       const oldest = this.wrappedLinesCache.keys().next().value;
       if (oldest !== undefined) this.wrappedLinesCache.delete(oldest);
@@ -3846,6 +3854,78 @@ export class CanvasViewportRenderer {
     return '#'.repeat(Math.max(1, Math.floor(maxWidth / Math.max(1, measure('#')))));
   }
 
+  private cellTextSpec(
+    cell: Rsf1CellCmd,
+    look: NonNullable<ReturnType<PluginRegistry['resolveCellLook']>> | undefined,
+    basePadX: number,
+    font: CellFont,
+  ): CellTextSpec {
+    const indent = Math.max(0, look?.textIndentLeft ?? 0) + cell.indentLevel * 10;
+    const filterRightPad = cell.hasFilterBtn ? 22 : 0;
+    const weight = cell.bold || look?.addFontStyles?.bold ? '600' : '400';
+    const prefix = `${cell.italic || look?.addFontStyles?.italic ? 'italic ' : ''}${weight} ${font.sizePx}px `;
+    const stack = (cjk: boolean): string => {
+      const family = normalizeDisplayFontFamily(font.family, cjk);
+      return `${prefix}${family ? `"${family}", ` : ''}${cjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
+    };
+    // ReoGrid NOTICE.md 2026-10-18: left text indent moves the text box whole and shrinks wrap/align width!
+    return {
+      boxX: cell.xPx + basePadX + indent,
+      boxW: Math.max(0, cell.wPx - basePadX * 2 - indent - filterRightPad),
+      filterRightPad,
+      uiFont: stack(false),
+      cjkFont: stack(true),
+    };
+  }
+
+  private measureTextRuns(
+    ctx: Canvas2DContextLike,
+    line: string,
+    spec: CellTextSpec,
+    state: TextPaintState,
+  ): MeasuredRuns {
+    const runs = splitCjkTextRuns(line);
+    const widths = runs.map((run) =>
+      this.measureTextCached(ctx, run.isCjk ? spec.cjkFont : spec.uiFont, run.text, state),
+    );
+    return { runs, widths, total: widths.reduce((sum, w) => sum + w, 0) };
+  }
+
+  /** Where each text wider than its cell shows over the blank cells beside it, by cell index. */
+  private measureTextSpills(
+    ctx: Canvas2DContextLike,
+    frame: Rsf1FrameView,
+    rooms: readonly Rsf1OverlayCmd[],
+    lookOf: (cellIndex: number) => NonNullable<ReturnType<PluginRegistry['resolveCellLook']>> | undefined,
+    cellFonts: ReadonlyMap<number, CellFont>,
+    padX: number,
+    state: TextPaintState,
+  ): Map<number, TextSpill> {
+    const spills = new Map<number, TextSpill>();
+    for (const room of rooms) {
+      if (room.kind !== Rsf1OverlayKind.TextRoom) continue;
+      const cell = frame.readCellStyleInto(room.aux, this.cellScratch);
+      const look = lookOf(room.aux);
+      if (look?.hideText) continue;
+      const spec = this.cellTextSpec(cell, look, padX, cellFonts.get(room.aux) ?? DEFAULT_FONT);
+      const line = toSingleLine(frame.decodeString(cell.strOffset, cell.strByteLen));
+      const extra = this.measureTextRuns(ctx, line, spec, state).total - spec.boxW;
+      if (extra <= 0 || spec.boxW <= 1) continue;
+      this.gridHasSpills = true;
+      const edited = this.editedCellAt;
+      if (edited && Math.abs(edited.x - cell.xPx) < 1 && Math.abs(edited.y - cell.yPx) < 1) continue;
+      const share = cell.hAlign === Rsf1HAlign.Center ? 0.5 : cell.hAlign === Rsf1HAlign.Right ? 1 : 0;
+      const drawX = spec.boxX - extra * share;
+      spills.set(room.aux, {
+        yPx: cell.yPx,
+        drawX,
+        x1: Math.max(room.xPx, Math.min(cell.xPx, drawX)),
+        x2: Math.min(room.xPx + room.wPx, Math.max(cell.xPx + cell.wPx, drawX + spec.boxW + extra)),
+      });
+    }
+    return spills;
+  }
+
   private paintClippedCellText(
     ctx: Canvas2DContextLike,
     cell: Rsf1CellCmd,
@@ -3856,14 +3936,10 @@ export class CanvasViewportRenderer {
     dpr: number,
     occupiedContentBoxes: ContentOcclusionBox[] | undefined,
     coordOf: (cell: Rsf1CellCmd) => CellCoord,
+    spill: TextSpill | undefined,
   ): void {
-    const decoratorIndent = Math.max(0, look?.textIndentLeft ?? 0);
-    const styleIndent = cell.indentLevel * 10;
-    const filterRightPad = cell.hasFilterBtn ? 22 : 0;
-
-    // ReoGrid NOTICE.md 2026-10-18: left text indent moves the text box whole and shrinks wrap/align width!
-    const boxX = cell.xPx + basePadX + decoratorIndent + styleIndent;
-    const boxW = Math.max(0, cell.wPx - basePadX * 2 - decoratorIndent - styleIndent - filterRightPad);
+    const spec = this.cellTextSpec(cell, look, basePadX, font);
+    const { boxX, boxW, filterRightPad, uiFont, cjkFont } = spec;
     if (boxW <= 1) return;
 
     const fgColor =
@@ -3873,8 +3949,6 @@ export class CanvasViewportRenderer {
           : look.textColor
         : cachedArgbToRgba(cell.fgArgb);
 
-    const isBold = cell.bold || Boolean(look?.addFontStyles?.bold);
-    const isItalic = cell.italic || Boolean(look?.addFontStyles?.italic);
     const isUnderline = cell.underline || Boolean(look?.addFontStyles?.underline);
     const isStrike = cell.strike || Boolean(look?.addFontStyles?.strikethrough);
 
@@ -3883,27 +3957,10 @@ export class CanvasViewportRenderer {
     // and Vietnamese stacked diacritics (`Ấ`, `Ể`, `Ỡ`, `ệ`) stay crisp and unclipped!
     const lineHeightPx = fontSizePx <= 15 ? 18 : Math.round(fontSizePx * 1.4);
     const scale = fontSizePx / DEFAULT_FONT.sizePx;
-    const cleanUiFamily = normalizeDisplayFontFamily(font.family, false);
-    const cleanCjkFamily = normalizeDisplayFontFamily(font.family, true);
-    const uiFamilyPrefix = cleanUiFamily ? `"${cleanUiFamily}", ` : '';
-    const cjkFamilyPrefix = cleanCjkFamily ? `"${cleanCjkFamily}", ` : '';
-    const weight = isBold ? '600' : '400';
-    const italicPrefix = isItalic ? 'italic ' : '';
-    const uiFont = `${italicPrefix}${weight} ${fontSizePx}px ${uiFamilyPrefix}${UI_FONT_STACK}`;
-    let cjkFont: string | null = null;
 
-    // When wrap is disabled, replace embedded newlines with spaces so Canvas never draws tofu/control glyphs.
-    let lines: readonly string[];
-    if (cell.wrap) {
-      lines = this.wrapTextToLinesCached(ctx, cell.text, boxW, uiFont, state);
-    } else {
-      const rawText = cell.text;
-      const single =
-        rawText.includes('\n') || rawText.includes('\r')
-          ? rawText.replace(/\r?\n|\r/g, ' ')
-          : rawText;
-      lines = [single];
-    }
+    let lines: readonly string[] = cell.wrap
+      ? this.wrapTextToLinesCached(ctx, cell.text, boxW, uiFont, cjkFont, state)
+      : [toSingleLine(cell.text)];
 
     const totalTextH = lines.length * lineHeightPx;
     // Adaptive vertical padding: keeps 4px on 30px rows, relaxes down to 1px on 20px rows
@@ -3919,48 +3976,28 @@ export class CanvasViewportRenderer {
       startCenterY = cell.yPx + (cell.hPx - totalTextH) / 2 + lineHeightPx / 2;
     }
 
-    // Fast path for single-line non-CJK cells (95%+ of spreadsheet cells)
     const isSingleLine = lines.length === 1;
-    let firstRuns: readonly TextRunSegment[] | null = null;
-    let firstLineWidth = 0;
-    let firstRunWidths: number[] | null = null;
-
-    if (isSingleLine) {
-      const line = lines[0]!;
-      firstRuns = splitCjkTextRuns(line);
-      if (firstRuns.length === 1 && !firstRuns[0]!.isCjk) {
-        firstLineWidth = this.measureTextCached(ctx, uiFont, line, state);
-      } else {
-        firstRunWidths = [];
-        for (const run of firstRuns) {
-          const rFont = run.isCjk
-            ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${cjkFamilyPrefix}${CJK_FONT_STACK}`)
-            : uiFont;
-          const w = this.measureTextCached(ctx, rFont, run.text, state);
-          firstRunWidths.push(w);
-          firstLineWidth += w;
-        }
-      }
-    }
+    let first = isSingleLine ? this.measureTextRuns(ctx, lines[0]!, spec, state) : null;
 
     // A number cut in half reads as another number, so like Excel it is rounded to fit or shown as ####.
-    if (isSingleLine && !cell.wrap && firstLineWidth > boxW + basePadX - 1 && /^[^=]*\d/.test(lines[0]!)) {
+    if (first && !cell.wrap && !spill && first.total > boxW + basePadX - 1 && /^[^=]*\d/.test(lines[0]!)) {
       const fitted = this.fitNumberText(cell, coordOf(cell), boxW + basePadX - 1, uiFont, (t) =>
         this.measureTextCached(ctx, uiFont, t, state),
       );
       if (fitted !== null) {
         lines = [fitted];
-        firstRuns = splitCjkTextRuns(fitted);
-        firstRunWidths = null;
-        firstLineWidth = this.measureTextCached(ctx, uiFont, fitted, state);
+        first = this.measureTextRuns(ctx, fitted, spec, state);
       }
     }
+    // Part of the row the text may be painted on.
+    const inkLeft = spill ? spill.x1 : cell.xPx;
+    const inkRight = spill ? spill.x2 : cell.xPx + cell.wPx - filterRightPad;
 
     // Skip expensive ctx.save()/beginPath()/rect()/clip()/restore() whenever single-line text
     // fits strictly inside boxW and vertical bounds (major Skia GPU batching boost!).
     const fitsWithoutClip =
-      isSingleLine &&
-      firstLineWidth <= boxW &&
+      first !== null &&
+      first.total <= boxW &&
       lineHeightPx <= cell.hPx - 2 &&
       startCenterY - lineHeightPx / 2 >= cell.yPx + 1 - 0.01 &&
       startCenterY + lineHeightPx / 2 <= cell.yPx + cell.hPx - 1 + 0.01;
@@ -3969,13 +4006,6 @@ export class CanvasViewportRenderer {
       ctx.fillStyle = fgColor;
       state.lastFillStyle = fgColor;
     }
-    if (isSingleLine && firstRuns && firstRuns.length === 1 && !firstRuns[0]!.isCjk) {
-      if (state.lastFont !== uiFont) {
-        ctx.font = uiFont;
-        state.lastFont = uiFont;
-      }
-    }
-
     let savedFont = state.lastFont;
     let savedFill = state.lastFillStyle;
     if (!fitsWithoutClip) {
@@ -3985,9 +4015,9 @@ export class CanvasViewportRenderer {
       ctx.save();
       ctx.beginPath();
       ctx.rect(
-        cell.xPx + 1,
+        inkLeft + 1,
         cell.yPx + clipPadY,
-        Math.max(0, cell.wPx - 2 - filterRightPad),
+        Math.max(0, inkRight - inkLeft - 2),
         Math.max(0, cell.hPx - clipPadY * 2),
       );
       ctx.clip();
@@ -3998,66 +4028,36 @@ export class CanvasViewportRenderer {
     }
 
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-      const line = lines[lineIdx]!;
-      let runs: readonly TextRunSegment[];
-      let lineWidth = 0;
-      let runWidths: number[] | null = null;
-
-      if (lineIdx === 0 && firstRuns !== null) {
-        runs = firstRuns;
-        lineWidth = firstLineWidth;
-        runWidths = firstRunWidths;
-      } else {
-        runs = splitCjkTextRuns(line);
-        if (runs.length === 1 && !runs[0]!.isCjk) {
-          lineWidth = this.measureTextCached(ctx, uiFont, line, state);
-        } else {
-          runWidths = [];
-          for (const run of runs) {
-            const rFont = run.isCjk
-              ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${cjkFamilyPrefix}${CJK_FONT_STACK}`)
-              : uiFont;
-            const w = this.measureTextCached(ctx, rFont, run.text, state);
-            runWidths.push(w);
-            lineWidth += w;
-          }
-        }
-      }
+      const { runs, widths, total: lineWidth } =
+        lineIdx === 0 && first ? first : this.measureTextRuns(ctx, lines[lineIdx]!, spec, state);
 
       let drawX = boxX;
-      if (cell.hAlign === Rsf1HAlign.Center) {
+      if (spill) {
+        drawX = spill.drawX;
+      } else if (cell.hAlign === Rsf1HAlign.Center) {
         drawX = boxX + Math.max(0, (boxW - lineWidth) / 2);
       } else if (cell.hAlign === Rsf1HAlign.Right) {
         drawX = boxX + Math.max(0, boxW - lineWidth);
       }
+      const inkWidth = spill ? lineWidth : Math.min(boxW, lineWidth);
 
       const centerY = startCenterY + lineIdx * lineHeightPx;
       const snappedY = snapTextCoord(centerY, dpr);
-      if (runs.length === 1 && !runs[0]!.isCjk) {
-        if (state.lastFont !== uiFont) {
-          ctx.font = uiFont;
-          state.lastFont = uiFont;
+      let cursorX = drawX;
+      for (let rIdx = 0; rIdx < runs.length; rIdx++) {
+        const run = runs[rIdx]!;
+        const rFont = run.isCjk ? cjkFont : uiFont;
+        if (state.lastFont !== rFont) {
+          ctx.font = rFont;
+          state.lastFont = rFont;
         }
-        ctx.fillText(runs[0]!.text, snapTextCoord(drawX, dpr), snappedY);
-      } else {
-        let cursorX = drawX;
-        for (let rIdx = 0; rIdx < runs.length; rIdx++) {
-          const run = runs[rIdx]!;
-          const rFont = run.isCjk
-            ? (cjkFont ??= `${italicPrefix}${weight} ${fontSizePx}px ${cjkFamilyPrefix}${CJK_FONT_STACK}`)
-            : uiFont;
-          if (state.lastFont !== rFont) {
-            ctx.font = rFont;
-            state.lastFont = rFont;
-          }
-          ctx.fillText(run.text, snapTextCoord(cursorX, dpr), snappedY);
-          cursorX += runWidths![rIdx]!;
-        }
+        ctx.fillText(run.text, snapTextCoord(cursorX, dpr), snappedY);
+        cursorX += widths[rIdx]!;
       }
 
       if (occupiedContentBoxes && lineWidth > 0) {
-        const glyphLeft = Math.max(cell.xPx, drawX - 1);
-        const glyphRight = Math.min(cell.xPx + cell.wPx, drawX + Math.min(boxW, lineWidth) + 1);
+        const glyphLeft = Math.max(inkLeft, drawX - 1);
+        const glyphRight = Math.min(inkRight, drawX + inkWidth + 1);
         const glyphTop = Math.max(cell.yPx, centerY - 7 * scale);
         const glyphBottom = Math.min(cell.yPx + cell.hPx, centerY + 7 * scale);
         if (glyphRight > glyphLeft && glyphBottom > glyphTop) {
@@ -4074,14 +4074,14 @@ export class CanvasViewportRenderer {
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(drawX, centerY + 6 * scale);
-        ctx.lineTo(drawX + Math.min(boxW, lineWidth), centerY + 6 * scale);
+        ctx.lineTo(drawX + inkWidth, centerY + 6 * scale);
         ctx.stroke();
       }
       if (isStrike && lineWidth > 0) {
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(drawX, centerY);
-        ctx.lineTo(drawX + Math.min(boxW, lineWidth), centerY);
+        ctx.lineTo(drawX + inkWidth, centerY);
         ctx.stroke();
       }
     }

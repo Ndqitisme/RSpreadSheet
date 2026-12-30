@@ -342,3 +342,12 @@ fn a_full_sheet_makes_room_from_its_blank_end() {
         assert_eq!(eng.get_cell_display(0, 0, 16_383), "cuối");
     }
 }
+
+#[test]
+fn a_column_fits_chinese_and_capital_letters() {
+    let mut eng = opened(&[(0, 0, "已审核"), (0, 1, "abc"), (0, 2, "ABC")]);
+    eng.auto_fit_native(0, true, &[0, 2], NOW).unwrap();
+    let width = |col| eng.col_width_px(0, col);
+    assert!(width(0) >= 3.0 * 14.0 + 16.0, "{}", width(0));
+    assert!(width(1) < width(2) && width(2) < width(0));
+}

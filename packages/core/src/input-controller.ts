@@ -870,6 +870,7 @@ export class SpreadsheetInputController {
         col: clamp(ed.coord.col, 0, maxC),
       };
       this.editSheetIdx = clamp(ed.sheetIdx, 0, sheetCount - 1);
+      this.renderer?.setEditedCell({ sheetIndex: this.editSheetIdx, ...this.editCoord });
       this.lastEditSource = ed.source;
       this.editOpeningText = ed.openingText;
       this.editOpenedByTyping = ed.openedByTyping;
@@ -889,6 +890,7 @@ export class SpreadsheetInputController {
       this.callbacks.onEditDraftChange?.(ed.draftText, true, ed.selectionEnd);
     } else {
       this.editing = false;
+      this.renderer?.setEditedCell(null);
       this.editCoord = null;
       this.editDirty = false;
       this.editOpenedByTyping = false;
@@ -1153,6 +1155,7 @@ export class SpreadsheetInputController {
     this.editing = true;
     this.editCoord = coord;
     this.editSheetIdx = sheetIdx;
+    this.renderer?.setEditedCell({ sheetIndex: sheetIdx, ...coord });
     this.lastEditSource = shouldFocusMirror ? 'mirror' : 'formula-bar';
     this.editOpenedByTyping = Boolean(options.byTyping);
     this.editNavigationMode = options.byTyping ? 'enter' : 'edit';
@@ -1523,6 +1526,7 @@ export class SpreadsheetInputController {
 
   private clearOpenEditState(returnSheetIdx: number, syncSelectionOnReturn: boolean): void {
     this.editing = false;
+    this.renderer?.setEditedCell(null);
     this.composing = false;
     this.compositionJustEnded = false;
     this.editCoord = null;
