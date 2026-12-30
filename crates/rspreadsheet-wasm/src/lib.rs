@@ -1173,6 +1173,10 @@ impl WorkbookEngine {
     /// Inserts `count` rows before visual index `at_row` on `sheet`, shifting `StableId` formula
     /// references, recording CRDT/Undo ops, recalculating affected formulas, and updating spatial indices.
     pub fn insert_rows(&mut self, sheet: u16, at_row: u32, count: u32, now_ms: f64) {
+        self.insert_within_outline(sheet, false, at_row, count, now_ms, Self::insert_rows_plain);
+    }
+
+    fn insert_rows_plain(&mut self, sheet: u16, at_row: u32, count: u32, now_ms: f64) {
         if count == 0 || at_row > EXCEL_MAX_ROWS {
             return;
         }
@@ -1194,7 +1198,7 @@ impl WorkbookEngine {
             if let Ok(true) = self.end_can_give_way(sheet, false, at_row, count) {
                 self.begin_edit_group();
                 self.drop_blank_end(sheet, false, cur_rows - overflow, overflow, now_ms);
-                self.insert_rows(sheet, at_row, count, now_ms);
+                self.insert_rows_plain(sheet, at_row, count, now_ms);
                 self.end_edit_group();
             }
             return;
@@ -1437,6 +1441,10 @@ impl WorkbookEngine {
 
     /// Inserts `count` columns before visual index `at_col` on `sheet`.
     pub fn insert_cols(&mut self, sheet: u16, at_col: u32, count: u32, now_ms: f64) {
+        self.insert_within_outline(sheet, true, at_col, count, now_ms, Self::insert_cols_plain);
+    }
+
+    fn insert_cols_plain(&mut self, sheet: u16, at_col: u32, count: u32, now_ms: f64) {
         if count == 0 || at_col > EXCEL_MAX_COLS {
             return;
         }
@@ -1458,7 +1466,7 @@ impl WorkbookEngine {
             if let Ok(true) = self.end_can_give_way(sheet, true, at_col, count) {
                 self.begin_edit_group();
                 self.drop_blank_end(sheet, true, cur_cols - overflow, overflow, now_ms);
-                self.insert_cols(sheet, at_col, count, now_ms);
+                self.insert_cols_plain(sheet, at_col, count, now_ms);
                 self.end_edit_group();
             }
             return;
@@ -3764,16 +3772,9 @@ impl WorkbookEngine {
                             break;
                         };
                         let cur = store.rows.metric_of(rid);
-                        let (h, h_hand, h_filt) = ui::unpack_row_vis_nibble(prev_packed, off);
-                        if cur.hidden != h
-                            || cur.hidden_by_hand != h_hand
-                            || cur.hidden_by_filter != h_filt
-                        {
-                            let mut m = cur;
-                            m.hidden = h;
-                            m.hidden_by_hand = h_hand;
-                            m.hidden_by_filter = h_filt;
-                            updates.push((rid, m));
+                        let next = ui::with_row_vis_nibble(cur, prev_packed, off);
+                        if next != cur {
+                            updates.push((rid, next));
                         }
                     }
                 }

@@ -119,13 +119,13 @@ impl WorkbookEngine {
     }
 
     /// Applies `change` to the metric of every row or column in `spans`.
-    fn edit_axis(
+    pub(super) fn edit_axis(
         &mut self,
         sheet: u16,
         cols: bool,
         spans: &[u32],
         now_ms: f64,
-        change: impl Fn(&Self, u32, &mut AxisMetric),
+        change: &dyn Fn(&Self, u32, &mut AxisMetric),
     ) -> Result<(), WasmEngineError> {
         let sheet_id = self.require_sheet_id(sheet)?;
         let store = &self.wb.sheets[sheet as usize];
@@ -187,10 +187,11 @@ impl WorkbookEngine {
                 );
             }
         }
-        self.edit_axis(sheet, cols, spans, now_ms, |_, index, metric| {
+        self.edit_axis(sheet, cols, spans, now_ms, &|_, index, metric| {
             metric.hidden_by_hand = hidden;
             if !hidden {
                 metric.hidden_by_filter = filtered_out.contains(&index);
+                metric.collapsed = false;
             }
             metric.hidden = hidden || metric.hidden_by_filter;
         })
@@ -236,7 +237,7 @@ impl WorkbookEngine {
         } else {
             MIN_ROW_HEIGHT_PX
         };
-        self.edit_axis(sheet, cols, spans, now_ms, |_, _, metric| {
+        self.edit_axis(sheet, cols, spans, now_ms, &|_, _, metric| {
             metric.size_px = clamp_axis_px(px, min);
             metric.explicitly_sized = true;
         })
@@ -304,7 +305,7 @@ impl WorkbookEngine {
         } else {
             f64::from(self.wb.sheets[sheet as usize].rows.default_size_px())
         };
-        self.edit_axis(sheet, cols, spans, now_ms, |_, index, metric| {
+        self.edit_axis(sheet, cols, spans, now_ms, &|_, index, metric| {
             match needed.get(&index) {
                 Some(&px) if cols || px > default_px => {
                     metric.size_px = px.round() as u16;

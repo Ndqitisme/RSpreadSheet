@@ -728,6 +728,10 @@ pub fn remap_workbook_to_checkpoint(
 
     if let Some(src_parts) = orig_unknown_parts {
         remap_roundtrip_meta_sheet_prot(&src_parts, &mut wb.unknown_parts, &sheet_id_map);
+        for (&old, &new) in &sheet_id_map {
+            wb.unknown_parts
+                .set_outline_flags(new, src_parts.outline_flags(old));
+        }
     }
 
     true

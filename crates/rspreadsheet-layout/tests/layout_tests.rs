@@ -359,6 +359,7 @@ fn fenwick_spatial_index_1_048_576_rows_hidden_chasm_u64_overflow_and_4_pane_hit
                 hidden_by_hand: false,
                 hidden_by_filter: false,
                 outline_level: 0,
+                collapsed: false,
             },
         );
     }
@@ -1017,6 +1018,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 hidden_by_hand: false,
                 hidden_by_filter: false,
                 outline_level: 0,
+                collapsed: false,
             },
         );
         let hidden_cid = sheet.cols.id_at(7).unwrap();
@@ -1029,6 +1031,7 @@ fn paginate_15x120_fit_to_width_1_repeat_rows_0_1_never_splits_cells_or_staggere
                 hidden_by_hand: false,
                 hidden_by_filter: false,
                 outline_level: 0,
+                collapsed: false,
             },
         );
 
@@ -1410,6 +1413,7 @@ fn round2_adversarial_empty_sheets_all_hidden_axes_hidden_freeze_panes_and_js_wi
                     hidden_by_hand: false,
                     hidden_by_filter: false,
                     outline_level: 0,
+                    collapsed: false,
                 },
             );
         }
@@ -2585,6 +2589,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         };
         let r1 = sheet.rows.id_at(1).unwrap();
         let c1 = sheet.cols.id_at(1).unwrap();
@@ -2627,6 +2632,7 @@ fn regression_r2_l1_print_skips_zero_size_unhidden_rows_and_cols() {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         };
         for r in [0u32, 2u32] {
             let rid = sheet.rows.id_at(r).unwrap();

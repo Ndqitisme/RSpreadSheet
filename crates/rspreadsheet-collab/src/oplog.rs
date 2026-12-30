@@ -1294,11 +1294,7 @@ pub(crate) fn decode_visibility(r: &mut VarReader<'_>) -> Result<SheetVisibility
 #[inline]
 pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
     w.write_u16_le(metric.size_px);
-    let flags = (if metric.explicitly_sized { 0x01 } else { 0 })
-        | (if metric.hidden { 0x02 } else { 0 })
-        | (if metric.hidden_by_hand { 0x04 } else { 0 })
-        | (if metric.hidden_by_filter { 0x08 } else { 0 });
-    w.write_u8(flags);
+    w.write_u8(metric.wire_flags());
     w.write_u8(metric.outline_level);
 }
 
@@ -1306,19 +1302,9 @@ pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
 pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, CollabError> {
     let size_px = r.read_u16_le("AxisMetric.size_px")?;
     let flags = r.read_u8("AxisMetric.flags")?;
-    if (flags & !0x0F) != 0 {
-        return Err(CollabError::CorruptedPayload {
-            context: "AxisMetric reserved flag bits",
-        });
-    }
     let outline_level = r.read_u8("AxisMetric.outline_level")?;
-    Ok(AxisMetric {
-        size_px,
-        explicitly_sized: (flags & 0x01) != 0,
-        hidden: (flags & 0x02) != 0,
-        hidden_by_hand: (flags & 0x04) != 0,
-        hidden_by_filter: (flags & 0x08) != 0,
-        outline_level,
+    AxisMetric::from_wire(size_px, flags, outline_level).ok_or(CollabError::CorruptedPayload {
+        context: "AxisMetric reserved flag bits",
     })
 }
 

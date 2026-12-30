@@ -79,6 +79,8 @@ pub struct AxisMetric {
     /// Set on a row currently hidden because it does not match the active AutoFilter.
     pub hidden_by_filter: bool,
     pub outline_level: u8,
+    /// Set on the summary line of a group that is shut; see [`crate::outline`].
+    pub collapsed: bool,
 }
 
 impl AxisMetric {
@@ -91,6 +93,7 @@ impl AxisMetric {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         }
     }
 
@@ -103,6 +106,7 @@ impl AxisMetric {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         }
     }
 
@@ -123,6 +127,7 @@ impl AxisMetric {
             && !self.hidden_by_hand
             && !self.hidden_by_filter
             && self.outline_level == 0
+            && !self.collapsed
     }
 }
 

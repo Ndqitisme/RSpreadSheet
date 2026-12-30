@@ -425,6 +425,7 @@ fn module6_math_stat_wildcards_subtotal_aggregate_and_mmult() {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         },
     );
     let (r_sub, c_sub) = wb.sheet_mut(s0).unwrap().ensure_cell_ids(4, 1).unwrap(); // B5 = nested SUBTOTAL

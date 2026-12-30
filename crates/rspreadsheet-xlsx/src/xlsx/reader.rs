@@ -161,7 +161,8 @@ use rspreadsheet_model::{
     ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
     ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
     DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition,
-    FormulaId, Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize,
+    FormulaId, Hyperlink, IconSetKind, MAX_OUTLINE_LEVEL, MergedRegion, OUTLINE_APPLY_STYLES,
+    OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, PageOrder, PageOrientation, PaperSize,
     RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
     StableRange, StringId, StyleId, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
     TimePeriod, TotalsRowFunction, ValidationErrorStyle, VisualRect,
@@ -3596,6 +3597,19 @@ fn apply_sheet_pr_child(
                 sheet_mut_or_err(wb, sheet_id)?.page_setup.use_fit_to_page = parse_xml_bool(&fit);
             }
         }
+        "outlinePr" => {
+            let mut flags = 0;
+            for (name, default, bit) in [
+                ("summaryBelow", true, OUTLINE_SUMMARY_ABOVE),
+                ("summaryRight", true, OUTLINE_SUMMARY_LEFT),
+                ("applyStyles", false, OUTLINE_APPLY_STYLES),
+            ] {
+                if attr_local(e, name)?.is_some_and(|v| parse_xml_bool(&v) != default) {
+                    flags |= bit;
+                }
+            }
+            wb.unknown_parts.set_outline_flags(sheet_id, flags);
+        }
         _ => {}
     }
     Ok(())
@@ -3772,10 +3786,14 @@ fn apply_col_tag(
         .unwrap_or(false);
     let outline_level = attr_local(e, "outlineLevel")?
         .and_then(|s| s.trim().parse::<u8>().ok())
-        .unwrap_or(0);
+        .map_or(0, |level| level.min(MAX_OUTLINE_LEVEL));
+    let collapsed = attr_local(e, "collapsed")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
 
     let explicitly_sized = custom_width || width_opt.is_some();
-    if !explicitly_sized && !hidden && outline_level == 0 {
+    if !explicitly_sized && !hidden && outline_level == 0 && !collapsed {
         return Ok(());
     }
 
@@ -3793,9 +3811,10 @@ fn apply_col_tag(
         size_px,
         explicitly_sized,
         hidden,
-        hidden_by_hand: false,
+        hidden_by_hand: hidden,
         hidden_by_filter: false,
         outline_level,
+        collapsed,
     };
     for c in start_col..=end_col {
         if let Some(cid) = sh.cols.id_at(c) {
@@ -4304,7 +4323,7 @@ fn parse_sheet_data_section<R: BufRead>(
 }
 
 /// Single-pass zero-alloc `<row>` attribute scanner extracting `r`, `ht`, `customHeight`, `hidden`,
-/// and `outlineLevel` in one iteration over attributes.
+/// `outlineLevel` and `collapsed` in one iteration over attributes.
 fn parse_row_start_and_metrics(
     e: &BytesStart<'_>,
     fallback: u32,
@@ -4317,6 +4336,7 @@ fn parse_row_start_and_metrics(
     let mut custom_height = false;
     let mut hidden = false;
     let mut outline_level: u8 = 0;
+    let mut collapsed = false;
 
     for attr_res in e.attributes().with_checks(false) {
         let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
@@ -4356,7 +4376,11 @@ fn parse_row_start_and_metrics(
                 let val = attr_raw_or_normalized(&attr)?;
                 outline_level = parse_ascii_u32(&val)
                     .and_then(|v| u8::try_from(v).ok())
-                    .unwrap_or(0);
+                    .map_or(0, |level| level.min(MAX_OUTLINE_LEVEL));
+            }
+            "collapsed" => {
+                let val = attr_raw_or_normalized(&attr)?;
+                collapsed = std::str::from_utf8(&val).is_ok_and(parse_xml_bool);
             }
             _ => {}
         }
@@ -4375,7 +4399,7 @@ fn parse_row_start_and_metrics(
     };
 
     let explicitly_sized = custom_height || ht_opt.is_some();
-    if explicitly_sized || hidden || outline_level != 0 {
+    if explicitly_sized || hidden || outline_level != 0 || collapsed {
         ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, 0, max_total_axis_slots)?;
         let sh = sheet_mut_or_err(wb, sheet_id)?;
         let default_px = sh.rows.default_size_px();
@@ -4397,6 +4421,7 @@ fn parse_row_start_and_metrics(
                     hidden_by_hand: hidden,
                     hidden_by_filter: false,
                     outline_level,
+                    collapsed,
                 },
             );
         }

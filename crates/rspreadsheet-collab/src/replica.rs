@@ -2168,6 +2168,8 @@ impl CrdtCoreState {
                         changed = true;
                     }
                 }
+                let outline_flags = self.wb_baseline.unknown_parts.outline_flags(*from);
+                self.wb_baseline.unknown_parts.set_outline_flags(*to, outline_flags);
                 if copy_sidecar_sheet_protection(&mut self.wb_baseline.unknown_parts, *from, *to) {
                     changed = true;
                 }

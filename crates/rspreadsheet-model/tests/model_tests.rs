@@ -214,6 +214,7 @@ fn axis_index_operations_crdt_watermark_and_dpi_metrics() {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 2,
+            collapsed: false,
         },
     );
 
@@ -235,6 +236,7 @@ fn axis_index_operations_crdt_watermark_and_dpi_metrics() {
             hidden_by_hand: false,
             hidden_by_filter: false,
             outline_level: 0,
+            collapsed: false,
         },
     );
     assert_eq!(rows.metric_of(r_explicit).size_px, 36);

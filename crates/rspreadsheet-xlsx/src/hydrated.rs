@@ -1315,7 +1315,8 @@ fn encode_axis_metric(w: &mut Writer, m: AxisMetric) {
     let flags = (if m.explicitly_sized { 0x01 } else { 0 })
         | (if m.hidden { 0x02 } else { 0 })
         | (if m.hidden_by_hand { 0x04 } else { 0 })
-        | (if m.hidden_by_filter { 0x08 } else { 0 });
+        | (if m.hidden_by_filter { 0x08 } else { 0 })
+        | (if m.collapsed { 0x10 } else { 0 });
     w.write_u8(flags);
     w.write_u8(m.outline_level);
 }
@@ -1330,6 +1331,7 @@ fn decode_axis_metric(r: &mut Reader<'_>) -> Result<AxisMetric, IoError> {
         hidden: (flags & 0x02) != 0,
         hidden_by_hand: (flags & 0x04) != 0,
         hidden_by_filter: (flags & 0x08) != 0,
+        collapsed: (flags & 0x10) != 0,
         outline_level,
     })
 }
