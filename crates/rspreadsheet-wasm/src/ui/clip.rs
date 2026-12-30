@@ -988,7 +988,9 @@ impl WorkbookEngine {
             };
             let mut touched = Vec::new();
             let mut tallest = BTreeMap::new();
+            let mut heap = HeapAhead::default();
             for row in top..=area.bottom_row {
+                heap.before((clip.cells.len() / lines as usize).min(cols as usize));
                 for col in left..=area.right_col {
                     if covered.contains(&(row, col)) {
                         continue;

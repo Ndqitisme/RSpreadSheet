@@ -20,6 +20,7 @@ pub mod error;
 mod filter;
 pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
+mod heap;
 #[cfg(feature = "collab")]
 mod local_undo;
 mod print_wasm;
@@ -80,9 +81,9 @@ use formula_codec::detach_ast_strings;
 #[cfg(feature = "collab")]
 use formula_codec::{
     CollabProjectionCtx, decode_anchored_formula, detach_ast_for_collab, encode_anchored_formula,
-    is_bound_as_anchored,
-    find_unregistered_live_axes, sync_wb_axis_watermarks_with_collab,
+    find_unregistered_live_axes, is_bound_as_anchored, sync_wb_axis_watermarks_with_collab,
 };
+use heap::HeapAhead;
 #[cfg(feature = "collab")]
 use local_undo::{
     swap_rule_texts, DeletedCellSnapshot, DeletedColsSnapshot, DeletedRowsSnapshot,
@@ -4825,8 +4826,10 @@ impl WorkbookEngine {
         let formulas = rows.iter().flatten().filter(|cell| cell.starts_with('=')).count();
         self.reserve_cell_edits(rows.iter().map(Vec::len).sum(), formulas);
 
+        let mut heap = HeapAhead::default();
         let batch_res = (|| -> Result<(), WasmEngineError> {
             for (r_off, cols) in rows.iter().enumerate() {
+                heap.before(cols.len());
                 let Some(target_row) = (r_off as u32).checked_add(start_row) else {
                     break;
                 };

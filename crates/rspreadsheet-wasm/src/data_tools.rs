@@ -713,7 +713,9 @@ impl WorkbookEngine {
         self.reserve_cell_edits(records.len(), formulas);
         self.edit_cells(now_ms, |engine, now| {
             let mut touched = Vec::with_capacity(moves.len());
+            let mut heap = HeapAhead::default();
             for (&(to, from), rec) in moves.iter().zip(records) {
+                heap.before(1);
                 let coord = engine.write_record(sheet, to, &rec, from.unwrap_or(to), now)?;
                 let store = &engine.wb.sheets[sheet as usize];
                 let relinked = store.get_hyperlink(coord.row, coord.col) != rec.link.as_ref();
