@@ -525,7 +525,7 @@ async function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyO
   fs.renameSync(tmpRaw, rawDest);
   // Plain gzip to the browser, about 5% smaller than level 9.
   const { gzipAsync } = createRequire(path.join(EMBED_PKG_DIR, 'package.json'))('@gfx/zopfli');
-  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 1 }));
+  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 5 }));
   fs.writeFileSync(gzDest, gzBuf);
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }
@@ -595,8 +595,17 @@ async function prepareAndVerifyEmbedWasms() {
     wasmOpt,
     true,
   );
+  const compactWasm = path.join(REPO_ROOT, 'packages', 'wasm', 'compact', 'pkg', 'rspreadsheet_wasm_bg.wasm');
+  const hasCompactWasm = fs.existsSync(compactWasm);
+  if (!hasCompactWasm) {
+    console.warn(
+      '[build-embed] WARNING: packages/wasm/compact is missing (run `pnpm --filter @rspreadsheet/wasm run build:wasm`); using the larger main engine.',
+    );
+  }
   const editorWasm = await prepareOptimizedWasm(
-    path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
+    hasCompactWasm
+      ? compactWasm
+      : path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
     EMBED_DIST_DIR,
     'rspreadsheet_wasm_bg',
     wasmOpt,

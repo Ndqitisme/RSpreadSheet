@@ -7,7 +7,7 @@
  * `.wasm` and `.exe`/native binaries map cleanly to `/rspreadsheet`, `/cargo`, `/rustup`, and `/home`.
  *
  * Usage:
- *   node scripts/build-wasm.mjs --crate crates/rspreadsheet-wasm --out-dir packages/wasm/dist/pkg --out-name rspreadsheet_wasm [--forbid-xls-deps]
+ *   node scripts/build-wasm.mjs --crate crates/rspreadsheet-wasm --out-dir packages/wasm/dist/pkg --out-name rspreadsheet_wasm [--forbid-xls-deps] [--compact-out-dir <dir>]
  *   node scripts/build-wasm.mjs --cargo-release -p rspreadsheet-server -p rspreadsheet-desktop
  *   node scripts/build-wasm.mjs --verify-binaries packages/wasm/dist/pkg/rspreadsheet_wasm_bg.wasm ...
  *
@@ -129,7 +129,7 @@ function verifyZeroDevPathsInBinary(filePath, { forbidXlsDeps = false } = {}) {
   );
 }
 
-function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt = false }) {
+function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt = false, profile = 'wasm-release' }) {
   const absCrateDir = path.resolve(REPO_ROOT, crateDir);
   const absOutDir = path.resolve(REPO_ROOT, outDir);
 
@@ -142,7 +142,7 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt
       '--target',
       'web',
       '--profile',
-      'wasm-release',
+      profile,
       '--out-dir',
       absOutDir,
       '--out-name',
@@ -237,6 +237,18 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt
   });
 }
 
+/**
+ * Builds the same engine with the `wasm-compact` profile, for `packages/embed`. The embed bundles the
+ * glue of the main build, so both builds must have the same one.
+ */
+function buildCompactWasmPackage(options, compactOutDir) {
+  buildWasmPackage({ ...options, outDir: compactOutDir, profile: 'wasm-compact' });
+  const glue = (dir) => fs.readFileSync(path.resolve(REPO_ROOT, dir, `${options.outName}.js`), 'utf8');
+  if (glue(options.outDir) !== glue(compactOutDir)) {
+    throw new Error(`The JavaScript glue of ${compactOutDir} differs from ${options.outDir}`);
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === '--cargo-release') {
@@ -265,6 +277,7 @@ function main() {
   let outName = '';
   let forbidXlsDeps = false;
   let runWasmOpt = false;
+  let compactOutDir = '';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -277,6 +290,9 @@ function main() {
     } else if (arg === '--out-name' && argv[i + 1]) {
       outName = argv[i + 1];
       i += 1;
+    } else if (arg === '--compact-out-dir' && argv[i + 1]) {
+      compactOutDir = argv[i + 1];
+      i += 1;
     } else if (arg === '--forbid-xls-deps') {
       forbidXlsDeps = true;
     } else if (arg === '--wasm-opt') {
@@ -288,11 +304,15 @@ function main() {
 
   if (!crateDir || !outDir || !outName) {
     throw new Error(
-      'Usage: node scripts/build-wasm.mjs --crate <dir> --out-dir <dir> --out-name <name> [--forbid-xls-deps] [--wasm-opt]',
+      'Usage: node scripts/build-wasm.mjs --crate <dir> --out-dir <dir> --out-name <name> [--forbid-xls-deps] [--wasm-opt] [--compact-out-dir <dir>]',
     );
   }
 
-  buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt });
+  const options = { crateDir, outDir, outName, forbidXlsDeps, runWasmOpt };
+  buildWasmPackage(options);
+  if (compactOutDir) {
+    buildCompactWasmPackage(options, compactOutDir);
+  }
 }
 
 main();

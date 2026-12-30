@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+mod column_index;
 pub mod criteria;
 pub mod diagnostics;
 pub mod eval;
@@ -15,6 +16,7 @@ pub mod functions;
 pub mod graph;
 pub mod parser;
 pub mod value;
+mod watchers;
 pub mod xlfn;
 
 pub use ast::{

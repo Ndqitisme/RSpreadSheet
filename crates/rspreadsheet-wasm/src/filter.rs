@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use rspreadsheet_calc::WildcardMatcher;
 use rspreadsheet_locale::serial_to_ymdhms;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AutoFilterState, CellView, ColumnFilterKind, ComparisonOperator, FilterCondition, StringId,
     StyleId,
@@ -377,7 +378,7 @@ impl ColumnTest<'_> {
 
 /// The number that the `count` largest (or smallest) values reach.
 fn top_bound(mut numbers: Vec<f64>, count: f64, percent: bool, bottom: bool) -> Option<f64> {
-    numbers.sort_by(|a, b| if bottom { a.total_cmp(b) } else { b.total_cmp(a) });
+    numbers.compact_sort_by(|a, b| if bottom { a.total_cmp(b) } else { b.total_cmp(a) });
     let wanted = if percent {
         numbers.len() as f64 * count / 100.0
     } else {
@@ -696,9 +697,9 @@ impl WorkbookEngine {
                 }
             }
         }
-        fills.sort_unstable();
+        fills.compact_sort();
         fills.dedup();
-        fonts.sort_unstable();
+        fonts.compact_sort();
         fonts.dedup();
 
         let mut out = String::new();

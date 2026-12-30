@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
+use crate::compact_sort::CompactSort;
 use crate::axis::{
     surviving_span, AxisError, AxisIndex, IndexRun, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX,
 };
@@ -627,7 +628,7 @@ impl DenseNumericRow {
                 ));
             }
         }
-        cells.sort_unstable_by_key(|(cid, _)| *cid);
+        cells.compact_sort_by_key(|(cid, _)| *cid);
         SparseRow { cells }
     }
 }
@@ -1327,7 +1328,7 @@ impl DenseMixedRow {
                 ));
             }
         }
-        cells.sort_unstable_by_key(|(cid, _)| *cid);
+        cells.compact_sort_by_key(|(cid, _)| *cid);
         SparseRow { cells }
     }
 }
@@ -1976,7 +1977,7 @@ impl SheetStore {
                     CompactCell::new(CellValue::from_f64(v), None, StyleId::DEFAULT),
                 ));
             }
-            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            cells.compact_sort_by_key(|(cid, _)| *cid);
             self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
         }
         Ok(())
@@ -2028,7 +2029,7 @@ impl SheetStore {
                     ));
                 }
             }
-            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            cells.compact_sort_by_key(|(cid, _)| *cid);
             self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
         }
         Ok(())
@@ -2065,7 +2066,7 @@ impl SheetStore {
                 let st = styles.get(i).copied().unwrap_or(StyleId::DEFAULT);
                 cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
             }
-            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            cells.compact_sort_by_key(|(cid, _)| *cid);
             self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
         }
         Ok(())
@@ -2107,7 +2108,7 @@ impl SheetStore {
                     cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
                 }
             }
-            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            cells.compact_sort_by_key(|(cid, _)| *cid);
             self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
         }
         Ok(())
@@ -2299,7 +2300,7 @@ impl SheetStore {
                 .into_boxed_slice();
 
             if !strictly_monotonic_cols || has_duplicate_formula_cols {
-                formula_map.sort_unstable_by_key(|&(at, _)| at);
+                formula_map.compact_sort_by_key(|&(at, _)| at);
             }
             let formulas = formula_map.into_boxed_slice();
             let mixed = DenseMixedRow::from_packed_parts(
@@ -2345,7 +2346,7 @@ impl SheetStore {
         }
 
         if !sorted_by_cid || !strictly_monotonic_cols {
-            sparse_cells.sort_by_key(|(cid, _)| *cid);
+            sparse_cells.compact_sort_by_key(|(cid, _)| *cid);
             let mut write_idx: usize = 0;
             for read_idx in 0..sparse_cells.len() {
                 if write_idx > 0 && sparse_cells[write_idx - 1].0 == sparse_cells[read_idx].0 {
@@ -2480,7 +2481,7 @@ impl SheetStore {
                     o < len && (bits[o / 64] & (1u64 << (o % 64))) != 0
                 })
                 .collect();
-            v.sort_by_key(|&(off, _)| off);
+            v.compact_sort_by_key(|&(off, _)| off);
             v.dedup_by(|a, b| {
                 if a.0 == b.0 {
                     b.1 = a.1;
@@ -2520,7 +2521,7 @@ impl SheetStore {
                     cells.push((cid, CompactCell::new(CellValue::from_f64(v), None, st)));
                 }
             }
-            cells.sort_unstable_by_key(|(cid, _)| *cid);
+            cells.compact_sort_by_key(|(cid, _)| *cid);
             self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
             return Ok(());
         }
@@ -2622,7 +2623,7 @@ impl SheetStore {
                     o < len && packed_word_tag(words[o]) != DENSE_MIXED_PACKED_ABSENT
                 })
                 .collect();
-            v.sort_by_key(|&(off, _)| off);
+            v.compact_sort_by_key(|&(off, _)| off);
             v.dedup_by(|a, b| {
                 if a.0 == b.0 {
                     b.1 = a.1;
@@ -2654,7 +2655,7 @@ impl SheetStore {
                         && fid.0 != NO_FORMULA_RAW
                 })
                 .collect();
-            v.sort_by_key(|&(off, _)| off);
+            v.compact_sort_by_key(|&(off, _)| off);
             v.dedup_by(|a, b| {
                 if a.0 == b.0 {
                     b.1 = a.1;
@@ -2764,7 +2765,7 @@ impl SheetStore {
                                 .filter(|f| f.0 != NO_FORMULA_RAW);
                             cells.push((cid, CompactCell::new(val, fid, st)));
                         }
-                        cells.sort_unstable_by_key(|(cid, _)| *cid);
+                        cells.compact_sort_by_key(|(cid, _)| *cid);
                         self.write_row_storage(row, RowStorage::Sparse(SparseRow { cells }));
                         return Ok(());
                     }
@@ -4151,7 +4152,7 @@ impl SheetStore {
                 }
             }
         }
-        out.sort_unstable_by_key(|&(vr, _)| vr);
+        out.compact_sort_by_key(|&(vr, _)| vr);
         out
     }
 
@@ -4236,7 +4237,7 @@ impl SheetStore {
                     }
                 }
             }
-            hit_rows[..hit_len].sort_unstable_by_key(|&(vr, _)| vr);
+            hit_rows[..hit_len].compact_sort_by_key(|&(vr, _)| vr);
             for &(vr, rid) in &hit_rows[..hit_len] {
                 self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, f);
             }
@@ -4263,7 +4264,7 @@ impl SheetStore {
                     }
                 }
             }
-            hit_rows.sort_unstable_by_key(|&(vr, _)| vr);
+            hit_rows.compact_sort_by_key(|&(vr, _)| vr);
             for (vr, rid) in hit_rows {
                 self.emit_row_cells_in_col_window(vr, rid, c_start, c_end, f);
             }
@@ -4393,7 +4394,7 @@ impl SheetStore {
                             }
                         }
                     }
-                    hits[..hlen].sort_unstable_by_key(|&(vc, _)| vc);
+                    hits[..hlen].compact_sort_by_key(|&(vc, _)| vc);
                     for &(vc, off) in &hits[..hlen] {
                         f(
                             v_row,
@@ -4488,7 +4489,7 @@ impl SheetStore {
                             }
                         }
                     }
-                    hits[..hlen].sort_unstable_by_key(|&(vc, _)| vc);
+                    hits[..hlen].compact_sort_by_key(|&(vc, _)| vc);
                     for &(vc, off) in &hits[..hlen] {
                         f(
                             v_row,
@@ -4553,7 +4554,7 @@ impl SheetStore {
                             }
                         }
                     }
-                    hits[..hlen].sort_unstable_by_key(|&(vc, _)| vc);
+                    hits[..hlen].compact_sort_by_key(|&(vc, _)| vc);
                     for &(vc, c_idx) in &hits[..hlen] {
                         let (cid, ref cell) = sparse.cells[c_idx];
                         f(
@@ -4702,7 +4703,7 @@ impl SheetStore {
             }
         }
         if extras_only.len() > 1 {
-            extras_only.sort_unstable_by_key(|&(vr, vc, _, _)| (vr, vc));
+            extras_only.compact_sort_by_key(|&(vr, vc, _, _)| (vr, vc));
         }
         for (vr, vc, rid, cid) in extras_only {
             f(vr, vc, rid, cid);
@@ -4799,7 +4800,7 @@ impl SheetStore {
                     live_rows.push((v_row, rid));
                 }
             }
-            live_rows.sort_unstable_by_key(|&(vr, _)| vr);
+            live_rows.compact_sort_by_key(|&(vr, _)| vr);
             for (v_row, rid) in live_rows {
                 emit_row(v_row, rid, f);
             }
@@ -4830,7 +4831,7 @@ impl SheetStore {
                 }
             }
             if extras_only.len() > 1 {
-                extras_only.sort_unstable_by_key(|&(vr, vc, _, _)| (vr, vc));
+                extras_only.compact_sort_by_key(|&(vr, vc, _, _)| (vr, vc));
             }
             for (v_row, v_col, rid, cid) in extras_only {
                 f(
@@ -4856,7 +4857,7 @@ impl SheetStore {
         self.for_each_populated_cell(|vr, vc, rid, cid, view| {
             out.push((vr, vc, rid, cid, view));
         });
-        out.sort_unstable_by_key(|&(vr, vc, _, _, _)| (vr, vc));
+        out.compact_sort_by_key(|&(vr, vc, _, _, _)| (vr, vc));
         out
     }
 
@@ -5202,7 +5203,7 @@ impl SheetStore {
                                 }
                             }
                         }
-                        row_hits.sort_unstable_by_key(|&(vc, _)| vc);
+                        row_hits.compact_sort_by_key(|&(vc, _)| vc);
                         for (_, val) in row_hits {
                             *filled += 1.0;
                             if let CellValue::Number(n) = *val {
@@ -5243,7 +5244,7 @@ impl SheetStore {
                     (vr >= top && vr <= bot && !is_row_hidden(vr, rid)).then_some((vr, rid))
                 })
                 .collect();
-            populated_rows.sort_unstable_by_key(|&(vr, _)| vr);
+            populated_rows.compact_sort_by_key(|&(vr, _)| vr);
             for (_, rid) in populated_rows {
                 visit_visible_row(rid);
             }

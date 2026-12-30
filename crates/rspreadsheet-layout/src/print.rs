@@ -13,6 +13,7 @@
 use std::collections::HashSet;
 
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     resolve_stable_range, CellBorders, CellValue, DrawingAnchor, PageOrder, PageOrientation,
     PageSetup, SheetId, SheetStore, VisualRect, Workbook, EMU_PER_PX,
@@ -873,7 +874,7 @@ fn build_merge_clusters(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 
 fn sorted_breaks(breaks: &HashSet<u32>) -> Vec<u32> {
     let mut out: Vec<u32> = breaks.iter().copied().collect();
-    out.sort_unstable();
+    out.compact_sort();
     out
 }
 

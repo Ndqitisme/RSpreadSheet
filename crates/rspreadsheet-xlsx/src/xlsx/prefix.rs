@@ -54,6 +54,10 @@ fn scan_formula_ident(src: &str, start: usize) -> usize {
 /// string literals (`"..."`), single-quoted sheet names (`'...'`), and structured references (`[...]`).
 pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
     let src = raw_xml_formula.strip_prefix('=').unwrap_or(raw_xml_formula);
+    // Every prefix starts with `_x`, and most formulas have none.
+    if !src.as_bytes().windows(2).any(|w| w == b"_x" || w == b"_X") {
+        return src.to_string();
+    }
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
     let bytes = src.as_bytes();
@@ -271,8 +275,53 @@ fn strip_xlpm_prefixes(mut ident: &str) -> (&str, bool) {
 pub fn ensure_openxml_formula_prefixes(formula_src: &str) -> String {
     let trimmed = formula_src.trim_start();
     let core = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    if calls_no_prefixed_function(core) {
+        return core.to_string();
+    }
     let active_params: HashSet<String> = HashSet::new();
     rewrite_expr_with_scope(core, &active_params)
+}
+
+/// Whether `src` surely stays as it is: it holds no prefix (each contains `_`), and the word before
+/// every `(` is an ASCII name that takes none. A `(` inside a text only makes the answer `false`
+/// more often, which costs the full rewrite and changes nothing.
+fn calls_no_prefixed_function(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'_' | b'\\' => return false,
+            b'(' => {
+                let before = bytes[..i].trim_ascii_end();
+                let len = before
+                    .iter()
+                    .rev()
+                    .take_while(|b| b.is_ascii_alphanumeric() || **b == b'.')
+                    .count();
+                let (head, word) = before.split_at(before.len() - len);
+                if head.last().is_some_and(|b| !b.is_ascii()) {
+                    return false;
+                }
+                let start = word
+                    .iter()
+                    .position(u8::is_ascii_alphabetic)
+                    .unwrap_or(word.len());
+                let word = &word[start..];
+                let mut upper = [0u8; 32];
+                let Some(upper) = upper.get_mut(..word.len()) else {
+                    return false;
+                };
+                upper.copy_from_slice(word);
+                upper.make_ascii_uppercase();
+                if std::str::from_utf8(upper)
+                    .map_or(true, |name| !openxml_function_prefix(name).is_empty())
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn rewrite_expr_with_scope(src: &str, scope_params: &HashSet<String>) -> String {
@@ -705,6 +754,26 @@ fn rewrite_let_or_lambda(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_formula_is_only_left_as_it_is_when_the_rewrite_agrees() {
+        let none = HashSet::new();
+        let mut left = 0;
+        for src in [
+            "A1*2", "SUM(A1:A3)", "round (A1,2)", "XLOOKUP(1,A:A,B:B)", "xlookup (1,A:A,B:B)", "2XLOOKUP(1)",
+            ".SORT(A1)", "\"XLOOKUP(\"&A1", "'SORT('!A1", "Sheet1!IFS(1)", "LET(a,1,a)", "(1+2)", "LOG10(5)",
+            "STDEV.S(A1:A3)", "A1.:IFS(B1,2)", "ÉIFS(1)", "Tổng(1)", "_xlfn.FOO(1)", "IF(A1,MAP(A1,LAMBDA(x,x)),2)",
+            "t[a(b)]", "AVERYLONGNAMETHATNOBUILTINHASATALL(1)", "a\\IFS(1)", "", "SUM(", "NORM.DIST(1,2,3,TRUE)",
+        ] {
+            if calls_no_prefixed_function(src) {
+                assert_eq!(rewrite_expr_with_scope(src, &none), src);
+                left += 1;
+            }
+        }
+        assert!(left >= 6, "{left}");
+        assert_eq!(strip_openxml_formula_prefixes("=SUM(A_1,\"_xlfn.\")"), "SUM(A_1,\"_xlfn.\")");
+        assert_eq!(strip_openxml_formula_prefixes("_XLFN.IFS(A1)"), "IFS(A1)");
+    }
 
     #[test]
     fn strip_and_ensure_prefixes_never_panic_on_multibyte_utf8_identifiers() {

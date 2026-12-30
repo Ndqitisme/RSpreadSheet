@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, round_15_significant};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AxisIndex, CellCoord, CellError, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId,
     SheetId, SheetStore, StableAxisId, TableDef, VisualRect, Workbook, col_index_to_letters,
@@ -135,6 +136,14 @@ pub fn scan_raw_external_workbook_indices(formula: &str) -> Vec<u32> {
         i += 1;
     }
     out
+}
+
+/// The stack of a walk that starts at `root`, with room for what an ordinary formula puts on it:
+/// binding one walks it many times.
+pub(crate) fn walk_from<T>(root: T) -> Vec<T> {
+    let mut stack = Vec::with_capacity(8);
+    stack.push(root);
+    stack
 }
 
 /// Heap-boxed state for [`BoundAxis::PendingTail`] so [`BoundAxis`] stays compact (`16 B`).
@@ -666,7 +675,7 @@ fn adjust_pending_tail_over_slice<Id: StableAxisId>(
             }
         }
 
-        live_mid_seqs.sort_unstable();
+        live_mid_seqs.compact_sort();
 
         // Step A: Any dead run adjacent in sequence space to a surviving `LiveMid` ID belongs to
         // that surviving `insert_at(..., count >= 2, 0)` batch (unless it borders a surviving
@@ -822,23 +831,25 @@ fn adjust_pending_tail_over_slice<Id: StableAxisId>(
     Some(target)
 }
 
-/// Retains the exact `StableId` span for materialized range coordinates via shared `Arc<[Id]>`,
+/// Retains the exact `StableId` span for materialized range coordinates via shared `Arc<[Id]>`
+/// (one copy of the axis for all the long ranges on it, see [`AxisIndex::shared_order`]),
 /// so deleting boundary rows or columns directly on `SheetStore` (whether 80 rows or 2,500+ rows
 /// on `> 4,096`-row spans!) shrinks `A101:A5100 -> A36:A2900` and `A1:A5000 -> A1:A2870`
 /// without ever expanding outward past the original range boundaries, turning into `#REF!`
 /// only when the entire span is deleted.
 #[derive(Clone, Debug)]
 pub struct AxisSpanWitness<Id> {
-    pub head: Arc<[Id]>,
-    pub tail: Arc<[Id]>,
+    order: Arc<[Id]>,
+    /// The span within `order`, without its end.
+    span: (u32, u32),
     captured_epoch: u64,
 }
 
 impl<Id> Default for AxisSpanWitness<Id> {
     fn default() -> Self {
         Self {
-            head: Arc::from([]),
-            tail: Arc::from([]),
+            order: Arc::from([]),
+            span: (0, 0),
             captured_epoch: 0,
         }
     }
@@ -861,6 +872,8 @@ impl<Id> Hash for AxisSpanWitness<Id> {
 impl<Id: StableAxisId> AxisSpanWitness<Id> {
     /// Legacy window constant preserved for API compatibility.
     pub const CAP: usize = 2048;
+    /// Spans up to this many entries always get a copy of their own.
+    const SHORT: u32 = 64;
 
     /// Captures all materialized `StableId`s across `[idx1.min(idx2) ..= idx1.max(idx2)]`.
     pub fn capture(axis: Option<&AxisIndex<Id>>, idx1: u32, idx2: u32) -> Self {
@@ -876,11 +889,19 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
             return Self::default();
         }
         let clamped_hi = hi.min(ax.len() - 1);
-        let full = ax.as_slice();
-        let slice = &full[lo as usize..=clamped_hi as usize];
+        let len = clamped_hi - lo + 1;
+        // A shared copy lives as long as any range that uses it, so a range much shorter than the
+        // axis takes one only if it is there already.
+        let shared = (len > Self::SHORT)
+            .then(|| ax.shared_order(clamped_hi + 1, len < ax.len() / 4))
+            .flatten();
+        let (order, span) = match shared {
+            Some(order) => (order, (lo, clamped_hi + 1)),
+            None => (Arc::from(&ax.as_slice()[lo as usize..=clamped_hi as usize]), (0, len)),
+        };
         Self {
-            head: Arc::from(slice),
-            tail: Arc::from([]),
+            order,
+            span,
             captured_epoch: ax.layout_epoch(),
         }
     }
@@ -893,21 +914,24 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
             return false;
         }
         if ax.is_empty() {
-            return self.head.is_empty();
+            return self.is_empty();
         }
         let lo = idx1.min(idx2);
         let hi = idx1.max(idx2);
         if lo >= ax.len() {
-            return self.head.is_empty();
+            return self.is_empty();
         }
         let clamped_hi = hi.min(ax.len() - 1);
-        let expected_len = (clamped_hi - lo + 1) as usize;
-        self.head.len() == expected_len && self.tail.is_empty()
+        self.span.1 - self.span.0 == clamped_hi - lo + 1
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.tail.is_empty()
+        self.span.0 == self.span.1
+    }
+
+    fn ids(&self) -> &[Id] {
+        &self.order[self.span.0 as usize..self.span.1 as usize]
     }
 
     fn min_max_alive(&self, ax: &AxisIndex<Id>) -> Option<(u32, u32)> {
@@ -915,14 +939,7 @@ impl<Id: StableAxisId> AxisSpanWitness<Id> {
         let mut max_v = 0u32;
         let mut any_alive = false;
 
-        for &id in self.head.iter() {
-            if let Some(v) = ax.index_of(id) {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-                any_alive = true;
-            }
-        }
-        for &id in self.tail.iter() {
+        for &id in self.ids() {
             if let Some(v) = ax.index_of(id) {
                 min_v = min_v.min(v);
                 max_v = max_v.max(v);
@@ -1559,7 +1576,7 @@ enum CloneTask<'a> {
 
 impl Clone for ExprAst {
     fn clone(&self) -> Self {
-        let mut tasks = vec![CloneTask::Visit(self)];
+        let mut tasks = walk_from(CloneTask::Visit(self));
         let mut vals: Vec<ExprAst> = Vec::new();
 
         while let Some(task) = tasks.pop() {
@@ -1785,7 +1802,7 @@ pub struct FormulaExport {
 impl ExprAst {
     /// Returns `true` if any node in this AST is a structured Excel table reference (`Bang1[Gia]`, `[@Gia]`).
     pub fn contains_structured_ref(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::StructuredRef(_) => return true,
@@ -1811,7 +1828,7 @@ impl ExprAst {
     /// Returns `true` if any node in this AST references an external workbook (`[n]Sheet!A1`,
     /// `'[n]Sheet 1'!A1:B10`, `[1]!GlobalName`, `'C:\...\[Book.xlsx]Sheet1'!A1`).
     pub fn contains_external_workbook_ref(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::CellRef(cr) if matches!(cr.sheet, BoundSheet::External(_)) => return true,
@@ -1846,7 +1863,7 @@ impl ExprAst {
     /// Returns `true` if this AST calls a function that is neither built in, a defined name, nor
     /// bound by `LET`/`LAMBDA` inside the formula (an add-in function, `GETPIVOTDATA`, ...).
     pub fn calls_unknown_function(&self, wb: &Workbook, sheet: SheetId) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         let mut unknown = Vec::new();
         let mut names = Vec::new();
         while let Some(node) = stack.pop() {
@@ -1875,12 +1892,40 @@ impl ExprAst {
             .any(|f| !names.iter().any(|n| n.to_lowercase() == f.to_lowercase()))
     }
 
+    /// Whether the formula calls the function `name` anywhere, not looking into defined names.
+    pub fn calls_function(&self, name: &str) -> bool {
+        let mut stack = walk_from(self);
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::NameRef(called) if called.eq_ignore_ascii_case(name) => return true,
+                Self::UnaryOp { expr, .. } => stack.push(expr),
+                Self::BinaryOp { lhs, rhs, .. } => {
+                    stack.push(rhs);
+                    stack.push(lhs);
+                }
+                Self::FuncCall { func, args } => {
+                    match func {
+                        BuiltinOrLambda::Named(called) => {
+                            if crate::xlfn::strip_openxml_prefix(called).0.eq_ignore_ascii_case(name) {
+                                return true;
+                            }
+                        }
+                        BuiltinOrLambda::Callee(callee) => stack.push(callee),
+                    }
+                    stack.extend(args);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Returns `Some(bad_index)` if any external workbook reference in this AST uses an index
     /// outside `1..=max_links` (or a non-numeric `[Book.xlsx]` external path, reported as `0`).
     /// Returns `None` when every external reference points to a valid `1..=max_links` link (or
     /// the formula has no external references).
     pub fn invalid_external_workbook_index(&self, max_links: u32) -> Option<u32> {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::CellRef(cr) => {
@@ -1936,7 +1981,7 @@ impl ExprAst {
 
     /// Returns `true` if any node in this AST invokes a volatile function (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `INDIRECT`, `OFFSET`).
     pub fn contains_volatile(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::Literal(_)
@@ -1972,7 +2017,7 @@ impl ExprAst {
 
     /// Returns `true` if this AST depends on visual row/column indices (`ROW`, `COLUMN`, `ROWS`, `COLUMNS`, `OFFSET`, `INDIRECT`, `SUBTOTAL`, `AGGREGATE`, `ADDRESS`).
     pub fn is_layout_sensitive(&self) -> bool {
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::Literal(_)
@@ -2076,7 +2121,7 @@ impl ExprAst {
         ) {
             return false;
         }
-        let mut stack = vec![self];
+        let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
             match node {
                 Self::ArrayLiteral(_) => return true,

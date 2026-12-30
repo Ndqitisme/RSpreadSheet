@@ -974,6 +974,11 @@ impl WorkbookEngine {
         }
 
         let vi = is_vi_locale_id(&self.locale_id);
+        if what.has_contents() {
+            let tiles = (rows / height) as usize * (cols / width) as usize;
+            let formulas = clip.cells.values().filter(|c| matches!(c.content, Content::Formula(..)));
+            self.reserve_cell_edits(clip.cells.len() * tiles, formulas.count() * tiles);
+        }
         self.edit_cells(now_ms, |engine, now| {
             let covered = if what.has_layout() {
                 engine.unmerge_inside(sheet, area, None, now)?;
@@ -983,7 +988,9 @@ impl WorkbookEngine {
             };
             let mut touched = Vec::new();
             let mut tallest = BTreeMap::new();
+            let mut heap = HeapAhead::default();
             for row in top..=area.bottom_row {
+                heap.before((clip.cells.len() / lines as usize).min(cols as usize));
                 for col in left..=area.right_col {
                     if covered.contains(&(row, col)) {
                         continue;

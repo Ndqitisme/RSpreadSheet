@@ -5,6 +5,7 @@ mod comments;
 pub mod drawing;
 pub mod external_links;
 pub mod metadata;
+mod plain_cells;
 pub mod prefix;
 pub mod reader;
 pub mod rich_data;

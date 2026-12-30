@@ -1,5 +1,6 @@
 //! Programs with conditions, for examples that no single join explains.
 
+use rspreadsheet_model::CompactSort;
 use std::collections::HashMap;
 
 use super::program::{Guard, Part, Program};
@@ -58,9 +59,9 @@ pub(super) fn learn_if(
         }
     }
     for (_, same) in &mut partitions {
-        same.sort_by_key(|(_, cost)| *cost);
+        same.compact_sort_by_key(|(_, cost)| *cost);
     }
-    partitions.sort_by_key(|(_, same)| same[0].1);
+    partitions.compact_sort_by_key(|(_, same)| same[0].1);
     partitions.truncate(MAX_PARTITIONS);
 
     let mut memo: HashMap<u64, Option<Learned>> = HashMap::new();

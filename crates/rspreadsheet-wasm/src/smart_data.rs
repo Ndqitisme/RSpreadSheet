@@ -17,6 +17,7 @@ use std::hash::{Hash, Hasher};
 use rspreadsheet_locale::{
     LocaleId, NumberCulture, format_excel_value, round_15_significant, try_read_strict,
 };
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellStyle, CellValue, ColId, ColumnFilterKind, ComparisonOperator, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, FilterCondition, RowId, SheetId, SheetStore, StableRange, StyleId, VisualRect,
@@ -1712,7 +1713,7 @@ impl WorkbookEngine {
                     .copied()
                     .filter(|&r| r >= b_top && r <= b_bot)
                     .collect();
-                seeds_in_band.sort_unstable();
+                seeds_in_band.compact_sort();
                 if !seeds_in_band.is_empty() {
                     let first_seed = seeds_in_band[0];
                     let target_vrows: Vec<u32> = (first_seed..=b_bot)
@@ -1765,7 +1766,7 @@ impl WorkbookEngine {
                     .copied()
                     .filter(|r| recent_seed_vrows.contains(r))
                     .collect();
-                seeds_in_sel.sort_unstable();
+                seeds_in_sel.compact_sort();
 
                 // (a) Partial manual seeds inside `sel` (e.g. H2:H4 typed, user selected H2:H17) -> overwrite ONLY H5:H17!
                 if !seeds_in_sel.is_empty() && seeds_in_sel.len() < eligible_in_sel.len() {
@@ -2458,7 +2459,7 @@ impl WorkbookEngine {
             }
         }
         let mut inconsistent_col_indices: Vec<u32> = inconsistent_cols.into_iter().collect();
-        inconsistent_col_indices.sort_unstable();
+        inconsistent_col_indices.compact_sort();
         let inconsistent_case_cols = inconsistent_col_indices.len() as u32;
 
         let scanned_rows = rect.row_span();
@@ -2563,7 +2564,7 @@ impl WorkbookEngine {
             let sum_raw: f64 = numbers.iter().copied().sum();
             let sum = round_15_significant(sum_raw);
             let avg = round_15_significant(sum_raw / (numbers.len() as f64));
-            numbers.sort_unstable_by(f64::total_cmp);
+            numbers.compact_sort_by(f64::total_cmp);
             let min = numbers[0];
             let max = numbers[numbers.len() - 1];
             let mid = numbers.len() / 2;
@@ -2576,7 +2577,7 @@ impl WorkbookEngine {
         };
 
         let mut ranked: Vec<(String, u32)> = freq.into_iter().collect();
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.compact_sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(10);
 
         let mut out = String::new();

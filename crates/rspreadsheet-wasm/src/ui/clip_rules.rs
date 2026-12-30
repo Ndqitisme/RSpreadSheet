@@ -2,6 +2,7 @@
 
 use std::ops::RangeInclusive;
 
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::rule_base_cell;
 
 use rspreadsheet_xlsx::xlsx::transpose_formula;
@@ -95,7 +96,7 @@ fn runs(lines: &[(u32, u32)], sources: RangeInclusive<u32>) -> Vec<(u32, u32)> {
         .filter(|(_, from)| sources.contains(from))
         .map(|&(to, _)| to)
         .collect();
-    targets.sort_unstable();
+    targets.compact_sort();
     let mut out: Vec<(u32, u32)> = Vec::new();
     for to in targets {
         match out.last_mut() {
@@ -109,7 +110,7 @@ fn runs(lines: &[(u32, u32)], sources: RangeInclusive<u32>) -> Vec<(u32, u32)> {
 /// Joins ranges that lie end to end.
 fn joined(mut rects: Vec<VisualRect>) -> Vec<VisualRect> {
     let mut join = |key: fn(&VisualRect) -> [u32; 3], extend: fn(&mut VisualRect, VisualRect) -> bool| {
-        rects.sort_unstable_by_key(key);
+        rects.compact_sort_by_key(key);
         let mut out: Vec<VisualRect> = Vec::with_capacity(rects.len());
         for &rect in &rects {
             if !out.last_mut().is_some_and(|last| extend(last, rect)) {
@@ -291,7 +292,7 @@ impl WorkbookEngine {
                         rule.id = new_id;
                         let mut existing_rules: Vec<_> =
                             store.conditional_formats.iter().collect();
-                        existing_rules.sort_by_key(|r| (r.priority, r.id.0));
+                        existing_rules.compact_sort_by_key(|r| (r.priority, r.id.0));
                         for (idx, existing) in existing_rules.into_iter().enumerate() {
                             let target_priority = (idx as i32).saturating_add(2);
                             if existing.priority != target_priority {

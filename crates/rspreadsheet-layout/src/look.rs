@@ -10,6 +10,7 @@ use std::rc::Rc;
 use rspreadsheet_locale::{
     excel_float_cmp, excel_float_eq, gregorian_days_in_month, ymd_to_serial, NumberCulture,
 };
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     excel_names_eq_ignore_case, format_a1, parse_a1_cell, resolve_stable_range, rule_base_cell,
     unquote_sheet_name, CellBorders, CellValue, CfValueObject, ComparisonOperator,
@@ -700,7 +701,7 @@ fn prepare_rules(
 ) -> Vec<PreparedCfRule> {
     // The lowest OpenXML priority wins; tie-break deterministically by RuleId across CRDT peers.
     let mut ordered: Vec<&ConditionalFormatRule> = sheet.conditional_formats.iter().collect();
-    ordered.sort_by_key(|rule| (rule.priority, rule.id.0));
+    ordered.compact_sort_by_key(|rule| (rule.priority, rule.id.0));
     ordered
         .into_iter()
         .filter_map(|rule| {
@@ -814,7 +815,7 @@ impl RangeNumericStats {
             return None;
         }
         if need_sorted {
-            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+            sorted.compact_sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
         }
         Some(Self { min, max, sorted })
     }

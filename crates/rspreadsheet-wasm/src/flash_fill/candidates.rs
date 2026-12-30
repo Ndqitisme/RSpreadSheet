@@ -4,6 +4,7 @@
 //! letter case, is part of every active example's output. The rows still to fill decide between
 //! pieces that agree on the examples, as in BlinkFill: one that finds nothing in them costs more.
 
+use rspreadsheet_model::CompactSort;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -74,12 +75,12 @@ pub(super) fn collect(
     }
     let mut edges: Vec<Edge> = Vec::new();
     for mut group in c.found.into_values() {
-        group.sort_by_key(|f| (f.edge.cost, f.behaviour));
+        group.compact_sort_by_key(|f| (f.edge.cost, f.behaviour));
         group.truncate(MAX_BEHAVIOURS);
         edges.extend(group.into_iter().map(|f| f.edge));
     }
     // A fixed order, so that equal costs give the same program every time.
-    edges.sort_by(|a, b| {
+    edges.compact_sort_by(|a, b| {
         (a.cost, a.atom.col, &a.values)
             .cmp(&(b.cost, b.atom.col, &b.values))
             .then_with(|| a.looks.cmp(&b.looks))

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{NumberCulture, excel_float_eq};
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{CellError, SheetId, VisualRect};
 
 use crate::ast::ExprAst;
@@ -696,7 +697,7 @@ fn build_axis_tree(
         });
     }
 
-    nodes.sort_by(|a, b| {
+    nodes.compact_sort_by(|a, b| {
         for &(col_idx, asc) in sort_specs {
             let ord = if col_idx == level {
                 excel_sort_cmp(&a.key, &b.key, asc)
@@ -1051,7 +1052,7 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         } else {
             sort_specs
         };
-        body_rows.sort_by(|ra, rb| {
+        body_rows.compact_sort_by(|ra, rb| {
             for &(col_idx, asc) in &effective_sorts {
                 let ord = excel_sort_cmp(&ra[col_idx], &rb[col_idx], asc);
                 if ord != Ordering::Equal {

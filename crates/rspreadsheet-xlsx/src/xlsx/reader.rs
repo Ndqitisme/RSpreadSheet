@@ -155,6 +155,7 @@ where
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use rspreadsheet_locale::parse_date_input;
+use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellCoord, CellError, CellValue, CfValueObject, ColId,
     ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
@@ -181,6 +182,7 @@ use crate::xlsx::metadata::{
     RoundtripSidecar, UnsupportedContentReport, encode_roundtrip_sidecar, parse_metadata_xml,
     parse_rels_xml, resolve_opc_target,
 };
+use crate::xlsx::plain_cells::{take_plain_cells, take_plain_shared_strings};
 use crate::xlsx::prefix::{split_top_level_args, strip_openxml_formula_prefixes};
 use crate::xlsx::rich_data::{find_rel_target_by_suffix, parse_rich_value_errors};
 use crate::xlsx::shared_formula::translate_shared_formula;
@@ -238,9 +240,9 @@ pub(super) struct SharedStringEntry {
 /// `Workbook::strings` ONCE during SST streaming so millions of `t="s"` cells perform an `O(1)`
 /// array lookup with zero string hashing and zero duplicate `String` heap allocations.
 #[derive(Clone, Debug)]
-struct InternedSharedString {
-    sid: StringId,
-    runs: Option<Vec<RichTextRun>>,
+pub(super) struct InternedSharedString {
+    pub(super) sid: StringId,
+    pub(super) runs: Option<Vec<RichTextRun>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1604,6 +1606,8 @@ struct SstStreamState {
     val_buf: Vec<u8>,
     plain_buf: String,
     raw_t_buf: String,
+    /// The reader stands right after `<sst>` or an item, so the next event starts a new one.
+    after_item: bool,
 }
 
 struct SheetStreamState {
@@ -1865,6 +1869,7 @@ impl XlsxStreamLoader {
                     val_buf: Vec::with_capacity(256),
                     plain_buf: String::with_capacity(128),
                     raw_t_buf: String::with_capacity(128),
+                    after_item: false,
                 }))
             }
             None => StreamLoaderStage::NextSheet,
@@ -1947,6 +1952,19 @@ impl XlsxStreamLoader {
                     };
                     let mut reached_eof = false;
                     while remaining > 0 {
+                        if st.after_item {
+                            let taken = take_plain_shared_strings(
+                                &mut st.reader,
+                                wb,
+                                remaining,
+                                &mut self.sst,
+                            )?;
+                            remaining -= taken;
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                        st.after_item = false;
                         st.buf.clear();
                         match st
                             .reader
@@ -1968,6 +1986,7 @@ impl XlsxStreamLoader {
                                     .try_intern(&st.plain_buf)
                                     .map_err(|e| IoError::Model(e.to_string()))?;
                                 self.sst.push(InternedSharedString { sid, runs });
+                                st.after_item = true;
                                 remaining = remaining.saturating_sub(1);
                             }
                             Event::Empty(e) if e.local_name().as_ref() == "si" => {
@@ -1977,6 +1996,9 @@ impl XlsxStreamLoader {
                                     .map_err(|e| IoError::Model(e.to_string()))?;
                                 self.sst.push(InternedSharedString { sid, runs: None });
                                 remaining = remaining.saturating_sub(1);
+                            }
+                            Event::Start(e) if e.local_name().as_ref() == "sst" => {
+                                st.after_item = true;
                             }
                             Event::Eof => {
                                 reached_eof = true;
@@ -2843,7 +2865,12 @@ fn parse_shared_strings_xml_reader(
     let mut plain_buf = String::with_capacity(128);
     let mut raw_t_buf = String::with_capacity(128);
 
+    let mut after_item = false;
     loop {
+        if after_item {
+            take_plain_shared_strings(&mut reader, wb, usize::MAX, &mut items)?;
+        }
+        after_item = false;
         buf.clear();
         match reader
             .read_event_into(&mut buf)
@@ -2864,6 +2891,7 @@ fn parse_shared_strings_xml_reader(
                     .try_intern(&plain_buf)
                     .map_err(|e| IoError::Model(e.to_string()))?;
                 items.push(InternedSharedString { sid, runs });
+                after_item = true;
             }
             Event::Empty(e) if e.local_name().as_ref() == "si" => {
                 let sid = wb
@@ -2872,6 +2900,7 @@ fn parse_shared_strings_xml_reader(
                     .map_err(|e| IoError::Model(e.to_string()))?;
                 items.push(InternedSharedString { sid, runs: None });
             }
+            Event::Start(e) if e.local_name().as_ref() == "sst" => after_item = true,
             Event::Eof => break,
             _ => {}
         }
@@ -2998,7 +3027,7 @@ struct PendingSharedSlave {
 }
 
 #[derive(Clone, Debug)]
-enum ParsedCellFormula {
+pub(super) enum ParsedCellFormula {
     Normal {
         raw_xml: String,
         array_ref: Option<VisualRect>,
@@ -3013,16 +3042,16 @@ enum ParsedCellFormula {
     },
 }
 
-struct ParsedRowCell {
-    v_col: u32,
-    style: StyleId,
-    value: CellValue,
-    had_cached_value: bool,
-    rich_runs: Option<Vec<RichTextRun>>,
-    formula: Option<ParsedCellFormula>,
-    is_xldapr_cm: bool,
-    non_xldapr_cm: Option<u32>,
-    vm: Option<u32>,
+pub(super) struct ParsedRowCell {
+    pub(super) v_col: u32,
+    pub(super) style: StyleId,
+    pub(super) value: CellValue,
+    pub(super) had_cached_value: bool,
+    pub(super) rich_runs: Option<Vec<RichTextRun>>,
+    pub(super) formula: Option<ParsedCellFormula>,
+    pub(super) is_xldapr_cm: bool,
+    pub(super) non_xldapr_cm: Option<u32>,
+    pub(super) vm: Option<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3881,6 +3910,20 @@ fn parse_fast_ascii_f64(bytes: &[u8]) -> Option<f64> {
     Some(if neg { -val } else { val })
 }
 
+/// The number written in a `<v>`, or `None` when its text is not a plain number.
+pub(super) fn parse_v_number(raw: &str) -> Option<f64> {
+    parse_fast_ascii_f64(raw.as_bytes()).or_else(|| {
+        let plain = raw
+            .bytes()
+            .all(|b| (0x20..0x80).contains(&b) || matches!(b, b'\t' | b'\n'));
+        if plain {
+            raw.trim().parse::<f64>().ok()
+        } else {
+            None
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 enum FastVParsed {
     None,
@@ -3983,19 +4026,9 @@ fn read_v_tag_fast<R: BufRead>(
             let raw = raw_str.as_bytes();
             let fast_candidate = match cell_type {
                 CellTypeAttr::SharedString => parse_ascii_usize(raw).map(FastVParsed::SstIndex),
-                CellTypeAttr::Number | CellTypeAttr::None => parse_fast_ascii_f64(raw)
-                    .or_else(|| {
-                        if !raw.contains(&b'\r')
-                            && raw
-                                .iter()
-                                .all(|&b| (0x20..0x80).contains(&b) || matches!(b, b'\t' | b'\n'))
-                        {
-                            raw_str.trim().parse::<f64>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .map(FastVParsed::Number),
+                CellTypeAttr::Number | CellTypeAttr::None => {
+                    parse_v_number(raw_str).map(FastVParsed::Number)
+                }
                 _ => None,
             };
 
@@ -4080,7 +4113,7 @@ fn read_v_tag_fast<R: BufRead>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CellTypeAttr {
+pub(super) enum CellTypeAttr {
     None,
     SharedString,
     InlineStr,
@@ -4112,7 +4145,7 @@ fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+pub(super) fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     let b = trim_ascii_bytes(bytes);
     if b.is_empty() {
         return None;
@@ -4128,7 +4161,7 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
 }
 
 #[inline]
-fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
+pub(super) fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
     let b = trim_ascii_bytes(bytes);
     if b.is_empty() {
         return None;
@@ -4144,7 +4177,7 @@ fn parse_ascii_usize(bytes: &[u8]) -> Option<usize> {
 }
 
 #[inline]
-fn parse_fast_a1_col(bytes: &[u8]) -> Option<u32> {
+pub(super) fn parse_fast_a1_col(bytes: &[u8]) -> Option<u32> {
     let mut i = 0usize;
     let len = bytes.len();
     let mut col: u32 = 0;
@@ -4383,7 +4416,20 @@ fn parse_row_cells<R: BufRead>(
 ) -> Result<(), IoError> {
     let mut next_auto_col: u32 = 0;
 
+    // Whether the reader stands right after a tag, as after `<row>` and after a cell.
+    let mut after_tag = true;
     loop {
+        if after_tag {
+            take_plain_cells(
+                reader,
+                wb,
+                sst,
+                &stylesheet.xf_to_style_id,
+                &mut next_auto_col,
+                &mut scratch.row_cells,
+            )?;
+        }
+        after_tag = true;
         scratch.cell_buf.clear();
         match reader
             .read_event_into(&mut scratch.cell_buf)
@@ -4433,7 +4479,7 @@ fn parse_row_cells<R: BufRead>(
             }
             Event::End(e) if e.local_name().as_ref() == "row" => break,
             Event::Eof => break,
-            _ => {}
+            _ => after_tag = false,
         }
     }
     Ok(())
@@ -4864,7 +4910,7 @@ fn commit_worksheet_row(
     }
 
     if !row_cells.windows(2).all(|w| w[0].v_col <= w[1].v_col) {
-        row_cells.sort_by_key(|c| c.v_col);
+        row_cells.compact_sort_by_key(|c| c.v_col);
     }
     let min_col = row_cells.first().map_or(0, |c| c.v_col);
     let max_col = row_cells.last().map_or(0, |c| c.v_col);
