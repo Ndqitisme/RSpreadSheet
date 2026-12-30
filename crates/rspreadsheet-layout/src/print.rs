@@ -13,8 +13,8 @@ use std::collections::HashSet;
 
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::{
-    resolve_stable_range, CellBorders, CellValue, PageOrder, PageOrientation, PageSetup, SheetId,
-    SheetStore, VisualRect, Workbook,
+    resolve_stable_range, CellBorders, CellValue, DrawingAnchor, PageOrder, PageOrientation,
+    PageSetup, SheetId, SheetStore, VisualRect, Workbook, EMU_PER_PX,
 };
 
 use crate::encoder::{
@@ -22,7 +22,8 @@ use crate::encoder::{
     resolve_v_align,
 };
 use crate::ink_map::{unpack_argb, CellInkMap, ThemePalette};
-use crate::look::{CellLookProvider, SheetConditionalLookEvaluator};
+use crate::look::{CellLookProvider, RuleContext, SheetConditionalLookEvaluator};
+use crate::spatial::ViewportSpatialIndex;
 
 /// Logical pixels per millimeter at the CSS/Excel 96 DPI baseline (`96.0 / 25.4`).
 pub const PX_PER_MM_96DPI: f32 = 96.0 / 25.4;
@@ -128,35 +129,157 @@ impl PageSlice {
     }
 }
 
-/// Paginates `sheet_id` in `wb` using pinned `vi-VN` number formatting and Light-Mode paper colors.
-#[inline]
-pub fn paginate_for_print(wb: &Workbook, sheet_id: SheetId) -> Vec<PageSlice> {
-    paginate_for_print_with_culture(wb, sheet_id, &NumberCulture::VI_VN_PINNED)
+/// Options controlling Phase-1 [`compute_print_plan`] pagination without laying out all cells.
+#[derive(Clone, Default)]
+pub struct PrintPlanOptions<'a> {
+    /// Optional temporary `PageSetup` override (e.g. unsaved dialog preview settings).
+    pub setup_override: Option<&'a PageSetup>,
+    /// Optional explicit range override (e.g. *Print Selection*).
+    pub area_override: Option<VisualRect>,
+    /// When `true`, ignores `setup.print_area` and paginates the worksheet's used bounds.
+    pub ignore_print_area: bool,
+    /// Optional spatial index to honor viewer-local hidden rows (`LocalFilterView`).
+    pub spatial: Option<&'a ViewportSpatialIndex>,
 }
 
-/// Paginates `sheet_id` in `wb` with an explicit [`NumberCulture`] while forcing Light-Mode paper colors.
-pub fn paginate_for_print_with_culture(
+/// Lightweight (`O(rows + cols)`, zero cell allocations) pagination plan for a worksheet.
+#[derive(Clone, Debug)]
+pub struct PrintPlan {
+    pub sheet_id: SheetId,
+    pub sheet_name: String,
+    pub total_pages: u32,
+    pub scale: f32,
+    pub paper_width_mm: f32,
+    pub paper_height_mm: f32,
+    pub printable_width_px: f32,
+    pub printable_height_px: f32,
+    /// Effective resolved print area (`None` when the worksheet has no printable cells or drawings).
+    pub print_area: Option<VisualRect>,
+    /// Explicit `setup.print_area` resolved on the sheet (`None` if unset or `ignore_print_area`).
+    pub explicit_print_area: Option<VisualRect>,
+    pub row_bands: Vec<(Vec<u32>, Vec<u32>)>,
+    pub col_bands: Vec<(Vec<u32>, Vec<u32>)>,
+    pub band_pairs: Vec<(usize, usize)>,
+    /// Visual row indices inside `print_area` before which a horizontal page break occurs.
+    pub row_breaks: Vec<u32>,
+    /// Visual column indices inside `print_area` before which a vertical page break occurs.
+    pub col_breaks: Vec<u32>,
+    pub active_merges: Vec<VisualRect>,
+    pub setup: PageSetup,
+}
+
+/// Computes the Phase-1 [`PrintPlan`] for `sheet_id` in `< 2ms` without reading or formatting cells.
+#[cold]
+#[inline(never)]
+pub fn compute_print_plan(
     wb: &Workbook,
     sheet_id: SheetId,
-    culture: &NumberCulture,
-) -> Vec<PageSlice> {
+    opts: &PrintPlanOptions<'_>,
+) -> PrintPlan {
     let Some(sheet) = wb.sheet(sheet_id) else {
-        return Vec::new();
+        let default_setup = opts.setup_override.cloned().unwrap_or_default();
+        let (pw, ph) = resolve_paper_dimensions_mm(&default_setup);
+        let (prw, prh) = compute_printable_area_px(&default_setup, pw, ph);
+        return PrintPlan {
+            sheet_id,
+            sheet_name: String::new(),
+            total_pages: 0,
+            scale: 1.0,
+            paper_width_mm: pw,
+            paper_height_mm: ph,
+            printable_width_px: prw,
+            printable_height_px: prh,
+            print_area: None,
+            explicit_print_area: None,
+            row_bands: Vec::new(),
+            col_bands: Vec::new(),
+            band_pairs: Vec::new(),
+            row_breaks: Vec::new(),
+            col_breaks: Vec::new(),
+            active_merges: Vec::new(),
+            setup: default_setup,
+        };
     };
+
+    let setup = opts
+        .setup_override
+        .cloned()
+        .unwrap_or_else(|| sheet.page_setup.clone());
+    let (paper_width_mm, paper_height_mm) = resolve_paper_dimensions_mm(&setup);
+    let (printable_width_px, printable_height_px) =
+        compute_printable_area_px(&setup, paper_width_mm, paper_height_mm);
+
+    let explicit_print_area = if opts.ignore_print_area {
+        None
+    } else {
+        setup
+            .print_area
+            .as_ref()
+            .and_then(|pa| resolve_stable_range(pa, &sheet.rows, &sheet.cols))
+    };
+
+    let base_scale = if setup.use_fit_to_page {
+        1.0
+    } else {
+        ((setup.scale_percent.clamp(10, 400)) as f32) / 100.0
+    };
+
     if sheet.rows.is_empty() || sheet.cols.is_empty() {
-        return Vec::new();
+        return PrintPlan {
+            sheet_id,
+            sheet_name: sheet.name.clone(),
+            total_pages: 0,
+            scale: base_scale,
+            paper_width_mm,
+            paper_height_mm,
+            printable_width_px,
+            printable_height_px,
+            print_area: None,
+            explicit_print_area,
+            row_bands: Vec::new(),
+            col_bands: Vec::new(),
+            band_pairs: Vec::new(),
+            row_breaks: Vec::new(),
+            col_breaks: Vec::new(),
+            active_merges: Vec::new(),
+            setup,
+        };
     }
 
-    let setup = &sheet.page_setup;
-    let (paper_width_mm, paper_height_mm) = resolve_paper_dimensions_mm(setup);
-    let (printable_width_px, printable_height_px) =
-        compute_printable_area_px(setup, paper_width_mm, paper_height_mm);
+    let resolved_area = opts
+        .area_override
+        .or(explicit_print_area)
+        .or_else(|| resolve_default_used_print_area(sheet, opts.spatial));
 
-    let Some(area) = resolve_print_area(sheet, setup) else {
-        return Vec::new();
+    let Some(area) = resolved_area else {
+        return PrintPlan {
+            sheet_id,
+            sheet_name: sheet.name.clone(),
+            total_pages: 0,
+            scale: base_scale,
+            paper_width_mm,
+            paper_height_mm,
+            printable_width_px,
+            printable_height_px,
+            print_area: None,
+            explicit_print_area,
+            row_bands: Vec::new(),
+            col_bands: Vec::new(),
+            band_pairs: Vec::new(),
+            row_breaks: Vec::new(),
+            col_breaks: Vec::new(),
+            active_merges: Vec::new(),
+            setup,
+        };
     };
 
-    // Resolve repeating title rows & columns (skipping hidden rows/columns) and build axis print plans.
+    let is_r_hidden = |r: u32| -> bool {
+        is_row_hidden(sheet, r) || opts.spatial.is_some_and(|sp| sp.is_row_hidden(r))
+    };
+    let is_c_hidden = |c: u32| -> bool {
+        is_col_hidden(sheet, c) || opts.spatial.is_some_and(|sp| sp.is_col_hidden(c))
+    };
+
     let title_row_bounds = setup.print_title_rows.and_then(|(r0, r1)| {
         let i0 = sheet.rows.index_of(r0)?;
         let i1 = sheet.rows.index_of(r1)?;
@@ -168,25 +291,62 @@ pub fn paginate_for_print_with_culture(
         Some((i0.min(i1), i0.max(i1)))
     });
 
-    let Some((row_plan, printed_row_set)) = AxisTitleMode::build(
+    let Some(row_plan) = AxisTitleMode::build(
         area.top_row,
         area.bottom_row,
         title_row_bounds,
         sheet.rows.len(),
-        |r| is_row_hidden(sheet, r),
+        is_r_hidden,
         |r| row_size_px(sheet, r),
     ) else {
-        return Vec::new();
+        return PrintPlan {
+            sheet_id,
+            sheet_name: sheet.name.clone(),
+            total_pages: 0,
+            scale: base_scale,
+            paper_width_mm,
+            paper_height_mm,
+            printable_width_px,
+            printable_height_px,
+            print_area: Some(area),
+            explicit_print_area,
+            row_bands: Vec::new(),
+            col_bands: Vec::new(),
+            band_pairs: Vec::new(),
+            row_breaks: Vec::new(),
+            col_breaks: Vec::new(),
+            active_merges: Vec::new(),
+            setup,
+        };
     };
-    let Some((col_plan, printed_col_set)) = AxisTitleMode::build(
+
+    let Some(col_plan) = AxisTitleMode::build(
         area.left_col,
         area.right_col,
         title_col_bounds,
         sheet.cols.len(),
-        |c| is_col_hidden(sheet, c),
+        is_c_hidden,
         |c| col_size_px(sheet, c),
     ) else {
-        return Vec::new();
+        return PrintPlan {
+            sheet_id,
+            sheet_name: sheet.name.clone(),
+            total_pages: 0,
+            scale: base_scale,
+            paper_width_mm,
+            paper_height_mm,
+            printable_width_px,
+            printable_height_px,
+            print_area: Some(area),
+            explicit_print_area,
+            row_bands: Vec::new(),
+            col_bands: Vec::new(),
+            band_pairs: Vec::new(),
+            row_breaks: Vec::new(),
+            col_breaks: Vec::new(),
+            active_merges: Vec::new(),
+            setup,
+        };
     };
 
     let heading_w = if setup.print_headings {
@@ -200,18 +360,19 @@ pub fn paginate_for_print_with_culture(
         0.0
     };
 
-    // Collect active merges intersecting ANY printed rows & columns (including detached `print_title_rows`
-    // and `print_title_cols` outside `print_area`!), and build transitive merge clusters so staggered 2D merges
-    // (e.g. A9:A11 + B11:B13) are never torn across pages.
-    let active_merges: Vec<VisualRect> = sheet
-        .active_merges()
-        .into_iter()
-        .map(|(_, rect)| rect)
-        .filter(|rect| {
-            (rect.top_row..=rect.bottom_row).any(|r| printed_row_set.contains(&r))
-                && (rect.left_col..=rect.right_col).any(|c| printed_col_set.contains(&c))
-        })
-        .collect();
+    let active_merges: Vec<VisualRect> = if sheet.merges.is_empty() {
+        Vec::new()
+    } else {
+        sheet
+            .active_merges()
+            .into_iter()
+            .map(|(_, rect)| rect)
+            .filter(|rect| {
+                row_plan.contains_any_in_span(rect.top_row, rect.bottom_row)
+                    && col_plan.contains_any_in_span(rect.left_col, rect.right_col)
+            })
+            .collect()
+    };
 
     let row_merge_clusters = build_merge_clusters(
         active_merges
@@ -226,7 +387,6 @@ pub fn paginate_for_print_with_culture(
             .collect(),
     );
 
-    // Resolve manual page breaks (snapped safely outside merge clusters so manual breaks never cut merges!).
     let manual_row_breaks = resolve_safe_manual_breaks(
         setup
             .manual_row_breaks
@@ -244,7 +404,7 @@ pub fn paginate_for_print_with_culture(
 
     let (scale, col_bands, row_bands) = compute_scale_and_axis_slices(
         sheet,
-        setup,
+        &setup,
         printable_width_px,
         printable_height_px,
         heading_w,
@@ -257,7 +417,24 @@ pub fn paginate_for_print_with_culture(
         &manual_row_breaks,
     );
 
-    // Order `(row_band_idx, col_band_idx)` pairs according to `PageOrder`.
+    let mut row_breaks = Vec::with_capacity(row_bands.len().saturating_sub(1));
+    for (_, body) in row_bands.iter().skip(1) {
+        if let Some(&first_r) = body.first() {
+            if row_breaks.last() != Some(&first_r) {
+                row_breaks.push(first_r);
+            }
+        }
+    }
+
+    let mut col_breaks = Vec::with_capacity(col_bands.len().saturating_sub(1));
+    for (_, body) in col_bands.iter().skip(1) {
+        if let Some(&first_c) = body.first() {
+            if col_breaks.last() != Some(&first_c) {
+                col_breaks.push(first_c);
+            }
+        }
+    }
+
     let mut band_pairs: Vec<(usize, usize)> = Vec::with_capacity(row_bands.len() * col_bands.len());
     match setup.page_order {
         PageOrder::DownThenOver => {
@@ -277,17 +454,77 @@ pub fn paginate_for_print_with_culture(
     }
 
     let total_pages = band_pairs.len() as u32;
-    let cf_eval = SheetConditionalLookEvaluator::new(wb, sheet, None);
-    // Light-only ink map for auto-ink on colored fills without explicit ink (NEVER Dark Mode!).
+    PrintPlan {
+        sheet_id,
+        sheet_name: sheet.name.clone(),
+        total_pages,
+        scale,
+        paper_width_mm,
+        paper_height_mm,
+        printable_width_px,
+        printable_height_px,
+        print_area: Some(area),
+        explicit_print_area,
+        row_bands,
+        col_bands,
+        band_pairs,
+        row_breaks,
+        col_breaks,
+        active_merges,
+        setup,
+    }
+}
+
+/// Phase-2 cell layout for an arbitrary 1-based page range `start_page..=end_page` of a [`PrintPlan`].
+///
+/// Evaluates cell display strings, borders, fills, checkboxes, and Conditional Formatting (including
+/// formula rules when `rules` is supplied) ONLY for the requested pages.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn layout_print_page_range(
+    wb: &Workbook,
+    plan: &PrintPlan,
+    culture: &NumberCulture,
+    start_page: u32,
+    end_page: u32,
+    rules: Option<RuleContext<'_>>,
+    workbook_title: &str,
+    date_text: &str,
+) -> Vec<PageSlice> {
+    if plan.total_pages == 0 || start_page > end_page || start_page > plan.total_pages {
+        return Vec::new();
+    }
+    let Some(sheet) = wb.sheet(plan.sheet_id) else {
+        return Vec::new();
+    };
+
+    let lo = start_page.max(1);
+    let hi = end_page.min(plan.total_pages);
+    let count = (hi - lo + 1) as usize;
+
+    let heading_w = if plan.setup.print_headings {
+        PRINT_ROW_HEADING_WIDTH_PX
+    } else {
+        0.0
+    };
+    let heading_h = if plan.setup.print_headings {
+        PRINT_COL_HEADING_HEIGHT_PX
+    } else {
+        0.0
+    };
+
+    let cf_eval = SheetConditionalLookEvaluator::new(wb, sheet, rules);
     let mut light_ink_map = CellInkMap::light_default();
 
-    let mut slices = Vec::with_capacity(band_pairs.len());
-    for (idx, (r_band, c_band)) in band_pairs.into_iter().enumerate() {
-        let page_number = (idx as u32) + 1;
-        let repeated_rows = row_bands[r_band].0.clone();
-        let body_rows = row_bands[r_band].1.clone();
-        let repeated_cols = col_bands[c_band].0.clone();
-        let body_cols = col_bands[c_band].1.clone();
+    let mut slices = Vec::with_capacity(count);
+    for page_number in lo..=hi {
+        let idx = (page_number - 1) as usize;
+        let &(r_band, c_band) = &plan.band_pairs[idx];
+        let repeated_rows = plan.row_bands[r_band].0.clone();
+        let body_rows = plan.row_bands[r_band].1.clone();
+        let repeated_cols = plan.col_bands[c_band].0.clone();
+        let body_cols = plan.col_bands[c_band].1.clone();
 
         let (cells, unscaled_w, unscaled_h) = layout_page_cells_light_only(
             wb,
@@ -295,43 +532,55 @@ pub fn paginate_for_print_with_culture(
             culture,
             &cf_eval,
             &mut light_ink_map,
-            &active_merges,
+            &plan.active_merges,
             &repeated_rows,
             &body_rows,
             &repeated_cols,
             &body_cols,
             heading_w,
             heading_h,
-            scale,
-            setup.black_and_white,
+            plan.scale,
+            plan.setup.black_and_white,
         );
 
-        let (raw_hdr, raw_ftr) = select_header_footer_templates(setup, page_number);
-        let header_text =
-            expand_print_tokens(raw_hdr.unwrap_or(""), page_number, total_pages, &sheet.name);
-        let footer_text =
-            expand_print_tokens(raw_ftr.unwrap_or(""), page_number, total_pages, &sheet.name);
+        let (raw_hdr, raw_ftr) = select_header_footer_templates(&plan.setup, page_number);
+        let header_text = expand_print_tokens_full(
+            raw_hdr.unwrap_or(""),
+            page_number,
+            plan.total_pages,
+            &sheet.name,
+            workbook_title,
+            date_text,
+        );
+        let footer_text = expand_print_tokens_full(
+            raw_ftr.unwrap_or(""),
+            page_number,
+            plan.total_pages,
+            &sheet.name,
+            workbook_title,
+            date_text,
+        );
 
         slices.push(PageSlice {
             page_number,
-            total_pages,
+            total_pages: plan.total_pages,
             row_band_index: r_band as u32,
             col_band_index: c_band as u32,
             repeated_rows,
             body_rows,
             repeated_cols,
             body_cols,
-            scale,
-            paper_width_mm,
-            paper_height_mm,
-            printable_width_px,
-            printable_height_px,
-            content_width_px: unscaled_w * scale,
-            content_height_px: unscaled_h * scale,
-            print_gridlines: setup.print_gridlines,
-            print_headings: setup.print_headings,
-            center_horizontally: setup.center_horizontally,
-            center_vertically: setup.center_vertically,
+            scale: plan.scale,
+            paper_width_mm: plan.paper_width_mm,
+            paper_height_mm: plan.paper_height_mm,
+            printable_width_px: plan.printable_width_px,
+            printable_height_px: plan.printable_height_px,
+            content_width_px: unscaled_w * plan.scale,
+            content_height_px: unscaled_h * plan.scale,
+            print_gridlines: plan.setup.print_gridlines,
+            print_headings: plan.setup.print_headings,
+            center_horizontally: plan.setup.center_horizontally,
+            center_vertically: plan.setup.center_vertically,
             header_text,
             footer_text,
             cells,
@@ -341,7 +590,26 @@ pub fn paginate_for_print_with_culture(
     slices
 }
 
-fn resolve_paper_dimensions_mm(setup: &PageSetup) -> (f32, f32) {
+/// Paginates `sheet_id` in `wb` using pinned `vi-VN` number formatting and Light-Mode paper colors.
+#[inline]
+pub fn paginate_for_print(wb: &Workbook, sheet_id: SheetId) -> Vec<PageSlice> {
+    paginate_for_print_with_culture(wb, sheet_id, &NumberCulture::VI_VN_PINNED)
+}
+
+/// Paginates `sheet_id` in `wb` with an explicit [`NumberCulture`] while forcing Light-Mode paper colors.
+pub fn paginate_for_print_with_culture(
+    wb: &Workbook,
+    sheet_id: SheetId,
+    culture: &NumberCulture,
+) -> Vec<PageSlice> {
+    let plan = compute_print_plan(wb, sheet_id, &PrintPlanOptions::default());
+    if plan.total_pages == 0 {
+        return Vec::new();
+    }
+    layout_print_page_range(wb, &plan, culture, 1, plan.total_pages, None, "", "")
+}
+
+pub(crate) fn resolve_paper_dimensions_mm(setup: &PageSetup) -> (f32, f32) {
     let (raw_w, raw_h) = setup.paper_size.dimensions_mm();
     let base_w = if raw_w.is_finite() && raw_w >= 40.0 {
         raw_w
@@ -366,12 +634,14 @@ fn compute_printable_area_px(setup: &PageSetup, paper_w_mm: f32, paper_h_mm: f32
     let mut top_mm = safe_margin_mm(m.top_mm());
     let mut bottom_mm = safe_margin_mm(m.bottom_mm());
 
-    let has_any_header = setup.header_footer.odd_header.is_some()
-        || setup.header_footer.even_header.is_some()
-        || setup.header_footer.first_header.is_some();
-    let has_any_footer = setup.header_footer.odd_footer.is_some()
-        || setup.header_footer.even_footer.is_some()
-        || setup.header_footer.first_footer.is_some();
+    let has_non_empty =
+        |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_any_header = has_non_empty(&setup.header_footer.odd_header)
+        || has_non_empty(&setup.header_footer.even_header)
+        || has_non_empty(&setup.header_footer.first_header);
+    let has_any_footer = has_non_empty(&setup.header_footer.odd_footer)
+        || has_non_empty(&setup.header_footer.even_footer)
+        || has_non_empty(&setup.header_footer.first_footer);
 
     if has_any_header {
         let hdr_reserve_mm = safe_margin_mm(m.header_in * 25.4) + 4.0;
@@ -400,24 +670,123 @@ fn safe_margin_mm(mm: f64) -> f32 {
     }
 }
 
-fn resolve_print_area(sheet: &SheetStore, setup: &PageSetup) -> Option<VisualRect> {
-    if let Some(ref pa) = setup.print_area {
-        return resolve_stable_range(pa, &sheet.rows, &sheet.cols);
-    }
+#[cold]
+#[inline(never)]
+fn resolve_default_used_print_area(
+    sheet: &SheetStore,
+    spatial: Option<&ViewportSpatialIndex>,
+) -> Option<VisualRect> {
+    let mut max_row: Option<u32> = None;
+    let mut max_col: Option<u32> = None;
+
     if let Some(used) = sheet.used_visual_bounds() {
-        return Some(VisualRect {
+        max_row = Some(used.bottom_row);
+        max_col = Some(used.right_col);
+    }
+
+    for (_, m) in sheet.active_merges() {
+        max_row = Some(max_row.map_or(m.bottom_row, |r| r.max(m.bottom_row)));
+        max_col = Some(max_col.map_or(m.right_col, |c| c.max(m.right_col)));
+    }
+
+    if !sheet.drawings.is_empty() {
+        let max_r_idx = sheet.rows.len().saturating_sub(1);
+        let max_c_idx = sheet.cols.len().saturating_sub(1);
+        for d in &sheet.drawings {
+            if d.hidden {
+                continue;
+            }
+            match d.anchor {
+                DrawingAnchor::TwoCell { from, to, .. } => {
+                    if let Some(r) = sheet
+                        .rows
+                        .index_of(to.row)
+                        .or_else(|| sheet.rows.index_of(from.row))
+                    {
+                        max_row = Some(max_row.map_or(r, |cur| cur.max(r)));
+                    }
+                    if let Some(c) = sheet
+                        .cols
+                        .index_of(to.col)
+                        .or_else(|| sheet.cols.index_of(from.col))
+                    {
+                        max_col = Some(max_col.map_or(c, |cur| cur.max(c)));
+                    }
+                }
+                DrawingAnchor::OneCell {
+                    from,
+                    ext_cx_emu,
+                    ext_cy_emu,
+                } => {
+                    if let (Some(fr), Some(fc)) =
+                        (sheet.rows.index_of(from.row), sheet.cols.index_of(from.col))
+                    {
+                        let w_px = (ext_cx_emu as f64 / EMU_PER_PX).max(0.0);
+                        let h_px = (ext_cy_emu as f64 / EMU_PER_PX).max(0.0);
+                        if let Some(sp) = spatial {
+                            let end_x = (sp.col_offset_px(fc) as f64)
+                                + (from.col_off_emu as f64 / EMU_PER_PX).max(0.0)
+                                + w_px;
+                            let end_y = (sp.row_offset_px(fr) as f64)
+                                + (from.row_off_emu as f64 / EMU_PER_PX).max(0.0)
+                                + h_px;
+                            let rc = sp.row_at_y(end_y).0.min(max_r_idx);
+                            let cc = sp.col_at_x(end_x).0.min(max_c_idx);
+                            max_row = Some(max_row.map_or(rc.max(fr), |cur| cur.max(rc).max(fr)));
+                            max_col = Some(max_col.map_or(cc.max(fc), |cur| cur.max(cc).max(fc)));
+                        } else {
+                            let approx_rows = (h_px / (sheet.rows.default_size_px().max(1) as f64))
+                                .ceil() as u32;
+                            let approx_cols = (w_px / (sheet.cols.default_size_px().max(1) as f64))
+                                .ceil() as u32;
+                            let r_end = fr.saturating_add(approx_rows).min(max_r_idx);
+                            let c_end = fc.saturating_add(approx_cols).min(max_c_idx);
+                            max_row = Some(max_row.map_or(r_end, |cur| cur.max(r_end)));
+                            max_col = Some(max_col.map_or(c_end, |cur| cur.max(c_end)));
+                        }
+                    }
+                }
+                DrawingAnchor::Absolute {
+                    x_emu,
+                    y_emu,
+                    cx_emu,
+                    cy_emu,
+                } => {
+                    let end_x = ((x_emu + cx_emu) as f64 / EMU_PER_PX).max(0.0);
+                    let end_y = ((y_emu + cy_emu) as f64 / EMU_PER_PX).max(0.0);
+                    if let Some(sp) = spatial {
+                        let rc = sp.row_at_y(end_y).0.min(max_r_idx);
+                        let cc = sp.col_at_x(end_x).0.min(max_c_idx);
+                        max_row = Some(max_row.map_or(rc, |cur| cur.max(rc)));
+                        max_col = Some(max_col.map_or(cc, |cur| cur.max(cc)));
+                    } else {
+                        let r_end = ((end_y / (sheet.rows.default_size_px().max(1) as f64)).floor()
+                            as u32)
+                            .min(max_r_idx);
+                        let c_end = ((end_x / (sheet.cols.default_size_px().max(1) as f64)).floor()
+                            as u32)
+                            .min(max_c_idx);
+                        max_row = Some(max_row.map_or(r_end, |cur| cur.max(r_end)));
+                        max_col = Some(max_col.map_or(c_end, |cur| cur.max(c_end)));
+                    }
+                }
+            }
+        }
+    }
+
+    match (max_row, max_col) {
+        (Some(bottom_row), Some(right_col)) => Some(VisualRect {
             top_row: 0,
             left_col: 0,
-            bottom_row: used.bottom_row,
-            right_col: used.right_col,
-        });
+            bottom_row: bottom_row.min(sheet.rows.len().saturating_sub(1)),
+            right_col: right_col.min(sheet.cols.len().saturating_sub(1)),
+        }),
+        _ => None,
     }
-    // Completely empty worksheet with no explicit `print_area` prints 0 pages (matching Excel).
-    None
 }
 
 #[inline]
-fn is_row_hidden(sheet: &SheetStore, visual_row: u32) -> bool {
+pub(crate) fn is_row_hidden(sheet: &SheetStore, visual_row: u32) -> bool {
     sheet
         .rows
         .id_at(visual_row)
@@ -425,7 +794,7 @@ fn is_row_hidden(sheet: &SheetStore, visual_row: u32) -> bool {
 }
 
 #[inline]
-fn is_col_hidden(sheet: &SheetStore, visual_col: u32) -> bool {
+pub(crate) fn is_col_hidden(sheet: &SheetStore, visual_col: u32) -> bool {
     sheet
         .cols
         .id_at(visual_col)
@@ -433,7 +802,7 @@ fn is_col_hidden(sheet: &SheetStore, visual_col: u32) -> bool {
 }
 
 #[inline]
-fn row_size_px(sheet: &SheetStore, visual_row: u32) -> f32 {
+pub(crate) fn row_size_px(sheet: &SheetStore, visual_row: u32) -> f32 {
     sheet
         .rows
         .id_at(visual_row)
@@ -443,7 +812,7 @@ fn row_size_px(sheet: &SheetStore, visual_row: u32) -> f32 {
 }
 
 #[inline]
-fn col_size_px(sheet: &SheetStore, visual_col: u32) -> f32 {
+pub(crate) fn col_size_px(sheet: &SheetStore, visual_col: u32) -> f32 {
     sheet
         .cols
         .id_at(visual_col)
@@ -459,7 +828,15 @@ fn build_merge_clusters(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     if spans.is_empty() {
         return spans;
     }
-    spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    for i in 1..spans.len() {
+        let cur = spans[i];
+        let mut j = i;
+        while j > 0 && spans[j - 1] > cur {
+            spans[j] = spans[j - 1];
+            j -= 1;
+        }
+        spans[j] = cur;
+    }
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
     for (s, e) in spans {
         if let Some(last) = merged.last_mut() {
@@ -500,17 +877,14 @@ fn resolve_safe_manual_breaks<I: Iterator<Item = u32>>(
 /// Packs a single page slice starting at `indices[0]` up to `max_budget_px` without tearing any
 /// merge cluster (unless a single cell or single merge cluster exceeds an entire blank page),
 /// returning `(packed_indices, consumed_count)`.
-fn slice_one_axis_page<F>(
+fn slice_one_axis_page(
     indices: &[u32],
-    size_of: &F,
+    size_of: &dyn Fn(u32) -> f32,
     max_budget_px: f32,
     merge_clusters: &[(u32, u32)],
     manual_breaks: &HashSet<u32>,
     ignore_manual_breaks: bool,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> f32,
-{
+) -> (Vec<u32>, usize) {
     if indices.is_empty() {
         return (Vec::new(), 0);
     }
@@ -645,6 +1019,15 @@ enum AxisTitleMode {
     },
 }
 
+#[inline]
+fn sorted_slice_intersects_span(sorted: &[u32], lo: u32, hi: u32) -> bool {
+    if lo > hi || sorted.is_empty() {
+        return false;
+    }
+    let pos = sorted.partition_point(|&v| v < lo);
+    sorted.get(pos).is_some_and(|&v| v <= hi)
+}
+
 impl AxisTitleMode {
     fn build<H, S>(
         area_start: u32,
@@ -653,7 +1036,7 @@ impl AxisTitleMode {
         axis_len: u32,
         is_hidden: H,
         size_of: S,
-    ) -> Option<(Self, HashSet<u32>)>
+    ) -> Option<Self>
     where
         H: Fn(u32) -> bool,
         S: Fn(u32) -> f32,
@@ -695,45 +1078,51 @@ impl AxisTitleMode {
                         let post_body: Vec<u32> =
                             area_visible.into_iter().filter(|&idx| idx > t1).collect();
                         let post_body_px: f32 = post_body.iter().map(|&idx| size_of(idx)).sum();
-                        let mut printed_set: HashSet<u32> = title_visible.iter().copied().collect();
-                        printed_set.extend(post_body.iter().copied());
-                        return Some((
-                            Self::RepeatAllBands {
-                                titles: title_visible,
-                                titles_px,
-                                post_body,
-                                post_body_px,
-                            },
-                            printed_set,
-                        ));
+                        return Some(Self::RepeatAllBands {
+                            titles: title_visible,
+                            titles_px,
+                            post_body,
+                            post_body_px,
+                        });
                     } else {
                         let all_items_px: f32 = area_visible.iter().map(|&idx| size_of(idx)).sum();
-                        let printed_set: HashSet<u32> = area_visible.iter().copied().collect();
-                        return Some((
-                            Self::PreambleThenRepeat {
-                                t0,
-                                t1,
-                                titles: title_visible,
-                                titles_px,
-                                all_items: area_visible,
-                                all_items_px,
-                            },
-                            printed_set,
-                        ));
+                        return Some(Self::PreambleThenRepeat {
+                            t0,
+                            t1,
+                            titles: title_visible,
+                            titles_px,
+                            all_items: area_visible,
+                            all_items_px,
+                        });
                     }
                 }
             }
         }
 
         let total_px: f32 = area_visible.iter().map(|&idx| size_of(idx)).sum();
-        let printed_set: HashSet<u32> = area_visible.iter().copied().collect();
-        Some((
-            Self::None {
-                items: area_visible,
-                total_px,
-            },
-            printed_set,
-        ))
+        Some(Self::None {
+            items: area_visible,
+            total_px,
+        })
+    }
+
+    #[inline]
+    fn contains_any_in_span(&self, lo: u32, hi: u32) -> bool {
+        match self {
+            Self::None { items, .. } => sorted_slice_intersects_span(items, lo, hi),
+            Self::RepeatAllBands {
+                titles, post_body, ..
+            } => {
+                sorted_slice_intersects_span(titles, lo, hi)
+                    || sorted_slice_intersects_span(post_body, lo, hi)
+            }
+            Self::PreambleThenRepeat {
+                titles, all_items, ..
+            } => {
+                sorted_slice_intersects_span(all_items, lo, hi)
+                    || sorted_slice_intersects_span(titles, lo, hi)
+            }
+        }
     }
 
     /// Unscaled pixel span when the entire axis is fitted onto 1 single page (`fit_to_* == Some(1)`).
@@ -903,6 +1292,8 @@ impl AxisTitleMode {
 type AxisBandList = Vec<(Vec<u32>, Vec<u32>)>;
 
 #[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
 fn compute_scale_and_axis_slices(
     sheet: &SheetStore,
     setup: &PageSetup,
@@ -1056,6 +1447,8 @@ fn compute_scale_and_axis_slices(
     (scale, col_bands, row_bands)
 }
 
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn layout_page_cells_light_only(
     wb: &Workbook,
@@ -1328,7 +1721,7 @@ fn monochrome_borders(mut b: CellBorders) -> CellBorders {
     b
 }
 
-fn select_header_footer_templates(
+pub(crate) fn select_header_footer_templates(
     setup: &PageSetup,
     page_number: u32,
 ) -> (Option<&str>, Option<&str>) {
@@ -1348,17 +1741,120 @@ fn select_header_footer_templates(
     (hf.odd_header.as_deref(), hf.odd_footer.as_deref())
 }
 
-fn expand_print_tokens(
+#[cold]
+#[inline(never)]
+pub fn expand_print_tokens_full(
     template: &str,
     page_number: u32,
     total_pages: u32,
     sheet_name: &str,
+    workbook_title: &str,
+    date_text: &str,
 ) -> String {
     if template.is_empty() {
         return String::new();
     }
-    template
-        .replace("&P", &page_number.to_string())
-        .replace("&N", &total_pages.to_string())
-        .replace("&A", sheet_name)
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            match chars.peek().copied() {
+                Some('&') => {
+                    let _ = chars.next();
+                    out.push('&');
+                }
+                Some('P' | 'p') => {
+                    let _ = chars.next();
+                    out.push_str(&page_number.to_string());
+                }
+                Some('N' | 'n') => {
+                    let _ = chars.next();
+                    out.push_str(&total_pages.to_string());
+                }
+                Some('A' | 'a') => {
+                    let _ = chars.next();
+                    out.push_str(sheet_name);
+                }
+                Some('F' | 'f') => {
+                    let _ = chars.next();
+                    out.push_str(workbook_title);
+                }
+                Some('D' | 'd') => {
+                    let _ = chars.next();
+                    out.push_str(date_text);
+                }
+                _ => out.push('&'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod print_margin_and_merge_tests {
+    use super::*;
+    use rspreadsheet_model::{CellValue, MergedRegion, Workbook};
+
+    #[test]
+    fn empty_or_whitespace_header_footer_never_reserves_11_62mm_margin_and_merges_filter_without_hashset() {
+        let mut setup_none = PageSetup::default();
+        setup_none.margins.top_in = 6.0 / 25.4; // 6mm narrow top margin
+        setup_none.margins.bottom_in = 6.0 / 25.4; // 6mm narrow bottom margin
+        setup_none.header_footer.odd_header = None;
+        setup_none.header_footer.odd_footer = None;
+
+        let mut setup_empty = setup_none.clone();
+        setup_empty.header_footer.odd_header = Some(String::new());
+        setup_empty.header_footer.even_header = Some("   ".to_string());
+        setup_empty.header_footer.odd_footer = Some(String::new());
+
+        let (w_none, h_none) = compute_printable_area_px(&setup_none, 210.0, 297.0);
+        let (w_empty, h_empty) = compute_printable_area_px(&setup_empty, 210.0, 297.0);
+        assert_eq!(w_none, w_empty);
+        assert!(
+            (h_none - h_empty).abs() < 0.01,
+            "Some(\"\") / whitespace header-footer must NOT eat 11.62mm margin: none={h_none}, empty={h_empty}"
+        );
+        // Full bleed check: 297mm - 6mm - 6mm = 285mm * (96 / 25.4) = 1077.165 px
+        assert!((h_empty - 285.0 * PX_PER_MM_96DPI).abs() < 0.1);
+
+        // Non-empty header/footer DOES reserve `header_in * 25.4 + 4.0` when top margin is narrower
+        let mut setup_real = setup_none.clone();
+        setup_real.header_footer.odd_header = Some("&C Báo cáo".to_string());
+        let (_, h_real) = compute_printable_area_px(&setup_real, 210.0, 297.0);
+        assert!(h_real < h_none - 10.0);
+
+        // Verify merge filtering inside `compute_print_plan` works accurately
+        let mut wb = Workbook::new();
+        let sid = wb.sheets[0].id;
+        wb.sheets[0].ensure_grid_size(30, 10).unwrap();
+        wb.sheets[0]
+            .set_value_at(0, 0, CellValue::Number(1.0))
+            .unwrap();
+        wb.sheets[0]
+            .set_value_at(25, 5, CellValue::Number(2.0))
+            .unwrap();
+        let m_in = MergedRegion::new(
+            wb.sheets[0].rows.id_at(2).unwrap(),
+            wb.sheets[0].cols.id_at(1).unwrap(),
+            wb.sheets[0].rows.id_at(4).unwrap(),
+            wb.sheets[0].cols.id_at(2).unwrap(),
+        );
+        let m_out = MergedRegion::new(
+            wb.sheets[0].rows.id_at(20).unwrap(),
+            wb.sheets[0].cols.id_at(1).unwrap(),
+            wb.sheets[0].rows.id_at(22).unwrap(),
+            wb.sheets[0].cols.id_at(2).unwrap(),
+        );
+        wb.sheets[0].add_merge(m_in).unwrap();
+        wb.sheets[0].add_merge(m_out).unwrap();
+        wb.sheets[0].page_setup.print_area =
+            wb.sheets[0].stable_range(VisualRect::normalized(0, 0, 10, 5));
+
+        let plan = compute_print_plan(&wb, sid, &PrintPlanOptions::default());
+        assert_eq!(plan.active_merges.len(), 1);
+        assert_eq!(plan.active_merges[0], VisualRect::normalized(2, 1, 4, 2));
+    }
 }

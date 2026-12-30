@@ -12,6 +12,7 @@ pub mod encoder;
 pub mod ink_map;
 pub mod look;
 pub mod print;
+pub mod print_html;
 pub mod spatial;
 
 pub use encoder::{
@@ -41,8 +42,13 @@ pub use look::{
     RuleContext, RuleFormulas, RuleValue, SheetConditionalLookEvaluator,
 };
 pub use print::{
-    paginate_for_print, paginate_for_print_with_culture, PageSlice, PrintCellLayout,
+    compute_print_plan, expand_print_tokens_full, layout_print_page_range, paginate_for_print,
+    paginate_for_print_with_culture, PageSlice, PrintCellLayout, PrintPlan, PrintPlanOptions,
     PRINT_COL_HEADING_HEIGHT_PX, PRINT_ROW_HEADING_WIDTH_PX, PX_PER_INCH_96DPI, PX_PER_MM_96DPI,
+};
+pub use print_html::{
+    append_print_plan_sections_html, escape_print_html, render_print_plan_to_html,
+    wrap_print_document_html, MediaBytesResolver, PrintHtmlRenderOptions,
 };
 pub use spatial::{
     default_col_header_height_px, default_row_header_width_px, AxisRange, CanvasHit, PaneHit,
