@@ -461,7 +461,7 @@ pub struct EvalSession<'a> {
     pub(crate) legacy_implicit_intersection: bool,
     /// Reusable value stacks for nested `eval_expr` invocations (avoids per-eval `Vec` churn).
     pub(crate) vm_vals_pool: Vec<Vec<EvalValue>>,
-    pub(crate) _text_date_locale: TextInputLocaleScope,
+    pub(crate) _text_input_locale: TextInputLocaleScope,
 }
 
 impl<'a> EvalSession<'a> {

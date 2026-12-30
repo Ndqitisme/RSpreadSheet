@@ -2941,3 +2941,9 @@ XMATCH	=XMATCH(,B1:B4)	1	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B48
 XMATCH	=XMATCH(A1,B2:B4)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B49
 XMATCH	=XMATCH(A1,E1:E3,1)	#N/A	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B50
 XMATCH	=XMATCH("",B1:B4)	3	XL:LOOKUP_blank_value_issue_1909.xlsx!LOOKUP_BLANK!B51
+
+# A vertical vector of functions lays the results out in rows.
+[grid]
+A1:B3	{"a",1;"a",3;"b",5}
+[cases]
+GROUPBY,PIVOTBY	=ROWS(GROUPBY(A1:A3,B1:B3,VSTACK(SUM,AVERAGE),0,0))	4	MS	KNOWN: only a horizontal vector works

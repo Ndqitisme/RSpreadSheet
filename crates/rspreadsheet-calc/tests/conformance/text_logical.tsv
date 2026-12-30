@@ -2523,3 +2523,11 @@ TYPE	=TYPE("Mr. "&A2)	2	MS
 TYPE	=TYPE(2+A2)	16	MS
 TYPE	=TYPE({1,2;3,4})	64	MS
 TYPE	=TYPE(A2:A3)	64	LO
+
+# Excel's regular expressions are PCRE2 and Google's are RE2; the engine's have no lookaround, backreferences or \p.
+[grid]
+[cases]
+REGEXTEST	=REGEXTEST("price 20","\d+(?=0)")	TRUE	MS	KNOWN: no lookahead
+REGEXEXTRACT	=REGEXEXTRACT("aa bb","(\w)\1")	"aa"	MS	KNOWN: no backreferences
+REGEXREPLACE	=REGEXREPLACE("a1b2","(?<=a)\d","x")	"axb2"	MS	KNOWN: no lookbehind
+REGEXMATCH	=REGEXMATCH("Đà Nẵng","^\p{Lu}")	TRUE	GS	KNOWN: no Unicode classes

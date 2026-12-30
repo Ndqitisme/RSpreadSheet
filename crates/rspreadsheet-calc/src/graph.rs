@@ -3646,7 +3646,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection: false,
             vm_vals_pool: Vec::new(),
-            _text_date_locale: TextInputLocaleScope::enter(self.culture.locale),
+            _text_input_locale: TextInputLocaleScope::enter(self.culture.locale),
         }
     }
 
@@ -4048,7 +4048,7 @@ impl CalcGraph {
             unparseable_dep_miss: std::cell::Cell::new(false),
             legacy_implicit_intersection,
             vm_vals_pool: Vec::new(),
-            _text_date_locale: TextInputLocaleScope::enter(self.culture.locale),
+            _text_input_locale: TextInputLocaleScope::enter(self.culture.locale),
         };
         let raw_val = session.eval_expr(owner.sheet, ast, &self.empty_env);
         let val = session.finalize_top_level(raw_val);
