@@ -1,7 +1,6 @@
 //! Pure-Rust Smart Data Engine for [`WorkbookEngine`]:
-//! - **Flash Fill (`Ctrl+E`)**: multi-tier transformation synthesis verified against all examples
-//!   (whole-cell trim/case, email user/domain, digits-only, Unicode initials, delimited tokens &
-//!   Vietnamese name splits, affix strip/wrap, multi-column beam-DP template synthesis, fixed char slice).
+//! - **Flash Fill (`Ctrl+E`)**: chooses the source columns, the examples and the rows to fill, and
+//!   writes what the program learned by [`super::flash_fill`] gives for them.
 //! - **Smart Data Cleanup**: `trim_whitespace`, `change_case` (Unicode/Vietnamese-aware),
 //!   `convert_text_to_numbers`, `remove_blank_rows`, `inspect_cleanup_suggestions`.
 //! - **Column Stats & Randomize**: `column_stats` (summary metrics + top 10 values) and
@@ -10,45 +9,50 @@
 //! - **Local Filter Views**: strictly local per-viewer filter views applied directly to
 //!   `ViewportSpatialIndex` without mutating CRDT `AutoFilter` or emitting any CRDT ops.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 
-use rspreadsheet_locale::{NumberCulture, round_15_significant, try_read_strict};
+use rspreadsheet_locale::{
+    LocaleId, NumberCulture, format_excel_value, round_15_significant, try_read_strict,
+};
 use rspreadsheet_model::{
     CellCoord, CellStyle, CellValue, ColId, ColumnFilterKind, ComparisonOperator, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, FilterCondition, RowId, SheetId, SheetStore, StableRange, StyleId, VisualRect,
 };
 use wasm_bindgen::prelude::*;
 
+use super::flash_fill::{Effort, Hints, Learned, learn, learn_simple};
 use super::filter::{ColumnTest, build_column_test, row_passes};
-use super::ui::{JsonFields, flat_rect, push_json_str};
+use super::ui::{JsonFields, effective_num_fmt_code, flat_rect, push_json_str};
 use super::{
-    WorkbookEngine, exceeds_15_significant_digits, has_significant_leading_zero,
-    is_explicit_text_style,
+    ClassifiedCellInput, WorkbookEngine, classify_user_input, exceeds_15_significant_digits,
+    has_significant_leading_zero, is_explicit_text_style,
 };
 
 const MAX_FLASH_SOURCE_COLS: usize = 16;
 const MAX_FLASH_SEED_COLS: usize = 32;
 const MAX_FLASH_SEEDS_PER_COL: usize = 64;
-const MAX_TEMPLATE_TARGET_BYTES: usize = 256;
-const MAX_VERIFY_UNFILLED_SAMPLES: usize = 64;
-const FLASH_DELIMITERS: [char; 8] = [' ', '-', '_', '/', '.', ',', '@', ':'];
-const FLASH_BRACKET_PAIRS: [(char, char); 8] = [
-    ('(', ')'),
-    ('[', ']'),
-    ('<', '>'),
-    ('{', '}'),
-    ('"', '"'),
-    ('/', '/'),
-    ('-', '-'),
-    ('_', '_'),
-];
+/// Rows still to fill that take part in choosing the program.
+const MAX_FLASH_SAMPLES: usize = 48;
+const MAX_FLASH_EXAMPLES: usize = 64;
+/// Rows of a fill that can be corrected and filled again without typing the examples anew.
+const MAX_REMEMBERED_FILL: usize = 200_000;
 
-/// Tracks recently manually typed non-formula cells per `(SheetId, ColId)` so Flash Fill (`Ctrl+E`)
-/// knows which rows are user-entered examples even when overwriting an already-populated column.
+/// Tracks, per `(SheetId, ColId)`, the cells typed by hand and the cells written by Flash Fill, so
+/// that `Ctrl+E` knows which rows are examples even in a column that is already full.
 #[derive(Default)]
 pub(crate) struct RecentFlashSeeds {
     by_col: HashMap<(SheetId, ColId), Vec<RowId>>,
+    /// Hash of the text Flash Fill wrote. A cell that shows something else was changed since.
+    filled: HashMap<(SheetId, ColId), HashMap<RowId, u64>>,
+}
+
+fn text_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl RecentFlashSeeds {
@@ -81,17 +85,31 @@ impl RecentFlashSeeds {
         }
     }
 
-    pub(crate) fn clear_col(&mut self, sheet: SheetId, col: ColId) {
-        self.by_col.remove(&(sheet, col));
+    /// Remembers a finished fill, for the user to correct a row and fill again.
+    fn remember_fill(
+        &mut self,
+        key: (SheetId, ColId),
+        examples: Vec<RowId>,
+        filled: HashMap<RowId, u64>,
+    ) {
+        self.by_col.insert(key, examples);
+        if self.filled.len() >= MAX_FLASH_SEED_COLS {
+            self.filled.clear();
+        }
+        if filled.len() <= MAX_REMEMBERED_FILL {
+            self.filled.entry(key).or_default().extend(filled);
+        }
     }
 
     pub(crate) fn clear_sheet(&mut self, sheet: SheetId) {
         self.by_col.retain(|&(s, _), _| s != sheet);
+        self.filled.retain(|&(s, _), _| s != sheet);
     }
 
     #[cfg(not(feature = "collab"))]
     pub(crate) fn clear_all(&mut self) {
         self.by_col.clear();
+        self.filled.clear();
     }
 
     fn rows_for_col(&self, sheet: SheetId, col: ColId) -> Option<&[RowId]> {
@@ -229,7 +247,7 @@ fn apply_case_mode(raw: &str, mode: CaseMode) -> String {
     }
 }
 
-fn to_title_case(raw: &str) -> String {
+pub(crate) fn to_title_case(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_word = false;
     for ch in raw.chars() {
@@ -255,7 +273,7 @@ fn to_title_case(raw: &str) -> String {
     out
 }
 
-fn to_sentence_case(raw: &str) -> String {
+pub(crate) fn to_sentence_case(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut cap_next = true;
     for ch in raw.chars() {
@@ -276,37 +294,6 @@ fn to_sentence_case(raw: &str) -> String {
                 cap_next = true;
             }
         }
-    }
-    out
-}
-
-/// Folds common Vietnamese diacritics and Latin accented characters to plain ASCII letters
-/// (used only as a lower-priority Flash Fill fallback, e.g. `"Nguyễn Văn An"` -> `"an.nguyen@..."`).
-fn fold_vietnamese_ascii(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let mapped = match ch {
-            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ' | 'ầ'
-            | 'ẩ' | 'ẫ' | 'ậ' => 'a',
-            'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Â' | 'Ấ' | 'Ầ'
-            | 'Ẩ' | 'Ẫ' | 'Ậ' => 'A',
-            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
-            'É' | 'È' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
-            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-            'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'I',
-            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ'
-            | 'ở' | 'ỡ' | 'ợ' => 'o',
-            'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ớ' | 'Ờ'
-            | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
-            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
-            'Ú' | 'Ù' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
-            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-            'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'Y',
-            'đ' => 'd',
-            'Đ' => 'D',
-            other => other,
-        };
-        out.push(mapped);
     }
     out
 }
@@ -514,1681 +501,6 @@ fn strip_suffix_ci_boundary<'a>(s: &'a str, token: &str) -> Option<&'a str> {
         None
     } else {
         s.strip_suffix(token)
-    }
-}
-
-/* ============================================================================
- * Flash Fill (`Ctrl+E`) Synthesis Engine
- * ============================================================================ */
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FlashCase {
-    Preserve,
-    Upper,
-    Lower,
-    Title,
-    Sentence,
-    AsciiLower,
-    AsciiUpper,
-}
-
-impl FlashCase {
-    fn apply(self, s: &str) -> String {
-        match self {
-            Self::Preserve => s.to_string(),
-            Self::Upper => s.to_uppercase(),
-            Self::Lower => s.to_lowercase(),
-            Self::Title => to_title_case(s),
-            Self::Sentence => to_sentence_case(s),
-            Self::AsciiLower => fold_vietnamese_ascii(s).to_lowercase(),
-            Self::AsciiUpper => fold_vietnamese_ascii(s).to_uppercase(),
-        }
-    }
-
-    const fn cost_penalty(self) -> u32 {
-        match self {
-            Self::Preserve => 0,
-            Self::Upper | Self::Lower | Self::Title | Self::Sentence => 5,
-            Self::AsciiLower | Self::AsciiUpper => 14,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TokenRangeKind {
-    AllBeforeLast,
-    AllAfterFirst,
-    MiddleWords,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DateParseOrder {
-    Iso,
-    Dmy,
-    Mdy,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DateFormatKind {
-    YyMmDd,
-    YyyyMmDd,
-    YyyyDashMmDashDd,
-    YyyySlashMmSlashDd,
-    YyyyUnderMmUnderDd,
-    DdSlashMmSlashYyyy,
-    DdDashMmDashYyyy,
-    MmSlashDdSlashYyyy,
-    MmDashDdDashYyyy,
-    YyyyDashMm,
-    MmSlashYyyy,
-    MmDashYyyy,
-    DdSlashMm,
-    DdMmYyyy,
-    DdMmYy,
-    Yyyy,
-    Yy,
-    Mm,
-    Dd,
-}
-
-impl DateFormatKind {
-    const ALL: [Self; 19] = [
-        Self::YyMmDd,
-        Self::YyyyMmDd,
-        Self::YyyyDashMmDashDd,
-        Self::YyyySlashMmSlashDd,
-        Self::YyyyUnderMmUnderDd,
-        Self::DdSlashMmSlashYyyy,
-        Self::DdDashMmDashYyyy,
-        Self::MmSlashDdSlashYyyy,
-        Self::MmDashDdDashYyyy,
-        Self::YyyyDashMm,
-        Self::MmSlashYyyy,
-        Self::MmDashYyyy,
-        Self::DdSlashMm,
-        Self::DdMmYyyy,
-        Self::DdMmYy,
-        Self::Yyyy,
-        Self::Yy,
-        Self::Mm,
-        Self::Dd,
-    ];
-
-    fn format(self, y: u32, m: u32, d: u32) -> String {
-        let yy = y % 100;
-        match self {
-            Self::YyMmDd => format!("{yy:02}{m:02}{d:02}"),
-            Self::YyyyMmDd => format!("{y:04}{m:02}{d:02}"),
-            Self::YyyyDashMmDashDd => format!("{y:04}-{m:02}-{d:02}"),
-            Self::YyyySlashMmSlashDd => format!("{y:04}/{m:02}/{d:02}"),
-            Self::YyyyUnderMmUnderDd => format!("{y:04}_{m:02}_{d:02}"),
-            Self::DdSlashMmSlashYyyy => format!("{d:02}/{m:02}/{y:04}"),
-            Self::DdDashMmDashYyyy => format!("{d:02}-{m:02}-{y:04}"),
-            Self::MmSlashDdSlashYyyy => format!("{m:02}/{d:02}/{y:04}"),
-            Self::MmDashDdDashYyyy => format!("{m:02}-{d:02}-{y:04}"),
-            Self::YyyyDashMm => format!("{y:04}-{m:02}"),
-            Self::MmSlashYyyy => format!("{m:02}/{y:04}"),
-            Self::MmDashYyyy => format!("{m:02}-{y:04}"),
-            Self::DdSlashMm => format!("{d:02}/{m:02}"),
-            Self::DdMmYyyy => format!("{d:02}{m:02}{y:04}"),
-            Self::DdMmYy => format!("{d:02}{m:02}{yy:02}"),
-            Self::Yyyy => format!("{y:04}"),
-            Self::Yy => format!("{yy:02}"),
-            Self::Mm => format!("{m:02}"),
-            Self::Dd => format!("{d:02}"),
-        }
-    }
-}
-
-fn parse_flash_date_ymd(raw: &str, order: DateParseOrder) -> Option<(u32, u32, u32)> {
-    let trimmed = raw.trim();
-    // Strip optional time portion (`2026-11-30 14:30:00` or `2026-11-30T14:30:00`)
-    let date_part = trimmed
-        .split([' ', 'T'])
-        .next()
-        .unwrap_or(trimmed);
-    let sep = if date_part.contains('-') {
-        '-'
-    } else if date_part.contains('/') {
-        '/'
-    } else if date_part.contains('.') {
-        '.'
-    } else {
-        return None;
-    };
-    let mut parts = date_part.split(sep);
-    let p0 = parts.next()?;
-    let p1 = parts.next()?;
-    let p2 = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if !p0.bytes().all(|b| b.is_ascii_digit())
-        || !p1.bytes().all(|b| b.is_ascii_digit())
-        || !p2.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let a: u32 = p0.parse().ok()?;
-    let b: u32 = p1.parse().ok()?;
-    let c: u32 = p2.parse().ok()?;
-    let (y, m, d) = match order {
-        DateParseOrder::Iso => {
-            if p0.len() != 4 || !(1..=2).contains(&p1.len()) || !(1..=2).contains(&p2.len()) {
-                return None;
-            }
-            (a, b, c)
-        }
-        DateParseOrder::Dmy => {
-            if !(1..=2).contains(&p0.len()) || !(1..=2).contains(&p1.len()) || p2.len() != 4 {
-                return None;
-            }
-            (c, b, a)
-        }
-        DateParseOrder::Mdy => {
-            if !(1..=2).contains(&p0.len()) || !(1..=2).contains(&p1.len()) || p2.len() != 4 {
-                return None;
-            }
-            (c, a, b)
-        }
-    };
-    if !(1900..=2999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    Some((y, m, d))
-}
-
-fn extract_digit_runs(s: &str) -> Vec<&str> {
-    let mut runs = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            runs.push(&s[start..i]);
-        } else {
-            i += 1;
-        }
-    }
-    runs
-}
-
-fn extract_alpha_runs(s: &str) -> Vec<&str> {
-    let mut runs = Vec::new();
-    let mut start: Option<usize> = None;
-    for (idx, ch) in s.char_indices() {
-        if ch.is_alphabetic() {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(st) = start.take() {
-            runs.push(&s[st..idx]);
-        }
-    }
-    if let Some(st) = start {
-        runs.push(&s[st..]);
-    }
-    runs
-}
-
-fn extract_between_delimiters(s: &str, open: char, close: char) -> Option<&str> {
-    let start_idx = s.find(open)?;
-    let after_open = &s[start_idx + open.len_utf8()..];
-    let end_rel = after_open.find(close)?;
-    let inner = after_open[..end_rel].trim();
-    (!inner.is_empty()).then_some(inner)
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum AtomicExtractor {
-    WholeCol {
-        col: usize,
-        trim: bool,
-        case: FlashCase,
-    },
-    EmailUser {
-        col: usize,
-        case: FlashCase,
-    },
-    EmailDomain {
-        col: usize,
-        case: FlashCase,
-    },
-    EmailDomainHost {
-        col: usize,
-        case: FlashCase,
-    },
-    DigitsOnly {
-        col: usize,
-    },
-    DateReformat {
-        col: usize,
-        order: DateParseOrder,
-        format: DateFormatKind,
-    },
-    NumericPadOrUnpad {
-        col: usize,
-        min_width: Option<usize>,
-    },
-    BetweenDelimiters {
-        col: usize,
-        open: char,
-        close: char,
-        case: FlashCase,
-    },
-    DigitRunSlice {
-        col: usize,
-        run_index: i32,
-        start: i32,
-        len: usize,
-    },
-    AlphaRun {
-        col: usize,
-        run_index: i32,
-        case: FlashCase,
-    },
-    Initials {
-        col: usize,
-        sep: String,
-        trailing_sep: bool,
-        case: FlashCase,
-    },
-    Token {
-        col: usize,
-        delim: char,
-        index: i32,
-        case: FlashCase,
-    },
-    TokenRange {
-        col: usize,
-        delim: char,
-        kind: TokenRangeKind,
-        case: FlashCase,
-    },
-    TokenCharSlice {
-        col: usize,
-        delim: char,
-        index: i32,
-        start: i32,
-        len: usize,
-        case: FlashCase,
-    },
-    FirstChar {
-        col: usize,
-        case: FlashCase,
-    },
-    TokenFirstChar {
-        col: usize,
-        delim: char,
-        index: i32,
-        case: FlashCase,
-    },
-    StripAffix {
-        col: usize,
-        prefix: String,
-        suffix: String,
-        case: FlashCase,
-    },
-    WrapAffix {
-        col: usize,
-        prefix: String,
-        suffix: String,
-        case: FlashCase,
-    },
-    CharSlice {
-        col: usize,
-        start: i32,
-        len: usize,
-        case: FlashCase,
-    },
-}
-
-fn split_tokens(s: &str, delim: char) -> Vec<&str> {
-    if delim == ' ' {
-        s.split_whitespace().collect()
-    } else {
-        s.split(delim)
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect()
-    }
-}
-
-fn pick_token<'a>(tokens: &[&'a str], index: i32) -> Option<&'a str> {
-    if tokens.is_empty() {
-        return None;
-    }
-    let resolved = if index >= 0 {
-        usize::try_from(index).ok()?
-    } else {
-        let from_end = usize::try_from(index.unsigned_abs()).ok()?;
-        tokens.len().checked_sub(from_end)?
-    };
-    tokens.get(resolved).copied()
-}
-
-fn extract_initials(s: &str, sep: &str, trailing_sep: bool, case: FlashCase) -> Option<String> {
-    let words: Vec<&str> = s.split_whitespace().collect();
-    if words.len() < 2 {
-        return None;
-    }
-    let mut out = String::new();
-    let mut count = 0usize;
-    for w in words {
-        let Some(first) = w.chars().find(|c| c.is_alphanumeric()) else {
-            continue;
-        };
-        if count > 0 {
-            out.push_str(sep);
-        }
-        out.push(first);
-        count += 1;
-    }
-    if count < 2 {
-        return None;
-    }
-    if trailing_sep {
-        out.push_str(sep);
-    }
-    Some(case.apply(&out))
-}
-
-impl AtomicExtractor {
-    #[inline]
-    fn used_col(&self) -> usize {
-        match *self {
-            Self::WholeCol { col, .. }
-            | Self::EmailUser { col, .. }
-            | Self::EmailDomain { col, .. }
-            | Self::EmailDomainHost { col, .. }
-            | Self::DigitsOnly { col }
-            | Self::DateReformat { col, .. }
-            | Self::NumericPadOrUnpad { col, .. }
-            | Self::BetweenDelimiters { col, .. }
-            | Self::DigitRunSlice { col, .. }
-            | Self::AlphaRun { col, .. }
-            | Self::Initials { col, .. }
-            | Self::Token { col, .. }
-            | Self::TokenRange { col, .. }
-            | Self::TokenCharSlice { col, .. }
-            | Self::FirstChar { col, .. }
-            | Self::TokenFirstChar { col, .. }
-            | Self::StripAffix { col, .. }
-            | Self::WrapAffix { col, .. }
-            | Self::CharSlice { col, .. } => col,
-        }
-    }
-
-    fn eval(&self, sources: &[String]) -> Option<String> {
-        match self {
-            Self::WholeCol { col, trim, case } => {
-                let raw = sources.get(*col)?;
-                let base = if *trim {
-                    clean_whitespace_text(raw)
-                } else {
-                    raw.clone()
-                };
-                Some(case.apply(&base))
-            }
-            Self::EmailUser { col, case } => {
-                let raw = sources.get(*col)?.trim();
-                let (user, _) = raw.split_once('@')?;
-                (!user.is_empty()).then(|| case.apply(user))
-            }
-            Self::EmailDomain { col, case } => {
-                let raw = sources.get(*col)?.trim();
-                let (_, domain) = raw.split_once('@')?;
-                (!domain.is_empty()).then(|| case.apply(domain))
-            }
-            Self::EmailDomainHost { col, case } => {
-                let raw = sources.get(*col)?.trim();
-                let (_, domain) = raw.split_once('@')?;
-                let host = domain.split('.').next()?;
-                (!host.is_empty()).then(|| case.apply(host))
-            }
-            Self::DigitsOnly { col } => {
-                let raw = sources.get(*col)?;
-                let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-                (!digits.is_empty()).then_some(digits)
-            }
-            Self::DateReformat { col, order, format } => {
-                let raw = sources.get(*col)?;
-                let (y, m, d) = parse_flash_date_ymd(raw, *order)?;
-                Some(format.format(y, m, d))
-            }
-            Self::NumericPadOrUnpad { col, min_width } => {
-                let raw = sources.get(*col)?.trim();
-                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let stripped = raw.trim_start_matches('0');
-                let canonical = if stripped.is_empty() { "0" } else { stripped };
-                match *min_width {
-                    None => Some(canonical.to_string()),
-                    Some(w) => {
-                        if canonical.len() >= w {
-                            Some(canonical.to_string())
-                        } else {
-                            let mut out = String::with_capacity(w);
-                            for _ in 0..(w - canonical.len()) {
-                                out.push('0');
-                            }
-                            out.push_str(canonical);
-                            Some(out)
-                        }
-                    }
-                }
-            }
-            Self::BetweenDelimiters {
-                col,
-                open,
-                close,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let inner = extract_between_delimiters(raw, *open, *close)?;
-                Some(case.apply(inner))
-            }
-            Self::DigitRunSlice {
-                col,
-                run_index,
-                start,
-                len,
-            } => {
-                let raw = sources.get(*col)?;
-                let runs = extract_digit_runs(raw);
-                let run = pick_token(&runs, *run_index)?;
-                if *len == 0 {
-                    return Some(run.to_string());
-                }
-                let rlen = run.len();
-                let begin = if *start >= 0 {
-                    usize::try_from(*start).ok()?
-                } else {
-                    let back = usize::try_from(start.unsigned_abs()).ok()?;
-                    rlen.checked_sub(back)?
-                };
-                let end = begin.checked_add(*len)?;
-                if end > rlen {
-                    return None;
-                }
-                Some(run[begin..end].to_string())
-            }
-            Self::AlphaRun {
-                col,
-                run_index,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let runs = extract_alpha_runs(raw);
-                let run = pick_token(&runs, *run_index)?;
-                Some(case.apply(run))
-            }
-            Self::Initials {
-                col,
-                sep,
-                trailing_sep,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                extract_initials(raw, sep, *trailing_sep, *case)
-            }
-            Self::Token {
-                col,
-                delim,
-                index,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let tokens = split_tokens(raw, *delim);
-                let tok = pick_token(&tokens, *index)?;
-                Some(case.apply(tok))
-            }
-            Self::TokenRange {
-                col,
-                delim,
-                kind,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let tokens = split_tokens(raw, *delim);
-                let slice: &[&str] = match kind {
-                    TokenRangeKind::AllBeforeLast if tokens.len() >= 2 => {
-                        &tokens[..tokens.len() - 1]
-                    }
-                    TokenRangeKind::AllAfterFirst if tokens.len() >= 2 => &tokens[1..],
-                    TokenRangeKind::MiddleWords if tokens.len() >= 3 => {
-                        &tokens[1..tokens.len() - 1]
-                    }
-                    _ => return None,
-                };
-                let join_str = delim.to_string();
-                Some(case.apply(&slice.join(&join_str)))
-            }
-            Self::TokenCharSlice {
-                col,
-                delim,
-                index,
-                start,
-                len,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let tokens = split_tokens(raw, *delim);
-                let tok = pick_token(&tokens, *index)?;
-                let chars: Vec<char> = tok.chars().collect();
-                let begin = if *start >= 0 {
-                    usize::try_from(*start).ok()?
-                } else {
-                    let back = usize::try_from(start.unsigned_abs()).ok()?;
-                    chars.len().checked_sub(back)?
-                };
-                let end = begin.checked_add(*len)?;
-                if end > chars.len() {
-                    return None;
-                }
-                let sliced: String = chars[begin..end].iter().collect();
-                Some(case.apply(&sliced))
-            }
-            Self::FirstChar { col, case } => {
-                let raw = sources.get(*col)?.trim();
-                let ch = raw.chars().next()?;
-                Some(case.apply(&ch.to_string()))
-            }
-            Self::TokenFirstChar {
-                col,
-                delim,
-                index,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let tokens = split_tokens(raw, *delim);
-                let tok = pick_token(&tokens, *index)?;
-                let ch = tok.chars().next()?;
-                Some(case.apply(&ch.to_string()))
-            }
-            Self::StripAffix {
-                col,
-                prefix,
-                suffix,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let rest = raw.strip_prefix(prefix.as_str())?;
-                let inner = rest.strip_suffix(suffix.as_str())?;
-                Some(case.apply(inner))
-            }
-            Self::WrapAffix {
-                col,
-                prefix,
-                suffix,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let mid = case.apply(raw);
-                Some(format!("{prefix}{mid}{suffix}"))
-            }
-            Self::CharSlice {
-                col,
-                start,
-                len,
-                case,
-            } => {
-                let raw = sources.get(*col)?;
-                let chars: Vec<char> = raw.chars().collect();
-                let begin = if *start >= 0 {
-                    usize::try_from(*start).ok()?
-                } else {
-                    let back = usize::try_from(start.unsigned_abs()).ok()?;
-                    chars.len().checked_sub(back)?
-                };
-                let end = begin.checked_add(*len)?;
-                if end > chars.len() {
-                    return None;
-                }
-                let sliced: String = chars[begin..end].iter().collect();
-                Some(case.apply(&sliced))
-            }
-        }
-    }
-
-    fn base_cost(&self) -> u32 {
-        match self {
-            Self::WholeCol { trim, case, .. } => {
-                10 + u32::from(*trim) * 2 + case.cost_penalty()
-            }
-            Self::EmailUser { case, .. }
-            | Self::EmailDomain { case, .. }
-            | Self::EmailDomainHost { case, .. } => 14 + case.cost_penalty(),
-            Self::DateReformat { .. } => 16,
-            Self::Token { index, case, .. } => {
-                let idx_pen = if matches!(*index, 0 | -1) { 0 } else { 6 };
-                18 + idx_pen + case.cost_penalty()
-            }
-            Self::TokenRange { case, .. } => 20 + case.cost_penalty(),
-            Self::BetweenDelimiters { case, .. } => 21 + case.cost_penalty(),
-            Self::Initials { case, .. } => 22 + case.cost_penalty(),
-            Self::NumericPadOrUnpad { .. } => 22,
-            Self::DigitsOnly { .. } => 24,
-            Self::DigitRunSlice { len, .. } => if *len == 0 { 26 } else { 30 },
-            Self::AlphaRun { case, .. } => 28 + case.cost_penalty(),
-            Self::FirstChar { case, .. } => 34 + case.cost_penalty(),
-            Self::TokenFirstChar { index, case, .. } => {
-                let idx_pen = if matches!(*index, 0 | -1) { 0 } else { 4 };
-                38 + idx_pen + case.cost_penalty()
-            }
-            Self::StripAffix { case, .. } | Self::WrapAffix { case, .. } => {
-                26 + case.cost_penalty()
-            }
-            Self::CharSlice { case, .. } => 45 + case.cost_penalty(),
-            Self::TokenCharSlice { case, .. } => 48 + case.cost_penalty(),
-        }
-    }
-
-    const fn pattern_label(&self) -> &'static str {
-        match self {
-            Self::WholeCol {
-                trim: true,
-                case: FlashCase::Preserve,
-                ..
-            } => "trim",
-            Self::WholeCol {
-                case: FlashCase::Preserve,
-                ..
-            } => "copy",
-            Self::WholeCol { .. } => "case",
-            Self::EmailUser { .. } => "email-user",
-            Self::EmailDomain { .. } | Self::EmailDomainHost { .. } => "email-domain",
-            Self::DateReformat { .. } => "date-reformat",
-            Self::NumericPadOrUnpad { .. } => "number-format",
-            Self::BetweenDelimiters { .. } => "between",
-            Self::DigitsOnly { .. } | Self::DigitRunSlice { .. } => "digits",
-            Self::AlphaRun { .. } => "letters",
-            Self::Initials { .. }
-            | Self::FirstChar { .. }
-            | Self::TokenFirstChar { .. } => "initials",
-            Self::Token { .. } | Self::TokenRange { .. } => "split",
-            Self::StripAffix { .. }
-            | Self::CharSlice { .. }
-            | Self::TokenCharSlice { .. } => "extract",
-            Self::WrapAffix { .. } => "wrap",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum TemplatePart {
-    Literal(String),
-    Dynamic(AtomicExtractor),
-}
-
-#[derive(Clone, Debug)]
-enum FlashProgram {
-    Single(AtomicExtractor),
-    Template(Vec<TemplatePart>),
-}
-
-impl FlashProgram {
-    fn apply(&self, sources: &[String]) -> Option<String> {
-        match self {
-            Self::Single(ext) => ext.eval(sources),
-            Self::Template(parts) => {
-                let mut out = String::new();
-                for part in parts {
-                    match part {
-                        TemplatePart::Literal(lit) => out.push_str(lit),
-                        TemplatePart::Dynamic(ext) => {
-                            out.push_str(&ext.eval(sources)?);
-                        }
-                    }
-                }
-                Some(out)
-            }
-        }
-    }
-
-    const fn pattern_label(&self) -> &'static str {
-        match self {
-            Self::Single(ext) => ext.pattern_label(),
-            Self::Template(_) => "combine",
-        }
-    }
-
-    fn used_cols(&self) -> Vec<usize> {
-        let mut cols = Vec::new();
-        match self {
-            Self::Single(ext) => cols.push(ext.used_col()),
-            Self::Template(parts) => {
-                for p in parts {
-                    if let TemplatePart::Dynamic(ext) = p {
-                        let c = ext.used_col();
-                        if !cols.contains(&c) {
-                            cols.push(c);
-                        }
-                    }
-                }
-            }
-        }
-        cols
-    }
-}
-
-fn sample_row_indices(rows: &[u32]) -> Vec<u32> {
-    let n = rows.len();
-    if n <= MAX_VERIFY_UNFILLED_SAMPLES {
-        return rows.to_vec();
-    }
-    let denom = MAX_VERIFY_UNFILLED_SAMPLES - 1;
-    (0..MAX_VERIFY_UNFILLED_SAMPLES)
-        .map(|i| rows[(i * (n - 1)) / denom])
-        .collect()
-}
-
-fn verify_program(
-    program: &FlashProgram,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-) -> bool {
-    if examples.is_empty()
-        || !examples
-            .iter()
-            .all(|(srcs, expected)| program.apply(srcs).as_deref() == Some(expected.as_str()))
-    {
-        return false;
-    }
-    let n = unfilled_sources.len();
-    if n == 0 {
-        return true;
-    }
-    let ok_at = |idx: usize| program.apply(&unfilled_sources[idx]).is_some_and(|v| !v.is_empty());
-    if n <= MAX_VERIFY_UNFILLED_SAMPLES {
-        if require_all_unfilled {
-            (0..n).all(ok_at)
-        } else {
-            (0..n).any(ok_at)
-        }
-    } else {
-        let denom = MAX_VERIFY_UNFILLED_SAMPLES - 1;
-        if require_all_unfilled {
-            (0..MAX_VERIFY_UNFILLED_SAMPLES).all(|i| ok_at((i * (n - 1)) / denom))
-        } else {
-            (0..MAX_VERIFY_UNFILLED_SAMPLES).any(|i| ok_at((i * (n - 1)) / denom))
-        }
-    }
-}
-
-fn synthesize_flash_program(
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-) -> Option<FlashProgram> {
-    synthesize_flash_program_pass(examples, unfilled_sources, true).or_else(|| {
-        if unfilled_sources.is_empty() {
-            None
-        } else {
-            synthesize_flash_program_pass(examples, unfilled_sources, false)
-        }
-    })
-}
-
-fn synthesize_flash_program_pass(
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-) -> Option<FlashProgram> {
-    if examples.is_empty() {
-        return None;
-    }
-    let num_cols = examples[0].0.len();
-    if num_cols == 0 {
-        return None;
-    }
-    let matches = |prog: &FlashProgram| {
-        verify_program(prog, examples, unfilled_sources, require_all_unfilled)
-    };
-
-    let std_cases = [
-        FlashCase::Preserve,
-        FlashCase::Upper,
-        FlashCase::Lower,
-        FlashCase::Title,
-        FlashCase::Sentence,
-    ];
-    let all_cases = [
-        FlashCase::Preserve,
-        FlashCase::Upper,
-        FlashCase::Lower,
-        FlashCase::Title,
-        FlashCase::Sentence,
-        FlashCase::AsciiLower,
-        FlashCase::AsciiUpper,
-    ];
-
-    // Tier 1: Direct whole-column transforms (copy, trim, case)
-    for col in 0..num_cols {
-        for trim in [false, true] {
-            for case in all_cases {
-                let prog = FlashProgram::Single(AtomicExtractor::WholeCol { col, trim, case });
-                if matches(&prog) {
-                    return Some(prog);
-                }
-            }
-        }
-    }
-
-    // Tier 2: Email user/domain/host, Digits-only, Initials
-    for col in 0..num_cols {
-        if examples.iter().all(|(s, _)| s[col].contains('@')) {
-            for case in std_cases {
-                for ext in [
-                    AtomicExtractor::EmailUser { col, case },
-                    AtomicExtractor::EmailDomain { col, case },
-                    AtomicExtractor::EmailDomainHost { col, case },
-                ] {
-                    let prog = FlashProgram::Single(ext);
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-
-        let digits_prog = FlashProgram::Single(AtomicExtractor::DigitsOnly { col });
-        if matches(&digits_prog) {
-            return Some(digits_prog);
-        }
-
-        for sep in ["", ".", "-", " ", ". "] {
-            for trailing_sep in [false, true] {
-                if sep.is_empty() && trailing_sep {
-                    continue;
-                }
-                for case in [
-                    FlashCase::Upper,
-                    FlashCase::Lower,
-                    FlashCase::Preserve,
-                    FlashCase::AsciiUpper,
-                    FlashCase::AsciiLower,
-                ] {
-                    let prog = FlashProgram::Single(AtomicExtractor::Initials {
-                        col,
-                        sep: sep.to_string(),
-                        trailing_sep,
-                        case,
-                    });
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 2.5: Date reformat (`2026-11-30` -> `261130`, `30/11/2026`, `20261130`, `2026`, ...)
-    for col in 0..num_cols {
-        for order in [DateParseOrder::Iso, DateParseOrder::Dmy, DateParseOrder::Mdy] {
-            if examples
-                .iter()
-                .all(|(s, _)| parse_flash_date_ymd(&s[col], order).is_some())
-            {
-                for format in DateFormatKind::ALL {
-                    let prog = FlashProgram::Single(AtomicExtractor::DateReformat {
-                        col,
-                        order,
-                        format,
-                    });
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 3: Delimited token extraction (prioritize 0 & -1 over 1, -2, ...) and token ranges
-    let token_indices = [0i32, -1, 1, -2, 2, -3, 3, -4];
-    for &delim in &FLASH_DELIMITERS {
-        for &index in &token_indices {
-            for col in 0..num_cols {
-                for case in all_cases {
-                    let prog = FlashProgram::Single(AtomicExtractor::Token {
-                        col,
-                        delim,
-                        index,
-                        case,
-                    });
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-        for kind in [
-            TokenRangeKind::AllBeforeLast,
-            TokenRangeKind::AllAfterFirst,
-            TokenRangeKind::MiddleWords,
-        ] {
-            for col in 0..num_cols {
-                for case in std_cases {
-                    let prog = FlashProgram::Single(AtomicExtractor::TokenRange {
-                        col,
-                        delim,
-                        kind,
-                        case,
-                    });
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-    }
-
-    // Tier 3.5: BetweenDelimiters (`(...)`, `[...]`, `<...>`, `"..."`) & Numeric zero-pad/unpad
-    for col in 0..num_cols {
-        for &(open, close) in &FLASH_BRACKET_PAIRS {
-            if examples
-                .iter()
-                .all(|(s, _)| extract_between_delimiters(&s[col], open, close).is_some())
-            {
-                for case in std_cases {
-                    let prog = FlashProgram::Single(AtomicExtractor::BetweenDelimiters {
-                        col,
-                        open,
-                        close,
-                        case,
-                    });
-                    if matches(&prog) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-        if examples.iter().all(|(s, _)| {
-            let t = s[col].trim();
-            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
-        }) {
-            let unpad = FlashProgram::Single(AtomicExtractor::NumericPadOrUnpad {
-                col,
-                min_width: None,
-            });
-            if matches(&unpad) {
-                return Some(unpad);
-            }
-            let target_w = examples[0].1.len();
-            if (2..=16).contains(&target_w) && examples[0].1.bytes().all(|b| b.is_ascii_digit()) {
-                let pad = FlashProgram::Single(AtomicExtractor::NumericPadOrUnpad {
-                    col,
-                    min_width: Some(target_w),
-                });
-                if matches(&pad) {
-                    return Some(pad);
-                }
-            }
-        }
-    }
-
-    // Tier 4: Prefix/Suffix strip on a single column
-    for col in 0..num_cols {
-        if let Some(prog) = try_synthesize_strip_affix(
-            col,
-            examples,
-            unfilled_sources,
-            require_all_unfilled,
-            &std_cases,
-        ) {
-            return Some(prog);
-        }
-    }
-
-    // Tier 4.5: Digit-run slice (`SO26113000375` -> `261130`) & Alpha-run (`SO26113000375` -> `SO`)
-    for col in 0..num_cols {
-        if let Some(prog) =
-            try_synthesize_digit_run_slice(col, examples, unfilled_sources, require_all_unfilled)
-        {
-            return Some(prog);
-        }
-        for run_index in [0i32, -1, 1, -2] {
-            for case in std_cases {
-                let prog = FlashProgram::Single(AtomicExtractor::AlphaRun {
-                    col,
-                    run_index,
-                    case,
-                });
-                if matches(&prog) {
-                    return Some(prog);
-                }
-            }
-        }
-    }
-
-    // Tier 5: Multi-column & single-column beam-DP template synthesis (runs BEFORE single-column
-    // WrapAffix so a second source column is never swallowed into a literal suffix!).
-    if let Some(prog) =
-        synthesize_template_program(examples, unfilled_sources, require_all_unfilled, num_cols)
-    {
-        return Some(prog);
-    }
-
-    // Tier 6: Prefix/Suffix wrap fallback (e.g. for targets longer than `MAX_TEMPLATE_TARGET_BYTES`)
-    for col in 0..num_cols {
-        if let Some(prog) = try_synthesize_wrap_affix(
-            col,
-            examples,
-            unfilled_sources,
-            require_all_unfilled,
-            &std_cases,
-        ) {
-            return Some(prog);
-        }
-    }
-
-    // Tier 7: Fixed character slice (whole cell or inside a delimited token)
-    for col in 0..num_cols {
-        if let Some(prog) = try_synthesize_char_slice(
-            col,
-            examples,
-            unfilled_sources,
-            require_all_unfilled,
-            &std_cases,
-        ) {
-            return Some(prog);
-        }
-        if let Some(prog) = try_synthesize_token_char_slice(
-            col,
-            examples,
-            unfilled_sources,
-            require_all_unfilled,
-            &std_cases,
-        ) {
-            return Some(prog);
-        }
-    }
-
-    None
-}
-
-fn try_synthesize_digit_run_slice(
-    col: usize,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    if target0.is_empty() || !target0.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let runs0 = extract_digit_runs(&srcs0[col]);
-    if runs0.is_empty() {
-        return None;
-    }
-    let tlen = target0.len();
-    for run_index in [0i32, -1, 1, -2] {
-        let Some(run0) = pick_token(&runs0, run_index) else {
-            continue;
-        };
-        // Full digit run
-        if run0 == target0.as_str() {
-            let prog = FlashProgram::Single(AtomicExtractor::DigitRunSlice {
-                col,
-                run_index,
-                start: 0,
-                len: 0,
-            });
-            if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                return Some(prog);
-            }
-        }
-        if tlen >= run0.len() {
-            continue;
-        }
-        // Prefix of run, suffix of run, then interior offsets (interior requires >= 2 examples or tlen >= 2)
-        let mut starts = vec![0i32, -(tlen as i32)];
-        if examples.len() >= 2 || tlen >= 2 {
-            for off in 1..=(run0.len() - tlen) {
-                if &run0[off..off + tlen] == target0.as_str() {
-                    starts.push(off as i32);
-                }
-            }
-        }
-        for start in starts {
-            let prog = FlashProgram::Single(AtomicExtractor::DigitRunSlice {
-                col,
-                run_index,
-                start,
-                len: tlen,
-            });
-            if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                return Some(prog);
-            }
-        }
-    }
-    None
-}
-
-fn try_synthesize_token_char_slice(
-    col: usize,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-    cases: &[FlashCase],
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    let target_len = target0.chars().count();
-    if target_len < 2 {
-        return None;
-    }
-    for &delim in &FLASH_DELIMITERS {
-        let toks0 = split_tokens(&srcs0[col], delim);
-        if toks0.len() < 2 {
-            continue;
-        }
-        for index in [0i32, -1, 1, -2] {
-            let Some(tok0) = pick_token(&toks0, index) else {
-                continue;
-            };
-            let tchars: Vec<char> = tok0.chars().collect();
-            if target_len >= tchars.len() {
-                continue;
-            }
-            let mut starts = vec![0i32, -(target_len as i32)];
-            for off in 1..=(tchars.len() - target_len) {
-                starts.push(off as i32);
-            }
-            for start in starts {
-                for &case in cases {
-                    let prog = FlashProgram::Single(AtomicExtractor::TokenCharSlice {
-                        col,
-                        delim,
-                        index,
-                        start,
-                        len: target_len,
-                        case,
-                    });
-                    if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn try_synthesize_wrap_affix(
-    col: usize,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-    cases: &[FlashCase],
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    let src0 = &srcs0[col];
-    if src0.is_empty() || target0.is_empty() {
-        return None;
-    }
-
-    // Wrap: `target0 = prefix + case(src0) + suffix`
-    for &case in cases {
-        let transformed = case.apply(src0);
-        if transformed.is_empty() {
-            continue;
-        }
-        if let Some(pos) = target0.find(&transformed) {
-            let prefix = target0[..pos].to_string();
-            let suffix = target0[pos + transformed.len()..].to_string();
-            if !prefix.is_empty() || !suffix.is_empty() {
-                let prog = FlashProgram::Single(AtomicExtractor::WrapAffix {
-                    col,
-                    prefix,
-                    suffix,
-                    case,
-                });
-                if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                    return Some(prog);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn try_synthesize_strip_affix(
-    col: usize,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-    cases: &[FlashCase],
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    let src0 = &srcs0[col];
-    if src0.is_empty() || target0.is_empty() {
-        return None;
-    }
-
-    // Strip: `src0 = prefix + inner + suffix` where `case(inner) == target0`
-    let src0_lower = src0.to_lowercase();
-    let target0_lower = target0.to_lowercase();
-    if let Some(pos_lo) = src0_lower.find(&target0_lower) {
-        // Map matched char span safely back onto `src0` (Unicode char-indexed).
-        let char_start = src0_lower[..pos_lo].chars().count();
-        let char_len = target0_lower.chars().count();
-        let src_chars: Vec<char> = src0.chars().collect();
-        if char_start + char_len <= src_chars.len() {
-            let prefix: String = src_chars[..char_start].iter().collect();
-            let suffix: String = src_chars[char_start + char_len..].iter().collect();
-            if !prefix.is_empty() || !suffix.is_empty() {
-                for &case in cases {
-                    let prog = FlashProgram::Single(AtomicExtractor::StripAffix {
-                        col,
-                        prefix: prefix.clone(),
-                        suffix: suffix.clone(),
-                        case,
-                    });
-                    if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                        return Some(prog);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn try_synthesize_char_slice(
-    col: usize,
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-    cases: &[FlashCase],
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    let src_chars: Vec<char> = srcs0[col].chars().collect();
-    let target_len = target0.chars().count();
-    if target_len == 0 || target_len >= src_chars.len() {
-        return None;
-    }
-
-    // Try from start (start = 0) and from end (start = -(len)) first, then arbitrary offsets.
-    let mut candidate_starts: Vec<i32> = vec![0, -(target_len as i32)];
-    if examples.len() >= 2 || target_len >= 2 {
-        for offset in 1..=(src_chars.len() - target_len) {
-            candidate_starts.push(offset as i32);
-        }
-    }
-    for &start in &candidate_starts {
-        for &case in cases {
-            let prog = FlashProgram::Single(AtomicExtractor::CharSlice {
-                col,
-                start,
-                len: target_len,
-                case,
-            });
-            if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-                return Some(prog);
-            }
-        }
-    }
-    None
-}
-
-fn synthesize_template_program(
-    examples: &[(Vec<String>, String)],
-    unfilled_sources: &[Vec<String>],
-    require_all_unfilled: bool,
-    num_cols: usize,
-) -> Option<FlashProgram> {
-    let (srcs0, target0) = &examples[0];
-    if target0.is_empty() || target0.len() > MAX_TEMPLATE_TARGET_BYTES {
-        return None;
-    }
-
-    let cases = [
-        FlashCase::Preserve,
-        FlashCase::Upper,
-        FlashCase::Lower,
-        FlashCase::Title,
-        FlashCase::Sentence,
-        FlashCase::AsciiLower,
-        FlashCase::AsciiUpper,
-    ];
-
-    // 1. Collect candidate atomic extractors across all source columns that produce a non-empty
-    //    substring present in EVERY example's target.
-    let mut candidates: Vec<AtomicExtractor> = Vec::new();
-    for col in 0..num_cols {
-        for &case in &cases {
-            candidates.push(AtomicExtractor::WholeCol {
-                col,
-                trim: true,
-                case,
-            });
-        }
-        if examples.iter().all(|(s, _)| s[col].contains('@')) {
-            for case in [FlashCase::Preserve, FlashCase::Upper, FlashCase::Lower] {
-                candidates.push(AtomicExtractor::EmailUser { col, case });
-                candidates.push(AtomicExtractor::EmailDomain { col, case });
-                candidates.push(AtomicExtractor::EmailDomainHost { col, case });
-            }
-        }
-        candidates.push(AtomicExtractor::DigitsOnly { col });
-        for run_index in [0i32, -1] {
-            candidates.push(AtomicExtractor::DigitRunSlice {
-                col,
-                run_index,
-                start: 0,
-                len: 0,
-            });
-            for case in [FlashCase::Preserve, FlashCase::Upper, FlashCase::Lower] {
-                candidates.push(AtomicExtractor::AlphaRun {
-                    col,
-                    run_index,
-                    case,
-                });
-            }
-        }
-        for &(open, close) in &FLASH_BRACKET_PAIRS[..5] {
-            if examples
-                .iter()
-                .all(|(s, _)| extract_between_delimiters(&s[col], open, close).is_some())
-            {
-                candidates.push(AtomicExtractor::BetweenDelimiters {
-                    col,
-                    open,
-                    close,
-                    case: FlashCase::Preserve,
-                });
-            }
-        }
-        for sep in ["", "."] {
-            for trailing_sep in [false, true] {
-                if sep.is_empty() && trailing_sep {
-                    continue;
-                }
-                for case in [FlashCase::Upper, FlashCase::Lower] {
-                    candidates.push(AtomicExtractor::Initials {
-                        col,
-                        sep: sep.to_string(),
-                        trailing_sep,
-                        case,
-                    });
-                }
-            }
-        }
-        for &delim in &FLASH_DELIMITERS {
-            let present_in_all = examples
-                .iter()
-                .all(|(s, _)| split_tokens(&s[col], delim).len() >= 2);
-            if !present_in_all {
-                continue;
-            }
-            for index in [0i32, -1, 1, -2, 2] {
-                for &case in &cases {
-                    candidates.push(AtomicExtractor::Token {
-                        col,
-                        delim,
-                        index,
-                        case,
-                    });
-                }
-                for case in [FlashCase::Upper, FlashCase::Lower, FlashCase::Preserve] {
-                    candidates.push(AtomicExtractor::TokenFirstChar {
-                        col,
-                        delim,
-                        index,
-                        case,
-                    });
-                }
-            }
-            for kind in [
-                TokenRangeKind::AllBeforeLast,
-                TokenRangeKind::AllAfterFirst,
-                TokenRangeKind::MiddleWords,
-            ] {
-                for case in [
-                    FlashCase::Preserve,
-                    FlashCase::Upper,
-                    FlashCase::Lower,
-                    FlashCase::Title,
-                ] {
-                    candidates.push(AtomicExtractor::TokenRange {
-                        col,
-                        delim,
-                        kind,
-                        case,
-                    });
-                }
-            }
-        }
-        for case in [FlashCase::Upper, FlashCase::Lower, FlashCase::Preserve] {
-            candidates.push(AtomicExtractor::FirstChar { col, case });
-        }
-    }
-
-    // Filter extractors that evaluate cleanly and appear as a substring in EVERY example target.
-    // Index edges by `(start_byte, end_byte)` in `target0`, keeping up to 3 lowest-cost extractors
-    // per span so multi-example disambiguation can pick alternatives if needed.
-    let mut edges_by_start: HashMap<usize, Vec<(usize, AtomicExtractor, u32)>> = HashMap::new();
-    let mut span_counts: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut ranked_candidates: Vec<(u32, AtomicExtractor)> = candidates
-        .into_iter()
-        .enumerate()
-        .map(|(ord, ext)| (ord as u32, ext))
-        .collect();
-    ranked_candidates.sort_unstable_by_key(|(ord, ext)| (ext.base_cost(), *ord));
-
-    for (_, ext) in ranked_candidates {
-        let Some(val0) = ext.eval(srcs0) else {
-            continue;
-        };
-        if val0.is_empty() || val0.len() > target0.len() {
-            continue;
-        }
-        if !target0.contains(&val0) {
-            continue;
-        }
-        let valid_for_rest = examples[1..].iter().all(|(srcs, target)| {
-            ext.eval(srcs)
-                .is_some_and(|v| !v.is_empty() && target.contains(&v))
-        });
-        if !valid_for_rest {
-            continue;
-        }
-        let base_cost = ext.base_cost();
-        for (start, _) in target0.match_indices(&val0) {
-            let end = start + val0.len();
-            let count = span_counts.entry((start, end)).or_insert(0);
-            if *count >= 4 {
-                continue;
-            }
-            *count += 1;
-            let left_boundary = start == 0
-                || target0[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| !c.is_alphanumeric());
-            let right_boundary = end == target0.len()
-                || target0[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| !c.is_alphanumeric());
-            let is_single_char_ext = matches!(
-                ext,
-                AtomicExtractor::FirstChar { .. } | AtomicExtractor::TokenFirstChar { .. }
-            );
-            // On a single example, 1-char initial extractors must stand alone (non-alnum on both
-            // sides, e.g. `"Nguyễn, A."`) so they never hijack letters inside literal words like
-            // `".vn"` or `"@company"`.
-            if is_single_char_ext && examples.len() == 1 && !(left_boundary && right_boundary) {
-                continue;
-            }
-            // Strongly penalize short matches strictly embedded inside an alphanumeric literal
-            // (e.g. `"an"` inside `"company"` in `"an.nguyen@company.vn"`).
-            let embed_penalty = if !left_boundary && !right_boundary {
-                220
-            } else {
-                0
-            };
-            edges_by_start.entry(start).or_default().push((
-                end,
-                ext.clone(),
-                base_cost.saturating_add(embed_penalty),
-            ));
-        }
-    }
-
-    if edges_by_start.is_empty() {
-        return None;
-    }
-
-    // 2. Beam-DP over char boundaries of `target0` (beam width K = 6 per byte offset).
-    let boundaries: Vec<usize> = target0
-        .char_indices()
-        .map(|(idx, _)| idx)
-        .chain(std::iter::once(target0.len()))
-        .collect();
-    let mut index_of_byte: HashMap<usize, usize> = HashMap::with_capacity(boundaries.len());
-    for (i, &b) in boundaries.iter().enumerate() {
-        index_of_byte.insert(b, i);
-    }
-
-    const BEAM_WIDTH: usize = 6;
-    // Each beam entry: `(cost, has_dynamic, parts)`
-    let mut dp: Vec<Vec<(u32, bool, Vec<TemplatePart>)>> = vec![Vec::new(); boundaries.len()];
-    dp[0].push((0, false, Vec::new()));
-
-    for i in 0..boundaries.len().saturating_sub(1) {
-        if dp[i].is_empty() {
-            continue;
-        }
-        let cur_byte = boundaries[i];
-        let next_byte = boundaries[i + 1];
-        let cur_states = dp[i].clone();
-
-        // Dynamic extractor transitions
-        if let Some(edges) = edges_by_start.get(&cur_byte) {
-            for &(end_byte, ref ext, edge_cost) in edges {
-                let Some(&end_idx) = index_of_byte.get(&end_byte) else {
-                    continue;
-                };
-                for (cost, _, parts) in &cur_states {
-                    let new_cost = cost.saturating_add(edge_cost);
-                    let mut next_parts = parts.clone();
-                    next_parts.push(TemplatePart::Dynamic(ext.clone()));
-                    push_beam(&mut dp[end_idx], (new_cost, true, next_parts), BEAM_WIDTH);
-                }
-            }
-        }
-
-        // Literal character transition
-        let lit_slice = &target0[cur_byte..next_byte];
-        for (cost, has_dyn, parts) in &cur_states {
-            let continuing_lit = matches!(parts.last(), Some(TemplatePart::Literal(_)));
-            let step_cost = if continuing_lit { 90 } else { 115 };
-            let new_cost = cost.saturating_add(step_cost);
-            let mut next_parts = parts.clone();
-            if let Some(TemplatePart::Literal(existing)) = next_parts.last_mut() {
-                existing.push_str(lit_slice);
-            } else {
-                next_parts.push(TemplatePart::Literal(lit_slice.to_string()));
-            }
-            push_beam(
-                &mut dp[i + 1],
-                (new_cost, *has_dyn, next_parts),
-                BEAM_WIDTH,
-            );
-        }
-    }
-
-    let final_states = dp.last()?;
-    for &(_, has_dyn, ref parts) in final_states {
-        if !has_dyn {
-            continue;
-        }
-        let mut normalized = parts.clone();
-        propagate_ascii_fold_in_template(&mut normalized);
-        let prog = FlashProgram::Template(normalized);
-        if verify_program(&prog, examples, unfilled_sources, require_all_unfilled) {
-            return Some(prog);
-        }
-        let raw_prog = FlashProgram::Template(parts.clone());
-        if verify_program(&raw_prog, examples, unfilled_sources, require_all_unfilled) {
-            return Some(raw_prog);
-        }
-    }
-    None
-}
-
-/// If any dynamic extractor in a template required Vietnamese/diacritic ASCII folding
-/// (`AsciiLower` / `AsciiUpper`), propagate that folding to sibling `Lower` / `Upper` extractors
-/// whose example token happened to be diacritic-free (e.g. `"An"` alongside `"Nguyễn"` in
-/// `"an.nguyen@company.vn"` -> `"binh.tran@company.vn"`).
-fn propagate_ascii_fold_in_template(parts: &mut [TemplatePart]) {
-    let has_ascii_lower = parts.iter().any(|p| {
-        matches!(
-            p,
-            TemplatePart::Dynamic(
-                AtomicExtractor::WholeCol {
-                    case: FlashCase::AsciiLower,
-                    ..
-                } | AtomicExtractor::Token {
-                    case: FlashCase::AsciiLower,
-                    ..
-                }
-            )
-        )
-    });
-    let has_ascii_upper = parts.iter().any(|p| {
-        matches!(
-            p,
-            TemplatePart::Dynamic(
-                AtomicExtractor::WholeCol {
-                    case: FlashCase::AsciiUpper,
-                    ..
-                } | AtomicExtractor::Token {
-                    case: FlashCase::AsciiUpper,
-                    ..
-                }
-            )
-        )
-    });
-    if !has_ascii_lower && !has_ascii_upper {
-        return;
-    }
-    for part in parts.iter_mut() {
-        if let TemplatePart::Dynamic(
-            AtomicExtractor::WholeCol { case, .. }
-            | AtomicExtractor::Token { case, .. }
-            | AtomicExtractor::TokenRange { case, .. }
-            | AtomicExtractor::Initials { case, .. }
-            | AtomicExtractor::FirstChar { case, .. }
-            | AtomicExtractor::TokenFirstChar { case, .. },
-        ) = part
-        {
-            if has_ascii_lower && *case == FlashCase::Lower {
-                *case = FlashCase::AsciiLower;
-            } else if has_ascii_upper && *case == FlashCase::Upper {
-                *case = FlashCase::AsciiUpper;
-            }
-        }
-    }
-}
-
-fn push_beam(
-    slot: &mut Vec<(u32, bool, Vec<TemplatePart>)>,
-    item: (u32, bool, Vec<TemplatePart>),
-    width: usize,
-) {
-    if slot.len() >= width && slot.last().is_some_and(|last| item.0 >= last.0) {
-        return;
-    }
-    let pos = slot.partition_point(|existing| existing.0 <= item.0);
-    slot.insert(pos, item);
-    if slot.len() > width {
-        slot.truncate(width);
     }
 }
 
@@ -2951,6 +1263,27 @@ fn write_opt_f64_json(out: &mut String, value: Option<f64>) {
  * Exported `WorkbookEngine` WASM & Pure-Rust Smart Data API
  * ============================================================================ */
 
+/// Up to [`MAX_FLASH_SAMPLES`] rows spread evenly over `rows`.
+fn sample_rows(rows: &[u32]) -> Vec<u32> {
+    let n = rows.len();
+    if n <= MAX_FLASH_SAMPLES {
+        return rows.to_vec();
+    }
+    (0..MAX_FLASH_SAMPLES)
+        .map(|i| rows[i * (n - 1) / (MAX_FLASH_SAMPLES - 1)])
+        .collect()
+}
+
+const NO_FLASH_FILL: &str = "{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}";
+
+/// What `Ctrl+E` is going to do.
+struct FlashPlan {
+    learned: Learned,
+    /// Rows the program was learned from.
+    examples: Vec<u32>,
+    targets: Vec<u32>,
+}
+
 #[wasm_bindgen]
 impl WorkbookEngine {
     /// Pure-Rust Flash Fill (`Ctrl+E`): locates adjacent source column(s) and 1+ example cells,
@@ -2958,7 +1291,10 @@ impl WorkbookEngine {
     /// contiguous rows inside a single atomic Undo + Collab edit group.
     ///
     /// Returns JSON:
-    /// `{"filled": number, "pattern": string, "appliedRange": {"startRow": number, "startCol": number, "endRow": number, "endCol": number} | null}`.
+    /// `{"filled": number, "pattern": string, "appliedRange": {"startRow": number, "startCol": number, "endRow": number, "endCol": number} | null}`,
+    /// and after a fill also `"skipped"` (rows left as they were because they lack what the
+    /// pattern needs), `"uncertain"` (filled rows for which the examples also allow another
+    /// value) and `"checkRow"` (the first of these, or `null`).
     pub fn flash_fill(
         &mut self,
         sheet: u32,
@@ -2968,22 +1304,22 @@ impl WorkbookEngine {
         end_col: u32,
     ) -> String {
         let Some(sheet_u16) = u16::try_from(sheet).ok() else {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         };
         let Some(sheet_id) = self.sheet_id_at(sheet_u16) else {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         };
         let req = normalized_clamped_rect(start_row, start_col, end_row, end_col);
         let store = &self.wb.sheets[sheet_u16 as usize];
         let Some(used) = store.used_visual_bounds() else {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         };
         if req.top_row > used.bottom_row.saturating_add(1)
             || req.bottom_row < used.top_row
             || req.left_col > used.right_col
             || req.right_col < used.left_col
         {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         }
         let sel = {
             let (top, bottom) = if req.top_row == req.bottom_row {
@@ -2992,7 +1328,7 @@ impl WorkbookEngine {
                 let t = req.top_row.max(used.top_row);
                 let b = req.bottom_row.min(used.bottom_row);
                 if t > b {
-                    return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+                    return NO_FLASH_FILL.to_string();
                 }
                 (t, b)
             };
@@ -3002,7 +1338,7 @@ impl WorkbookEngine {
                 let l = req.left_col.max(used.left_col);
                 let r = req.right_col.min(used.right_col);
                 if l > r {
-                    return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+                    return NO_FLASH_FILL.to_string();
                 }
                 (l, r)
             };
@@ -3137,7 +1473,7 @@ impl WorkbookEngine {
             }
         }
         if source_cols.is_empty() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         }
 
         let max_used_row = used.bottom_row;
@@ -3162,6 +1498,42 @@ impl WorkbookEngine {
             }
         }
 
+        // Rows this feature filled before and nobody changed since: they are filled again when the
+        // user corrects one of them, and are never taken for examples.
+        let filled_before = store
+            .cols
+            .id_at(target_col)
+            .and_then(|cid| self.recent_flash_seeds.filled.get(&(sheet_id, cid)));
+        let is_open = |r: u32| -> bool {
+            !cell_non_empty_fast(store, r, target_col)
+                || filled_before
+                    .and_then(|rows| rows.get(&store.rows.id_at(r)?))
+                    .is_some_and(|&hash| hash == text_hash(&cell_text(store, r, target_col)))
+        };
+        let effort = Effort::default();
+        let hints = Hints {
+            month_first: self.culture.locale == LocaleId::EnUs,
+            comma_decimal: self.culture.decimal_sep == ',',
+            positions: &source_cols,
+            effort: &effort,
+        };
+        let sources_of = |rows: &[u32]| -> Vec<Vec<String>> {
+            rows.iter().map(|&r| read_sources(store, r)).collect()
+        };
+        let pairs_of = |rows: &[u32]| -> Vec<(Vec<String>, String)> {
+            rows.iter()
+                .map(|&r| (read_sources(store, r), cell_text(store, r, target_col)))
+                .collect()
+        };
+        // Whether filling `rows` would change anything, judged on a sample of them.
+        let changes_any = |learned: &Learned, rows: &[u32]| -> bool {
+            sample_rows(rows).iter().any(|&r| {
+                learned
+                    .run(&read_sources(store, r))
+                    .is_some_and(|text| text != cell_text(store, r, target_col))
+            })
+        };
+
         let expand_band_down = |from_row: u32| -> u32 {
             let mut b = from_row;
             while b < max_used_row && row_has_any_fast(store, b + 1, &source_cols) {
@@ -3177,179 +1549,142 @@ impl WorkbookEngine {
             t
         };
 
-        // 3. Determine `(program, target_rows, examples_are_numeric, overwrite_mode)`.
-        let mut chosen: Option<(FlashProgram, Vec<u32>, bool, bool)> = None;
+        // 3. Choose the examples and the rows to fill, and learn from them.
+        let mut chosen: Option<FlashPlan> = None;
 
-        // Helper: try blank-target synthesis on `[b_top..=b_bot]`.
-        let try_blank_mode = |b_top: u32, b_bot: u32| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
-            let mut example_rows: Vec<(u32, Vec<String>, String)> = Vec::new();
-            let mut unfilled_vrows: Vec<u32> = Vec::new();
+        // Blank cells of the target column are filled from the ones that hold something.
+        let try_blank_mode = |b_top: u32, b_bot: u32| -> Option<FlashPlan> {
+            let mut examples: Vec<u32> = Vec::new();
+            let mut targets: Vec<u32> = Vec::new();
             for r in b_top..=b_bot {
                 if is_protected_target(store, r, target_col)
                     || !row_has_any_fast(store, r, &source_cols)
                 {
                     continue;
                 }
-                if cell_non_empty_fast(store, r, target_col) {
-                    if example_rows.len() < 64 {
-                        example_rows.push((r, read_sources(store, r), cell_text(store, r, target_col)));
-                    }
-                } else {
-                    unfilled_vrows.push(r);
+                if is_open(r) {
+                    targets.push(r);
+                } else if examples.len() < MAX_FLASH_EXAMPLES {
+                    examples.push(r);
                 }
             }
-            if example_rows.is_empty() && b_top > 0 {
-                let mut r = b_top - 1;
-                loop {
-                    if is_merged_slave(r, target_col) || !row_has_any_fast(store, r, &source_cols) {
-                        break;
-                    }
-                    if !cell_non_empty_fast(store, r, target_col) {
-                        break;
-                    }
-                    example_rows.push((r, read_sources(store, r), cell_text(store, r, target_col)));
-                    if r == 0 || example_rows.len() >= 32 {
-                        break;
-                    }
-                    r -= 1;
-                }
-                example_rows.reverse();
+            if examples.is_empty() {
+                let above = (0..b_top).rev().take_while(|&r| {
+                    !is_merged_slave(r, target_col)
+                        && row_has_any_fast(store, r, &source_cols)
+                        && cell_non_empty_fast(store, r, target_col)
+                });
+                examples = above.take(32).filter(|&r| !is_open(r)).collect();
+                examples.reverse();
             }
-            if example_rows.is_empty() || unfilled_vrows.is_empty() {
+            if examples.is_empty() || targets.is_empty() {
                 return None;
             }
-            let sample_indices = sample_row_indices(&unfilled_vrows);
-            let unfilled_samples: Vec<Vec<String>> = sample_indices
-                .iter()
-                .map(|&r| read_sources(store, r))
-                .collect();
-            let pairs_all: Vec<(Vec<String>, String)> = example_rows
-                .iter()
-                .map(|(_, s, t)| (s.clone(), t.clone()))
-                .collect();
-            let (program, used_ex) =
-                if let Some(p) = synthesize_flash_program(&pairs_all, &unfilled_samples) {
-                    (p, &example_rows[..])
-                } else if example_rows.len() >= 2 && example_rows[0].0 == b_top {
-                    let pairs_no_hdr: Vec<(Vec<String>, String)> = example_rows[1..]
-                        .iter()
-                        .map(|(_, s, t)| (s.clone(), t.clone()))
-                        .collect();
-                    let p = synthesize_flash_program(&pairs_no_hdr, &unfilled_samples)?;
-                    (p, &example_rows[1..])
-                } else {
-                    return None;
-                };
-            let examples_are_numeric = used_ex.iter().all(|&(r, _, _)| {
-                matches!(store.get_value_at(r, target_col), CellValue::Number(_))
-            });
-            Some((program, unfilled_vrows, examples_are_numeric, false))
+            let on_top = examples[0] == b_top;
+            let learned = learn(
+                &pairs_of(&examples),
+                &sources_of(&sample_rows(&targets)),
+                hints,
+                on_top,
+            )?;
+            Some(FlashPlan {
+                learned,
+                examples,
+                targets,
+            })
         };
 
-        // Helper: try overwrite synthesis using explicit seed rows + target rows.
-        let try_seed_overwrite =
-            |seed_vrows: &[u32], target_vrows: Vec<u32>| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
-                if seed_vrows.is_empty() || target_vrows.is_empty() {
-                    return None;
-                }
-                let take_n = seed_vrows.len().min(32);
-                let ex_rows: Vec<(u32, Vec<String>, String)> = seed_vrows[..take_n]
-                    .iter()
-                    .map(|&r| (r, read_sources(store, r), cell_text(store, r, target_col)))
-                    .collect();
-                let sample_indices = sample_row_indices(&target_vrows);
-                let samples: Vec<Vec<String>> = sample_indices
-                    .iter()
-                    .map(|&r| read_sources(store, r))
-                    .collect();
-                let pairs: Vec<(Vec<String>, String)> =
-                    ex_rows.iter().map(|(_, s, t)| (s.clone(), t.clone())).collect();
-                let prog = synthesize_flash_program(&pairs, &samples)?;
-                let any_differs = sample_indices.iter().zip(samples.iter()).any(|(&r, srcs)| {
-                    prog.apply(srcs)
-                        .is_some_and(|v| !v.is_empty() && v != cell_text(store, r, target_col))
-                });
-                if !any_differs {
-                    return None;
-                }
-                let examples_are_numeric = ex_rows.iter().all(|&(r, _, _)| {
-                    matches!(store.get_value_at(r, target_col), CellValue::Number(_))
-                });
-                Some((prog, target_vrows, examples_are_numeric, true))
-            };
-
-        // Helper: automatic prefix cutpoint inference on a populated row window (no typing history needed).
-        let try_prefix_overwrite = |win_rows: &[u32]| -> Option<(FlashProgram, Vec<u32>, bool, bool)> {
-            if win_rows.len() < 2 {
+        // The rows typed by hand are the examples, and the others are written over.
+        let try_seed_overwrite = |seeds: &[u32], targets: Vec<u32>| -> Option<FlashPlan> {
+            if seeds.is_empty() || targets.is_empty() {
                 return None;
             }
-            let max_offset = if win_rows.len() >= 3 { 1usize } else { 0usize };
-            for offset in 0..=max_offset {
-                let slice = &win_rows[offset..];
-                let avail = slice.len();
-                if avail < 2 {
+            let examples = seeds[..seeds.len().min(32)].to_vec();
+            let learned = learn(
+                &pairs_of(&examples),
+                &sources_of(&sample_rows(&targets)),
+                hints,
+                false,
+            )?;
+            changes_any(&learned, &targets).then_some(FlashPlan {
+                learned,
+                examples,
+                targets,
+            })
+        };
+
+        // In a full column with no typing to go by, the longest run of first rows that one pattern
+        // explains are the examples.
+        let try_prefix_overwrite = |rows: &[u32]| -> Option<FlashPlan> {
+            const MAX_PREFIX: usize = 16;
+            let typed = |rows: &[u32]| rows.iter().any(|r| recent_seed_vrows.contains(r));
+            // One of the examples copied down the rest of the column only holds the place.
+            let placeholders = |examples: &[u32], rows: &[u32]| {
+                let text = |&r: &u32| cell_text(store, r, target_col);
+                let Some(held) = rows.first().map(text) else {
+                    return false;
+                };
+                rows.len() >= 2
+                    && examples.iter().any(|r| text(r) == held)
+                    && rows.iter().all(|r| text(r) == held)
+            };
+            for offset in 0..=usize::from(rows.len() >= 3) {
+                let rows = &rows[offset..];
+                if rows.len() < 2 {
                     continue;
                 }
-                let max_k = avail.saturating_sub(1).min(16);
-                // Prefer largest valid prefix k >= 2 so all consecutive examples (e.g. H2:H4) are used.
-                for k in (2..=max_k).rev() {
-                    let ex_vrows = &slice[..k];
-                    let rest_vrows = &slice[k..];
-                    let sample_indices = sample_row_indices(rest_vrows);
-                    let samples: Vec<Vec<String>> = sample_indices
+                let texts = pairs_of(&rows[..rows.len().min(MAX_PREFIX + 1)]);
+                let learn_from = |k: usize| {
+                    learn_simple(&texts[..k], &sources_of(&sample_rows(&rows[k..])), hints)
+                };
+                let explained = |learned: &Learned, from: usize| {
+                    from + texts[from..]
                         .iter()
-                        .map(|&r| read_sources(store, r))
-                        .collect();
-                    let pairs: Vec<(Vec<String>, String)> = ex_vrows
-                        .iter()
-                        .map(|&r| (read_sources(store, r), cell_text(store, r, target_col)))
-                        .collect();
-                    let Some(prog) = synthesize_flash_program(&pairs, &samples) else {
-                        continue;
+                        .take_while(|(sources, text)| learned.run(sources).as_ref() == Some(text))
+                        .count()
+                };
+                let mut k = 2;
+                let mut learned = None;
+                while k < rows.len() && k <= MAX_PREFIX {
+                    let Some(next) = learn_from(k) else {
+                        break;
                     };
-                    let any_differs = sample_indices.iter().zip(samples.iter()).any(|(&r, srcs)| {
-                        prog.apply(srcs)
-                            .is_some_and(|v| !v.is_empty() && v != cell_text(store, r, target_col))
-                    });
-                    if !any_differs {
-                        continue;
-                    }
-                    let examples_are_numeric = ex_vrows.iter().all(|&r| {
-                        matches!(store.get_value_at(r, target_col), CellValue::Number(_))
-                    });
-                    return Some((prog, rest_vrows.to_vec(), examples_are_numeric, true));
+                    k = explained(&next, k);
+                    learned = Some((next, k));
+                    k += 1;
                 }
-                // High-confidence k = 1 fallback (must match all sampled rows & produce non-constant differing values).
-                {
-                    let ex_r = slice[0];
-                    let rest_vrows = &slice[1..];
-                    let sample_indices = sample_row_indices(rest_vrows);
-                    let samples: Vec<Vec<String>> = sample_indices
-                        .iter()
-                        .map(|&r| read_sources(store, r))
-                        .collect();
-                    let pairs = vec![(read_sources(store, ex_r), cell_text(store, ex_r, target_col))];
-                    if let Some(prog) = synthesize_flash_program_pass(&pairs, &samples, true) {
-                        let mut outputs = HashSet::new();
-                        let mut any_differs = false;
-                        for (&r, srcs) in sample_indices.iter().zip(samples.iter()) {
-                            if let Some(v) = prog.apply(srcs) {
-                                if !v.is_empty() {
-                                    if v != cell_text(store, r, target_col) {
-                                        any_differs = true;
-                                    }
-                                    outputs.insert(v);
-                                }
-                            }
-                        }
-                        if any_differs && (outputs.len() >= 2 || rest_vrows.len() == 1) {
-                            let examples_are_numeric = matches!(
-                                store.get_value_at(ex_r, target_col),
-                                CellValue::Number(_)
-                            );
-                            return Some((prog, rest_vrows.to_vec(), examples_are_numeric, true));
-                        }
+                if let Some((learned, k)) = learned {
+                    let targets = &rows[k.min(rows.len())..];
+                    if (!typed(targets) || placeholders(&rows[..k.min(rows.len())], targets))
+                        && changes_any(&learned, targets)
+                    {
+                        return Some(FlashPlan {
+                            learned,
+                            examples: rows[..k].to_vec(),
+                            targets: targets.to_vec(),
+                        });
                     }
+                }
+                // A single example has to work for every row, and to give different values.
+                let targets = &rows[1..];
+                if typed(targets) {
+                    continue;
+                }
+                let Some(learned) = learn_from(1) else {
+                    continue;
+                };
+                let values: Option<HashSet<String>> = sample_rows(targets)
+                    .iter()
+                    .map(|&r| learned.run(&read_sources(store, r)))
+                    .collect();
+                if values.is_some_and(|v| v.len() >= 2 || targets.len() == 1)
+                    && changes_any(&learned, targets)
+                {
+                    return Some(FlashPlan {
+                        learned,
+                        examples: rows[..1].to_vec(),
+                        targets: targets.to_vec(),
+                    });
                 }
             }
             None
@@ -3362,7 +1697,7 @@ impl WorkbookEngine {
             } else if sel.top_row > 0 && row_has_any_fast(store, sel.top_row - 1, &source_cols) {
                 sel.top_row - 1
             } else {
-                return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+                return NO_FLASH_FILL.to_string();
             };
             let b_top = expand_band_up(seed_row);
             let b_bot = expand_band_down(seed_row);
@@ -3390,7 +1725,13 @@ impl WorkbookEngine {
                     chosen = try_seed_overwrite(&seeds_in_band, target_vrows);
                 }
             }
-            if chosen.is_none() {
+            // Values are written over without typing to go by only when there was nothing to fill.
+            let nothing_open = (b_top..=b_bot).all(|r| {
+                !is_open(r)
+                    || is_protected_target(store, r, target_col)
+                    || !row_has_any_fast(store, r, &source_cols)
+            });
+            if chosen.is_none() && nothing_open {
                 let win_rows: Vec<u32> = (b_top..=b_bot)
                     .filter(|&r| {
                         !is_protected_target(store, r, target_col)
@@ -3405,7 +1746,7 @@ impl WorkbookEngine {
             let has_blank_in_sel = (sel.top_row..=sel.bottom_row).any(|r| {
                 !is_protected_target(store, r, target_col)
                     && row_has_any_fast(store, r, &source_cols)
-                    && !cell_non_empty_fast(store, r, target_col)
+                    && is_open(r)
             });
 
             if has_blank_in_sel {
@@ -3466,89 +1807,117 @@ impl WorkbookEngine {
             }
         }
 
-        let Some((program, target_vrows, examples_are_numeric, overwrite_mode)) = chosen else {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+        let Some(plan) = chosen else {
+            return NO_FLASH_FILL.to_string();
         };
+        let examples_are_numeric = plan
+            .examples
+            .iter()
+            .all(|&r| matches!(store.get_value_at(r, target_col), CellValue::Number(_)));
+        // Number format of the examples (a date, a currency) for the cells that have none.
+        let example_format = plan
+            .examples
+            .last()
+            .filter(|_| examples_are_numeric)
+            .and_then(|&r| store.cell_ids_at(r, target_col))
+            .map(|(rid, cid)| self.effective_cell_style(store.get_style(rid, cid)))
+            .and_then(|style| Some((style.num_fmt_id, effective_num_fmt_code(style)?.to_string())))
+            .filter(|(_, code)| !code.trim().eq_ignore_ascii_case("General"));
 
-        // 4. Compute outputs streaming over `target_vrows`, reading ONLY the source column(s)
-        //    actually referenced by `program` (fast even on 227,704 rows).
-        let used_src_indices = program.used_cols();
-        let mut to_fill: Vec<(u32, String)> = Vec::with_capacity(target_vrows.len().min(65_536));
-        let mut row_srcs: Vec<String> = vec![String::new(); source_cols.len()];
-        for &r in &target_vrows {
-            for &si in &used_src_indices {
-                row_srcs[si] = cell_text(store, r, source_cols[si]);
+        // 4. Compute the outputs row by row, reading only the source columns that the program uses
+        //    (fast even on 227,704 rows).
+        let used = plan.learned.columns();
+        let mut to_fill: Vec<(u32, String)> = Vec::with_capacity(plan.targets.len().min(65_536));
+        let mut sources: Vec<String> = vec![String::new(); source_cols.len()];
+        let mut skipped = 0u32;
+        let mut uncertain = 0u32;
+        let mut check_row = None;
+        for &r in &plan.targets {
+            for &i in &used {
+                sources[i] = cell_text(store, r, source_cols[i]);
             }
-            if let Some(val) = program.apply(&row_srcs) {
-                if !val.is_empty() {
-                    if overwrite_mode && val == cell_text(store, r, target_col) {
-                        let same_kind = if examples_are_numeric {
-                            matches!(store.get_value_at(r, target_col), CellValue::Number(_))
-                        } else {
-                            matches!(store.get_value_at(r, target_col), CellValue::Text(_))
-                        };
-                        if same_kind {
-                            continue;
-                        }
-                    }
-                    to_fill.push((r, val));
-                }
+            let Some(filled) = plan.learned.fill(&sources) else {
+                skipped += 1;
+                continue;
+            };
+            if filled.uncertain {
+                uncertain += 1;
+                check_row.get_or_insert(r);
             }
+            let same_kind = match store.get_value_at(r, target_col) {
+                CellValue::Number(_) => examples_are_numeric,
+                CellValue::Text(_) => !examples_are_numeric,
+                _ => false,
+            };
+            if same_kind && filled.text == cell_text(store, r, target_col) {
+                continue;
+            }
+            to_fill.push((r, filled.text));
         }
-
-        if to_fill.is_empty() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
-        }
-
-        let first_filled = to_fill.first().map_or(sel.top_row, |&(r, _)| r);
-        let last_filled = to_fill.last().map_or(sel.bottom_row, |&(r, _)| r);
+        let (Some(&(first_filled, _)), Some(&(last_filled, _))) = (to_fill.first(), to_fill.last())
+        else {
+            return NO_FLASH_FILL.to_string();
+        };
+        let example_ids: Vec<RowId> = plan
+            .examples
+            .iter()
+            .filter_map(|&r| store.rows.id_at(r))
+            .collect();
         let filled_count = to_fill.len() as u32;
-        let pattern_desc = program.pattern_label();
         let now_ms = self.last_now_ms;
 
         let area = VisualRect::normalized(first_filled, target_col, last_filled, target_col);
         if self.make_room(sheet_u16, area, now_ms).is_err() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         }
 
         let write_res = self.edit_cells(now_ms, |engine, now| {
             let mut touched = Vec::with_capacity(to_fill.len());
             for (row, text) in &to_fill {
                 let coord = engine.coord_at(sheet_u16, *row, target_col)?;
-                let cell_val = if examples_are_numeric && !text.starts_with('=') {
-                    if let Some((num, ParsedTextNumberKind::Plain)) =
-                        parse_text_as_number(text, &engine.culture)
-                    {
-                        CellValue::from_f64(num)
-                    } else {
-                        CellValue::Text(engine.wb.strings.intern(text))
-                    }
+                let number = if examples_are_numeric && !text.starts_with('=') {
+                    engine.flash_number(coord, text, example_format.as_ref())
                 } else {
-                    CellValue::Text(engine.wb.strings.intern(text))
+                    None
                 };
-                engine.write_plain_cell_value(coord, cell_val, None, now)?;
+                let (value, style) = number.unwrap_or_else(|| {
+                    (CellValue::Text(engine.wb.strings.intern(text)), None)
+                });
+                engine.write_plain_cell_value(coord, value, style, now)?;
                 touched.push(coord);
             }
             Ok(touched)
         });
 
         if write_res.is_err() {
-            return String::from("{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}");
+            return NO_FLASH_FILL.to_string();
         }
-        if let Some(target_cid) = self.wb.sheets[sheet_u16 as usize].cols.id_at(target_col) {
-            self.recent_flash_seeds.clear_col(sheet_id, target_cid);
+        let store = &self.wb.sheets[sheet_u16 as usize];
+        if let Some(target_cid) = store.cols.id_at(target_col) {
+            let filled = to_fill
+                .iter()
+                .filter_map(|(r, text)| Some((store.rows.id_at(*r)?, text_hash(text))))
+                .collect();
+            self.recent_flash_seeds
+                .remember_fill((sheet_id, target_cid), example_ids, filled);
         }
 
         let mut out = String::new();
         let mut json = JsonFields::open(&mut out);
         let _ = write!(json.key("filled"), "{filled_count}");
-        push_json_str(json.key("pattern"), pattern_desc);
+        push_json_str(json.key("pattern"), plan.learned.label());
         let mut range_obj = JsonFields::open(json.key("appliedRange"));
         let _ = write!(range_obj.key("startRow"), "{first_filled}");
         let _ = write!(range_obj.key("startCol"), "{target_col}");
         let _ = write!(range_obj.key("endRow"), "{last_filled}");
         let _ = write!(range_obj.key("endCol"), "{target_col}");
         range_obj.close();
+        let _ = write!(json.key("skipped"), "{skipped}");
+        let _ = write!(json.key("uncertain"), "{uncertain}");
+        let _ = match check_row {
+            Some(r) => write!(json.key("checkRow"), "{r}"),
+            None => write!(json.key("checkRow"), "null"),
+        };
         json.close();
         out
     }
@@ -4616,6 +2985,43 @@ impl WorkbookEngine {
  * ============================================================================ */
 
 impl WorkbookEngine {
+    /// The number that shows as `text`, with the examples' number format when they have one and
+    /// the cell does not. `None` when there is no such number, so that the text itself is kept.
+    fn flash_number(
+        &self,
+        coord: CellCoord,
+        text: &str,
+        format: Option<&(u16, String)>,
+    ) -> Option<(CellValue, Option<CellStyle>)> {
+        let Some((id, code)) = format else {
+            return match parse_text_as_number(text, &self.culture)? {
+                (value, ParsedTextNumberKind::Plain) => Some((CellValue::from_f64(value), None)),
+                _ => None,
+            };
+        };
+        let date1904 = self.wb.date_system_1904;
+        let ClassifiedCellInput::Number { value, .. } =
+            classify_user_input(text, &self.culture, date1904, false, true)
+        else {
+            return None;
+        };
+        if format_excel_value(value, code, &self.culture, date1904).text != text {
+            return None;
+        }
+        let sid = self
+            .wb
+            .sheet(coord.sheet)
+            .map(|store| store.get_style(coord.row, coord.col))?;
+        let style = self.effective_cell_style(sid);
+        let plain = style.num_fmt_id == 0 && style.num_fmt_code.is_none();
+        let style = plain.then(|| CellStyle {
+            num_fmt_id: *id,
+            num_fmt_code: Some(code.clone()),
+            ..style.clone()
+        });
+        Some((CellValue::from_f64(value), style))
+    }
+
     fn count_hidden_rows_for_local_view(
         &self,
         sheet: u16,

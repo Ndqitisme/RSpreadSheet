@@ -635,6 +635,12 @@ export interface FlashFillResult {
   readonly filled: number;
   readonly pattern: string;
   readonly appliedRange: CellRange | null;
+  /** Rows left as they were because they lack what the pattern needs. */
+  readonly skipped?: number;
+  /** Filled rows for which the examples also allow another value. */
+  readonly uncertain?: number;
+  /** First uncertain row. */
+  readonly checkRow?: number | null;
 }
 
 export interface TrimWhitespaceResult {

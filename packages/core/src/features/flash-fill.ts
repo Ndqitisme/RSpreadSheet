@@ -1,7 +1,8 @@
 /** Flash Fill (Ctrl+E): infers pattern from adjacent examples and fills the target column. Licensed under MIT OR Apache-2.0. */
 
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
-import { normalizeRange } from '../clipboard.js';
+import type { FlashFillResult } from '../backend.js';
+import { colIndexToLetters, normalizeRange } from '../clipboard.js';
 import type { Feature, FeatureHost } from './feature.js';
 
 /** Maps engine/fallback pattern identifiers to clean bilingual human labels (never leaks raw DSL). */
@@ -10,6 +11,9 @@ export function localizeFlashFillPattern(pattern: string | undefined, host: Feat
   if (!raw) return null;
   const lower = raw.toLowerCase();
 
+  if (lower === 'conditional') {
+    return host.say({ vi: 'theo điều kiện', en: 'by condition', zh: '按条件' });
+  }
   if (lower === 'email-domain' || lower.includes('domain')) {
     return host.say({ vi: 'tách tên miền', en: 'email domain', zh: '提取邮箱域名' });
   }
@@ -86,6 +90,28 @@ function clampFlashFillSelection(host: FeatureHost): CellRange {
   };
 }
 
+/** Tells which filled cells to check and how many rows were left, when there are any. */
+function describeDoubts(result: FlashFillResult, host: FeatureHost): string {
+  const { uncertain = 0, skipped = 0, checkRow, appliedRange } = result;
+  let text = '';
+  if (uncertain > 0 && appliedRange && checkRow !== undefined && checkRow !== null) {
+    const cell = `${colIndexToLetters(appliedRange.startCol)}${checkRow + 1}`;
+    text += host.say({
+      vi: ` ${uncertain} ô chưa chắc, bắt đầu từ ${cell}: nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.`,
+      en: ` ${uncertain} cells are uncertain, starting at ${cell}: if one is wrong, correct it and press Ctrl+E to fill again.`,
+      zh: ` ${uncertain} 个单元格不确定，从 ${cell} 开始：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。`,
+    });
+  }
+  if (skipped > 0) {
+    text += host.say({
+      vi: ` Bỏ qua ${skipped} dòng không khớp mẫu.`,
+      en: ` Skipped ${skipped} rows that do not fit the pattern.`,
+      zh: ` 已跳过 ${skipped} 行不符合模式的数据。`,
+    });
+  }
+  return text;
+}
+
 export function runFlashFill(host: FeatureHost): void {
   const targetRange = clampFlashFillSelection(host);
   const result = host.edit((b) => b.flashFill!(host.sheet, targetRange));
@@ -101,7 +127,7 @@ export function runFlashFill(host: FeatureHost): void {
         vi: `Đã điền tự động ${result.filled} ô${suffix}.`,
         en: `Flash Fill filled ${result.filled} cells${suffix}.`,
         zh: `快速填充已完成 ${result.filled} 个单元格${suffix}。`,
-      }),
+      }) + describeDoubts(result, host),
     );
   } else {
     host.notify(
