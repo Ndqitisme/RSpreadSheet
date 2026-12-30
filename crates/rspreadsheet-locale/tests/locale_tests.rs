@@ -365,7 +365,8 @@ fn ssf_excel_value_and_text_formatter() {
         format_excel_value(450.0, "[>=1000]#,##0.0,\"K\";0", vi, false).text,
         "450"
     );
-    assert_eq!(format_excel_value(5.0, "0.##", vi, false).text, "5");
+    // Excel keeps the decimal separator: `TEXT(12,"#.#")` is `12.` (TEXT.xlsx, cell I3).
+    assert_eq!(format_excel_value(5.0, "0.##", vi, false).text, "5,");
     assert_eq!(format_excel_value(5.2, "0.??", vi, false).text, "5,2 ");
     assert_eq!(format_excel_value(-0.1, "#", vi, false).text, "");
 }
@@ -463,34 +464,38 @@ fn ssf_subseconds_conditionals_infix_fractions_weekdays_and_engineering() {
         "25.000 /ngày"
     );
 
+    // The blanks and the last convergent as Excel shows them in Apache POI's 54686_fraction_formats.xls.
     let fmt_12 = builtin_num_fmt_code(12).unwrap(); // `# ?/?`
     let fmt_13 = builtin_num_fmt_code(13).unwrap(); // `# ??/??`
     assert_eq!(format_excel_value(1.5, fmt_12, vi, false).text, "1 1/2");
-    assert_eq!(format_excel_value(1.5, fmt_13, vi, false).text, "1 1/2");
+    assert_eq!(format_excel_value(1.5, fmt_13, vi, false).text, "1  1/2 ");
     assert_eq!(format_excel_value(-1.5, fmt_12, vi, false).text, "-1 1/2");
-    assert_eq!(format_excel_value(0.5, fmt_12, vi, false).text, "1/2");
-    assert_eq!(format_excel_value(2.0, fmt_12, vi, false).text, "2");
-    assert_eq!(format_excel_value(0.0, fmt_12, vi, false).text, "0");
+    assert_eq!(format_excel_value(0.5, fmt_12, vi, false).text, " 1/2");
+    assert_eq!(format_excel_value(2.0, fmt_12, vi, false).text, "2    ");
+    assert_eq!(format_excel_value(0.0, fmt_12, vi, false).text, "0    ");
     assert_eq!(
         format_excel_value(std::f64::consts::PI, fmt_12, vi, false).text,
         "3 1/7"
     );
     assert_eq!(
         format_excel_value(std::f64::consts::PI, fmt_13, vi, false).text,
-        "3 14/99"
+        "3  1/7 "
     );
     assert_eq!(format_excel_value(1.5, "?/?", vi, false).text, "3/2");
     assert_eq!(format_excel_value(1.5, "# ?/4", vi, false).text, "1 2/4");
     assert_eq!(
         format_excel_value(1e20, fmt_12, vi, false).text,
-        "100000000000000000000"
+        "100000000000000000000    "
     );
 
     // [L4] `@` excluded from datetime detection, `ddd`/`dddd` weekdays (1900 & 1904), and engineering `##0.0E+0` (id 48).
     assert!(!is_date_num_fmt(165, Some("d@")));
     assert!(!is_date_num_fmt(165, Some("[Blue]m-@")));
     assert_eq!(format_excel_text("123", "d@").text, "d123");
-    assert_eq!(format_excel_value(45.0, "d@", vi, false).text, "d45");
+    // A format with only a text section leaves a number in `General`, as LibreOffice shows it too.
+    assert_eq!(format_excel_value(45.0, "d@", vi, false).text, "45");
+    assert_eq!(format_excel_text("abc", "0;-0;@!").text, "abc!");
+    assert_eq!(format_excel_value(-5.0, "0;-0;@!", vi, false).text, "-5");
 
     // 2026-12-25 is Friday in both 1900 and 1904 date systems.
     let s1900_fri = ymd_to_serial(2026, 12, 25, false).unwrap();
@@ -520,7 +525,7 @@ fn ssf_subseconds_conditionals_infix_fractions_weekdays_and_engineering() {
 
     // Built-in 48 `##0.0E+0`: exponent locked to multiples of 3, including rounding carry across 10^3!
     let fmt_48 = builtin_num_fmt_code(48).unwrap();
-    assert_eq!(format_excel_value(0.0, fmt_48, vi, false).text, "0,0E+0");
+    assert_eq!(format_excel_value(0.0, fmt_48, vi, false).text, "000,0E+0");
     assert_eq!(
         format_excel_value(12_345.0, fmt_48, vi, false).text,
         "12,3E+3"
@@ -622,7 +627,7 @@ fn ssf_r2_1_quoted_and_escaped_slash_and_fraction_denominator() {
     assert_eq!(format_excel_value(1.5, "# ?/?", vi, false).text, "1 1/2");
     assert_eq!(
         format_excel_value(std::f64::consts::PI, "# ??/??", vi, false).text,
-        "3 14/99"
+        "3  1/7 "
     );
     assert_eq!(format_excel_value(1.5, "# ?/4", vi, false).text, "1 2/4");
     assert_eq!(
@@ -635,7 +640,7 @@ fn ssf_r2_1_quoted_and_escaped_slash_and_fraction_denominator() {
     );
     assert_eq!(
         format_excel_value(0.25, "# ?/100", vi, false).text,
-        "25/100"
+        " 25/100"
     );
     assert_eq!(format_excel_value(0.7, "0/10", vi, false).text, "7/10");
 

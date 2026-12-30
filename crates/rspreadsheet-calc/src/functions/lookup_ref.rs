@@ -4,7 +4,7 @@
 
 use std::cmp::Ordering;
 
-use rspreadsheet_locale::{NumberCulture, format_general};
+use rspreadsheet_locale::{NumberCulture, format_number_as_text};
 use rspreadsheet_model::{
     CellCoord, CellError, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, SheetId, VisualRect,
     col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
@@ -204,7 +204,7 @@ pub(crate) fn search_vector_1d(
         let item_matches = |item: &EvalScalar| -> bool {
             match item {
                 EvalScalar::Text(s) => re.is_match(s),
-                EvalScalar::Number(n) => re.is_match(&format_general(*n, culture)),
+                EvalScalar::Number(n) => re.is_match(&format_number_as_text(*n, culture)),
                 EvalScalar::Bool(b) => re.is_match(if *b { "TRUE" } else { "FALSE" }),
                 EvalScalar::Empty | EvalScalar::Error(_) => false,
             }

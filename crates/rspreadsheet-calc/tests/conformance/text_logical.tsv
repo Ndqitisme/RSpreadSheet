@@ -1,0 +1,2525 @@
+# Text, logical and information functions. Format: see README.md.
+# `XL` cases keep the inputs at the addresses they have in the workbook.
+
+# ARRAYTOTEXT
+[grid]
+A2:B4	{TRUE,#VALUE!;1234.01234,"Seattle";"Hello",1123}
+A6	"x"
+[cases]
+ARRAYTOTEXT	=ARRAYTOTEXT(A2:B4,0)	"TRUE, #VALUE!, 1234.01234, Seattle, Hello, 1123"	MS
+ARRAYTOTEXT	=ARRAYTOTEXT(A2:B4,1)	"{TRUE,#VALUE!;1234.01234,""Seattle"";""Hello"",1123}"	MS
+ARRAYTOTEXT	=ARRAYTOTEXT(A2:B4)	"TRUE, #VALUE!, 1234.01234, Seattle, Hello, 1123"	MS	format defaults to 0
+ARRAYTOTEXT	=ARRAYTOTEXT(A2:B4,2)	#VALUE!	MS	format is neither 0 nor 1
+[grid]
+A1	12
+B1	0.1
+A2	12.56
+B2	FALSE
+A3	-34.67
+B3	TRUE
+A4	#DIV/0!
+A5	"Dying is an art, like everything else."
+A6	"I do it exceptionally well."
+[cases]
+ARRAYTOTEXT	=ARRAYTOTEXT(A1:B6,0)	"12, 0.1, 12.56, FALSE, -34.67, TRUE, #DIV/0!, , Dying is an art, like everything else., , I do it exceptionally well., "	XL:ARRAYTOTEXT.xlsx!Sheet1!A9
+ARRAYTOTEXT	=ARRAYTOTEXT(A1:B6,1)	"{12,0.1;12.56,FALSE;-34.67,TRUE;#DIV/0!,;""Dying is an art, like everything else."",;""I do it exceptionally well."",}"	XL:ARRAYTOTEXT.xlsx!Sheet1!A12
+
+# ASC
+[grid]
+A1	"ＥＸＣＥＬ"
+[cases]
+ASC	=ASC("EXCEL")	"EXCEL"	MS	no full-width letters: unchanged
+ASC	=ASC(A1)	"EXCEL"	LO
+ASC	=ASC("ＥＸＣＥＬエクセル")	"EXCELｴｸｾﾙ"	LO
+ASC	=ASC("ガギパピプヴー。「」、・ッ")	"ｶﾞｷﾞﾊﾟﾋﾟﾌﾟｳﾞｰ｡｢｣､･ｯ"	LO
+ASC	=ASC("Tiếng Việt")	"Tiếng Việt"	LO
+ASC	=ASC(NA())	#N/A	LO
+ASC	=ASC("")	""	LO
+
+# CHAR
+[grid]
+A2	65
+A9	255
+A11	10
+A14	128
+A16	160
+A17	169
+A18	233
+A19	65.9
+A21	255.99
+A25	-1
+A37	"abc"
+A45	66
+A61	-9.99999999999999e+307
+[cases]
+CHAR	=CHAR(A2)	"A"	XL:CHAR_issue_1663.xlsx!Sheet1!B2
+CHAR	=CHAR(A9)	"ÿ"	XL:CHAR_issue_1663.xlsx!Sheet1!B9
+CHAR	=CHAR(A11)	"\n"	XL:CHAR_issue_1663.xlsx!Sheet1!B11
+CHAR	=CHAR(A14)	"€"	XL:CHAR_issue_1663.xlsx!Sheet1!B14
+CHAR	=CHAR(A16)	" "	XL:CHAR_issue_1663.xlsx!Sheet1!B16
+CHAR	=CHAR(A17)	"©"	XL:CHAR_issue_1663.xlsx!Sheet1!B17
+CHAR	=CHAR(A18)	"é"	XL:CHAR_issue_1663.xlsx!Sheet1!B18
+CHAR	=CHAR(A19)	"A"	XL:CHAR_issue_1663.xlsx!Sheet1!B19
+CHAR	=CHAR(A21)	"ÿ"	XL:CHAR_issue_1663.xlsx!Sheet1!B21
+CHAR	=CHAR(A25)	#VALUE!	XL:CHAR_issue_1663.xlsx!Sheet1!B25
+CHAR	=CHAR(A29)	#VALUE!	XL:CHAR_issue_1663.xlsx!Sheet1!B29
+CHAR	=CHAR(A37)	#VALUE!	XL:CHAR_issue_1663.xlsx!Sheet1!B37
+CHAR	=CHAR(A45)	"B"	XL:CHAR_issue_1663.xlsx!Sheet1!B45
+CHAR	=CHAR(FALSE)	#VALUE!	XL:CHAR_issue_1663.xlsx!Sheet1!B49
+CHAR	=CHAR(" 70 ")	"F"	XL:CHAR_issue_1663.xlsx!Sheet1!B53
+CHAR	=CHAR(A61)	#VALUE!	XL:CHAR_issue_1663.xlsx!Sheet1!B61
+[grid]
+A1	65
+A2	0
+[cases]
+CHAR	=CHAR(A1:A2)	{"A";#VALUE!}	DEF	one result per cell
+CHAR	=CHAR(256)	#VALUE!	MS	number must be from 1 to 255
+CHAR	=CHAR(NA())	#N/A	LO
+
+# CLEAN
+[grid]
+A2	"\nMonthly report\n"
+A3	7
+A5	#DIV/0!
+[cases]
+CLEAN	=CLEAN(CHAR(9)&"Monthly report"&CHAR(10))	"Monthly report"	MS
+CLEAN	=CLEAN(A2)	"Monthly report"	MS
+CLEAN	=CLEAN(A3)	"7"	LO
+CLEAN	=CLEAN(A4)	""	LO
+CLEAN	=CLEAN(A5)	#DIV/0!	LO
+CLEAN	=LEN(CLEAN(CHAR(127)&CHAR(129)&CHAR(141)&CHAR(143)&CHAR(144)&CHAR(157)))	6	MS	removes only codes 0 to 31
+CLEAN	=CLEAN("Tiếng"&CHAR(7)&" Việt")	"Tiếng Việt"	LO
+
+# CODE
+[grid]
+A1	"A"
+A2	7
+[cases]
+CODE	=CODE("A")	65	XL:CodeFunctionTestCaseData.xls!Code!B5
+CODE	=CODE("ABCDEFGHI")	65	XL:CodeFunctionTestCaseData.xls!Code!B6
+CODE	=CODE("!")	33	XL:CodeFunctionTestCaseData.xls!Code!B7
+CODE	=CODE("")	#VALUE!	XL:CodeFunctionTestCaseData.xls!Code!C8
+CODE	=CODE(A2)	55	LO
+CODE	=CODE(A3)	#VALUE!	DEF	a blank cell is empty text
+CODE	=CODE(A1:A2)	{65;55}	DEF	one result per cell
+CODE	=CODE("€")	128	DEF	Windows-1252
+CODE	=CODE(1/0)	#DIV/0!	LO
+
+# CONCAT
+[grid]
+A2	"Hello"
+B2	" "
+C2	"World"
+A4	123
+B4	"FOUR"
+C4	567
+A5	123
+C5	"NEXT"
+A7	TRUE
+A8	TRUE
+C8	"that"
+A10	"Hello"
+B10	#DIV/0!
+[cases]
+CONCAT	=CONCAT(A2,B2,C2)	"Hello World"	XL:CONCAT.xlsx!Sheet1!E2
+CONCAT	=CONCAT(A4:C4)	"123FOUR567"	XL:CONCAT.xlsx!Sheet1!F4
+CONCAT	=CONCAT(A5:C5)	"123NEXT"	XL:CONCAT.xlsx!Sheet1!F5
+CONCAT	=CONCAT(A7,B7,C7)	"TRUE"	XL:CONCAT.xlsx!Sheet1!E7
+CONCAT	=CONCAT(A8:C8)	"TRUEthat"	XL:CONCAT.xlsx!Sheet1!F8
+CONCAT	=CONCAT(A10,B10,C10)	#DIV/0!	XL:CONCAT.xlsx!Sheet1!E10
+CONCAT	=CONCAT(A10:C10)	#DIV/0!	XL:CONCAT.xlsx!Sheet1!F10
+[grid]
+A2:B4	{"a's","b's";"a1","b1";"a2","b2"}
+D1	" "
+[cases]
+CONCAT	=CONCAT(A2:B4)	"a'sb'sa1b1a2b2"	MS	row by row
+CONCAT	=CONCAT(A:A,B:B)	"a'sa1a2b'sb1b2"	MS	whole columns
+CONCAT	=CONCAT(A2,,"x")	"a'sx"	LO
+CONCAT	=LEN(CONCAT(REPT("a",32767)))	32767	MS	longest text a cell holds
+CONCAT	=CONCAT(REPT("a",32767),"b")	#VALUE!	MS	the result exceeds 32767 characters
+
+# CONCATENATE
+[grid]
+A2	"Hello "
+B2	"World"
+C2	"!"
+A3	1
+B3	2
+C3	3
+A4	1
+B4	"p"
+C4	TRUE
+A5	FALSE
+A6	"9"
+B6	"hol"
+C6	#DIV/0!
+A7	"hey "
+C7	":)"
+[cases]
+CONCATENATE	=CONCATENATE(A2,B2,C2)	"Hello World!"	XL:CONCATENATE.xlsx!Sheet1!E2
+CONCATENATE	=CONCATENATE(A3,B3,C3)	"123"	XL:CONCATENATE.xlsx!Sheet1!E3
+CONCATENATE	=CONCATENATE(A4,B4,C4)	"1pTRUE"	XL:CONCATENATE.xlsx!Sheet1!E4
+CONCATENATE	=CONCATENATE(A5,B5,C5)	"FALSE"	XL:CONCATENATE.xlsx!Sheet1!E5
+CONCATENATE	=CONCATENATE(A6,B6,C6)	#DIV/0!	XL:CONCATENATE.xlsx!Sheet1!E6
+CONCATENATE	=CONCATENATE(A7,,C7)	"hey :)"	XL:CONCATENATE.xlsx!Sheet1!E7
+CONCATENATE	=CONCATENATE(A8,B8,C8)	""	XL:CONCATENATE.xlsx!Sheet1!E8
+[grid]
+A1	"Hello"
+A2	" "
+A3	"World"
+[cases]
+CONCATENATE	=CONCATENATE(A1,A2,A3,"!")	"Hello World!"	XL:CONCATENATE.xlsx!Sheet2!B1
+[grid]
+A1:A3	{"a";"b";"c"}
+[cases]
+CONCATENATE	=CONCATENATE(A1:A3,"!")	{"a!";"b!";"c!"}	DEF	each argument is one text, so a range gives one result per cell
+
+# DOLLAR
+[grid]
+A2	1234.567
+A3	-1234.567
+A4	-0.123
+A5	99.888
+[cases]
+DOLLAR	=DOLLAR(A2,2)	"$1,234.57"	LO
+DOLLAR	=DOLLAR(A2,-2)	"$1,200"	LO
+DOLLAR	=DOLLAR(A3,-2)	"($1,200)"	MS	number format $#,##0.00_);($#,##0.00)
+DOLLAR	=DOLLAR(A4,4)	"($0.1230)"	MS	as above
+DOLLAR	=DOLLAR(A5)	"$99.89"	LO	2 decimals by default
+DOLLAR	=DOLLAR(A2,)	"$1,235"	LO	an omitted value counts as 0
+DOLLAR	=DOLLAR(A6)	"$0.00"	LO
+DOLLAR	=DOLLAR("abc")	#VALUE!	LO
+DOLLAR	=DOLLAR(A2,NA())	#N/A	LO
+
+# ENCODEURL
+[grid]
+A2	"http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx"
+A6	"!*'()"
+A7	";:@&=+$,/?#[]"
+A8	"%"
+A9	"a%20b"
+A14	"a\nb"
+A20	"é"
+A23	"日本"
+A24	"😀"
+A26	""
+A32	1e+20
+A33	1e-07
+A34	0.3333333333333333
+A35	TRUE
+A36	FALSE
+A40	#DIV/0!
+[cases]
+ENCODEURL	=ENCODEURL(A2)	"http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx"	XL:ENCODEURL.xlsx!ENCODEURL!B2
+ENCODEURL	=ENCODEURL(A6)	"%21%2A%27%28%29"	XL:ENCODEURL.xlsx!ENCODEURL!B6
+ENCODEURL	=ENCODEURL(A7)	"%3B%3A%40%26%3D%2B%24%2C%2F%3F%23%5B%5D"	XL:ENCODEURL.xlsx!ENCODEURL!B7
+ENCODEURL	=ENCODEURL(A8)	"%25"	XL:ENCODEURL.xlsx!ENCODEURL!B8
+ENCODEURL	=ENCODEURL(A9)	"a%2520b"	XL:ENCODEURL.xlsx!ENCODEURL!B9
+ENCODEURL	=ENCODEURL(A14)	"a%0Ab"	XL:ENCODEURL.xlsx!ENCODEURL!B14
+ENCODEURL	=ENCODEURL(A20)	"%C3%A9"	XL:ENCODEURL.xlsx!ENCODEURL!B20
+ENCODEURL	=ENCODEURL(A23)	"%E6%97%A5%E6%9C%AC"	XL:ENCODEURL.xlsx!ENCODEURL!B23
+ENCODEURL	=ENCODEURL(A24)	"%F0%9F%98%80"	XL:ENCODEURL.xlsx!ENCODEURL!B24
+ENCODEURL	=ENCODEURL(A26)	""	XL:ENCODEURL.xlsx!ENCODEURL!B26
+ENCODEURL	=ENCODEURL(A32)	"1E%2B20"	XL:ENCODEURL.xlsx!ENCODEURL!B32
+ENCODEURL	=ENCODEURL(A33)	"0.0000001"	XL:ENCODEURL.xlsx!ENCODEURL!B33
+ENCODEURL	=ENCODEURL(A34)	"0.333333333333333"	XL:ENCODEURL.xlsx!ENCODEURL!B34
+ENCODEURL	=ENCODEURL(A35)	"TRUE"	XL:ENCODEURL.xlsx!ENCODEURL!B35
+ENCODEURL	=ENCODEURL(A36)	"FALSE"	XL:ENCODEURL.xlsx!ENCODEURL!B36
+ENCODEURL	=ENCODEURL(A40)	#DIV/0!	XL:ENCODEURL.xlsx!ENCODEURL!B40
+ENCODEURL	=ENCODEURL(ENCODEURL("a b"))	"a%2520b"	XL:ENCODEURL.xlsx!ENCODEURL!B47
+
+# EXACT
+[grid]
+A3	FALSE
+A4	1
+B4	2
+A5	"Hwy"
+B5	"HWY"
+A6	"many"
+B6	"many"
+A7	1
+B7	"1"
+A8	TRUE
+B8	1
+A9	TRUE
+B9	"TRUE"
+A10	#DIV/0!
+B10	"#DIV/0!"
+A11	"e "
+B11	"e"
+A12	0.3333333333333333
+B12	0.333333333333333
+[cases]
+EXACT	=EXACT(A2,B2)	TRUE	XL:EXACT.xlsx!Sheet1!C2
+EXACT	=EXACT(A3,B3)	FALSE	XL:EXACT.xlsx!Sheet1!C3
+EXACT	=EXACT(A4,B4)	FALSE	XL:EXACT.xlsx!Sheet1!C4
+EXACT	=EXACT(A5,B5)	FALSE	XL:EXACT.xlsx!Sheet1!C5
+EXACT	=EXACT(A6,B6)	TRUE	XL:EXACT.xlsx!Sheet1!C6
+EXACT	=EXACT(A7,B7)	TRUE	XL:EXACT.xlsx!Sheet1!C7
+EXACT	=EXACT(A8,B8)	FALSE	XL:EXACT.xlsx!Sheet1!C8
+EXACT	=EXACT(A9,B9)	TRUE	XL:EXACT.xlsx!Sheet1!C9
+EXACT	=EXACT(A10,B10)	#DIV/0!	XL:EXACT.xlsx!Sheet1!C10
+EXACT	=EXACT(A11,B11)	FALSE	XL:EXACT.xlsx!Sheet1!C11
+EXACT	=EXACT(A12,B12)	TRUE	XL:EXACT.xlsx!Sheet1!C12
+[grid]
+A1:A2	{"a";"B"}
+[cases]
+EXACT	=EXACT(A1:A2,{"a","b"})	{TRUE,FALSE;FALSE,FALSE}	DEF
+
+# FIND
+[grid]
+A2	"Ana"
+B2	"Banana"
+C2	1
+A3	"ana"
+B3	"Banana"
+C3	1
+A5	"ana"
+B5	"ana"
+C5	2
+A6	"Pen"
+B6	"Roger Penrose"
+C6	3
+A8	"Hola"
+B8	"你好 Hola"
+C8	1
+A9	"国"
+B9	"中国香港"
+C9	1
+A11	2
+B11	123
+C11	1
+A13	TRUE
+B13	3214
+C13	1
+A14	"Hey"
+B14	"Hey Jude"
+C14	0
+A17	TRUE
+B17	TRUE
+C17	1
+A18	"ns??i"
+B18	"Einstein"
+C18	1
+A29	"~"
+B29	"Hi ~Bang!"
+C29	1
+[cases]
+FIND	=FIND(A2,B2, C2)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!D2
+FIND	=FIND(A3,B3, C3)	2	XL:FIND_SEARCH.xlsx!Sheet1!D3
+FIND	=FIND(A5,B5, C5)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!D5
+FIND	=FIND(A6,B6, C6)	7	XL:FIND_SEARCH.xlsx!Sheet1!D6
+FIND	=FIND(A8,B8, C8)	4	XL:FIND_SEARCH.xlsx!Sheet1!D8
+FIND	=FIND(A9,B9, C9)	2	XL:FIND_SEARCH.xlsx!Sheet1!D9
+FIND	=FIND(A11,B11, C11)	2	XL:FIND_SEARCH.xlsx!Sheet1!D11
+FIND	=FIND(A13,B13, C13)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!D13
+FIND	=FIND(A14,B14, C14)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!D14
+FIND	=FIND(A17,B17, C17)	1	XL:FIND_SEARCH.xlsx!Sheet1!D17
+FIND	=FIND(A18,B18, C18)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!D18
+FIND	=FIND(A29,B29, C29)	4	XL:FIND_SEARCH.xlsx!Sheet1!D29
+[grid]
+[cases]
+FIND	=FIND("","")	1	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B7
+FIND	=FIND("",A3)	1	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B8
+FIND	=FIND("","abc",4)	4	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B9
+FIND	=FIND("","abc",5)	#VALUE!	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B11
+FIND	=FIND("",TRUE,5)	5	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B14
+FIND	=FIND("","日本",3)	3	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B17
+FIND	=FIND("c","abc",4)	#VALUE!	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B23
+[grid]
+A1	"Miriam McGovern"
+[cases]
+FIND	=FIND("M",A1)	1	LO
+FIND	=FIND("m",A1)	6	LO
+FIND	=FIND("M",A1,3)	8	LO
+FIND	=FIND("a","abc",)	#VALUE!	LO	an omitted start counts as 0
+FIND	=FIND({"i","r"},A1)	{2,3}	DEF
+
+# SEARCH
+[grid]
+A2	"Ana"
+B2	"Banana"
+C2	1
+A5	"ana"
+B5	"ana"
+C5	2
+A8	"Hola"
+B8	"你好 Hola"
+C8	1
+A11	2
+B11	123
+C11	1
+A13	TRUE
+B13	3214
+C13	1
+A14	"Hey"
+B14	"Hey Jude"
+C14	0
+A18	"ns??i"
+B18	"Einstein"
+C18	1
+A19	"国?港"
+B19	"中国香港"
+C19	1
+A20	"ns*i"
+B20	"Einstein"
+C20	1
+A21	"ns?i"
+B21	"Einstein"
+C21	1
+A22	"*~?"
+B22	"Late?"
+C22	1
+A23	"~?"
+B23	"Late?"
+C23	1
+A24	"La?"
+B24	"Late?"
+C24	1
+A25	"Lat???"
+B25	"Late"
+C25	1
+A26	"~*"
+B26	"Ho*la"
+C26	1
+A28	"~~"
+B28	"Hi ~Bang!"
+C28	1
+A29	"~"
+B29	"Hi ~Bang!"
+C29	1
+A30	"~"
+B30	"Hello"
+C30	1
+A31	"~d"
+B31	"My dear"
+C31	1
+A32	"~~*"
+B32	"Ho*la"
+C32	1
+[cases]
+SEARCH	=SEARCH(A2,B2, C2)	2	XL:FIND_SEARCH.xlsx!Sheet1!E2
+SEARCH	=SEARCH(A5,B5, C5)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E5
+SEARCH	=SEARCH(A8,B8, C8)	4	XL:FIND_SEARCH.xlsx!Sheet1!E8
+SEARCH	=SEARCH(A11,B11, C11)	2	XL:FIND_SEARCH.xlsx!Sheet1!E11
+SEARCH	=SEARCH(A13,B13, C13)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E13
+SEARCH	=SEARCH(A14,B14, C14)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E14
+SEARCH	=SEARCH(A18,B18, C18)	3	XL:FIND_SEARCH.xlsx!Sheet1!E18
+SEARCH	=SEARCH(A19,B19, C19)	2	XL:FIND_SEARCH.xlsx!Sheet1!E19
+SEARCH	=SEARCH(A20,B20, C20)	3	XL:FIND_SEARCH.xlsx!Sheet1!E20
+SEARCH	=SEARCH(A21,B21, C21)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E21
+SEARCH	=SEARCH(A22,B22, C22)	1	XL:FIND_SEARCH.xlsx!Sheet1!E22
+SEARCH	=SEARCH(A23,B23, C23)	5	XL:FIND_SEARCH.xlsx!Sheet1!E23
+SEARCH	=SEARCH(A24,B24, C24)	1	XL:FIND_SEARCH.xlsx!Sheet1!E24
+SEARCH	=SEARCH(A25,B25, C25)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E25
+SEARCH	=SEARCH(A26,B26, C26)	3	XL:FIND_SEARCH.xlsx!Sheet1!E26
+SEARCH	=SEARCH(A28,B28, C28)	4	XL:FIND_SEARCH.xlsx!Sheet1!E28
+SEARCH	=SEARCH(A29,B29, C29)	1	XL:FIND_SEARCH.xlsx!Sheet1!E29
+SEARCH	=SEARCH(A30,B30, C30)	1	XL:FIND_SEARCH.xlsx!Sheet1!E30
+SEARCH	=SEARCH(A31,B31, C31)	4	XL:FIND_SEARCH.xlsx!Sheet1!E31
+SEARCH	=SEARCH(A32,B32, C32)	#VALUE!	XL:FIND_SEARCH.xlsx!Sheet1!E32
+[grid]
+[cases]
+SEARCH	=SEARCH("","")	#VALUE!	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B24
+SEARCH	=SEARCH("","abc",4)	#VALUE!	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B25
+SEARCH	=SEARCH("","abc",3)	3	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B26
+SEARCH	=SEARCH("",A3)	#VALUE!	XL:FIND_SEARCH_issue_1881.xlsx!FIND_SEARCH!B27
+[grid]
+A2	"Statements"
+A3	"Profit Margin"
+A4	"margin"
+A5	"The ""boss"" is here."
+[cases]
+SEARCH	=SEARCH("e",A2,6)	7	MS
+SEARCH	=SEARCH(A4,A3)	8	MS
+SEARCH	=REPLACE(A3,SEARCH(A4,A3),6,"Amount")	"Profit Amount"	MS
+SEARCH	=SEARCH("""",A5)	5	MS
+SEARCH	=SEARCH("a","abc",)	#VALUE!	LO	an omitted start counts as 0
+SEARCH	=SEARCH(1,0.00001)	7	XL:FormulaEvalTestData.xls!EverythingTests!H1256	the number reads 0.00001
+SEARCH	=SEARCH("VIỆT","Tiếng Việt")	7	LO
+
+# FINDB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+FINDB	=FINDB("京",A1)	3	LO
+FINDB	=FINDB("都",A1,3)	5	LO
+FINDB	=FINDB("x",A1)	#VALUE!	LO
+[grid]
+[cases]
+FINDB	=FINDB("b","abc")	2	LO
+FINDB	=FINDB("B","abc")	#VALUE!	LO
+FINDB	=FINDB("b","abc",0)	#VALUE!	LO
+
+# SEARCHB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+SEARCHB	=SEARCHB("京",A1)	3	LO
+SEARCHB	=SEARCHB("都",A1,3)	5	LO
+[grid]
+[cases]
+SEARCHB	=SEARCHB("B","abc")	2	LO
+SEARCHB	=SEARCHB("x","abc")	#VALUE!	LO
+
+# LENB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+LENB	=LENB(A1)	6	LO
+LENB	=LENB("a東")	3	LO
+[grid]
+A1	#N/A
+[cases]
+LENB	=LENB("abc")	3	LO
+LENB	=LENB(A1)	#N/A	LO
+LENB	=LENB(A2)	0	LO
+
+# LEFTB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+LEFTB	=LEFTB(A1,4)	"東京"	LO
+LEFTB	=LEFTB(A1,3)	"東 "	LO	half a character becomes a space
+[grid]
+[cases]
+LEFTB	=LEFTB("abc",2)	"ab"	LO
+LEFTB	=LEFTB("abc")	"a"	LO
+LEFTB	=LEFTB("abc",-1)	#VALUE!	LO
+
+# RIGHTB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+RIGHTB	=RIGHTB(A1,4)	"京都"	LO
+RIGHTB	=RIGHTB(A1,3)	" 都"	LO
+[grid]
+[cases]
+RIGHTB	=RIGHTB("abc",2)	"bc"	LO
+RIGHTB	=RIGHTB("abc")	"c"	LO
+RIGHTB	=RIGHTB("abc",-1)	#VALUE!	LO
+
+# MIDB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+MIDB	=MIDB(A1,3,2)	"京"	LO
+MIDB	=MIDB(A1,3,4)	"京都"	LO
+[grid]
+[cases]
+MIDB	=MIDB("abcd",2,2)	"bc"	LO
+MIDB	=MIDB("abcd",0,2)	#VALUE!	LO
+MIDB	=MIDB("abcd",9,2)	""	LO
+
+# REPLACEB
+[grid]
+@locale	zh-CN
+A1	"東京都"
+[cases]
+REPLACEB	=REPLACEB(A1,3,2,"x")	"東x都"	LO
+[grid]
+[cases]
+REPLACEB	=REPLACEB("abcd",2,2,"x")	"axd"	LO
+REPLACEB	=REPLACEB("abcd",0,2,"x")	#VALUE!	LO
+
+# FIXED
+[grid]
+A2	1234.567
+A3	-1234.567
+A4	44.332
+[cases]
+FIXED	=FIXED(A2,1)	"1,234.6"	MS
+FIXED	=FIXED(A2,-1)	"1,230"	MS
+FIXED	=FIXED(A3,-1,TRUE)	"-1230"	MS
+FIXED	=FIXED(A4)	"44.33"	MS
+FIXED	=FIXED(1.5,0,TRUE)	"2"	XL:57003-FixedFunctionTestCaseData.xls!Code!B9
+FIXED	=FIXED("invalid")	#VALUE!	XL:57003-FixedFunctionTestCaseData.xls!Code!B16
+FIXED	=FIXED(1,"invalid")	#VALUE!	XL:57003-FixedFunctionTestCaseData.xls!Code!B17
+FIXED	=FIXED(60,-2,TRUE)	"100"	XL:57003-FixedFunctionTestCaseData.xls!Code!B22
+FIXED	=FIXED(10,-2,TRUE)	"0"	XL:57003-FixedFunctionTestCaseData.xls!Code!B23
+FIXED	=FIXED(99.9,0,TRUE)	"100"	XL:57003-FixedFunctionTestCaseData.xls!Code!B24
+FIXED	=FIXED(-0.001)	"0.00"	LO
+FIXED	=FIXED(1,128)	#VALUE!	MS	at most 127 decimals
+FIXED	=FIXED(A2:A3,0)	{"1,235";"-1,235"}	DEF
+[grid]
+@locale	vi-VN
+[cases]
+FIXED	=FIXED(1234.56789,2,FALSE)	"1.234,57"	XL:57003-FixedFunctionTestCaseData.xls!Code!B6	saved under a locale with the same separators
+FIXED	=FIXED(1234.56789,3)	"1.234,568"	XL:57003-FixedFunctionTestCaseData.xls!Code!B15	as above
+FIXED	=FIXED(1.23456789012345,15,TRUE)	"1,234567890123450"	XL:57003-FixedFunctionTestCaseData.xls!Code!B21	15 significant digits
+
+# JOIN
+[grid]
+A1:C1	{1,2,3}
+A3	#N/A
+[cases]
+JOIN	=JOIN(",",{1,2,3})	"1,2,3"	GS
+JOIN	=JOIN("-",A1:C1)	"1-2-3"	GS
+JOIN	=JOIN(" and-a ",{1,2,"1 2 3 4"})	"1 and-a 2 and-a 1 2 3 4"	GS
+JOIN	=JOIN("",A1:C1)	"123"	GS	an empty delimiter joins without a separator
+JOIN	=JOIN(",",A3,1)	#N/A	DEF
+
+# SPLIT
+[grid]
+A1	"a b"
+[cases]
+SPLIT	=SPLIT("1,2,3",",")	{1,2,3}	GS
+SPLIT	=SPLIT("Alas, poor Yorick"," ")	{"Alas,","poor","Yorick"}	GS
+SPLIT	=SPLIT(A1," ")	{"a","b"}	GS
+SPLIT	=SPLIT("a-b_c","-_")	{"a","b","c"}	GS	each character of the delimiter splits
+SPLIT	=SPLIT("a-_b-c","-_",FALSE)	{"a","b-c"}	GS	only the whole delimiter splits
+SPLIT	=SPLIT("a,,b",",")	{"a","b"}	GS	consecutive delimiters count as one
+SPLIT	=SPLIT("a,,b",",",TRUE,FALSE)	{"a","","b"}	GS
+
+# LEFT
+[grid]
+A2	"A wonderful world"
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+A18	"A Wonderful World"
+C18	3.7
+A22	"A Wonderful World"
+[cases]
+LEFT	=LEFT(A2)	"A"	XL:STRING_HANDLING.xlsx!Sheet1!E2
+LEFT	=LEFT(A2,3)	"A w"	XL:STRING_HANDLING.xlsx!Sheet1!F2
+LEFT	=LEFT(A2,100)	"A wonderful world"	XL:STRING_HANDLING.xlsx!Sheet1!G2
+LEFT	=LEFT(A2, -1)	#VALUE!	XL:STRING_HANDLING.xlsx!Sheet1!H2
+LEFT	=LEFT(A4,3)	"園田 "	XL:STRING_HANDLING.xlsx!Sheet1!F4
+LEFT	=LEFT(A5)	"1"	XL:STRING_HANDLING.xlsx!Sheet1!E5
+LEFT	=LEFT(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!E7
+LEFT	=LEFT(A9)	""	XL:STRING_HANDLING.xlsx!Sheet1!E9
+LEFT	=LEFT(A18,C18)	"A W"	XL:STRING_HANDLING.xlsx!Sheet1!F18
+LEFT	=LEFT(A22,C22)	""	XL:STRING_HANDLING.xlsx!Sheet1!F22
+[grid]
+A2	"Sale Price"
+A3	"Sweden"
+[cases]
+LEFT	=LEFT(A2,4)	"Sale"	MS
+LEFT	=LEFT(A3)	"S"	MS
+LEFT	=LEFT("Calc",)	""	LO	an omitted value counts as 0
+LEFT	=LEFT("Tiếng Việt",5)	"Tiếng"	LO
+LEFT	=LEFT(A2:A3,2)	{"Sa";"Sw"}	DEF
+
+# LEN
+[grid]
+A2	"A wonderful world"
+A3	"Hello     "
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+[cases]
+LEN	=LEN(A2)	17	XL:STRING_HANDLING.xlsx!Sheet1!B2
+LEN	=LEN(A3)	10	XL:STRING_HANDLING.xlsx!Sheet1!B3
+LEN	=LEN(A4)	7	XL:STRING_HANDLING.xlsx!Sheet1!B4
+LEN	=LEN(A5)	3	XL:STRING_HANDLING.xlsx!Sheet1!B5
+LEN	=LEN(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!B7
+LEN	=LEN(A9)	0	XL:STRING_HANDLING.xlsx!Sheet1!B9
+[grid]
+A1	0.1
+A2	TRUE
+A3	-1.5
+[cases]
+LEN	=LEN(A1/3)	18	LO	0.0333333333333333: 15 significant digits
+LEN	=LEN(A2)	4	DEF	TRUE
+LEN	=LEN(A3)	4	LO
+LEN	=LEN("Tiếng Việt")	10	LO
+LEN	=LEN(A1:A2)	{3;4}	DEF
+
+# LOWER
+[grid]
+A2	"A wonderful world"
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+[cases]
+LOWER	=LOWER(A2)	"a wonderful world"	XL:STRING_HANDLING.xlsx!Sheet1!C2
+LOWER	=LOWER(A4)	"園田 直子  "	XL:STRING_HANDLING.xlsx!Sheet1!C4
+LOWER	=LOWER(A5)	"123"	XL:STRING_HANDLING.xlsx!Sheet1!C5
+LOWER	=LOWER(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!C7
+LOWER	=LOWER(A9)	""	XL:STRING_HANDLING.xlsx!Sheet1!C9
+[grid]
+A15	"AİB"
+A16	"ΑΣ"
+A17	"hello WORLD"
+[cases]
+LOWER	=LOWER(A15)	"aib"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C15
+LOWER	=LOWER(A16)	"ας"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C16
+LOWER	=LOWER(A17)	"hello world"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C17
+[grid]
+A1	TRUE
+[cases]
+LOWER	=LOWER("TIẾNG VIỆT ĐẸP")	"tiếng việt đẹp"	LO
+LOWER	=LOWER(A1)	"true"	DEF
+
+# UPPER
+[grid]
+A2	"A wonderful world"
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+[cases]
+UPPER	=UPPER(A2)	"A WONDERFUL WORLD"	XL:STRING_HANDLING.xlsx!Sheet1!D2
+UPPER	=UPPER(A4)	"園田 直子  "	XL:STRING_HANDLING.xlsx!Sheet1!D4
+UPPER	=UPPER(A5)	"123"	XL:STRING_HANDLING.xlsx!Sheet1!D5
+UPPER	=UPPER(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!D7
+UPPER	=UPPER(A9)	""	XL:STRING_HANDLING.xlsx!Sheet1!D9
+[grid]
+A2	"straße"
+A3	"ﬁx"
+A4	"ŉ"
+A5	"ǆ"
+A6	"hello WORLD"
+[cases]
+UPPER	=UPPER(A2)	"STRAßE"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C2
+UPPER	=UPPER(A3)	"ﬁX"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C3
+UPPER	=UPPER(A4)	"ŉ"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C4
+UPPER	=UPPER(A5)	"Ǆ"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C5
+UPPER	=UPPER(A6)	"HELLO WORLD"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C6
+UPPER	=UPPER(NA())	#N/A	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C22
+[grid]
+[cases]
+UPPER	=UPPER("tiếng việt đẹp")	"TIẾNG VIỆT ĐẸP"	LO
+UPPER	=UPPER(TRUE)	"TRUE"	DEF
+
+# PROPER
+[grid]
+A1	"democracy dies in the shadows"
+A3	"1 gentelman 3 links"
+A4	"三体"
+[cases]
+PROPER	=PROPER(A1)	"Democracy Dies In The Shadows"	XL:PROPER.xlsx!Sheet1!B1
+PROPER	=PROPER(A3)	"1 Gentelman 3 Links"	XL:PROPER.xlsx!Sheet1!B3
+PROPER	=PROPER(A4)	"三体"	XL:PROPER.xlsx!Sheet1!B4
+PROPER	=PROPER(A5)	""	XL:PROPER.xlsx!Sheet1!B5
+[grid]
+A8	"ß"
+A9	"ﬁsh"
+A10	"aß ßa"
+A11	"straße"
+A12	"xİ"
+A13	"ǆx"
+A14	"it's a test"
+[cases]
+PROPER	=PROPER(A8)	"ß"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C8
+PROPER	=PROPER(A9)	"ﬁsh"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C9
+PROPER	=PROPER(A10)	"Aß ßa"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C10
+PROPER	=PROPER(A11)	"Straße"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C11
+PROPER	=PROPER(A12)	"Xi"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C12
+PROPER	=PROPER(A13)	"Ǆx"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C13
+PROPER	=PROPER(A14)	"It'S A Test"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C14
+PROPER	=PROPER(TRUE)	"True"	XL:UPPER_LOWER_issue_1823.xlsx!UPPER_LOWER!C21
+[grid]
+A2:A4	{"this is a TITLE";"2-way street";"76BudGet"}
+A5	#N/A
+[cases]
+PROPER	=PROPER(A2:A4)	{"This Is A Title";"2-Way Street";"76Budget"}	MS
+PROPER	=PROPER("tiếng VIỆT đẹp")	"Tiếng Việt Đẹp"	LO
+PROPER	=PROPER(A5)	#N/A	LO
+
+# MID
+[grid]
+A16	"A Wonderful World"
+B16	1
+C16	3
+A17	"A Wonderful World"
+B17	3
+C17	100
+A18	"A Wonderful World"
+B18	0
+C18	3.7
+A19	"A Wonderful World"
+B19	1.3
+C19	7.3
+A20	"A Wonderful World"
+B20	10
+C20	0
+A21	"A Wonderful World"
+B21	2
+C21	-3
+A22	"A Wonderful World"
+A23	"A Wonderful World"
+B23	#DIV/0!
+C23	0
+A24	"A Wonderful World"
+B24	1
+[cases]
+MID	=MID(A16,B16,C16)	"A W"	XL:STRING_HANDLING.xlsx!Sheet1!D16
+MID	=MID(A17,B17,C17)	"Wonderful World"	XL:STRING_HANDLING.xlsx!Sheet1!D17
+MID	=MID(A18,B18,C18)	#VALUE!	XL:STRING_HANDLING.xlsx!Sheet1!D18
+MID	=MID(A19,B19,C19)	"A Wonde"	XL:STRING_HANDLING.xlsx!Sheet1!D19
+MID	=MID(A20,B20,C20)	""	XL:STRING_HANDLING.xlsx!Sheet1!D20
+MID	=MID(A21,B21,C21)	#VALUE!	XL:STRING_HANDLING.xlsx!Sheet1!D21
+MID	=MID(A22,B22,C22)	#VALUE!	XL:STRING_HANDLING.xlsx!Sheet1!D22
+MID	=MID(A23,B23,C23)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!D23
+MID	=MID(A24,B24,C24)	""	XL:STRING_HANDLING.xlsx!Sheet1!D24
+[grid]
+A2	"Fluid Flow"
+[cases]
+MID	=MID(A2,1,5)	"Fluid"	MS
+MID	=MID(A2,7,20)	"Flow"	MS
+MID	=MID(A2,20,5)	""	MS
+MID	=MID("abc",2,)	""	LO	an omitted value counts as 0
+MID	=MID("abc",{1,2,3},1)	{"a","b","c"}	DEF
+
+# RIGHT
+[grid]
+A2	"A wonderful world"
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+[cases]
+RIGHT	=RIGHT(A2)	"d"	XL:STRING_HANDLING.xlsx!Sheet1!J2
+RIGHT	=RIGHT(A2,3)	"rld"	XL:STRING_HANDLING.xlsx!Sheet1!K2
+RIGHT	=RIGHT(A2,100)	"A wonderful world"	XL:STRING_HANDLING.xlsx!Sheet1!L2
+RIGHT	=RIGHT(A2,-2)	#VALUE!	XL:STRING_HANDLING.xlsx!Sheet1!M2
+RIGHT	=RIGHT(A4,3)	"子  "	XL:STRING_HANDLING.xlsx!Sheet1!K4
+RIGHT	=RIGHT(A5)	"3"	XL:STRING_HANDLING.xlsx!Sheet1!J5
+RIGHT	=RIGHT(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!J7
+RIGHT	=RIGHT(A9)	""	XL:STRING_HANDLING.xlsx!Sheet1!J9
+[grid]
+A2:A3	{"Sale Price";"Stock Number"}
+[cases]
+RIGHT	=RIGHT(A2,5)	"Price"	MS
+RIGHT	=RIGHT(A3)	"r"	MS
+RIGHT	=RIGHT("Calc",)	""	LO	an omitted value counts as 0
+RIGHT	=RIGHT(A2:A3,2)	{"ce";"er"}	DEF
+
+# NUMBERVALUE
+[grid]
+[cases]
+NUMBERVALUE	=NUMBERVALUE("")	0	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D2
+NUMBERVALUE	=NUMBERVALUE(A1)	0	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D3
+NUMBERVALUE	=NUMBERVALUE(" 3 000 ")	3000	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D4
+NUMBERVALUE	=NUMBERVALUE("3"&CHAR(9)&"000")	3000	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D5
+NUMBERVALUE	=NUMBERVALUE("3"&CHAR(10)&"000")	3000	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D6
+NUMBERVALUE	=NUMBERVALUE("3"&CHAR(160)&"000")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D7
+NUMBERVALUE	=NUMBERVALUE("1.234,5",",;",".;")	1234.5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D8
+NUMBERVALUE	=NUMBERVALUE("1.000,5")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D9
+NUMBERVALUE	=NUMBERVALUE("1,000.5")	1000.5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D10
+NUMBERVALUE	=NUMBERVALUE("1,0,0.5")	100.5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D11
+NUMBERVALUE	=NUMBERVALUE("1.5.5")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D12
+NUMBERVALUE	=NUMBERVALUE("1 000",".","")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D13
+NUMBERVALUE	=NUMBERVALUE("1,5",",",",")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D14
+NUMBERVALUE	=NUMBERVALUE("1,5","","")	#VALUE!	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D15
+NUMBERVALUE	=NUMBERVALUE("9%%")	0.0009	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D16
+NUMBERVALUE	=NUMBERVALUE("9 %")	0.09	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D17
+NUMBERVALUE	=NUMBERVALUE("%")	0	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D18
+NUMBERVALUE	=NUMBERVALUE(" ")	0	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D19
+NUMBERVALUE	=NUMBERVALUE(".5")	0.5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D20
+NUMBERVALUE	=NUMBERVALUE("5.")	5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D21
+NUMBERVALUE	=NUMBERVALUE("-1,000.5")	-1000.5	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D22
+NUMBERVALUE	=NUMBERVALUE("1e3")	1000	XL:NUMBERVALUE.xlsx!NUMBERVALUE!D23
+[grid]
+A1	12.5
+A2	TRUE
+[cases]
+NUMBERVALUE	=NUMBERVALUE("2.500,27",",",".")	2500.27	MS
+NUMBERVALUE	=NUMBERVALUE("3.5%")	0.035	MS
+NUMBERVALUE	=NUMBERVALUE(A1)	12.5	DEF	a number stays
+NUMBERVALUE	=NUMBERVALUE("-2.5E-3",".")	-0.0025	LO
+NUMBERVALUE	=NUMBERVALUE("abc")	#VALUE!	MS	an argument is not valid
+NUMBERVALUE	=NUMBERVALUE("inf")	#VALUE!	XL:arithmetic.xlsx!Sheet2!A4
+NUMBERVALUE	=NUMBERVALUE(NA())	#N/A	LO
+[grid]
+@locale	vi-VN
+[cases]
+NUMBERVALUE	=NUMBERVALUE("2.500,27")	2500.27	MS	separators default to those of the locale
+NUMBERVALUE	=NUMBERVALUE("2,500.27",".",",")	2500.27	MS	given separators win over the locale
+
+# REGEXEXTRACT
+[grid]
+A2	"DylanWilliams"
+A3	"Sonia Rees (378) 555-4195"
+A5:A6	{"ab12";"cd34"}
+[cases]
+REGEXEXTRACT	=REGEXEXTRACT(A2,"[A-Z][a-z]+")	"Dylan"	DEF	example of the Microsoft page, which shows the result only as a picture
+REGEXEXTRACT	=REGEXEXTRACT(A2,"[A-Z][a-z]+",1)	{"Dylan","Williams"}	MS	all matches
+REGEXEXTRACT	=REGEXEXTRACT(A3,"[0-9()]+ [0-9-]+")	"(378) 555-4195"	DEF	example of the Microsoft page, which shows the result only as a picture
+REGEXEXTRACT	=REGEXEXTRACT(A3,"([A-Za-z]+) ([A-Za-z]+)",2)	{"Sonia","Rees"}	MS	capturing groups of the first match
+REGEXEXTRACT	=REGEXEXTRACT("LonelyPlanet","[A-Z][a-z]+",1)	{"Lonely","Planet"}	XL:REGEX.xlsx!REGEXEXTRACT!A4
+REGEXEXTRACT	=REGEXEXTRACT("My favorite number is 241, but my friend's is 17","\d+")	"241"	GS
+REGEXEXTRACT	=REGEXEXTRACT("ABC","b",0,1)	"B"	MS	1 ignores case
+REGEXEXTRACT	=REGEXEXTRACT(A5:A6,"[0-9]+")	{"12";"34"}	DEF
+REGEXEXTRACT	=REGEXEXTRACT("a","(")	#VALUE!	DEF	not a pattern
+
+# REGEXMATCH
+[grid]
+A1	"Spreadsheets"
+[cases]
+REGEXMATCH	=REGEXMATCH(A1,"S.r")	TRUE	GS
+REGEXMATCH	=REGEXMATCH(A1,"s.r")	FALSE	GS	case-sensitive
+REGEXMATCH	=REGEXMATCH(A1,"^sheet")	FALSE	DEF
+REGEXMATCH	=REGEXMATCH(A1,{"^S","x"})	{TRUE,FALSE}	DEF
+REGEXMATCH	=REGEXMATCH(NA(),"a")	#N/A	DEF
+
+# REGEXREPLACE
+[grid]
+A2	"SoniaBrown"
+A3	"JamesBond"
+[cases]
+REGEXREPLACE	=REGEXREPLACE(A2,"([A-Z][a-z]+)([A-Z][a-z]+)","$2, $1")	"Brown, Sonia"	DEF	example of the Microsoft page, which shows the result only as a picture
+REGEXREPLACE	=REGEXREPLACE(A3,"([A-Z][a-z]+)([A-Z][a-z]+)","$2, $1 $2")	"Bond, James Bond"	XL:REGEX.xlsx!REGEXREPLACE!B3
+REGEXREPLACE	=REGEXREPLACE("a1b2c3","[0-9]","#")	"a#b#c#"	MS	all occurrences by default
+REGEXREPLACE	=REGEXREPLACE("a1b2c3","[0-9]","#",2)	"a1b#c3"	MS	only the second
+REGEXREPLACE	=REGEXREPLACE("a1b2c3","[0-9]","#",-1)	"a1b2c#"	MS	negative counts from the end
+REGEXREPLACE	=REGEXREPLACE("aAa","A","x",0,1)	"xxx"	MS	1 ignores case
+REGEXREPLACE	=REGEXREPLACE("abc","z","x")	"abc"	DEF
+
+# REGEXTEST
+[grid]
+A1	"alfalfa"
+A3:A4	{"ab12";"cd34"}
+[cases]
+REGEXTEST	=REGEXTEST(A1,"a")	TRUE	MS
+REGEXTEST	=REGEXTEST(A1,"[a-z]")	TRUE	MS
+REGEXTEST	=REGEXTEST(A1,"[A-Z]")	FALSE	MS
+REGEXTEST	=REGEXTEST(A1,"[A-Z]",1)	TRUE	MS	1 ignores case
+REGEXTEST	=REGEXTEST(A1,"[0-9]")	FALSE	MS
+REGEXTEST	=REGEXTEST(A3:A4,{"12","CD"},1)	{TRUE,FALSE;FALSE,TRUE}	DEF
+[grid]
+A1	"Mr. Sherlock Holmes"
+[cases]
+REGEXTEST	=REGEXTEST(A1, "[A-Z]")	TRUE	XL:REGEX.xlsx!REGEXTEST!A2
+REGEXTEST	=REGEXTEST(A1, "[A-Z]her")	TRUE	XL:REGEX.xlsx!REGEXTEST!A3
+REGEXTEST	=REGEXTEST(A1, "[0-9]+")	FALSE	XL:REGEX.xlsx!REGEXTEST!A4
+
+# REPLACE
+[grid]
+A2	"abcdefghijk"
+A3	2009
+A4	123456
+A5	#DIV/0!
+[cases]
+REPLACE	=REPLACE(A2,6,5,"*")	"abcde*k"	MS
+REPLACE	=REPLACE(A3,3,2,"10")	"2010"	MS
+REPLACE	=REPLACE(A4,1,3,"@")	"@456"	MS
+REPLACE	=REPLACE("abcdef",3,2,)	"abef"	LO
+REPLACE	=REPLACE("abc",10,2,"x")	"abcx"	LO
+REPLACE	=REPLACE("abc",0,1,"x")	#VALUE!	LO
+REPLACE	=REPLACE("abc",1,-1,"x")	#VALUE!	LO
+REPLACE	=REPLACE("abc",2,0,"x")	"axbc"	LO
+REPLACE	=REPLACE(A5,1,1,"x")	#DIV/0!	LO
+[grid]
+[cases]
+REPLACE	=REPLACE("abc", "NaN", 1, "x")	#VALUE!	XL:MID_LEFT_RIGHT_arrays.xlsx!Sheet1!A40
+
+# REPT
+[grid]
+A2	"Qwery"
+B2	3
+A3	"Qwery"
+B3	-1
+A4	"Qwery"
+B4	0
+A5	"Qwery"
+B5	2.3
+A6	"Qwery"
+B6	0.2
+A7	"Qwery"
+B7	TRUE
+A8	"Qwery"
+B8	FALSE
+A9	"Qwery"
+B9	1.999
+B10	3
+A11	"Qwery"
+B11	"hello"
+A12	#N/A
+B12	"hello"
+A13	"Qwery"
+B13	#DIV/0!
+A14	123
+B14	2
+A15	TRUE
+B15	2
+A16	"Hwllo"
+B16	123456789
+[cases]
+REPT	=REPT(A2,B2)	"QweryQweryQwery"	XL:REPT.xlsx!Sheet1!C2
+REPT	=REPT(A3,B3)	#VALUE!	XL:REPT.xlsx!Sheet1!C3
+REPT	=REPT(A4,B4)	""	XL:REPT.xlsx!Sheet1!C4
+REPT	=REPT(A5,B5)	"QweryQwery"	XL:REPT.xlsx!Sheet1!C5
+REPT	=REPT(A6,B6)	""	XL:REPT.xlsx!Sheet1!C6
+REPT	=REPT(A7,B7)	"Qwery"	XL:REPT.xlsx!Sheet1!C7
+REPT	=REPT(A8,B8)	""	XL:REPT.xlsx!Sheet1!C8
+REPT	=REPT(A9,B9)	"Qwery"	XL:REPT.xlsx!Sheet1!C9
+REPT	=REPT(A10,B10)	""	XL:REPT.xlsx!Sheet1!C10
+REPT	=REPT(A11,B11)	#VALUE!	XL:REPT.xlsx!Sheet1!C11
+REPT	=REPT(A12,B12)	#N/A	XL:REPT.xlsx!Sheet1!C12
+REPT	=REPT(A13,B13)	#DIV/0!	XL:REPT.xlsx!Sheet1!C13
+REPT	=REPT(A14,B14)	"123123"	XL:REPT.xlsx!Sheet1!C14
+REPT	=REPT(A15,B15)	"TRUETRUE"	XL:REPT.xlsx!Sheet1!C15
+REPT	=REPT(A16,B16)	#VALUE!	XL:REPT.xlsx!Sheet1!C16
+[grid]
+[cases]
+REPT	=REPT("*-",3)	"*-*-*-"	MS
+REPT	=REPT("-",10)	"----------"	MS
+REPT	=REPT("a",{1,2})	{"a","aa"}	DEF
+REPT	=LEN(REPT("a",32767))	32767	MS	longest result
+REPT	=REPT("a",32768)	#VALUE!	MS
+
+# SUBSTITUTE
+[grid]
+A2	"My old fears"
+B2	"old"
+C2	"new"
+D2	1
+A3	"My old, very old fears"
+B3	"old"
+C3	"new"
+A4	"My old, very old fears"
+B4	"old"
+C4	"new"
+D4	0
+A5	"My old, very old fears"
+B5	"old"
+C5	"new"
+D5	-1
+A6	"My old, very old fears"
+B6	"old"
+C6	"new"
+D6	3
+A7	"My old, very old fears"
+B7	"OLD"
+C7	"new"
+D7	1
+A9	"My old, very old fears"
+B9	""
+C9	"new"
+D9	1
+A11	"My old, very old fears"
+B11	"old"
+A13	"My old, very old fears"
+B13	"old"
+C13	"new"
+D13	"qwerty"
+A14	"My old, very old fears"
+B14	"old"
+C14	"new"
+D14	2
+A15	"My old, very old fears"
+B15	#DIV/0!
+C15	"new"
+D15	1
+B16	"old"
+C16	"new"
+D16	1
+A17	123
+B17	2
+C17	"qwerty"
+D17	1
+[cases]
+SUBSTITUTE	=SUBSTITUTE(A2,B2,C2,D2)	"My new fears"	XL:SUBSTITUTE.xlsx!Sheet1!E2
+SUBSTITUTE	=SUBSTITUTE(A3,B3,C3)	"My new, very new fears"	XL:SUBSTITUTE.xlsx!Sheet1!F3
+SUBSTITUTE	=SUBSTITUTE(A4,B4,C4,D4)	#VALUE!	XL:SUBSTITUTE.xlsx!Sheet1!E4
+SUBSTITUTE	=SUBSTITUTE(A5,B5,C5,D5)	#VALUE!	XL:SUBSTITUTE.xlsx!Sheet1!E5
+SUBSTITUTE	=SUBSTITUTE(A6,B6,C6,D6)	"My old, very old fears"	XL:SUBSTITUTE.xlsx!Sheet1!E6
+SUBSTITUTE	=SUBSTITUTE(A7,B7,C7,D7)	"My old, very old fears"	XL:SUBSTITUTE.xlsx!Sheet1!E7
+SUBSTITUTE	=SUBSTITUTE(A9,B9,C9,D9)	"My old, very old fears"	XL:SUBSTITUTE.xlsx!Sheet1!E9
+SUBSTITUTE	=SUBSTITUTE(A11,B11,C11)	"My , very  fears"	XL:SUBSTITUTE.xlsx!Sheet1!F11
+SUBSTITUTE	=SUBSTITUTE(A13,B13,C13,D13)	#VALUE!	XL:SUBSTITUTE.xlsx!Sheet1!E13
+SUBSTITUTE	=SUBSTITUTE(A14,B14,C14,D14)	"My old, very new fears"	XL:SUBSTITUTE.xlsx!Sheet1!E14
+SUBSTITUTE	=SUBSTITUTE(A15,B15,C15,D15)	#DIV/0!	XL:SUBSTITUTE.xlsx!Sheet1!E15
+SUBSTITUTE	=SUBSTITUTE(A16,B16,C16,D16)	""	XL:SUBSTITUTE.xlsx!Sheet1!E16
+SUBSTITUTE	=SUBSTITUTE(A17,B17,C17,D17)	"1qwerty3"	XL:SUBSTITUTE.xlsx!Sheet1!E17
+[grid]
+A1	"a-b-c"
+A2	TRUE
+A5	"1"
+[cases]
+SUBSTITUTE	=SUBSTITUTE("a-b-c","-","+",TRUE)	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B8
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+",A2)	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B10
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+",A4)	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B12
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+",A5)	"a+b-c"	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B13
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+",1.9)	"a+b-c"	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B20
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+","TRUE")	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B22
+SUBSTITUTE	=SUBSTITUTE("a-b-c","","+",TRUE)	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B23
+SUBSTITUTE	=SUBSTITUTE("a-b-c","","+",1)	"a-b-c"	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B24
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+")	"a+b+c"	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B28
+SUBSTITUTE	=SUBSTITUTE(A1,"-","+",)	#VALUE!	XL:SUBSTITUTE_issue_1889.xlsx!SUBSTITUTE!B29
+[grid]
+A2	"Sales Data"
+A3	"Quarter 1, 2008"
+A4	"Quarter 1, 2011"
+[cases]
+SUBSTITUTE	=SUBSTITUTE(A2,"Sales","Cost")	"Cost Data"	MS
+SUBSTITUTE	=SUBSTITUTE(A3,"1","2",1)	"Quarter 2, 2008"	MS
+SUBSTITUTE	=SUBSTITUTE(A4,"1","2",3)	"Quarter 1, 2012"	MS
+SUBSTITUTE	=SUBSTITUTE("aaa","aa","b")	"ba"	LO
+
+# T
+[grid]
+A3	"123"
+A4	123
+A5	"qwerty"
+A6	TRUE
+A7	#DIV/0!
+A8	"1e-5"
+[cases]
+T	=T(A2)	""	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B2
+T	=T(A3)	"123"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B3
+T	=T(A4)	""	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B4
+T	=T(A5)	"qwerty"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B5
+T	=T(A6)	""	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B6
+T	=T(A7)	#DIV/0!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B7
+T	=T(A8)	"1e-5"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!B8
+[grid]
+A2:A4	{"Rainfall";19;TRUE}
+[cases]
+T	=T(A2)	"Rainfall"	MS
+T	=T(A3)	""	MS
+T	=T(A4)	""	MS
+T	=T("abc")	"abc"	LO
+
+# TEXT
+[grid]
+A2	1234.567
+A3	0.285
+A4	4.34
+A5	12200000
+A6	1234567898
+A7	1234
+A8	#N/A
+[cases]
+TEXT	=TEXT(A2,"$#,##0.00")	"$1,234.57"	MS
+TEXT	=TEXT(A3,"0.0%")	"28.5%"	MS
+TEXT	=TEXT(A4,"# ?/?")	"4 1/3"	MS
+TEXT	=TRIM(TEXT(0.34,"# ?/?"))	"1/3"	MS
+TEXT	=TEXT(A5,"0.00E+00")	"1.22E+07"	MS
+TEXT	=TEXT(A6,"[<=9999999]###-####;(###) ###-####")	"(123) 456-7898"	MS
+TEXT	=TEXT(A7,"0000000")	"0001234"	MS
+TEXT	=TEXT(A8,"0")	#N/A	LO
+TEXT	=TEXT(A9,"0.0")	"0.0"	LO	a blank cell is 0
+TEXT	=TEXT("12:30","h:mm AM/PM")	"12:30 PM"	LO	text that reads as a time
+TEXT	=TEXT("abc","0.00")	"abc"	LO
+TEXT	=TEXT("abc","0;-0;@!")	"abc!"	LO
+TEXT	=TEXT(5,"")	""	LO
+TEXT	=TEXT(-0.3,"0;-0")	"-0"	LO
+TEXT	=TEXT(-0.001,"#,##0.00;(#,##0.00)")	"(0.00)"	LO
+TEXT	=TEXT(12.5,"General"" kg""")	"12.5 kg"	LO
+TEXT	=TEXT(5,"0 days")	#VALUE!	LO	date letters mixed with digits
+TEXT	=TEXT({1,2},"00")	{"01","02"}	DEF
+[grid]
+B2	"0"
+C2	"0.00"
+D2	"#,##0"
+E2	"#,##0_);(#,##0)"
+F2	"$#,##0_);($#,##0)"
+G2	"00-00-00-00"
+H2	"General"
+I2	"[Red]#.#"
+J2	"#,#.00 ""Millions!"""
+K2	"0.00%"
+L2	"#,##,, ""Millions"""
+M2	"0.00E+0"
+A3	12
+A4	0.3333333333333333
+A5	12345.6789
+A7	-0.3333333333333333
+A9	0
+A10	123456789012
+A12	1.23456e+19
+A20	-1e-08
+[cases]
+TEXT	=TEXT($A3,B$2)	"12"	XL:TEXT.xlsx!NUMBERS!B3
+TEXT	=TEXT($A3,C$2)	"12.00"	XL:TEXT.xlsx!NUMBERS!C3
+TEXT	=TEXT($A3,D$2)	"12"	XL:TEXT.xlsx!NUMBERS!D3
+TEXT	=TEXT($A3,E$2)	"12 "	XL:TEXT.xlsx!NUMBERS!E3
+TEXT	=TEXT($A3,F$2)	"$12 "	XL:TEXT.xlsx!NUMBERS!F3
+TEXT	=TEXT($A3,G$2)	"00-00-00-12"	XL:TEXT.xlsx!NUMBERS!G3
+TEXT	=TEXT($A3,H$2)	"12"	XL:TEXT.xlsx!NUMBERS!H3
+TEXT	=TEXT($A3,I$2)	"12."	XL:TEXT.xlsx!NUMBERS!I3
+TEXT	=TEXT($A3,J$2)	"12.00 Millions!"	XL:TEXT.xlsx!NUMBERS!J3
+TEXT	=TEXT($A3,K$2)	"1200.00%"	XL:TEXT.xlsx!NUMBERS!K3
+TEXT	=TEXT($A3,M$2)	"1.20E+1"	XL:TEXT.xlsx!NUMBERS!M3
+TEXT	=TEXT($A4,B$2)	"0"	XL:TEXT.xlsx!NUMBERS!B4
+TEXT	=TEXT($A4,C$2)	"0.33"	XL:TEXT.xlsx!NUMBERS!C4
+TEXT	=TEXT($A4,D$2)	"0"	XL:TEXT.xlsx!NUMBERS!D4
+TEXT	=TEXT($A4,E$2)	"0 "	XL:TEXT.xlsx!NUMBERS!E4
+TEXT	=TEXT($A4,F$2)	"$0 "	XL:TEXT.xlsx!NUMBERS!F4
+TEXT	=TEXT($A4,G$2)	"00-00-00-00"	XL:TEXT.xlsx!NUMBERS!G4
+TEXT	=TEXT($A4,H$2)	"0.333333333"	XL:TEXT.xlsx!NUMBERS!H4
+TEXT	=TEXT($A4,I$2)	".3"	XL:TEXT.xlsx!NUMBERS!I4
+TEXT	=TEXT($A4,J$2)	".33 Millions!"	XL:TEXT.xlsx!NUMBERS!J4
+TEXT	=TEXT($A4,K$2)	"33.33%"	XL:TEXT.xlsx!NUMBERS!K4
+TEXT	=TEXT($A4,M$2)	"3.33E-1"	XL:TEXT.xlsx!NUMBERS!M4
+TEXT	=TEXT($A5,B$2)	"12346"	XL:TEXT.xlsx!NUMBERS!B5
+TEXT	=TEXT($A5,C$2)	"12345.68"	XL:TEXT.xlsx!NUMBERS!C5
+TEXT	=TEXT($A5,D$2)	"12,346"	XL:TEXT.xlsx!NUMBERS!D5
+TEXT	=TEXT($A5,E$2)	"12,346 "	XL:TEXT.xlsx!NUMBERS!E5
+TEXT	=TEXT($A5,F$2)	"$12,346 "	XL:TEXT.xlsx!NUMBERS!F5
+TEXT	=TEXT($A5,G$2)	"00-01-23-46"	XL:TEXT.xlsx!NUMBERS!G5
+TEXT	=TEXT($A5,H$2)	"12345.6789"	XL:TEXT.xlsx!NUMBERS!H5
+TEXT	=TEXT($A5,I$2)	"12345.7"	XL:TEXT.xlsx!NUMBERS!I5
+TEXT	=TEXT($A5,J$2)	"12,345.68 Millions!"	XL:TEXT.xlsx!NUMBERS!J5
+TEXT	=TEXT($A5,K$2)	"1234567.89%"	XL:TEXT.xlsx!NUMBERS!K5
+TEXT	=TEXT($A5,M$2)	"1.23E+4"	XL:TEXT.xlsx!NUMBERS!M5
+TEXT	=TEXT($A7,B$2)	"0"	XL:TEXT.xlsx!NUMBERS!B7
+TEXT	=TEXT($A9,B$2)	"0"	XL:TEXT.xlsx!NUMBERS!B9
+TEXT	=TEXT($A10,H$2)	"1.23457E+11"	XL:TEXT.xlsx!NUMBERS!H10
+TEXT	=TEXT($A10,L$2)	"123,457 Millions"	XL:TEXT.xlsx!NUMBERS!L10
+TEXT	=TEXT($A12,B$2)	"12345600000000000000"	XL:TEXT.xlsx!NUMBERS!B12
+TEXT	=TEXT($A20,H$2)	"-0.00000001"	XL:TEXT.xlsx!NUMBERS!H20
+TEXT	=TEXT($A12,K$2)	"1234560000000000000000.00%"	XL:TEXT.xlsx!NUMBERS!K12
+TEXT	=TEXT($A20,K$2)	"0.00%"	XL:TEXT.xlsx!NUMBERS!K20
+[grid]
+B1	"m/d/y"
+C1	"dd/mm--yy"
+D1	"ddd--/--mmm--/++yyy"
+E1	"dddd/mmmm/yyyyy"
+F1	"ddddd/mmmmm/yyyyy"
+G1	"mm###"
+A2	41181
+A3	41304
+A8	41919
+A17	222
+A24	2958465
+A26	-1
+[cases]
+TEXT	=TEXT($A3,B$1)	"1/30/13"	XL:TEXT.xlsx!DATES!B3
+TEXT	=TEXT($A3,C$1)	"30/01--13"	XL:TEXT.xlsx!DATES!C3
+TEXT	=TEXT($A3,D$1)	"Wed--/--Jan--/++2013"	XL:TEXT.xlsx!DATES!D3
+TEXT	=TEXT($A3,E$1)	"Wednesday/January/2013"	XL:TEXT.xlsx!DATES!E3
+TEXT	=TEXT($A3,F$1)	"Wednesday/J/2013"	XL:TEXT.xlsx!DATES!F3
+TEXT	=TEXT($A3,G$1)	#VALUE!	XL:TEXT.xlsx!DATES!G3
+TEXT	=TEXT($A2,F$1)	"Saturday/S/2012"	XL:TEXT.xlsx!DATES!F2
+TEXT	=TEXT($A8,G$1)	#VALUE!	XL:TEXT.xlsx!DATES!G8
+TEXT	=TEXT($A17,B$1)	"8/9/00"	XL:TEXT.xlsx!DATES!B17
+TEXT	=TEXT($A24,D$1)	"Fri--/--Dec--/++9999"	XL:TEXT.xlsx!DATES!D24
+TEXT	=TEXT($A26,C$1)	#VALUE!	XL:TEXT.xlsx!DATES!C26
+[grid]
+[cases]
+TEXT	=TEXT(0.49,"0")	"0"	XL:TEXT_ROUNDING.xlsx!Sheet1!B9
+TEXT	=TEXT(0.15,"0.0")	"0.2"	XL:TEXT_ROUNDING.xlsx!Sheet1!B17
+TEXT	=TEXT(0.005,"0.00")	"0.01"	XL:TEXT_ROUNDING.xlsx!Sheet1!B25
+TEXT	=TEXT(12345.905,"0.00")	"12345.91"	XL:TEXT_ROUNDING.xlsx!Sheet1!B33
+TEXT	=TEXT(20000.125,"#,##0.00")	"20,000.13"	XL:TEXT_ROUNDING.xlsx!Sheet1!B41
+TEXT	=TEXT(0.015,"0%")	"2%"	XL:TEXT_ROUNDING.xlsx!Sheet1!B49
+TEXT	=TEXT(99999,"0.0E+00")	"1.0E+05"	XL:TEXT_ROUNDING.xlsx!Sheet1!B57
+[grid]
+B30	"0,00"
+C30	1234567
+B60	"0,0"
+C60	-1234567
+B91	"#,,"
+C91	1234567
+[cases]
+TEXT	=TEXT(C30, B30)	"1,234,567"	XL:NumberFormatTests.xlsx!Tests!A30
+TEXT	=TEXT(C60, B60)	"-1,234,567"	XL:NumberFormatTests.xlsx!Tests!A60
+TEXT	=TEXT(C91, B91)	"1"	XL:NumberFormatTests.xlsx!Tests!A91
+[grid]
+B28	"s:m"" @ hour ""[hh]"
+C28	0
+[cases]
+TEXT	=TEXT(C28, B28)	"0:0 @ hour 00"	XL:ElapsedFormatTests.xlsx!Tests!A28
+[grid]
+B29	"-@-@-"
+C29	FALSE
+[cases]
+TEXT	=TEXT(C29, CONCATENATE(";;;", B29))	"-FALSE-FALSE-"	XL:TextFormatTests.xlsx!Tests!A29
+[grid]
+B28	"DDDD-MMMM-YYYY"
+C28	37653.1702084375
+[cases]
+TEXT	=TEXT(C28, B28)	"Saturday-February-2003"	XL:DateFormatTests.xlsx!Tests!A28
+[grid]
+B28	"General"
+C28	1e-10
+B58	"General"
+C58	-112345900000
+[cases]
+TEXT	=TEXT(C28, B28)	"1E-10"	XL:GeneralFormatTests.xlsx!Tests!A28
+TEXT	=TEXT(C58, B58)	"-1.12346E+11"	XL:GeneralFormatTests.xlsx!Tests!A58
+[grid]
+@locale	vi-VN
+[cases]
+TEXT	=TEXT(1234567.891,"#,##0.00")	"1.234.567,89"	DEF	separators of the locale, codes as in en-US
+TEXT	=TEXT(0.5,"0.0%")	"50,0%"	DEF
+
+# TEXTAFTER
+[grid]
+A4	"123 the 456 the 891"
+B4	"the"
+A5	"123 the 456 the 891"
+B5	"THE"
+A7	"一条漫长而曲折的道路"
+B7	"而曲"
+A16	"123 the 456 the 891"
+B16	"the"
+C16	-1.6
+D16	1
+E16	0
+F16	"Not found"
+A19	"del"
+B19	"deli"
+A22	TRUE
+B22	"r"
+C22	1
+D22	1
+E22	0
+A25	TRUE
+B25	"r"
+C25	1
+D25	0
+E25	0
+A28	"123 the 456 the 891"
+B28	"Hello"
+C28	1
+D28	1
+E28	1
+F28	"Failed"
+A29	"123 the 456 the 891"
+B29	"Hello"
+C29	-1
+D29	1
+E29	1
+F29	"Failed"
+A31	"123 the 456 the 891"
+B31	"Hello"
+C31	-2
+D31	1
+E31	1
+F31	"Failed"
+A40	"123 the 456 the 891"
+B40	"Hello"
+C40	-1
+D40	1
+E40	-12
+F40	"Failed"
+[cases]
+TEXTAFTER	=TEXTAFTER(A4,B4)	" 456 the 891"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!H4
+TEXTAFTER	=TEXTAFTER(A5,B5)	#N/A	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!H5
+TEXTAFTER	=TEXTAFTER(A7,B7)	"折的道路"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!H7
+TEXTAFTER	=TEXTAFTER(A19,B19)	#N/A	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!H19
+TEXTAFTER	=TEXTAFTER(A22,B22,C22,D22,E22,F22)	"UE"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G22
+TEXTAFTER	=TEXTAFTER(A25,B25,C25,D25,E25,F25)	""	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G25
+TEXTAFTER	=TEXTAFTER(A28,B28,C28,D28,E28,F28)	""	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G28
+TEXTAFTER	=TEXTAFTER(A29,B29,C29,D29,E29,F29)	"123 the 456 the 891"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G29
+TEXTAFTER	=TEXTAFTER(A31,B31,C31,D31,E31,F31)	"Failed"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G31
+TEXTAFTER	=TEXTAFTER(A40,B40,C40,D40,E40,F40)	#VALUE!	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G40
+TEXTAFTER	=TEXTAFTER(A16,B16,C16,D16,E16,F16)	" 456 the 891"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!G16
+[grid]
+[cases]
+TEXTAFTER	=TEXTAFTER("a-b-c","")	"a-b-c"	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B2
+TEXTAFTER	=TEXTAFTER("a-b-c","",2)	"a-b-c"	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B3
+TEXTAFTER	=TEXTAFTER("a-b-c","",100)	"a-b-c"	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B4
+[grid]
+A2	"Little Red Riding Hood's red hood"
+A3	"Little red Riding Hood's red hood"
+A5	"Marcus Aurelius"
+A6	"Socrates"
+[cases]
+TEXTAFTER	=TEXTAFTER(A3,"red",2)	" hood"	MS
+TEXTAFTER	=TEXTAFTER(A3,"red",-2)	" Riding Hood's red hood"	MS
+TEXTAFTER	=TEXTAFTER(A2,"red",3)	#N/A	MS	fewer matches than instance_num
+TEXTAFTER	=TEXTAFTER(A2,"red",0)	#VALUE!	MS	instance_num = 0
+TEXTAFTER	=TEXTAFTER(A5," ",,,1)	"Aurelius"	MS
+TEXTAFTER	=TEXTAFTER(A6," ",,,1)	""	MS	the end of the text matches
+TEXTAFTER	=TEXTAFTER(A5:A6," ",,,,"-")	{"Aurelius";"-"}	DEF
+
+# TEXTBEFORE
+[grid]
+A4	"123 the 456 the 891"
+B4	"the"
+C4	2
+D4	1
+E4	0
+F4	"@"
+A5	"123 the 456 the 891"
+B5	"THE"
+C5	2
+D5	1
+E5	0
+F5	#DIV/0!
+A6	"123 the 456 the 891"
+B6	"THE"
+C6	2
+D6	0
+E6	0
+F6	"@"
+A7	"一条漫长而曲折的道路"
+B7	"而曲"
+C7	1
+D7	0
+E7	0
+A9	"A day in the woods"
+B9	"the"
+C9	-2
+D9	1
+E9	0
+F9	"Not here"
+A10	"A day in the woods"
+B10	"the"
+C10	0
+D10	1
+E10	0
+F10	"Not found"
+A12	"123 the 456 the 891"
+B12	"the"
+C12	-2
+D12	1
+E12	0
+F12	"Not found"
+A13	"123 the 456 the 891"
+B13	"the"
+C13	5
+D13	1
+E13	0
+F13	"Not found"
+A14	"123 the 456 the 891"
+B14	"the"
+C14	1.6
+D14	1
+E14	0
+F14	"Not found"
+A16	"123 the 456 the 891"
+B16	"the"
+C16	-1.6
+D16	1
+E16	0
+F16	"Not found"
+[cases]
+TEXTBEFORE	=TEXTBEFORE(A4,B4,C4,D4,E4, F4)	"123 the 456 "	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I4
+TEXTBEFORE	=TEXTBEFORE(A5,B5,C5,D5,E5, F5)	"123 the 456 "	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I5
+TEXTBEFORE	=TEXTBEFORE(A6,B6,C6,D6,E6, F6)	"@"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I6
+TEXTBEFORE	=TEXTBEFORE(A5,B5)	#N/A	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!J5
+TEXTBEFORE	=TEXTBEFORE(A7,B7,C7,D7,E7, F7)	"一条漫长"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I7
+TEXTBEFORE	=TEXTBEFORE(A9,B9,C9,D9,E9, F9)	"Not here"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I9
+TEXTBEFORE	=TEXTBEFORE(A10,B10,C10,D10,E10, F10)	#VALUE!	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I10
+TEXTBEFORE	=TEXTBEFORE(A12,B12,C12,D12,E12, F12)	"123 "	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I12
+TEXTBEFORE	=TEXTBEFORE(A13,B13,C13,D13,E13, F13)	"Not found"	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I13
+TEXTBEFORE	=TEXTBEFORE(A14,B14,C14,D14,E14, F14)	"123 "	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I14
+TEXTBEFORE	=TEXTBEFORE(A16,B16,C16,D16,E16, F16)	"123 "	XL:TEXTBEFORE_TEXTAFTER.xlsx!Sheet1!I16
+[grid]
+[cases]
+TEXTBEFORE	=TEXTBEFORE("a-b-c","",-1)	"a-b-c"	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B9
+TEXTBEFORE	=TEXTBEFORE("a-b-c","",-100)	"a-b-c"	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B10
+TEXTBEFORE	=TEXTBEFORE("a-b-c","",0)	#VALUE!	XL:TEXTBEFORE_TEXTAFTER_issue_1728.xlsx!TEXTAFTER_TEXTBEFORE!B11
+[grid]
+A5	"Marcus Aurelius"
+A6	"Socrates"
+[cases]
+TEXTBEFORE	=TEXTBEFORE(A5," ",,,1)	"Marcus"	MS
+TEXTBEFORE	=TEXTBEFORE(A6," ",,,0)	#N/A	MS
+TEXTBEFORE	=TEXTBEFORE(A6," ",,,1)	"Socrates"	MS	the end of the text matches
+TEXTBEFORE	=TEXTBEFORE("a-b.c",{".","-"})	"a"	DEF	whichever delimiter comes first
+
+# TEXTJOIN
+[grid]
+A2	","
+B2	TRUE
+C2	"Monday"
+D2	"Tuesday"
+E2	"Wednesday"
+F2	"Thursday"
+A4	5
+B4	TRUE
+C4	1
+D4	2
+E4	3
+F4	4
+A5	TRUE
+B5	TRUE
+C5	"Hi"
+D5	TRUE
+E5	FALSE
+F5	123
+[cases]
+TEXTJOIN	=TEXTJOIN(A2,B2,C2:F2)	"Monday,Tuesday,Wednesday,Thursday"	XL:TEXTJOIN.xlsx!Sheet1!G2
+TEXTJOIN	=TEXTJOIN(A2,B2,C2,D2,E2,F2)	"Monday,Tuesday,Wednesday,Thursday"	XL:TEXTJOIN.xlsx!Sheet1!H2
+TEXTJOIN	=TEXTJOIN(A2,B2,C2,D2:E2,F2)	"Monday,Tuesday,Wednesday,Thursday"	XL:TEXTJOIN.xlsx!Sheet1!I2
+TEXTJOIN	=TEXTJOIN(A4,B4,C4:F4)	"1525354"	XL:TEXTJOIN.xlsx!Sheet1!G4
+TEXTJOIN	=TEXTJOIN(A5,B5,C5:F5)	"HiTRUETRUETRUEFALSETRUE123"	XL:TEXTJOIN.xlsx!Sheet1!G5
+[grid]
+A1	"x"
+B1	46037.0
+D1	","
+E1	#N/A
+B2	0.5
+D2	";"
+A3	"y"
+B3	TRUE
+B4	""
+[cases]
+TEXTJOIN	=TEXTJOIN(",",TRUE,A1:A4)	"x,y"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B10
+TEXTJOIN	=TEXTJOIN(",",FALSE,A1:A4)	"x,,y,"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B11
+TEXTJOIN	=TEXTJOIN("-",FALSE,"a",,"b")	"a--b"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B12
+TEXTJOIN	=TEXTJOIN("-",TRUE,"a",,"b")	"a-b"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B13
+TEXTJOIN	=TEXTJOIN("-",FALSE,"a","","b")	"a--b"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B14
+TEXTJOIN	=TEXTJOIN("-",TRUE,B1:B4)	"46037-0.5-TRUE"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B15
+TEXTJOIN	=TEXTJOIN("-",FALSE,B1:B4)	"46037-0.5-TRUE-"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B16
+TEXTJOIN	=TEXTJOIN("-",TRUE,{"a","";"b","c"})	"a-b-c"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B17
+TEXTJOIN	=TEXTJOIN("-",FALSE,{"a","";"b","c"})	"a--b-c"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B18
+TEXTJOIN	=TEXTJOIN(,TRUE,"a","b")	"ab"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B19
+TEXTJOIN	=TEXTJOIN("-",,"a",,"b")	"a-b"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B20
+TEXTJOIN	=TEXTJOIN(",",TRUE,E1,"a")	#N/A	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B23
+TEXTJOIN	=TEXTJOIN(D1:D2,TRUE,"a","b","c","d")	"a,b;c,d"	XL:TEXTJOIN_check_issue_1852.xlsx!TEXTJOIN!B24
+[grid]
+A2:A8	{"US Dollar";"Australian Dollar";"Chinese Yuan";"Hong Kong Dollar";"Israeli Shekel";"South Korean Won";"Russian Ruble"}
+[cases]
+TEXTJOIN	=TEXTJOIN(", ",TRUE,A2:A8)	"US Dollar, Australian Dollar, Chinese Yuan, Hong Kong Dollar, Israeli Shekel, South Korean Won, Russian Ruble"	MS
+
+# TEXTSPLIT
+[grid]
+A1	"Orange,Banana,Pear,Apple"
+A2	"Hello"
+A3	"1 2 3 4"
+A4	"1,2,3;4,5,6"
+A7	"1,,2,3,,4"
+A8	"1,,2,3,,4"
+A10	"1,2.3-4"
+A11	"1,2.3-4"
+B11	","
+C11	"."
+D11	"-"
+A12	"1,2.3-4"
+A16	"1,2,3;2,3;4,5,6,7"
+A20	"1,2,3;2,3;4,5,6,7"
+A26	"Hola sin split"
+[cases]
+TEXTSPLIT	=TEXTSPLIT(A1,",")	{"Orange","Banana","Pear","Apple"}	XL:TEXTSPLIT.xlsx!Sheet1!B1
+TEXTSPLIT	=TEXTSPLIT(A2, "")	#VALUE!	XL:TEXTSPLIT.xlsx!Sheet1!B2
+TEXTSPLIT	=TEXTSPLIT(A3," ")	{"1","2","3","4"}	XL:TEXTSPLIT.xlsx!Sheet1!B3
+TEXTSPLIT	=TEXTSPLIT(A4,",",";")	{"1","2","3";"4","5","6"}	XL:TEXTSPLIT.xlsx!Sheet1!B4
+TEXTSPLIT	=TEXTSPLIT(A7,",",,TRUE)	{"1","2","3","4"}	XL:TEXTSPLIT.xlsx!Sheet1!B7
+TEXTSPLIT	=TEXTSPLIT(A8,",",,FALSE)	{"1","","2","3","","4"}	XL:TEXTSPLIT.xlsx!Sheet1!B8
+TEXTSPLIT	=TEXTSPLIT(A10,{",",".","-"})	{"1","2","3","4"}	XL:TEXTSPLIT.xlsx!Sheet1!B10
+TEXTSPLIT	=TEXTSPLIT(A11,B11:D11)	{"1","2","3","4"}	XL:TEXTSPLIT.xlsx!Sheet1!E11
+TEXTSPLIT	=TEXTSPLIT(A12,,{",","."})	{"1";"2";"3-4"}	XL:TEXTSPLIT.xlsx!Sheet1!B12
+TEXTSPLIT	=TEXTSPLIT(A16,",",";")	{"1","2","3",#N/A;"2","3",#N/A,#N/A;"4","5","6","7"}	XL:TEXTSPLIT.xlsx!Sheet1!B16
+TEXTSPLIT	=TEXTSPLIT(A20,",",";",TRUE,0,"-")	{"1","2","3","-";"2","3","-","-";"4","5","6","7"}	XL:TEXTSPLIT.xlsx!Sheet1!B20
+TEXTSPLIT	=TEXTSPLIT(A26,C26)	#VALUE!	XL:TEXTSPLIT.xlsx!Sheet1!D26
+TEXTSPLIT	=TEXTSPLIT(A26,,C26)	#VALUE!	XL:TEXTSPLIT.xlsx!Sheet1!F26
+TEXTSPLIT	=TEXTSPLIT(A26,,)	#VALUE!	XL:TEXTSPLIT.xlsx!Sheet1!L26
+[grid]
+A2	"Do. Or do not. There is no try. -Anonymous"
+A3	"1x2X3"
+[cases]
+TEXTSPLIT	=TEXTSPLIT(A2,".")	{"Do"," Or do not"," There is no try"," -Anonymous"}	DEF
+TEXTSPLIT	=TEXTSPLIT(A2,,{".","-"},TRUE)	{"Do";" Or do not";" There is no try";" ";"Anonymous"}	DEF
+TEXTSPLIT	=TEXTSPLIT(A2," ",".",TRUE)	{"Do",#N/A,#N/A,#N/A;"Or","do","not",#N/A;"There","is","no","try";"-Anonymous",#N/A,#N/A,#N/A}	DEF
+TEXTSPLIT	=TEXTSPLIT(A3,"x")	{"1","2X3"}	MS	case-sensitive by default
+TEXTSPLIT	=TEXTSPLIT(A3,"x",,,1)	{"1","2","3"}	MS	match_mode 1 ignores case
+
+# TRIM
+[grid]
+A2	"A wonderful world"
+A3	"Hello     "
+A4	"園田 直子  "
+A5	123
+A7	#DIV/0!
+[cases]
+TRIM	=TRIM(A2)	"A wonderful world"	XL:STRING_HANDLING.xlsx!Sheet1!O2
+TRIM	=TRIM(A3)	"Hello"	XL:STRING_HANDLING.xlsx!Sheet1!O3
+TRIM	=TRIM(A4)	"園田 直子"	XL:STRING_HANDLING.xlsx!Sheet1!O4
+TRIM	=TRIM(A5)	"123"	XL:STRING_HANDLING.xlsx!Sheet1!O5
+TRIM	=TRIM(A7)	#DIV/0!	XL:STRING_HANDLING.xlsx!Sheet1!O7
+TRIM	=TRIM(A9)	""	XL:STRING_HANDLING.xlsx!Sheet1!O9
+[grid]
+[cases]
+TRIM	=TRIM(" First Quarter Earnings ")	"First Quarter Earnings"	MS
+TRIM	=TRIM("  a   b  ")	"a b"	MS	single spaces between words stay
+TRIM	=LEN(TRIM(CHAR(160)&"a"&CHAR(160)))	3	MS	a no-break space is no space
+TRIM	=LEN(TRIM(CHAR(9)&" a"))	3	LO	a tab stays
+
+# UNICHAR
+[grid]
+A1	65
+A2	55296
+A3	"abc"
+[cases]
+UNICHAR	=UNICHAR(55296)	#N/A	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B12
+UNICHAR	=UNICHAR(57343)	#N/A	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B14
+UNICHAR	=UNICHAR(55296.9)	#N/A	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B16
+UNICHAR	=UNICHAR(A2)	#N/A	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B17
+UNICHAR	=UNICHAR("55296")	#N/A	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B18
+UNICHAR	=UNICHAR(0)	#VALUE!	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B19
+UNICHAR	=UNICHAR(-1)	#VALUE!	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B20
+UNICHAR	=UNICHAR(1114112)	#VALUE!	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B21
+UNICHAR	=UNICHAR(A3)	#VALUE!	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B22
+UNICHAR	=UNICHAR(A1)	"A"	XL:UNICHAR_issue_1929.xlsx!UNICHAR!B23
+[grid]
+[cases]
+UNICHAR	=UNICHAR(66)	"B"	MS
+UNICHAR	=UNICHAR(32)	" "	MS
+UNICHAR	=UNICHAR(7879)	"ệ"	LO
+UNICHAR	=UNICHAR({65,8364})	{"A","€"}	DEF
+
+# UNICODE
+[grid]
+A2	" "
+A3	1
+A7	TRUE
+A9	"の"
+A10	"ꬄ"
+A12	"ش"
+A19	#VALUE!
+A21	#DIV/0!
+[cases]
+UNICODE	=UNICODE(A2)	32	XL:UNICODE.xlsx!Sheet1!B2
+UNICODE	=UNICODE(A3)	49	XL:UNICODE.xlsx!Sheet1!B3
+UNICODE	=UNICODE(A7)	84	XL:UNICODE.xlsx!Sheet1!B7
+UNICODE	=UNICODE(A9)	12398	XL:UNICODE.xlsx!Sheet1!B9
+UNICODE	=UNICODE(A10)	43780	XL:UNICODE.xlsx!Sheet1!B10
+UNICODE	=UNICODE(A12)	1588	XL:UNICODE.xlsx!Sheet1!B12
+UNICODE	=UNICODE(A18)	#VALUE!	XL:UNICODE.xlsx!Sheet1!B18
+UNICODE	=UNICODE(A19)	#VALUE!	XL:UNICODE.xlsx!Sheet1!B19
+UNICODE	=UNICODE(A21)	#DIV/0!	XL:UNICODE.xlsx!Sheet1!B21
+[grid]
+[cases]
+UNICODE	=UNICODE("B")	66	MS
+UNICODE	=UNICODE("ệ")	7879	LO
+UNICODE	=UNICODE("😀")	128512	LO
+UNICODE	=UNICODE("")	#VALUE!	LO
+
+# VALUE
+[grid]
+H2	"40%"
+A3	"123"
+H4	"23.123%"
+A5	"qwerty"
+A6	TRUE
+A7	#DIV/0!
+A8	"1e-5"
+A9	"12€"
+H9	"123,456.67"
+H10	"12,34"
+H14	""
+[cases]
+VALUE	=VALUE(A2)	0	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C2
+VALUE	=VALUE(A3)	123	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C3
+VALUE	=VALUE(A5)	#VALUE!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C5
+VALUE	=VALUE(A6)	#VALUE!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C6
+VALUE	=VALUE(A7)	#DIV/0!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C7
+VALUE	=VALUE(A8)	1e-05	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C8
+VALUE	=VALUE(A9)	12	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!C9
+VALUE	=VALUE(H2)	0.4	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!I2
+VALUE	=VALUE(H4)	0.23123	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!I4
+VALUE	=VALUE(H9)	123456.67	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!I9
+VALUE	=VALUE(H10)	#VALUE!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!I10
+VALUE	=VALUE(H14)	#VALUE!	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!I14
+[grid]
+A1	"$1,000"
+[cases]
+VALUE	=VALUE(A1)	1000	MS
+VALUE	=VALUE("16:48:00")-VALUE("12:00:00")	0.2	MS
+VALUE	=VALUE("(5)")	-5	LO
+VALUE	=VALUE("5-")	-5	LO
+VALUE	=VALUE("1 1/2")	1.5	LO
+VALUE	=VALUE("1,2345")	#VALUE!	LO	the last group must have three digits
+VALUE	=VALUE("(-5)")	#VALUE!	LO
+[grid]
+@locale	vi-VN
+[cases]
+VALUE	=VALUE("1.234,5")	1234.5	DEF	separators of the locale
+VALUE	=VALUE("1.234")	1234	DEF
+
+# VALUETOTEXT
+[grid]
+A3	"123"
+A4	123
+A5	"qwerty"
+A6	TRUE
+A7	#DIV/0!
+A10	1.2345
+A11	7.123456e-09
+[cases]
+VALUETOTEXT	=VALUETOTEXT(A2)	""	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D2
+VALUETOTEXT	=VALUETOTEXT(A3)	"123"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D3
+VALUETOTEXT	=VALUETOTEXT(A4)	"123"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D4
+VALUETOTEXT	=VALUETOTEXT(A5)	"qwerty"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D5
+VALUETOTEXT	=VALUETOTEXT(A6)	"TRUE"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D6
+VALUETOTEXT	=VALUETOTEXT(A7)	"#DIV/0!"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D7
+VALUETOTEXT	=VALUETOTEXT(A10)	"1.2345"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D10
+VALUETOTEXT	=VALUETOTEXT(A11)	"0.000000007123456"	XL:T_VALUE_VALUETOTEXT.xlsx!Sheet1!D11
+[grid]
+A2	TRUE
+A3	1234.01234
+A4	"Hello"
+A5	#VALUE!
+[cases]
+VALUETOTEXT	=VALUETOTEXT(A2,1)	"TRUE"	MS
+VALUETOTEXT	=VALUETOTEXT(A3,1)	"1234.01234"	MS
+VALUETOTEXT	=VALUETOTEXT(A4,0)	"Hello"	MS
+VALUETOTEXT	=VALUETOTEXT(A4,1)	"""Hello"""	MS	strict: text in quotes
+VALUETOTEXT	=VALUETOTEXT(A5,1)	"#VALUE!"	MS
+VALUETOTEXT	=VALUETOTEXT(A4,2)	#VALUE!	MS
+
+# AND
+[grid]
+A2	FALSE
+A3	"=X90:Z99"
+B3	"<--- NOTE: currently escaped as text with leading ': IronCalc doesn't handle range spill"
+A6	""
+A9	"0"
+[cases]
+AND	=AND(0)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E6
+AND	=AND(1, 0, 1)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E18
+AND	=AND("")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E46
+AND	=AND("TRUE")	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!E47
+AND	=AND("FALSE")	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E48
+AND	=AND("0")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E49
+AND	=AND("1")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E50
+AND	=AND("", "")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E51
+AND	=AND("", TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!E52
+AND	=AND("", FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E53
+AND	=AND(Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E54
+AND	=AND(Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!E55
+AND	=AND(Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E56
+AND	=AND(X90:Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E58
+AND	=AND(X90:Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!E59
+AND	=AND(X90:Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E60
+AND	=AND(A2:B2)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!E72
+AND	=AND(A3:B3)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E94
+AND	=AND(A6:B6)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E100
+AND	=AND(A9:B9)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E106
+AND	=AND(A16:B16)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!E113
+[grid]
+A1	FALSE
+B1	""
+A2	#DIV/0!
+[cases]
+AND	=AND(FALSE,1/0)	#DIV/0!	XL:AND_OR_issue_1675.xlsx!AND_OR!F2
+AND	=AND(A1:A2)	#DIV/0!	XL:AND_OR_issue_1675.xlsx!AND_OR!F5
+AND	=AND(FALSE,{1,#N/A})	#N/A	XL:AND_OR_issue_1675.xlsx!AND_OR!F7
+AND	=AND(B1<>"",B1+C1<1)	#VALUE!	XL:AND_OR_issue_1675.xlsx!AND_OR!F9
+AND	=AND(FALSE,"text")	FALSE	XL:AND_OR_issue_1675.xlsx!AND_OR!F11
+AND	=AND(TRUE,TRUE)	TRUE	XL:AND_OR_issue_1675.xlsx!AND_OR!F12
+[grid]
+E10	""
+[cases]
+AND	=AND(,TRUE)	FALSE	XL:BooleanFunctionsTestCaseData.xls!Tests!B19	an omitted value is FALSE
+AND	=AND(E21)	#VALUE!	XL:BooleanFunctionsTestCaseData.xls!Tests!B21	a blank cell holds no logical value
+AND	=AND(E21,)	FALSE	XL:BooleanFunctionsTestCaseData.xls!Tests!B22
+AND	=AND(TRUE,E33)	TRUE	XL:BooleanFunctionsTestCaseData.xls!Tests!B33
+
+# OR
+[grid]
+A2	FALSE
+A3	"=X90:Z99"
+B3	"<--- NOTE: currently escaped as text with leading ': IronCalc doesn't handle range spill"
+A6	""
+[cases]
+OR	=OR(0)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C2
+OR	=OR(0)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C6
+OR	=OR(1, 0, 1)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!C18
+OR	=OR("")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C46
+OR	=OR("TRUE")	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!C47
+OR	=OR("FALSE")	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C48
+OR	=OR("0")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C49
+OR	=OR("1")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C50
+OR	=OR("", "")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C51
+OR	=OR("", TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!C52
+OR	=OR("", FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C53
+OR	=OR(Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C54
+OR	=OR(Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!C55
+OR	=OR(Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C56
+OR	=OR(X90:Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C58
+OR	=OR(X90:Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!C59
+OR	=OR(X90:Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C60
+OR	=OR(A2:B2)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!C72
+OR	=OR(A3:B3)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C94
+OR	=OR(A6:B6)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!C100
+[grid]
+A2	#DIV/0!
+A3	TRUE
+[cases]
+OR	=OR(TRUE,1/0)	#DIV/0!	XL:AND_OR_issue_1675.xlsx!AND_OR!F3
+OR	=OR(A3,A2)	#DIV/0!	XL:AND_OR_issue_1675.xlsx!AND_OR!F6
+OR	=OR(TRUE,NA())	#N/A	XL:AND_OR_issue_1675.xlsx!AND_OR!F8
+OR	=OR(FALSE,FALSE)	FALSE	XL:AND_OR_issue_1675.xlsx!AND_OR!F13
+[grid]
+[cases]
+OR	=OR(,TRUE)	TRUE	XL:BooleanFunctionsTestCaseData.xls!Tests!B27
+OR	=OR(,FALSE)	FALSE	XL:BooleanFunctionsTestCaseData.xls!Tests!B28
+OR	=OR(E30)	#VALUE!	XL:BooleanFunctionsTestCaseData.xls!Tests!B30
+
+# XOR
+[grid]
+A3	"=X90:Z99"
+B3	"<--- NOTE: currently escaped as text with leading ': IronCalc doesn't handle range spill"
+[cases]
+XOR	=XOR(-1)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D1
+XOR	=XOR(0)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D2
+XOR	=XOR("")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D46
+XOR	=XOR("TRUE")	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D47
+XOR	=XOR("FALSE")	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D48
+XOR	=XOR("0")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D49
+XOR	=XOR("1")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D50
+XOR	=XOR("", "")	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D51
+XOR	=XOR("", TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D52
+XOR	=XOR("", FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D53
+XOR	=XOR(Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D54
+XOR	=XOR(Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D55
+XOR	=XOR(Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D56
+XOR	=XOR(X90:Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D58
+XOR	=XOR(X90:Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D59
+XOR	=XOR(X90:Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D60
+XOR	=XOR(X90:Z99, X90:Z99)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D61
+XOR	=XOR(X90:Z99, X90:Z99, TRUE)	TRUE	XL:AND_OR_XOR.xlsx!AND XOR OR!D62
+XOR	=XOR(X90:Z99, X90:Z99, FALSE)	FALSE	XL:AND_OR_XOR.xlsx!AND XOR OR!D63
+XOR	=XOR(A3:B3)	#VALUE!	XL:AND_OR_XOR.xlsx!AND XOR OR!D94
+[grid]
+A1	TRUE
+B1	TRUE
+C1	TRUE
+B2	FALSE
+C2	TRUE
+A9	1
+B9	FALSE
+C9	1
+D9	0
+E9	"TRUE"
+A10	2
+B10	"hola"
+A11	3
+A12	TRUE
+[cases]
+XOR	=XOR(A1)	TRUE	XL:logical.xlsx!XOR!A2
+XOR	=XOR(A1,B1)	FALSE	XL:logical.xlsx!XOR!B2
+XOR	=XOR(A1,B1,C1)	TRUE	XL:logical.xlsx!XOR!C2
+XOR	=XOR(A1:C1)	TRUE	XL:logical.xlsx!XOR!B3
+XOR	=XOR(B2:C2)	TRUE	XL:logical.xlsx!XOR!B4
+XOR	=XOR(FALSE)	FALSE	XL:logical.xlsx!XOR!B5
+XOR	=XOR(FALSE, TRUE)	TRUE	XL:logical.xlsx!XOR!B6
+XOR	=XOR(A9:A12)	FALSE	XL:logical.xlsx!XOR!A14
+XOR	=XOR(B9:B12)	FALSE	XL:logical.xlsx!XOR!B14
+XOR	=XOR(C9:C12)	TRUE	XL:logical.xlsx!XOR!C14
+XOR	=XOR(D9:D12)	FALSE	XL:logical.xlsx!XOR!D14
+XOR	=XOR(E9:E12)	#VALUE!	XL:logical.xlsx!XOR!E14
+[grid]
+[cases]
+XOR	=XOR(TRUE,1/0)	#DIV/0!	XL:AND_OR_issue_1675.xlsx!AND_OR!F10
+[grid]
+[cases]
+XOR	=XOR(3>0,2<9)	FALSE	MS
+XOR	=XOR(3>12,4>6)	FALSE	MS
+
+# NOT
+[grid]
+A5	TRUE
+A6	FALSE
+A7	1
+A8	0
+A9	-1
+A10	0.5
+A12	1e-300
+A15	"abc"
+A19	""
+A22	#DIV/0!
+A23	#N/A
+A24	#NUM!
+A27	"1"
+A28	"0"
+A29	"TRUE"
+A30	"FALSE"
+A31	" TRUE "
+A34	45292.0
+[cases]
+NOT	=NOT(A5)	FALSE	XL:NOT.xlsx!NOT!B5
+NOT	=NOT(A6)	TRUE	XL:NOT.xlsx!NOT!B6
+NOT	=NOT(A7)	FALSE	XL:NOT.xlsx!NOT!B7
+NOT	=NOT(A8)	TRUE	XL:NOT.xlsx!NOT!B8
+NOT	=NOT(A10)	FALSE	XL:NOT.xlsx!NOT!B10
+NOT	=NOT(A12)	FALSE	XL:NOT.xlsx!NOT!B12
+NOT	=NOT(A15)	#VALUE!	XL:NOT.xlsx!NOT!B15
+NOT	=NOT(A18)	TRUE	XL:NOT.xlsx!NOT!B18
+NOT	=NOT(A19)	#VALUE!	XL:NOT.xlsx!NOT!B19
+NOT	=NOT(A22)	#DIV/0!	XL:NOT.xlsx!NOT!B22
+NOT	=NOT(A23)	#N/A	XL:NOT.xlsx!NOT!B23
+NOT	=NOT(A24)	#NUM!	XL:NOT.xlsx!NOT!B24
+NOT	=NOT(A27)	#VALUE!	XL:NOT.xlsx!NOT!B27
+NOT	=NOT(A28)	#VALUE!	XL:NOT.xlsx!NOT!B28
+NOT	=NOT(A29)	FALSE	XL:NOT.xlsx!NOT!B29
+NOT	=NOT(A30)	TRUE	XL:NOT.xlsx!NOT!B30
+NOT	=NOT(A31)	#VALUE!	XL:NOT.xlsx!NOT!B31
+NOT	=NOT(A34)	FALSE	XL:NOT.xlsx!NOT!B34
+NOT	=NOT("1")	#VALUE!	XL:NOT.xlsx!NOT!B37
+NOT	=NOT("0")	#VALUE!	XL:NOT.xlsx!NOT!B38
+NOT	=NOT("TRUE")	FALSE	XL:NOT.xlsx!NOT!B39
+NOT	=NOT("false")	TRUE	XL:NOT.xlsx!NOT!B40
+NOT	=NOT(" TRUE ")	#VALUE!	XL:NOT.xlsx!NOT!B41
+NOT	=NOT("1/1/2024")	#VALUE!	XL:NOT.xlsx!NOT!B43
+NOT	=NOT(--"0")	TRUE	XL:NOT.xlsx!NOT!B44
+NOT	=NOT(NOT(5))	TRUE	XL:NOT.xlsx!NOT!B49
+NOT	=NOT({TRUE,FALSE,0,1,-2})	{FALSE,TRUE,TRUE,FALSE,FALSE}	XL:NOT.xlsx!NOT!E69
+NOT	=NOT({TRUE;FALSE;0})	{FALSE;TRUE;TRUE}	XL:NOT.xlsx!NOT!E70
+NOT	=NOT(A5:A9)	{FALSE;TRUE;FALSE;TRUE;FALSE}	XL:NOT.xlsx!NOT!E75
+NOT	=NOT({1,"a",0,"TRUE"})	{FALSE,#VALUE!,TRUE,FALSE}	XL:NOT.xlsx!NOT!E80
+NOT	=NOT({1,#N/A,0})	{FALSE,#N/A,TRUE}	XL:NOT.xlsx!NOT!E81
+NOT	=NOT({"1","0"})	{#VALUE!,#VALUE!}	XL:NOT.xlsx!NOT!E82
+
+# FALSE
+[grid]
+[cases]
+FALSE	=FALSE()	FALSE	XL:logical.xlsx!Sheet1!A15
+[grid]
+[cases]
+FALSE	=FALSE()+1	1	DEF
+FALSE	=FALSE	FALSE	MS	the bare word is the logical value
+
+# TRUE
+[grid]
+[cases]
+TRUE	=TRUE()	TRUE	XL:logical.xlsx!Sheet1!A14
+[grid]
+A1	1
+[cases]
+TRUE	=IF(A1=1,TRUE())	TRUE	LO
+TRUE	=IF(A1=1,TRUE)	TRUE	LO
+TRUE	=TRUE()+1	2	DEF
+
+# IF
+[grid]
+A27	"Yes"
+A28	"No"
+[cases]
+IF	=IF(O4="", "Empty", "not empty")	"Empty"	XL:simple_functions.xlsx!LOGICAL!P4
+IF	=IF(A27="YES", "si", "no")	"si"	XL:simple_functions.xlsx!LOGICAL!B27
+IF	=IF(A28="YES", "si", "no")	"no"	XL:simple_functions.xlsx!LOGICAL!B28
+[grid]
+E5	5
+E10	0
+E15	76
+E22:E26	{1;2;3;4;5}
+G1	#N/A
+[cases]
+IF	=IF(E5>10,"Pass","Fail")	"Fail"	XL:IfFunctionTestCaseData.xls!IF!B5
+IF	=IF(E15<70,"F",IF(E15<75,"D",IF(E15<85,"C",IF(E15<95,"B","A"))))	"C"	XL:IfFunctionTestCaseData.xls!IF!B15
+IF	=IF(E18="","Closed","Open")	"Closed"	XL:IfFunctionTestCaseData.xls!IF!B18	a blank cell equals ""
+IF	=IF(E5>10,"Pass")	FALSE	LO	no value_if_false
+IF	=IF(TRUE,)	0	LO	an omitted value counts as 0
+IF	=IF(E10,"yes","no")	"no"	LO	0 is FALSE
+IF	=IF(E99,"yes","no")	"no"	LO	a blank cell is FALSE
+IF	=IF(-0.5,"yes","no")	"yes"	LO
+IF	=IF("TRUE",1,2)	1	LO
+IF	=IF("abc",1,2)	#VALUE!	LO
+IF	=IF(G1,1,2)	#N/A	LO
+IF	=IF(TRUE,1,G1)	1	LO	the unused branch does not matter
+IF	=IF(E22:E26<=3,E22:E26,0)	{1;2;3;0;0}	DEF
+
+# IFERROR
+[grid]
+G5	250
+H5	0
+[cases]
+IFERROR	=IFERROR(G5/H5, "N/A")	"N/A"	XL:IFERROR.xlsx!Sheet1!C6
+IFERROR	=IFERROR(G5/H5, "")	""	XL:IFERROR.xlsx!Sheet1!C9
+IFERROR	=IFERROR(0, "err")	0	XL:IFERROR.xlsx!Sheet1!C11
+IFERROR	=IFERROR(Z99, "err")	0	XL:IFERROR.xlsx!Sheet1!C12
+[grid]
+A2:B4	{210,35;55,0;"",23}
+C2:D3	{1,2;3,0}
+[cases]
+IFERROR	=IFERROR(A2/B2,"Error in calculation")	6	MS
+IFERROR	=IFERROR(A3/B3,"Error in calculation")	"Error in calculation"	MS
+IFERROR	=IFERROR(Z4/B4,"Error in calculation")	0	MS	a blank quota
+IFERROR	=IFERROR(#REF!,"x")	"x"	MS	every error is caught
+IFERROR	=IFERROR(1/0,)	0	LO
+IFERROR	=IFERROR(C2:C3/D2:D3,"-")	{0.5;"-"}	MS	one result per cell
+
+# IFNA
+[grid]
+A2	0
+B2	1
+A3	#N/A
+B3	1
+A4	#DIV/0!
+B4	1
+A5	TRUE
+B5	1
+A6	FALSE
+B6	1
+A7	"Hello"
+B7	1
+B8	"empty"
+A9	#N/A
+[cases]
+IFNA	=IFNA(A2,B2)	0	XL:IFNA.xlsx!Sheet1!C2
+IFNA	=IFNA(A3,B3)	1	XL:IFNA.xlsx!Sheet1!C3
+IFNA	=IFNA(A4,B4)	#DIV/0!	XL:IFNA.xlsx!Sheet1!C4
+IFNA	=IFNA(A5,B5)	TRUE	XL:IFNA.xlsx!Sheet1!C5
+IFNA	=IFNA(A6,B6)	FALSE	XL:IFNA.xlsx!Sheet1!C6
+IFNA	=IFNA(A7,B7)	"Hello"	XL:IFNA.xlsx!Sheet1!C7
+IFNA	=IFNA(A8,B8)	0	XL:IFNA.xlsx!Sheet1!C8
+IFNA	=IFNA(A9,B9)	0	XL:IFNA.xlsx!Sheet1!C9
+[grid]
+[cases]
+IFNA	=IFNA({1,#N/A},0)	{1,0}	DEF
+
+# IFS
+[grid]
+A2	TRUE
+B2	1
+F2	TRUE
+G2	2
+A3	1
+B3	3
+F3	FALSE
+G3	5
+A4	FALSE
+B4	1
+F4	TRUE
+G4	7
+A5	0
+B5	12
+F5	1
+G5	-13
+A6	"1"
+B6	34
+F6	TRUE
+G6	12
+A7	"world"
+B7	1
+F7	TRUE
+G7	5
+A8	#N/A
+F8	#DIV/0!
+G8	5
+B9	3
+A10	TRUE
+B10	1
+F10	#DIV/0!
+G10	3
+A11	TRUE
+B11	1
+A12	FALSE
+B12	"whatever"
+F12	"1"
+G12	7
+A13	FALSE
+F13	0
+G13	7
+F14	FALSE
+[cases]
+IFS	=IFS(A2,B2,F2,G2)	1	XL:IFS.xlsx!Sheet1!H2
+IFS	=IFS(A3,B3,F3,G3)	3	XL:IFS.xlsx!Sheet1!H3
+IFS	=IFS(A4,B4,F4,G4)	7	XL:IFS.xlsx!Sheet1!H4
+IFS	=IFS(A5,B5,F5,G5)	-13	XL:IFS.xlsx!Sheet1!H5
+IFS	=IFS(A6,B6,F6,G6)	#VALUE!	XL:IFS.xlsx!Sheet1!H6
+IFS	=IFS(A7,B7,F7,G7)	#VALUE!	XL:IFS.xlsx!Sheet1!H7
+IFS	=IFS(A8,B8,F8,G8)	#N/A	XL:IFS.xlsx!Sheet1!H8
+IFS	=IFS(A9,B9,F9,G9)	#N/A	XL:IFS.xlsx!Sheet1!H9
+IFS	=IFS(A10,B10,F10,G10)	1	XL:IFS.xlsx!Sheet1!H10
+IFS	=IFS(A11,B11,F11,G11)	1	XL:IFS.xlsx!Sheet1!H11
+IFS	=IFS(A12,B12,F12,G12)	#VALUE!	XL:IFS.xlsx!Sheet1!H12
+IFS	=IFS(A13,B13,F13,G13)	#N/A	XL:IFS.xlsx!Sheet1!H13
+IFS	=IFS(A14,B14,F14,G14)	#N/A	XL:IFS.xlsx!Sheet1!H14
+IFS	=IFS(A15,B15,F15,G15)	#N/A	XL:IFS.xlsx!Sheet1!H15
+[grid]
+A3	2
+A4	3
+A7	#DIV/0!
+[cases]
+IFS	=IFS(A3=1,"UNO", A3=2, "DOS")	"DOS"	XL:logical.xlsx!Sheet1!D3
+IFS	=IFS(A4=1,"UNO", A4=2, "DOS")	#N/A	XL:logical.xlsx!Sheet1!D4
+IFS	=IFS(A7=1,"UNO", A7=2, "DOS")	#DIV/0!	XL:logical.xlsx!Sheet1!D7
+
+# SWITCH
+[grid]
+A2	1
+L2	#DIV/0!
+H4	"Wednesday"
+A5	4
+A7	#DIV/0!
+[cases]
+SWITCH	=SWITCH(A2,1,"Uno", 2, "Dos", 3, "Tres")	"Uno"	XL:logical.xlsx!Sheet1!B2
+SWITCH	=SWITCH(A2,1,"Uno", 2, "Dos", 3, "Tres", "-")	"Uno"	XL:logical.xlsx!Sheet1!C2
+SWITCH	=SWITCH(H4, "Monday", 1, "Tuesday",2,"WEDNESDAY",3)	3	XL:logical.xlsx!Sheet1!I4
+SWITCH	=SWITCH(A5,1,"Uno", 2, "Dos", 3, "Tres")	#N/A	XL:logical.xlsx!Sheet1!B5
+SWITCH	=SWITCH(A5,1,"Uno", 2, "Dos", 3, "Tres", "-")	"-"	XL:logical.xlsx!Sheet1!C5
+SWITCH	=SWITCH(A7,1,"Uno", 2, "Dos", 3, "Tres")	#DIV/0!	XL:logical.xlsx!Sheet1!B7
+SWITCH	=SWITCH(A7,1,"Uno", 2, "Dos", 3, "Tres", "-")	#DIV/0!	XL:logical.xlsx!Sheet1!C7
+SWITCH	=SWITCH(A8,1,"Uno", 2, "Dos", 3, "Tres")	#N/A	XL:logical.xlsx!Sheet1!B8
+SWITCH	=SWITCH(A8,1,"Uno", 2, "Dos", 3, "Tres", "-")	"-"	XL:logical.xlsx!Sheet1!C8
+SWITCH	=SWITCH(L2,1/0,"INF", "FIN")	#DIV/0!	XL:logical.xlsx!Sheet1!M2
+SWITCH	=SWITCH(H9, "Monday", 1, "Tuesday",2,"WEDNESDAY",3)	#N/A	XL:logical.xlsx!Sheet1!I9
+[grid]
+A2:A6	{2;99;99;2;3}
+[cases]
+SWITCH	=SWITCH(WEEKDAY(A2),1,"Sunday",2,"Monday",3,"Tuesday","No match")	"Monday"	MS
+SWITCH	=SWITCH(A3,1,"Sunday",2,"Monday",3,"Tuesday")	#N/A	MS
+SWITCH	=SWITCH(A4,1,"Sunday",2,"Monday",3,"Tuesday","No match")	"No match"	MS
+SWITCH	=SWITCH(A5,1,"Sunday",7,"Saturday","weekday")	"weekday"	MS
+SWITCH	=SWITCH(A6,1,"Sunday",2,"Monday",3,"Tuesday","No match")	"Tuesday"	MS
+
+# CELL
+[grid]
+A2	#DIV/0!
+A3	1
+A4	2
+A5	3
+A7	3
+A8	4
+B8	1
+C8	"col"
+A10	3.4
+A12	#DIV/0!
+A13	#N/A
+A14	3
+A16	5
+A17	6
+A18	7
+A19	8
+A20	9
+A21	10
+A22	10
+A24	"hola"
+A25	TRUE
+A26	0
+A27	0
+A28	#DIV/0!
+A33	"""address"""
+[cases]
+CELL	=CELL("address",A2)	"$A$2"	XL:CELL.xlsx!CELL!B2
+CELL	=CELL("address",A3)	"$A$3"	XL:CELL.xlsx!CELL!B3
+CELL	=CELL("address",A2:A4)	"$A$2"	XL:CELL.xlsx!CELL!B4
+CELL	=CELL("address",A5:A5)	"$A$5"	XL:CELL.xlsx!CELL!B5
+CELL	=CELL("col",A7)	1	XL:CELL.xlsx!CELL!B7
+CELL	=CELL("col",A8:C8)	1	XL:CELL.xlsx!CELL!B8
+CELL	=CELL("contents",A10)	3.4	XL:CELL.xlsx!CELL!B10
+CELL	=CELL("contents",A11)	0	XL:CELL.xlsx!CELL!B11
+CELL	=CELL("contents",A12)	#DIV/0!	XL:CELL.xlsx!CELL!B12
+CELL	=CELL("contents",A13)	#N/A	XL:CELL.xlsx!CELL!B13
+CELL	=CELL("contents",A10:A14)	3.4	XL:CELL.xlsx!CELL!B14
+CELL	=CELL("row",A20)	20	XL:CELL.xlsx!CELL!B20
+CELL	=CELL("row",A11:A21)	11	XL:CELL.xlsx!CELL!B21
+CELL	=CELL("type",A22)	"v"	XL:CELL.xlsx!CELL!B22
+CELL	=CELL("type",A23)	"b"	XL:CELL.xlsx!CELL!B23
+CELL	=CELL("type",A24)	"l"	XL:CELL.xlsx!CELL!B24
+CELL	=CELL("type",A25)	"v"	XL:CELL.xlsx!CELL!B25
+CELL	=CELL("type",A26)	"v"	XL:CELL.xlsx!CELL!B26
+CELL	=CELL("TYPE",A27)	"v"	XL:CELL.xlsx!CELL!B27
+CELL	=CELL("type",A28)	"v"	XL:CELL.xlsx!CELL!B28
+CELL	=CELL(A33,A33)	#VALUE!	XL:CELL.xlsx!CELL!B33
+[grid]
+[cases]
+CELL	=CELL("hello")	#VALUE!	XL:CELL.xlsx!CELL!B34
+CELL	=CELL("")	#VALUE!	XL:CELL.xlsx!CELL!B37
+CELL	=CELL("format",A1)	"G"	MS	General
+CELL	=CELL("color",A1)	0	MS	no colour for negative values
+CELL	=CELL("parentheses",A1)	0	MS
+CELL	=CELL("protect",A1)	1	MS	cells are locked by default
+
+# ERROR.TYPE
+[grid]
+A2:A7	{#DIV/0!;#VALUE!;#REF!;#NAME?;#NUM!;#N/A}
+A13	#NULL!
+[cases]
+ERROR.TYPE	=ERROR.TYPE(A2)	2	XL:ERROR.TYPE.xlsx!Sheet1!B2
+ERROR.TYPE	=ERROR.TYPE(A3)	3	XL:ERROR.TYPE.xlsx!Sheet1!B3
+ERROR.TYPE	=ERROR.TYPE(A4)	4	XL:ERROR.TYPE.xlsx!Sheet1!B4
+ERROR.TYPE	=ERROR.TYPE(A5)	5	XL:ERROR.TYPE.xlsx!Sheet1!B5
+ERROR.TYPE	=ERROR.TYPE(A6)	6	XL:ERROR.TYPE.xlsx!Sheet1!B6
+ERROR.TYPE	=ERROR.TYPE(A7)	7	XL:ERROR.TYPE.xlsx!Sheet1!B7
+ERROR.TYPE	=ERROR.TYPE(A13)	1	XL:ERROR.TYPE.xlsx!Sheet1!B13
+ERROR.TYPE	=ERROR.TYPE(FILTER({1},{FALSE}))	14	XL:ERROR.TYPE.xlsx!Sheet1!B8	#CALC!
+[grid]
+A9	"not an error"
+A10	1
+A12	TRUE
+[cases]
+ERROR.TYPE	=ERROR.TYPE(A9)	#N/A	XL:ERROR.TYPE.xlsx!Sheet1!B9
+ERROR.TYPE	=ERROR.TYPE(A10)	#N/A	XL:ERROR.TYPE.xlsx!Sheet1!B10
+ERROR.TYPE	=ERROR.TYPE(A11)	#N/A	XL:ERROR.TYPE.xlsx!Sheet1!B11
+ERROR.TYPE	=ERROR.TYPE(A12)	#N/A	XL:ERROR.TYPE.xlsx!Sheet1!B12
+
+# INFO
+[grid]
+[cases]
+INFO	=INFO("numfile")	1	MS	one sheet in one open workbook
+INFO	=INFO("recalc")	"Automatic"	MS
+INFO	=INFO("RECALC")	"Automatic"	LO
+INFO	=INFO("origin")	"$A:$A$1"	MS
+INFO	=INFO("memavail")	#N/A	MS	no longer supported
+INFO	=INFO("totmem")	#N/A	MS
+INFO	=INFO("x")	#VALUE!	LO
+
+# ISBLANK
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A5	"12"
+A7	0
+A8	TRUE
+[cases]
+ISBLANK	=ISBLANK(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E2
+ISBLANK	=ISBLANK(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E3
+ISBLANK	=ISBLANK(A4)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E4
+ISBLANK	=ISBLANK(A5)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E5
+ISBLANK	=ISBLANK(A7)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E7
+ISBLANK	=ISBLANK(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!E8
+ISBLANK	=ISBLANK(A14)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!E14
+[grid]
+A1	""
+[cases]
+ISBLANK	=ISBLANK(A1)	FALSE	DEF	empty text is not blank
+ISBLANK	=ISBLANK("")	FALSE	LO
+ISBLANK	=ISBLANK(A1:B1)	{FALSE,TRUE}	DEF
+
+# ISERR
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A8	TRUE
+A12	#DIV/0!
+A13	#NAME?
+[cases]
+ISERR	=ISERR(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!F2
+ISERR	=ISERR(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!F3
+ISERR	=ISERR(A4)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!F4
+ISERR	=ISERR(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!F8
+ISERR	=ISERR(A12)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!F12
+ISERR	=ISERR(A13)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!F13
+ISERR	=ISERR(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!F14
+[grid]
+A6	#N/A
+[cases]
+ISERR	=ISERR(A6)	FALSE	MS
+ISERR	=ISERR({1,#N/A,#REF!})	{FALSE,FALSE,TRUE}	DEF
+
+# ISERROR
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A8	TRUE
+A12	#DIV/0!
+A13	#NAME?
+[cases]
+ISERROR	=ISERROR(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!G2
+ISERROR	=ISERROR(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!G3
+ISERROR	=ISERROR(A4)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!G4
+ISERROR	=ISERROR(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!G8
+ISERROR	=ISERROR(A12)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!G12
+ISERROR	=ISERROR(A13)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!G13
+ISERROR	=ISERROR(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!G14
+[grid]
+A4	#REF!
+[cases]
+ISERROR	=ISERROR(A4)	TRUE	MS
+ISERROR	=ISERROR({1,#N/A,#REF!})	{FALSE,TRUE,TRUE}	DEF
+
+# ISNA
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A8	TRUE
+A12	#DIV/0!
+A13	#NAME?
+[cases]
+ISNA	=ISNA(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J2
+ISNA	=ISNA(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J3
+ISNA	=ISNA(A4)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!J4
+ISNA	=ISNA(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J8
+ISNA	=ISNA(A12)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J12
+ISNA	=ISNA(A13)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J13
+ISNA	=ISNA(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!J14
+[grid]
+A4	#REF!
+A6	#N/A
+[cases]
+ISNA	=ISNA(A4)	FALSE	MS
+ISNA	=ISNA(A6)	TRUE	MS
+
+# ISNUMBER
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A5	"12"
+A7	0
+A8	TRUE
+A12	#DIV/0!
+[cases]
+ISNUMBER	=ISNUMBER(A2)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!B2
+ISNUMBER	=ISNUMBER(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B3
+ISNUMBER	=ISNUMBER(A4)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B4
+ISNUMBER	=ISNUMBER(A5)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B5
+ISNUMBER	=ISNUMBER(A7)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!B7
+ISNUMBER	=ISNUMBER(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B8
+ISNUMBER	=ISNUMBER(A12)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B12
+ISNUMBER	=ISNUMBER(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!B14
+[grid]
+A5	330.92
+[cases]
+ISNUMBER	=ISNUMBER(4)	TRUE	MS
+ISNUMBER	=ISNUMBER(A5)	TRUE	MS
+ISNUMBER	=ISNUMBER("19")	FALSE	MS	text is not converted
+
+# ISTEXT
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A5	"12"
+A8	TRUE
+A12	#DIV/0!
+[cases]
+ISTEXT	=ISTEXT(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!C2
+ISTEXT	=ISTEXT(A3)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!C3
+ISTEXT	=ISTEXT(A4)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!C4
+ISTEXT	=ISTEXT(A5)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!C5
+ISTEXT	=ISTEXT(A8)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!C8
+ISTEXT	=ISTEXT(A12)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!C12
+ISTEXT	=ISTEXT(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!C14
+[grid]
+A3	"Region1"
+[cases]
+ISTEXT	=ISTEXT(A3)	TRUE	MS
+ISTEXT	=ISTEXT("")	TRUE	LO
+
+# ISNONTEXT
+[grid]
+A2	1
+A3	"Hello"
+A4	#N/A
+A5	"12"
+A8	TRUE
+A12	#DIV/0!
+[cases]
+ISNONTEXT	=ISNONTEXT(A2)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!H2
+ISNONTEXT	=ISNONTEXT(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!H3
+ISNONTEXT	=ISNONTEXT(A4)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!H4
+ISNONTEXT	=ISNONTEXT(A5)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!H5
+ISNONTEXT	=ISNONTEXT(A8)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!H8
+ISNONTEXT	=ISNONTEXT(A12)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!H12
+ISNONTEXT	=ISNONTEXT(A14)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!H14
+[grid]
+[cases]
+ISNONTEXT	=ISNONTEXT(A1)	TRUE	MS	TRUE for a blank cell
+
+# ISLOGICAL
+[grid]
+A2	1
+A3	"Hello"
+A8	TRUE
+A9	FALSE
+A10	"true"
+A12	#DIV/0!
+[cases]
+ISLOGICAL	=ISLOGICAL(A2)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!D2
+ISLOGICAL	=ISLOGICAL(A3)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!D3
+ISLOGICAL	=ISLOGICAL(A8)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!D8
+ISLOGICAL	=ISLOGICAL(A9)	TRUE	XL:IS_INFORMATION.xlsx!Sheet1!D9
+ISLOGICAL	=ISLOGICAL(A10)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!D10
+ISLOGICAL	=ISLOGICAL(A12)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!D12
+ISLOGICAL	=ISLOGICAL(A14)	FALSE	XL:IS_INFORMATION.xlsx!Sheet1!D14
+[grid]
+[cases]
+ISLOGICAL	=ISLOGICAL(TRUE)	TRUE	MS
+ISLOGICAL	=ISLOGICAL("TRUE")	FALSE	MS
+
+# ISEVEN
+[grid]
+[cases]
+ISEVEN	=ISEVEN(100000000000000000000)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C2
+ISEVEN	=ISEVEN(-100000000000000000000)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C3
+ISEVEN	=ISEVEN(9300000000000000000)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C4
+ISEVEN	=ISEVEN(2^63)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C5
+ISEVEN	=ISEVEN(2^63+2048)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C6
+ISEVEN	=ISEVEN(2^53)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C7
+ISEVEN	=ISEVEN(2^53+1)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C8
+ISEVEN	=ISEVEN(1E+300)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C9
+ISEVEN	=ISEVEN(-1E+300)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C10
+ISEVEN	=ISEVEN(9220000000000000000)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C11
+ISEVEN	=ISEVEN(9007199254740990)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C12
+ISEVEN	=ISEVEN(3)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C13
+ISEVEN	=ISEVEN(-3)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C14
+ISEVEN	=ISEVEN(2.9)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C15
+ISEVEN	=ISEVEN(-2.9)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C16
+ISEVEN	=ISEVEN(0)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C17
+ISEVEN	=ISEVEN(0.5)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C18
+ISEVEN	=ISEVEN(4)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C19
+ISEVEN	=ISEVEN(1000000000000000+1)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C20
+ISEVEN	=ISEVEN("5")	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C21
+ISEVEN	=ISEVEN(TRUE)	#VALUE!	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C22
+ISEVEN	=ISEVEN("abc")	#VALUE!	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!C23
+[grid]
+A6	40900
+[cases]
+ISEVEN	=ISEVEN(-1)	FALSE	MS
+ISEVEN	=ISEVEN(2.5)	TRUE	MS
+ISEVEN	=ISEVEN(A6)	TRUE	MS
+
+[grid]
+A7	3.4
+A10	-5.5
+A11	"12"
+A15	TRUE
+A17	#N/A
+[cases]
+ISEVEN	=ISEVEN(A7)	FALSE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C7
+ISEVEN	=ISEVEN(A10)	FALSE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C10
+ISEVEN	=ISEVEN(A11)	TRUE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C11
+ISEVEN	=ISEVEN(A15)	#VALUE!	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C15
+ISEVEN	=ISEVEN(A17)	#N/A	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C17
+ISEVEN	=ISEVEN(A18)	TRUE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!C18
+
+# ISODD
+[grid]
+[cases]
+ISODD	=ISODD(100000000000000000000)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B2
+ISODD	=ISODD(2^63)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B5
+ISODD	=ISODD(2^53+1)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B8
+ISODD	=ISODD(3)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B13
+ISODD	=ISODD(-3)	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B14
+ISODD	=ISODD(2.9)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B15
+ISODD	=ISODD(-2.9)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B16
+ISODD	=ISODD(0)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B17
+ISODD	=ISODD(0.5)	FALSE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B18
+ISODD	=ISODD("5")	TRUE	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B21
+ISODD	=ISODD(TRUE)	#VALUE!	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B22
+ISODD	=ISODD("abc")	#VALUE!	XL:ISODD_ISEVEN_issue_1876.xlsx!ISODD_ISEVEN!B23
+[grid]
+A11	"12"
+A15	TRUE
+A17	#N/A
+[cases]
+ISODD	=ISODD(A11)	FALSE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!B11
+ISODD	=ISODD(A15)	#VALUE!	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!B15
+ISODD	=ISODD(A17)	#N/A	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!B17
+ISODD	=ISODD(A18)	FALSE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISODD_ISEVEN!B18
+[grid]
+[cases]
+ISODD	=ISODD(-1)	TRUE	MS
+ISODD	=ISODD(2.5)	FALSE	MS
+ISODD	=ISODD(5)	TRUE	MS
+
+# ISFORMULA
+[grid]
+A1	=1+1
+A2	5
+A3	=1/0
+[cases]
+ISFORMULA	=ISFORMULA(A1)	TRUE	LO
+ISFORMULA	=ISFORMULA(A2)	FALSE	LO
+ISFORMULA	=ISFORMULA(A3)	TRUE	XL:ISREF_ISFORMULA_ISODD_ISEVEN.xlsx!ISREF_ISFORMULA!C4	also when the formula fails
+ISFORMULA	=ISFORMULA(A4)	FALSE	LO
+ISFORMULA	=ISFORMULA(A1:A3)	{TRUE;FALSE;TRUE}	DEF
+
+# ISREF
+[grid]
+K1	"text"
+L1	10
+K2	7
+L2	20
+[cases]
+ISREF	=ISREF(K1)	TRUE	XL:ISREF.xlsx!Sheet1!A1
+ISREF	=ISREF(K1:K2)	TRUE	XL:ISREF.xlsx!Sheet1!A2
+ISREF	=ISREF(OFFSET(K1, 1, 0))	TRUE	XL:ISREF.xlsx!Sheet1!A4
+ISREF	=ISREF(INDIRECT("K1"))	TRUE	XL:ISREF.xlsx!Sheet1!A5
+ISREF	=ISREF(INDEX(K1:K2, 1))	TRUE	XL:ISREF.xlsx!Sheet1!A6
+ISREF	=ISREF(5)	FALSE	XL:ISREF.xlsx!Sheet1!A7
+ISREF	=ISREF("K1")	FALSE	XL:ISREF.xlsx!Sheet1!A8
+ISREF	=ISREF(TRUE)	FALSE	XL:ISREF.xlsx!Sheet1!A9
+ISREF	=ISREF(K1+1)	FALSE	XL:ISREF.xlsx!Sheet1!A10
+ISREF	=ISREF({1,2})	FALSE	XL:ISREF.xlsx!Sheet1!A11
+ISREF	=ISREF(NA())	FALSE	XL:ISREF.xlsx!Sheet1!A12
+ISREF	=ISREF(SUM(K1:K2))	FALSE	XL:ISREF.xlsx!Sheet1!A13
+ISREF	=ISREF(NoSuchName)	FALSE	XL:ISREF.xlsx!Sheet1!A18
+ISREF	=ISREF(FILTER(L1:L2, L1:L2>0))	FALSE	XL:ISREF.xlsx!Sheet1!D20
+[grid]
+L1:M2	{1,FALSE;2,FALSE}
+[cases]
+ISREF	=ISREF(XYZ1)	FALSE	MS	past the last column, so a name
+ISREF	=ISREF(FILTER(L1:L2,M1:M2,L1:L2))	FALSE	XL:ISREF.xlsx!Sheet1!D17	KNOWN: FILTER passes its if_empty reference through
+
+# N
+[grid]
+A2	12
+A4	-12
+A8	3.141592653589793
+A10	"abc"
+A12	"10"
+A14	TRUE
+A15	FALSE
+A18	#DIV/0!
+A19	#N/A
+[cases]
+N	=N(A2)	12	XL:N.xlsx!N!B2
+N	=N(A4)	-12	XL:N.xlsx!N!B4
+N	=N(A8)	3.141592653589793	XL:N.xlsx!N!B8
+N	=N(A9)	0	XL:N.xlsx!N!B9
+N	=N(A10)	0	XL:N.xlsx!N!B10
+N	=N(A12)	0	XL:N.xlsx!N!B12
+N	=N(A14)	1	XL:N.xlsx!N!B14
+N	=N(A15)	0	XL:N.xlsx!N!B15
+N	=N(TRUE)	1	XL:N.xlsx!N!B16
+N	=N(A18)	#DIV/0!	XL:N.xlsx!N!B18
+N	=N(A19)	#N/A	XL:N.xlsx!N!B19
+[grid]
+A2	7
+A3	"Even"
+A4	TRUE
+A5	40650
+[cases]
+N	=N(A2)	7	MS
+N	=N(A3)	0	MS
+N	=N(A4)	1	MS
+N	=N(A5)	40650	MS
+N	=N("7")	0	MS
+
+# NA
+[grid]
+A1	=NA()
+[cases]
+NA	=NA()	#N/A	MS
+NA	=A1+1	#N/A	LO	the error passes on
+NA	=ISNA(NA())	TRUE	LO
+
+# SHEET
+[grid]
+[cases]
+SHEET	=SHEET()	1	XL:SHEET_SHEETS.xlsx!SHEET_SHEETS!B2
+SHEET	=SHEET(0)	#N/A	XL:SHEET_SHEETS.xlsx!SHEET_SHEETS!B3
+SHEET	=SHEET(1/0)	#DIV/0!	XL:SHEET_SHEETS.xlsx!SHEET_SHEETS!B10
+SHEET	=SHEET("")	#N/A	XL:SHEET_SHEETS.xlsx!SHEET_SHEETS!B11
+[grid]
+A1	1
+Stuff!A1	5
+@name	Q	=Stuff!$A$1
+[cases]
+SHEET	=SHEET(Q)	2	MS
+SHEET	=SHEET("Stuff")	2	MS
+SHEET	=SHEET(Stuff!A1)	2	LO
+SHEET	=SHEET("badSheetName")	#N/A	MS
+SHEET	=SHEET(#REF!)	#REF!	MS
+
+# SHEETS
+[grid]
+A1	1
+Sheet2!A1	5
+Sheet3!A1	5
+[cases]
+SHEETS	=SHEETS()	3	LO
+SHEETS	=SHEETS(Sheet2!A1)	1	LO
+
+# TYPE
+[grid]
+A2	1
+A6	TRUE
+A11	"Hello"
+[cases]
+TYPE	=TYPE(A2)	1	XL:TYPE.xlsx!Sheet1!B2
+TYPE	=TYPE(A5)	1	XL:TYPE.xlsx!Sheet1!B5
+TYPE	=TYPE(A6)	4	XL:TYPE.xlsx!Sheet1!B6
+TYPE	=TYPE(A11)	2	XL:TYPE.xlsx!Sheet1!B11
+[grid]
+A2	"Smith"
+[cases]
+TYPE	=TYPE(A2)	2	MS
+TYPE	=TYPE("Mr. "&A2)	2	MS
+TYPE	=TYPE(2+A2)	16	MS
+TYPE	=TYPE({1,2;3,4})	64	MS
+TYPE	=TYPE(A2:A3)	64	LO
