@@ -237,7 +237,12 @@ flowchart LR
 ## 8. Động cơ Dữ liệu Thông minh (`smart_data.rs`) & Bản địa hóa `zh-CN`
 
 - **Động cơ Dữ liệu Thông minh (`crates/rspreadsheet-wasm/src/smart_data.rs`):**
-  - **Flash Fill (`Ctrl+E`):** tổng hợp biến đổi đa tầng và kiểm chứng chéo trên toàn bộ ô ví dụ (chuẩn hóa khoảng trắng/hoa thường, tách tên người dùng/miền email, lọc chữ số, chữ cái đầu Unicode, tách token & họ tên tiếng Việt, thêm/bỏ tiền tố hậu tố, tổng hợp mẫu beam-DP đa cột, cắt vị trí ký tự cố định).
+  - **Flash Fill (`Ctrl+E`):** `smart_data.rs` chọn cột nguồn, ô ví dụ và ô cần điền; `src/flash_fill/` học một chương trình viết ra được mọi ví dụ rồi chạy nó trên từng dòng.
+    - `candidates.rs` tìm mọi mảnh của ô nguồn có mặt trong kết quả mẫu: phần tách theo dấu phân cách, từ, chữ cái đầu, dãy số, số điện thoại, ngày giờ, số, đoạn giữa hai mốc; kèm cách đổi hoa thường và bỏ dấu.
+    - `search.rs` ghép các mảnh với chữ cố định trên tất cả ví dụ cùng lúc, chọn cách ghép có chi phí thấp nhất, và dùng các dòng chưa điền để phân định khi ví dụ còn mơ hồ.
+    - `branches.rs` thêm điều kiện khi một công thức chung không giải thích hết ví dụ, hoặc khi giá trị của một cột quyết định kết quả.
+    - Dòng thiếu thành phần cần thiết được bỏ qua. Dòng mà cách hiểu khác cho kết quả khác được đếm trong `uncertain`. Khi chỉ có một ví dụ, dòng có kết quả viết khác kiểu với ví dụ, hoặc ví dụ có số hay tên tháng không rõ lấy từ đâu, cũng được đếm. Sửa một ô vừa điền rồi nhấn lại `Ctrl+E` thì ô đó thành ví dụ mới.
+    - Mẫu thử nằm ở `tests/flash_fill_cases.txt`, mỗi dòng là `nguồn | nguồn => kết quả`; thêm mẫu không cần sửa mã.
   - **Dọn dữ liệu thông minh:** `trim_whitespace`, `change_case` (hiểu dấu tiếng Việt & Unicode), `convert_text_to_numbers`, `remove_blank_rows`, `inspect_cleanup_suggestions`.
   - **Thống kê cột, Trộn ngẫu nhiên & Điền nhanh:** `column_stats` (chỉ số tóm tắt + top 10 giá trị), `randomize_range` (Fisher-Yates tất định), Fill Down/Right (`Ctrl+D`/`Ctrl+R`) dịch tham chiếu công thức tương đối.
   - **Chế độ xem bộ lọc cục bộ (`LocalFilterViewsState`):** áp bộ lọc trực tiếp lên `ViewportSpatialIndex` của phiên cục bộ, không sửa `AutoFilter` trong CRDT và không phát op sang phòng cộng tác LAN.
