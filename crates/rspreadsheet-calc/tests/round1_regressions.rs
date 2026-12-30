@@ -590,7 +590,7 @@ fn regression_v2_groupby_and_pivotby_4_edge_cases() {
         // Sorted order (`Text < Error`):
         // Row 0: "A", "z", 30
         // Row 1: "A", "", 30        (Excel repeats the key and leaves the rest blank, see
-        //                            ablebits.com/office-addins-blog/excel-groupby-function)
+        //                            ablebits.com/office-addins-blog/excel-groupby-pivotby-conditional-formatting)
         // Row 2: #N/A, "x", 10
         // Row 3: #N/A, "y", 20
         // Row 4: #N/A, "", 30       (single combined subtotal!)
