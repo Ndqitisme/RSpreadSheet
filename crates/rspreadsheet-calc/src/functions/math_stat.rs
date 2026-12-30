@@ -251,12 +251,9 @@ pub fn try_eval_eager(
             }
         })),
         "COT" => Some(lift_num_1(session, args, |x| {
-            if excel_float_eq(x, 0.0) {
-                Err(CellError::Div0)
-            } else {
-                let t = x.tan();
-                if excel_float_eq(t, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / t) }
-            }
+            check_angle(x)?;
+            let t = x.tan();
+            if t == 0.0 { Err(CellError::Div0) } else { Ok(1.0 / t) }
         })),
         "COTH" => Some(lift_num_1(session, args, |x| {
             if excel_float_eq(x, 0.0) {
@@ -266,6 +263,7 @@ pub fn try_eval_eager(
             }
         })),
         "CSC" => Some(lift_num_1(session, args, |x| {
+            check_angle(x)?;
             let s = x.sin();
             if excel_float_eq(s, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / s) }
         })),
@@ -273,6 +271,7 @@ pub fn try_eval_eager(
             if excel_float_eq(x, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / x.sinh()) }
         })),
         "SEC" => Some(lift_num_1(session, args, |x| {
+            check_angle(x)?;
             let c = x.cos();
             if excel_float_eq(c, 0.0) { Err(CellError::Div0) } else { Ok(1.0 / c) }
         })),
@@ -307,10 +306,11 @@ pub fn try_eval_eager(
             Ok(acc)
         })),
         "FACTDOUBLE" => Some(lift_toolpak_1(session, args, |x| {
-            if x < -1.0 || x > 300.0 {
+            let n = x.trunc();
+            if !(0.0..=300.0).contains(&n) {
                 return Err(CellError::Num);
             }
-            let n = x.trunc() as i64;
+            let n = n as i64;
             if n <= 0 {
                 return Ok(1.0);
             }
@@ -388,6 +388,15 @@ pub fn try_eval_eager(
         "BITRSHIFT" => Some(fn_bitshift(session, args, false)),
 
         _ => None,
+    }
+}
+
+/// `COT`, `CSC` and `SEC` take angles below 2^27 only.
+fn check_angle(x: f64) -> Result<(), CellError> {
+    if x.abs() < 134_217_728.0 {
+        Ok(())
+    } else {
+        Err(CellError::Num)
     }
 }
 
@@ -528,6 +537,7 @@ where
 }
 
 /// Visits numeric values across arbitrary Excel function arguments:
+/// - An omitted argument (`AVERAGE(4,)`) counts as zero.
 /// - Direct `Scalar` arguments coerce booleans (`TRUE=1`) and numeric strings (`"5"=5`).
 /// - `Array` and `Reference` elements ONLY include `Number` (unless `include_a_types == true` for `AVERAGEA`/`MINA`/`MAXA`,
 ///   in which case `Bool(true)=1`, `Bool(false)=0`, `Text=0`, while `Empty` is always skipped!).
@@ -543,7 +553,7 @@ fn for_each_numeric_arg(
     let date1904 = session.date1904();
     for arg in args {
         match arg {
-            EvalValue::Omitted => {}
+            EvalValue::Omitted => visit(0.0),
             EvalValue::Callable(_) => return Err(CellError::Calc),
             EvalValue::Scalar(sc) => {
                 if !sc.is_empty() {
@@ -1028,7 +1038,8 @@ fn fn_count(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let mut cnt = 0u64;
     for arg in args {
         match arg {
-            EvalValue::Omitted | EvalValue::Callable(_) => {}
+            EvalValue::Omitted => cnt += 1,
+            EvalValue::Callable(_) => {}
             EvalValue::Scalar(sc) => {
                 // `COUNT` counts numbers and direct numeric-parseable scalars, NEVER errors!
                 if !sc.is_empty() && sc.as_error().is_none() && sc.to_number(date1904).is_ok() {
@@ -1307,11 +1318,7 @@ fn fn_min_or_max(
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    // An omitted argument counts as zero.
-    let mut best: Option<f64> = args
-        .iter()
-        .any(|a| matches!(a, EvalValue::Omitted))
-        .then_some(0.0);
+    let mut best: Option<f64> = None;
     match for_each_numeric_arg(session, args, include_a, &mut |n| {
         best = Some(match best {
             None => n,
@@ -4107,6 +4114,11 @@ fn fn_round_family(
         }
         // Dividing by a whole power of ten instead of multiplying by its inexact inverse.
         let power = 10f64.powi(d.abs());
+        // `ROUNDDOWN(8.94-8, 2)` is 0.94 although the difference is a little less.
+        let v = match mode {
+            RoundMode::HalfAway => v,
+            RoundMode::Up | RoundMode::Down => round_15_significant(v),
+        };
         let scaled = if d >= 0 { v.abs() * power } else { v.abs() / power };
         if !scaled.is_finite() {
             return EvalScalar::from_f64(round_15_significant(v));
