@@ -54,8 +54,8 @@ use rspreadsheet_locale::{
     parse_date_input, round_15_significant, try_read_strict,
 };
 use rspreadsheet_model::{
-    CellCoord, CellError, CellStyle, CellValue, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
-    RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
+    CellCoord, CellError, CellStyle, CellValue, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
+    EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 #[cfg(feature = "collab")]
 use rspreadsheet_model::{DrawingEdit, StableRange, StyleId, resolve_stable_range};
@@ -296,8 +296,8 @@ pub(crate) struct VerbatimFormulaRecord {
 struct CalcFormulaExportAdapter<'a> {
     wb: &'a Workbook,
     calc: &'a CalcGraph,
-    bound_formulas: &'a HashMap<CellCoord, BoundFormulaRecord>,
-    verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
+    bound_formulas: &'a CoordHashMap<CellCoord, BoundFormulaRecord>,
+    verbatim_formulas: &'a CoordHashMap<CellCoord, VerbatimFormulaRecord>,
     pending_loaded_spill_owners: &'a HashMap<CellCoord, CellCoord>,
 }
 
@@ -847,9 +847,9 @@ pub struct WorkbookEngine {
     js_callbacks: custom_functions::CallbackHandles,
     /// Tracks active `StableId`-anchored formula bindings per live formula cell so
     /// ASTs survive row/column insertions & deletions across CRDT peers and `undo`/`redo`.
-    bound_formulas: HashMap<CellCoord, BoundFormulaRecord>,
+    bound_formulas: CoordHashMap<CellCoord, BoundFormulaRecord>,
     /// Unparseable formulas preserved verbatim outside `CalcGraph` under high-bit `FormulaId`s.
-    verbatim_formulas: HashMap<CellCoord, VerbatimFormulaRecord>,
+    verbatim_formulas: CoordHashMap<CellCoord, VerbatimFormulaRecord>,
     /// Reverse map from high-bit verbatim `FormulaId` -> `CellCoord` (for `showFormulas` display).
     verbatim_fid_to_coord: HashMap<FormulaId, CellCoord>,
     next_verbatim_fid: u32,
@@ -961,8 +961,8 @@ impl WorkbookEngine {
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
-            bound_formulas: HashMap::new(),
-            verbatim_formulas: HashMap::new(),
+            bound_formulas: CoordHashMap::default(),
+            verbatim_formulas: CoordHashMap::default(),
             verbatim_fid_to_coord: HashMap::new(),
             next_verbatim_fid: VERBATIM_FORMULA_ID_BASE,
             unshifted_warning_dismissed: false,
@@ -2319,8 +2319,10 @@ impl WorkbookEngine {
         let mut calc = CalcGraph::with_culture(culture);
         calc.set_sheet_resolver(external_link_resolver.clone());
         calc.reserve_formulas(deferred_formulas.len());
-        let mut bound_formulas = HashMap::with_capacity(deferred_formulas.len());
-        let mut verbatim_formulas: HashMap<CellCoord, VerbatimFormulaRecord> = HashMap::new();
+        let mut bound_formulas =
+            CoordHashMap::with_capacity_and_hasher(deferred_formulas.len(), Default::default());
+        let mut verbatim_formulas: CoordHashMap<CellCoord, VerbatimFormulaRecord> =
+            CoordHashMap::default();
         let mut verbatim_fid_to_coord: HashMap<FormulaId, CellCoord> = HashMap::new();
         let mut next_verbatim_fid: u32 = VERBATIM_FORMULA_ID_BASE;
         let recalculate_requested = recalculate;
@@ -2338,22 +2340,13 @@ impl WorkbookEngine {
             HashSet::new()
         };
 
-        // Clear every temporary reader `FormulaId(0..N)` from `SheetStore`
-        // BEFORE binding into `CalcGraph` so an unparseable formula can NEVER retain a temporary
-        // reader `FormulaId` that collides with a real `CalcGraph` `FormulaId(1..)`!
-        for df in &deferred_formulas {
-            if let Some(sheet) = wb.sheet_mut(df.coord.sheet) {
-                sheet.set_formula(df.coord.row, df.coord.col, None);
-            }
-        }
-
         // Collect non-anchor cells inside OpenXML `<f t="array" ref="...">` spill rectangles ONLY
         // for formulas that bind into `CalcGraph` AND whose dependencies are fully recalculable
         // locally/from cache. Unparseable verbatim array formulas and uncached-external array
         // formulas retain their non-anchor cached `<v>` results untouched!
         let mut loaded_spill_ghosts: HashSet<CellCoord> = HashSet::new();
         let mut loaded_spill_owners: HashMap<CellCoord, CellCoord> = HashMap::new();
-        let mut uncached_coords: HashSet<CellCoord> = HashSet::new();
+        let mut uncached_coords: CoordHashSet<CellCoord> = CoordHashSet::default();
 
         // Consume `deferred_formulas` by value so every `DeferredFormula` string pair is freed
         // incrementally as `CalcGraph` and `bound_formulas` populate (`0` duplicate formula buffer peak!).
@@ -2383,22 +2376,18 @@ impl WorkbookEngine {
                     }
                 }
                 calc.set_legacy_implicit_intersection(fid, is_legacy_implicit);
-                let can_recompute_spill = calc.ast_of(fid).is_some_and(|ast| {
-                    !calc.ast_has_uncached_or_unparseable_dep(&wb, df.coord.sheet, ast)
-                });
-                if can_recompute_spill {
-                    if let Some(rect) = df.array_ref {
-                        if !rect.is_single_cell() {
-                            if let Some(sheet) = wb.sheet(df.coord.sheet) {
-                                for vr in rect.top_row..=rect.bottom_row {
-                                    for vc in rect.left_col..=rect.right_col {
-                                        if let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) {
-                                            let c = CellCoord::new(df.coord.sheet, rid, cid);
-                                            if c != df.coord && !formula_coord_set.contains(&c) {
-                                                loaded_spill_ghosts.insert(c);
-                                                loaded_spill_owners.insert(c, df.coord);
-                                            }
-                                        }
+                if let Some(rect) = df.array_ref.filter(|rect| !rect.is_single_cell()) {
+                    let can_recompute_spill = calc.ast_of(fid).is_some_and(|ast| {
+                        !calc.ast_has_uncached_or_unparseable_dep(&wb, df.coord.sheet, ast)
+                    });
+                    if let Some(sheet) = wb.sheet(df.coord.sheet).filter(|_| can_recompute_spill) {
+                        for vr in rect.top_row..=rect.bottom_row {
+                            for vc in rect.left_col..=rect.right_col {
+                                if let Some((rid, cid)) = sheet.cell_ids_at(vr, vc) {
+                                    let c = CellCoord::new(df.coord.sheet, rid, cid);
+                                    if c != df.coord && !formula_coord_set.contains(&c) {
+                                        loaded_spill_ghosts.insert(c);
+                                        loaded_spill_owners.insert(c, df.coord);
                                     }
                                 }
                             }
@@ -2429,6 +2418,11 @@ impl WorkbookEngine {
                 // keeping its cached `<v>` (`Number`/`Text`/`Bool`/`Error`) completely untouched.
                 let trimmed = df.formula.trim();
                 let xml_formula = trimmed.strip_prefix('=').unwrap_or(trimmed).to_string();
+                // The reader numbered its formulas from 0, which clashes with the graph's ids: a
+                // cell that gets no formula here must not keep that number.
+                if let Some(sheet) = wb.sheet_mut(df.coord.sheet) {
+                    sheet.set_formula(df.coord.row, df.coord.col, None);
+                }
                 if !xml_formula.is_empty() {
                     let vfid = FormulaId(next_verbatim_fid);
                     next_verbatim_fid = next_verbatim_fid.saturating_add(1);
@@ -2477,13 +2471,7 @@ impl WorkbookEngine {
         #[cfg(feature = "collab")]
         let collab_bootstrapped = false;
 
-        // Re-attach `FormulaId`s (both `CalcGraph` and high-bit verbatim handles) and either
-        // recalculate immediately or restore cached `<v>` spill ghosts.
-        for (&coord, rec) in &bound_formulas {
-            if let Some(sheet) = wb.sheet_mut(coord.sheet) {
-                sheet.set_formula(coord.row, coord.col, Some(rec.fid));
-            }
-        }
+        // A formula kept as text wins its cell over one that was read, when a file has both.
         for (&coord, vrec) in &verbatim_formulas {
             if let Some(sheet) = wb.sheet_mut(coord.sheet) {
                 sheet.set_formula(coord.row, coord.col, Some(vrec.fid));
@@ -2573,9 +2561,9 @@ impl WorkbookEngine {
         #[cfg(feature = "collab")]
         let init_formula_values = {
             let mut vals = if recalculate_requested {
-                HashMap::new()
+                CoordHashMap::default()
             } else {
-                HashMap::with_capacity(bound_formulas.len())
+                CoordHashMap::with_capacity_and_hasher(bound_formulas.len(), Default::default())
             };
             for (&coord, rec) in &mut bound_formulas {
                 if !recalculate_requested {
@@ -2694,7 +2682,7 @@ impl WorkbookEngine {
         let spatial_stamps = Self::capture_spatial_stamps(&wb);
         let formula_axis_stamps = Self::capture_formula_axis_stamps(&wb);
         #[cfg(feature = "collab")]
-        let local_undo = LocalDeltaUndo::from_loaded_workbook(&wb, HashMap::new());
+        let local_undo = LocalDeltaUndo::from_loaded_workbook(&wb, CoordHashMap::default());
 
         Ok(Self {
             wb,
@@ -2715,8 +2703,8 @@ impl WorkbookEngine {
             last_now_ms: 0.0,
             clip: None,
             js_callbacks: custom_functions::CallbackHandles::default(),
-            bound_formulas: HashMap::new(),
-            verbatim_formulas: HashMap::new(),
+            bound_formulas: CoordHashMap::default(),
+            verbatim_formulas: CoordHashMap::default(),
             verbatim_fid_to_coord: HashMap::new(),
             next_verbatim_fid: VERBATIM_FORMULA_ID_BASE,
             unshifted_warning_dismissed: false,
@@ -2752,8 +2740,8 @@ impl WorkbookEngine {
         calc: &CalcGraph,
         peer_id: u32,
         formula_coords: &[CellCoord],
-        bound_formulas: &HashMap<CellCoord, BoundFormulaRecord>,
-        verbatim_formulas: &HashMap<CellCoord, VerbatimFormulaRecord>,
+        bound_formulas: &CoordHashMap<CellCoord, BoundFormulaRecord>,
+        verbatim_formulas: &CoordHashMap<CellCoord, VerbatimFormulaRecord>,
         xf0_style: Option<&CellStyle>,
     ) -> Result<CollabReplica, WasmEngineError> {
         let mut collab = CollabReplica::new(peer_id);
@@ -2918,8 +2906,8 @@ impl WorkbookEngine {
         &self,
         entry: &LocalUndoEntry,
         wb_cursor: &Workbook,
-        cur_bound: &HashMap<CellCoord, BoundFormulaRecord>,
-        cur_verbatim: &HashMap<CellCoord, VerbatimFormulaRecord>,
+        cur_bound: &CoordHashMap<CellCoord, BoundFormulaRecord>,
+        cur_verbatim: &CoordHashMap<CellCoord, VerbatimFormulaRecord>,
     ) -> LocalUndoEntry {
         match entry {
             LocalUndoEntry::CellContent { coord, .. } => {
@@ -3177,8 +3165,8 @@ impl WorkbookEngine {
         &self,
         entry: &LocalUndoEntry,
         wb_cursor: &mut Workbook,
-        cur_bound: &mut HashMap<CellCoord, BoundFormulaRecord>,
-        cur_verbatim: &mut HashMap<CellCoord, VerbatimFormulaRecord>,
+        cur_bound: &mut CoordHashMap<CellCoord, BoundFormulaRecord>,
+        cur_verbatim: &mut CoordHashMap<CellCoord, VerbatimFormulaRecord>,
         next_vfid: &mut u32,
     ) {
         match entry {
@@ -4215,7 +4203,7 @@ impl WorkbookEngine {
                     sheet.set_value(g.row, g.col, CellValue::Empty);
                 }
             }
-            let mut base_bound: HashMap<CellCoord, BoundFormulaRecord> = self
+            let mut base_bound: CoordHashMap<CellCoord, BoundFormulaRecord> = self
                 .bound_formulas
                 .iter()
                 .map(|(&c, r)| {

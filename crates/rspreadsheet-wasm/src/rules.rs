@@ -153,7 +153,7 @@ struct ListItem {
 pub(crate) struct CalcRuleFormulas<'a> {
     pub wb: &'a Workbook,
     pub calc: &'a CalcGraph,
-    pub verbatim_formulas: &'a HashMap<CellCoord, VerbatimFormulaRecord>,
+    pub verbatim_formulas: &'a CoordHashMap<CellCoord, VerbatimFormulaRecord>,
     pub verbatim_fid_to_coord: &'a HashMap<FormulaId, CellCoord>,
 }
 
