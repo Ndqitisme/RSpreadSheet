@@ -21,6 +21,8 @@ use crate::functions::special_math::{
 use crate::value::{Array2D, EvalScalar, EvalValue};
 
 const MAX_CHISQ_DF: f64 = 10_000_000_000.0;
+/// The right-tailed F functions reject degrees of freedom from here on.
+const F_DF_LIMIT: f64 = 10_000_000_000.0;
 const MAX_BINOM_TRIALS: f64 = 2_147_483_647.0;
 
 pub(super) type StatFn = fn(&mut EvalSession<'_>, &[EvalValue]) -> EvalValue;
@@ -856,7 +858,8 @@ fn fn_f_dist_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         Ok(v) => v.trunc(),
         Err(e) => return EvalValue::error(e),
     };
-    if x < 0.0 || df1 < 1.0 || df2 < 1.0 {
+    let valid_df = 1.0..F_DF_LIMIT;
+    if x < 0.0 || !valid_df.contains(&df1) || !valid_df.contains(&df2) {
         return EvalValue::error(CellError::Num);
     }
     finite_or_num(f_cdf(x, df1, df2).1)
@@ -900,7 +903,8 @@ fn fn_f_inv_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         Ok(v) => v.trunc(),
         Err(e) => return EvalValue::error(e),
     };
-    if !(p > 0.0 && p <= 1.0) || df1 < 1.0 || df2 < 1.0 {
+    let valid_df = 1.0..F_DF_LIMIT;
+    if !(p > 0.0 && p <= 1.0) || !valid_df.contains(&df1) || !valid_df.contains(&df2) {
         return EvalValue::error(CellError::Num);
     }
     finite_or_num(f_inverse(1.0 - p, p, df1, df2))
