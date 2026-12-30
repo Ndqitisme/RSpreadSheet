@@ -114,7 +114,7 @@ pub(crate) fn text_may_spill(value: &CellValue, style: &CellStyle, text: &str, w
             style.h_align,
             HorizontalAlign::Fill | HorizontalAlign::Justify | HorizontalAlign::Distributed
         )
-        && text.len() as f32 * style.font_size_pt * 0.25 > w_px - 24.0
+        && text_reach_px(text, style.font_size_pt) > w_px - 24.0
 }
 
 /// First and last column, out of `len`, that the text of column `k` can use on its open sides.

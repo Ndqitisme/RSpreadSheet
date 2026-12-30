@@ -396,6 +396,13 @@ test('long text runs over the blank cells beside it, up to the next filled one',
   const long = 'CONG TY TNHH VMC HOANG GIA chi nhanh Dong Nai';
   await s.fill([[long], ['', '', '', long], [long, '', 'x']]);
   await s.call('setRangeStyle', 0, { startRow: 1, startCol: 3, endRow: 1, endCol: 3 }, { hAlign: 'right' });
+  // The text is two and a half columns long whatever font the machine has.
+  await s.host.evaluate((el, text) => {
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.font = '14px "Segoe UI", Arial, "Microsoft YaHei UI", "Noto Sans SC", sans-serif';
+    const width = Math.round(ctx.measureText(text).width / 2.5);
+    for (let col = 0; col < 5; col++) el.backend.setColWidth(0, col, width);
+  }, long);
   await s.click(6, 5);
   await s.settle();
   const ink = async (row) => {

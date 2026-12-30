@@ -2864,7 +2864,8 @@ fn long_text_gets_the_blank_cells_beside_it_and_stops_at_the_next_filled_one() {
     let center = wb.styles.intern(CellStyle { h_align: HorizontalAlign::Center, ..CellStyle::default() });
     let right = wb.styles.intern(CellStyle { h_align: HorizontalAlign::Right, ..CellStyle::default() });
     let wrapped = wb.styles.intern(CellStyle { wrap_text: true, ..CellStyle::default() });
-    let [long, x, full, short] = [long, "x", "đầy", "ngắn"].map(|s| CellValue::Text(wb.strings.intern(s)));
+    let [long, x, full, short, name] =
+        [long, "x", "đầy", "ngắn", "CONG TY TNHH VMC HOANG GIA"].map(|s| CellValue::Text(wb.strings.intern(s)));
     let sheet = wb.sheet_mut(sid).unwrap();
     let mut put = |row, col, value: CellValue, style| {
         let (r, c) = sheet.ensure_cell_ids(row, col).unwrap();
@@ -2883,6 +2884,7 @@ fn long_text_gets_the_blank_cells_beside_it_and_stops_at_the_next_filled_one() {
     put(4, 1, full, None);
     put(5, 0, CellValue::Number(123_456_789_012.0), None);
     put(6, 0, short, None);
+    put(7, 0, name, None);
 
     let spatial = ViewportSpatialIndex::from_sheet(wb.sheet(sid).unwrap());
     let mut encoder = FrameEncoder::new();
@@ -2910,6 +2912,8 @@ fn long_text_gets_the_blank_cells_beside_it_and_stops_at_the_next_filled_one() {
     assert!(from < 2.0 && to > 3.0, "{at_home:?}");
     assert_eq!(near(&at_home, 2.0), Some((2.0, 2.0, 4.0)), "{at_home:?}");
     assert!((3..7).all(|row| near(&at_home, row as f32).is_none()), "{at_home:?}");
+    let (_, from, to) = near(&at_home, 7.0).expect("a text a little wider than its cell spreads too");
+    assert!(from == 0.0 && to >= 3.0, "{at_home:?}");
 
     // Column A is off the screen: what its text covers of B and C still shows.
     assert_eq!(near(&rooms(130.0), 0.0), Some((0.0, 0.0, 3.0)));
