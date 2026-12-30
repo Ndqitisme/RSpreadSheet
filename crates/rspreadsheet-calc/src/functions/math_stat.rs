@@ -3389,11 +3389,30 @@ fn fn_median(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
 }
 
+/// Collects the arguments of the `MODE` functions. Unlike `AVERAGE` or `MEDIAN`, they do not convert
+/// text, and a lone value that is not a number (typed in or in a single cell) is a `#VALUE!` error;
+/// inside a range or an array it is skipped.
+fn collect_mode_numbers(
+    session: &mut EvalSession<'_>,
+    args: &[EvalValue],
+) -> Result<Vec<f64>, CellError> {
+    let mut nums = Vec::new();
+    for arg in args {
+        match session.try_as_fast_scalar(arg) {
+            Some(EvalScalar::Number(n)) => nums.push(n),
+            Some(EvalScalar::Error(e)) => return Err(e),
+            Some(_) => return Err(CellError::Value),
+            None => nums.extend(collect_numbers_row_major_vec(session, std::slice::from_ref(arg))?),
+        }
+    }
+    Ok(nums)
+}
+
 fn fn_mode_sngl(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    match collect_numbers_row_major_vec(session, args) {
+    match collect_mode_numbers(session, args) {
         Ok(nums) => compute_mode_sngl(&nums),
         Err(e) => EvalValue::error(e),
     }
@@ -3403,7 +3422,7 @@ fn fn_mode_mult(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    match collect_numbers_row_major_vec(session, args) {
+    match collect_mode_numbers(session, args) {
         Ok(nums) => compute_mode_mult(&nums),
         Err(e) => EvalValue::error(e),
     }
