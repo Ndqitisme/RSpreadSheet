@@ -413,6 +413,10 @@ pub fn parse_scalar_text_to_number(s: &str, date1904: bool) -> Option<f64> {
     if let Some(t) = parse_standalone_time_serial(trimmed) {
         return Some(t);
     }
+    // A leading space keeps a date from being read as one, though not a number.
+    if s.starts_with(' ') {
+        return None;
+    }
     parse_date_input(trimmed, date1904)
 }
 
