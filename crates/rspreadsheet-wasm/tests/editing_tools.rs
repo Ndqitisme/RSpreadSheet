@@ -326,3 +326,44 @@ fn moving_a_sheet_keeps_formulas() {
     assert_eq!(e.sheet_hidden_flags(), [0, 1, 1]);
     assert_eq!(e.sheet_tab_colors(), [0xFF00_FF00, 0, 0]);
 }
+
+#[test]
+fn a_typed_formula_brings_the_format_of_what_it_reads() {
+    let mut e = engine(&[
+        &["5/3/2026", "=A1+7", "=B1-A1", "=TODAY()"],
+        &["10%", "=A2", "=A2*3", "=TIME(8,30,0)"],
+    ]);
+    assert_eq!(e.get_cell_display(0, 0, 1), "12/03/2026");
+    assert_eq!(e.get_cell_display(0, 0, 2), "7");
+    assert_eq!(e.get_cell_display(0, 0, 3), "15/01/2027");
+    assert_eq!(e.get_cell_display(0, 1, 1), "10%");
+    assert_eq!(e.get_cell_display(0, 1, 2), "0,3");
+    // A format chosen before stays, and one undo takes back the formula with its format.
+    e.apply_styles_native(0, "4 0 4 0\tfmt=number", NOW).unwrap();
+    e.set_cell_input_native(0, 4, 0, "=A1", NOW).unwrap();
+    assert!(e.get_cell_display(0, 4, 0).ends_with(",00"));
+    e.set_cell_input_native(0, 5, 0, "=A1", NOW).unwrap();
+    assert_eq!(e.get_cell_display(0, 5, 0), "05/03/2026");
+    assert!(e.undo(NOW));
+    e.set_cell_input_native(0, 5, 0, "46000", NOW).unwrap();
+    assert_eq!(e.get_cell_display(0, 5, 0), "46000");
+}
+
+#[test]
+fn rows_inserted_and_removed_keep_every_result_right() {
+    let mut e = engine(&[&["1", "=A1*2", "=SUM(A1:A3)"], &["2", "=A2*2", "=ROW()"], &["3", "=A3*2", "=A3+B2"]]);
+    let before = shown(&e, 0, [0, 0, 2, 2]);
+    e.insert_rows(0, 1, 2, NOW);
+    assert_eq!(shown(&e, 0, [3, 0, 4, 2]), [["2", "4", "4"], ["3", "6", "7"]]);
+    e.set_cell_input_native(0, 1, 0, "10", NOW).unwrap();
+    assert_eq!(e.get_cell_display(0, 0, 2), "16");
+    e.delete_rows(0, 3, 1, NOW);
+    assert_eq!(shown(&e, 0, [0, 0, 0, 2]), [["1", "2", "14"]]);
+    assert_eq!(e.get_cell_display(0, 3, 2), "#REF!");
+    for _ in 0..3 {
+        assert!(e.undo(NOW));
+    }
+    assert_eq!(shown(&e, 0, [0, 0, 2, 2]), before);
+    assert!(e.redo(NOW));
+    assert_eq!(e.get_cell_display(0, 3, 2), "4");
+}

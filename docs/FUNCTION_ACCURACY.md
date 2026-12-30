@@ -4,12 +4,12 @@ Bảng này cho biết từng hàm trong 506 hàm có sẵn trả kết quả đ
 
 | Trạng thái | Số hàm | Ý nghĩa |
 |---|---|---|
-| Đúng | 234 | Khớp mọi trường hợp đối chiếu ngay từ trước. |
-| Đã sửa | 263 | Trước đây sai ít nhất một trường hợp, nay khớp hết. Trong đó 94 hàm chỉ sai khi nhận mảng hoặc vùng nhiều ô: ra một giá trị thay vì tràn ô. |
+| Đúng | 227 | Khớp mọi trường hợp đối chiếu ngay từ trước. |
+| Đã sửa | 270 | Trước đây sai ít nhất một trường hợp, nay khớp hết. Trong đó 94 hàm chỉ sai khi nhận mảng hoặc vùng nhiều ô: ra một giá trị thay vì tràn ô. |
 | Còn sai một phần | 7 | Dùng thông thường thì đúng, nhưng còn thiếu tính năng ghi ở cột cuối. |
 | Chưa xác minh được | 2 | Không có nguồn độc lập đủ để kết luận. |
 
-8.772 trường hợp đối chiếu nằm trong [`crates/rspreadsheet-calc/tests/conformance`](../crates/rspreadsheet-calc/tests/conformance/README.md), trong đó có 715 trường hợp về toán tử, tham chiếu và chuyển kiểu. Chạy lại:
+8.795 trường hợp đối chiếu nằm trong [`crates/rspreadsheet-calc/tests/conformance`](../crates/rspreadsheet-calc/tests/conformance/README.md), trong đó có 715 trường hợp về toán tử, tham chiếu và chuyển kiểu. Chạy lại:
 
 ```bash
 cargo test -p rspreadsheet-calc --test function_conformance
@@ -32,9 +32,10 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 
 ## Còn thiếu, không gắn với riêng một hàm
 
-- Công thức mảng Ctrl+Shift+Enter không lặp giá trị cho đủ vùng đã chọn. Tệp `.xls` mất dấu hiệu công thức mảng khi mở, nên các công thức này sai khi được tính lại.
+- Tệp `.xls` mất dấu hiệu công thức mảng khi mở, nên các công thức này sai khi được tính lại.
 - Ngoặc thừa và dấu cách mà người dùng gõ không được giữ trong thanh công thức và `FORMULATEXT`.
 - Excel xử lý một vùng nhiều ô truyền vào các hàm Analysis ToolPak cũ (`EDATE`, `EFFECT`, `BIN2DEC`…) ra sao chưa có nguồn xác nhận; ở đây chúng tràn ô.
+- `=A:A` gõ ở dòng 2 trở xuống tràn ra phần có dữ liệu, còn Excel báo `#SPILL!`.
 
 ## Bảng từng hàm
 
@@ -47,7 +48,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `ACOSH` | Đúng | 12 | Excel 9, Định nghĩa 3 |  |
 | `ACOT` | Đúng | 11 | Excel 9, Microsoft 1, Định nghĩa 1 |  |
 | `ACOTH` | Đúng | 11 | Excel 9, Microsoft 1, Định nghĩa 1 |  |
-| `ADDRESS` | Đã sửa | 21 | Excel 11, Microsoft 6, Định nghĩa 4 | `=ADDRESS(2,3,3,TRUE,"[Book1]Sheet1")` ra `"'[Book1]Sheet1'!$C2"`, đúng là `"[Book1]Sheet1!$C2"` |
+| `ADDRESS` | Đã sửa | 22 | Excel 11, Microsoft 6, Định nghĩa 5 | `=ADDRESS(2,3,3,TRUE,"[Book1]Sheet1")` ra `"'[Book1]Sheet1'!$C2"`, đúng là `"[Book1]Sheet1!$C2"` |
 | `AGGREGATE` | Đã sửa | 29 | Excel 24, Microsoft 4, Định nghĩa 1 | `=AGGREGATE(3,4,E1:E2)` ra `#DIV/0!`, đúng là `2` |
 | `AMORDEGRC` | Chưa xác minh được | 10 | Microsoft 5, LibreOffice 2, Định nghĩa 3 | chỉ kỳ đầu có kết quả chuẩn; các kỳ sau chưa có nguồn đối chiếu |
 | `AMORLINC` | Đúng | 12 | Excel 1, Microsoft 2, LibreOffice 1, Định nghĩa 8 |  |
@@ -104,15 +105,15 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `CHISQ.INV.RT` | Đã sửa | 14 | Excel 6, Microsoft 5, Định nghĩa 3 | `=CHISQ.INV.RT({0.1,0.9},3)` ra `6.251388631170326,EMPTY`, đúng là `{6.25138863117032,0.584374374…` |
 | `CHISQ.TEST` | Đúng | 17 | Excel 11, Microsoft 3, LibreOffice 1, Định nghĩa 2 |  |
 | `CHITEST` | Đúng | 6 | Microsoft 3, LibreOffice 1, Định nghĩa 2 |  |
-| `CHOOSE` | Đúng | 23 | Excel 12, Microsoft 8, Định nghĩa 3 |  |
+| `CHOOSE` | Đã sửa | 25 | Excel 12, Microsoft 8, Định nghĩa 5 | `=CHOOSE({1;5},7,8)` ra `#VALUE!`, đúng là `{7;#VALUE!}` |
 | `CHOOSECOLS` | Đúng | 8 | Excel 2, Microsoft 5, Định nghĩa 1 |  |
 | `CHOOSEROWS` | Đúng | 6 | Excel 1, Microsoft 5 |  |
 | `CLEAN` | Đúng | 7 | Microsoft 3, LibreOffice 4 |  |
 | `CODE` | Đúng | 9 | Excel 4, LibreOffice 2, Định nghĩa 3 |  |
 | `COLUMN` | Đã sửa | 15 | Excel 10, Microsoft 3, Định nghĩa 2 | `=MAX((2:2<>"")*COLUMN(2:2))` ra `#N/A`, đúng là `4` |
 | `COLUMNS` | Đúng | 17 | Excel 12, Microsoft 2, Định nghĩa 3 |  |
-| `COMBIN` | Đúng | 13 | Excel 9, Microsoft 3, Định nghĩa 1 |  |
-| `COMBINA` | Đúng | 12 | Excel 9, Microsoft 2, Định nghĩa 1 |  |
+| `COMBIN` | Đã sửa | 15 | Excel 9, Microsoft 3, Định nghĩa 3 | `=COMBIN(1E20,1)` ra `18446744073709552000`, đúng là `1E+20` |
+| `COMBINA` | Đã sửa | 13 | Excel 9, Microsoft 2, Định nghĩa 2 | `=COMBINA(1E20,1)` tràn số, đúng là `1E+20` |
 | `COMPLEX` | Đã sửa | 24 | Excel 16, Microsoft 7, LibreOffice 1 | `=COMPLEX(A22,B22,C22)` ra `#VALUE!`, đúng là `"0"` |
 | `CONCAT` | Đúng | 12 | Excel 7, Microsoft 4, LibreOffice 1 |  |
 | `CONCATENATE` | Đã sửa | 9 | Excel 8, Định nghĩa 1 | `=CONCATENATE(A1:A3,"!")` ra `"a!";EMPTY;EMPTY`, đúng là `{"a!";"b!";"c!"}` |
@@ -146,7 +147,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `CSCH` | Đúng | 11 | Excel 9, Microsoft 1, Định nghĩa 1 |  |
 | `CUMIPMT` | Đã sửa | 22 | Excel 18, Microsoft 4 | `=CUMIPMT(A18,B18,C18,D18,E18,F18)` ra `-1692.479387785607`, đúng là `#NUM!` |
 | `CUMPRINC` | Đã sửa | 22 | Excel 18, Microsoft 4 | `=CUMPRINC(A18,B18,C18,D18,E18,F18)` ra `-236.46873581462586`, đúng là `#NUM!` |
-| `DATE` | Đã sửa | 64 | Excel 53, Microsoft 6, LibreOffice 2, Định nghĩa 3 | `=DATE(9999,12,32)` ra `2957004`, đúng là `#NUM!` |
+| `DATE` | Đã sửa | 67 | Excel 53, Microsoft 6, LibreOffice 2, Định nghĩa 6 | `=DATE(9999,12,32)` ra `2957004`, đúng là `#NUM!` |
 | `DATEDIF` | Đã sửa | 68 | Excel 60, Microsoft 3, LibreOffice 2, Định nghĩa 3 | `=DATEDIF(A7,B7,"YD")` ra `1`, đúng là `0` |
 | `DATEVALUE` | Đã sửa | 80 | Excel 61, Microsoft 10, LibreOffice 2, Định nghĩa 7 | `="3/4/2026"+0` ra `46115`, đúng là `46085` |
 | `DAVERAGE` | Đã sửa | 16 | Excel 8, Microsoft 6, Định nghĩa 2 | `=DAVERAGE(A1:C5,"Sales",E1:E2)` ra `#DIV/0!`, đúng là `6436` |
@@ -222,7 +223,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `FTEST` | Đã sửa | 7 | Excel 1, Microsoft 3, Định nghĩa 3 | `=FTEST(A2:A5,B2:B11)` ra `1`, đúng là `~0.985265907972` |
 | `FV` | Đã sửa | 25 | Excel 19, Microsoft 4, Định nghĩa 2 | `=FV(-1,-2,1)` ra `#NUM!`, đúng là `#DIV/0!` |
 | `FVSCHEDULE` | Đã sửa | 10 | Excel 5, Microsoft 3, Định nghĩa 2 | `=FVSCHEDULE(1,B1:B2)` ra `2.2`, đúng là `#VALUE!` |
-| `GAMMA` | Đã sửa | 14 | Excel 9, LibreOffice 1, Định nghĩa 4 | `=GAMMA(-1E-10)` ra `-9999999173.173578`, đúng là `-10000000000.5772` |
+| `GAMMA` | Đã sửa | 16 | Excel 9, LibreOffice 1, Định nghĩa 6 | `=GAMMA(-1E-10)` ra `-9999999173.173578`, đúng là `-10000000000.5772` |
 | `GAMMA.DIST` | Đã sửa | 20 | Excel 11, Microsoft 6, Định nghĩa 3 | `=GAMMA.DIST(A1:A3,2,1,FALSE)` ra `0.36787944117144233;EMPTY;EMP…`, đúng là `{0.367879441171442;0.27067056…` |
 | `GAMMA.INV` | Đã sửa | 13 | Excel 9, Định nghĩa 4 | `=GAMMA.INV({0.1,0.9},2,1)` ra `0.5318116083896121,EMPTY`, đúng là `{0.531811608389612,3.88972016…` |
 | `GAMMADIST` | Đã sửa | 9 | Microsoft 6, Định nghĩa 3 | `=GAMMADIST(A1:A3,2,1,TRUE)` ra `0.2642411176571153;EMPTY;EMPTY`, đúng là `{0.264241117657115;0.59399415…` |
@@ -321,7 +322,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `LOWER` | Đã sửa | 10 | Excel 8, LibreOffice 1, Định nghĩa 1 | `=LOWER(A16)` ra `"ασ"`, đúng là `"ας"` |
 | `MAKEARRAY` | Đã sửa | 5 | Excel 2, Microsoft 3 | `=MAKEARRAY(2,2,LAMBDA(r,r))` ra `#VALUE!,#VALUE!;#VALUE!,#VALU…`, đúng là `#VALUE!` |
 | `MAP` | Đã sửa | 6 | Excel 2, Microsoft 3, Web 1 | `=MAP(A1:C2,LAMBDA(a,b,a))` ra `1,2;4,5`, đúng là `#VALUE!` |
-| `MATCH` | Đã sửa | 36 | Excel 24, Microsoft 10, Định nghĩa 2 | `=MATCH(40,B2:B5,-1)` ra `3`, đúng là `#N/A` |
+| `MATCH` | Đã sửa | 38 | Excel 24, Microsoft 11, Định nghĩa 3 | `=MATCH(40,B2:B5,-1)` ra `3`, đúng là `#N/A` |
 | `MAX` | Đã sửa | 13 | Excel 10, Định nghĩa 3 | `=MAX(,-1)` ra `-1`, đúng là `0` |
 | `MAXA` | Đúng | 7 | Excel 2, Microsoft 5 |  |
 | `MAXIFS` | Đã sửa | 10 | Excel 4, Microsoft 6 | `=MAXIFS(A2:A7,B2:B7,"b",D2:D7,A8)` ra `0`, đúng là `12` |
@@ -343,7 +344,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `MODE.SNGL` | Đúng | 10 | Excel 6, LibreOffice 2, Định nghĩa 2 |  |
 | `MONTH` | Đã sửa | 18 | Excel 14, LibreOffice 1, Định nghĩa 3 | `=MONTH("5/3/2026")` ra `3`, đúng là `5` |
 | `MROUND` | Đã sửa | 16 | Excel 11, Microsoft 4, Định nghĩa 1 | `=MROUND(,B34)` ra `0`, đúng là `#N/A` |
-| `MULTINOMIAL` | Đã sửa | 12 | Excel 9, Microsoft 3 | `=MULTINOMIAL(F19,2)` ra `1`, đúng là `#VALUE!` |
+| `MULTINOMIAL` | Đã sửa | 13 | Excel 9, Microsoft 3, Định nghĩa 1 | `=MULTINOMIAL(F19,2)` ra `1`, đúng là `#VALUE!` |
 | `MUNIT` | Đúng | 9 | Excel 6, Microsoft 3 |  |
 | `N` | Đúng | 16 | Excel 11, Microsoft 5 |  |
 | `NA` | Đúng | 3 | Microsoft 1, LibreOffice 2 |  |
@@ -364,7 +365,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `NOW` | Đúng | 5 | Định nghĩa 5 |  |
 | `NPER` | Đã sửa | 17 | Excel 13, Microsoft 3, Định nghĩa 1 | `=NPER(0.000000000001,-1,120)` ra `119.98934279925494`, đúng là `120.00000000726` |
 | `NPV` | Đã sửa | 25 | Excel 21, Microsoft 3, Định nghĩa 1 | `=NPV(-1,B6)` ra `#DIV/0!`, đúng là `#N/A` |
-| `NUMBERVALUE` | Đã sửa | 31 | Excel 23, Microsoft 5, LibreOffice 2, Định nghĩa 1 | `=NUMBERVALUE("%")` ra `#VALUE!`, đúng là `0` |
+| `NUMBERVALUE` | Đã sửa | 32 | Excel 23, Microsoft 5, LibreOffice 2, Định nghĩa 2 | `=NUMBERVALUE("%")` ra `#VALUE!`, đúng là `0` |
 | `OCT2BIN` | Đã sửa | 19 | Excel 16, Microsoft 2, LibreOffice 1 | `=OCT2BIN({7;10})` ra `"111";EMPTY`, đúng là `{"111";"1000"}` |
 | `OCT2DEC` | Đã sửa | 12 | Excel 9, Microsoft 2, LibreOffice 1 | `=OCT2DEC({7;10})` ra `7;EMPTY`, đúng là `{7;8}` |
 | `OCT2HEX` | Đã sửa | 19 | Excel 16, Microsoft 2, LibreOffice 1 | `=OCT2HEX({17;10})` ra `"F";EMPTY`, đúng là `{"F";"8"}` |
@@ -373,7 +374,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `ODDFYIELD` | Đã sửa | 20 | Excel 8, Microsoft 4, Định nghĩa 8 | `=ODDFYIELD(DATE(2009,3,1),DATE(2021,3,1),DATE(2008,10,15),D…` ra `0.06230926215971583`, đúng là `#NUM!` |
 | `ODDLPRICE` | Đã sửa | 25 | Excel 10, Microsoft 4, Định nghĩa 11 | `=ODDLPRICE(DATE(2007,10,15),DATE(2008,6,15),DATE(2008,2,7),…` ra `99.89484752891693`, đúng là `#NUM!` |
 | `ODDLYIELD` | Đã sửa | 18 | Excel 9, Microsoft 5, Định nghĩa 4 | `=ODDLYIELD(DATE(2007,10,15),DATE(2008,6,15),DATE(2008,2,7),…` ra `0.06628787878787865`, đúng là `#NUM!` |
-| `OFFSET` | Đã sửa | 24 | Excel 17, Microsoft 4, Định nghĩa 3 | `=SUM(OFFSET(C9,0,0,-2,-2))` ra `#REF!`, đúng là `47` |
+| `OFFSET` | Đã sửa | 25 | Excel 17, Microsoft 4, Định nghĩa 4 | `=SUM(OFFSET(C9,0,0,-2,-2))` ra `#REF!`, đúng là `47` |
 | `OR` | Đã sửa | 27 | Excel 27 | `=OR("", TRUE)` ra `#VALUE!`, đúng là `TRUE` |
 | `PDURATION` | Đúng | 19 | Excel 17, Microsoft 2 |  |
 | `PEARSON` | Đã sửa | 11 | Excel 4, Microsoft 3, LibreOffice 2, Định nghĩa 2 | `=PEARSON(D3:D7,B3:B7)` ra `#DIV/0!`, đúng là `#N/A` |
@@ -384,7 +385,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `PERCENTRANK` | Đã sửa | 9 | Microsoft 6, LibreOffice 1, Định nghĩa 2 | `=PERCENTRANK(D2:D10,1)` ra `#N/A`, đúng là `#NUM!` |
 | `PERCENTRANK.EXC` | Đã sửa | 12 | Excel 4, Microsoft 5, LibreOffice 1, Định nghĩa 2 | `=PERCENTRANK.EXC(D2:D10,1)` ra `#N/A`, đúng là `#NUM!` |
 | `PERCENTRANK.INC` | Đã sửa | 13 | Excel 4, Microsoft 6, LibreOffice 1, Định nghĩa 2 | `=PERCENTRANK.INC(D2:D10,1)` ra `#N/A`, đúng là `#NUM!` |
-| `PERMUT` | Đúng | 15 | Excel 8, LibreOffice 2, Định nghĩa 5 |  |
+| `PERMUT` | Đã sửa | 17 | Excel 8, LibreOffice 2, Định nghĩa 7 | `=PERMUT(1E15,1E15)` làm treo máy, đúng là `#NUM!` |
 | `PERMUTATIONA` | Đúng | 15 | Excel 8, LibreOffice 1, Định nghĩa 6 |  |
 | `PHI` | Đúng | 9 | Excel 6, Định nghĩa 3 |  |
 | `PI` | Đúng | 3 | Excel 1, Định nghĩa 2 |  |
@@ -409,7 +410,7 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `RAND` | Đúng | 2 | Định nghĩa 2 |  |
 | `RANDARRAY` | Đúng | 6 | Microsoft 5, Định nghĩa 1 |  |
 | `RANDBETWEEN` | Đúng | 5 | Microsoft 2, LibreOffice 2, Định nghĩa 1 |  |
-| `RANK` | Đúng | 6 | LibreOffice 2, Định nghĩa 4 |  |
+| `RANK` | Đã sửa | 8 | Microsoft 2, LibreOffice 2, Định nghĩa 4 | `=RANK(10,A1:A3,0.5)` xếp giảm dần, đúng là tăng dần |
 | `RANK.AVG` | Đúng | 10 | Excel 4, LibreOffice 2, Định nghĩa 4 |  |
 | `RANK.EQ` | Đúng | 10 | Excel 4, LibreOffice 2, Định nghĩa 4 |  |
 | `RATE` | Đã sửa | 31 | Excel 27, Microsoft 2, Định nghĩa 2 | `=RATE(48,-0.0000000002,0.000000008)` ra `0.00773300798041486`, đúng là `0.007701472488202` |
@@ -438,13 +439,13 @@ Cột **Nguồn** đếm số trường hợp theo nơi lấy kết quả chuẩ
 | `SEC` | Đã sửa | 13 | Excel 9, Microsoft 3, Định nghĩa 1 | `=SEC(2^27)` ra `1.5481740275720066`, đúng là `#NUM!` |
 | `SECH` | Đúng | 12 | Excel 9, Microsoft 2, Định nghĩa 1 |  |
 | `SECOND` | Đã sửa | 19 | Excel 16, LibreOffice 2, Định nghĩa 1 | `=SECOND("17:20:05")` ra `#VALUE!`, đúng là `5` |
-| `SEQUENCE` | Đúng | 20 | Excel 12, Microsoft 5, Định nghĩa 3 |  |
+| `SEQUENCE` | Đã sửa | 22 | Excel 12, Microsoft 5, Định nghĩa 5 | `=SEQUENCE(1048577)` ra `#SPILL!`, đúng là `#VALUE!` |
 | `SERIESSUM` | Đúng | 10 | Excel 6, Microsoft 2, Định nghĩa 2 |  |
 | `SHEET` | Đúng | 9 | Excel 4, Microsoft 4, LibreOffice 1 |  |
 | `SHEETS` | Đúng | 2 | LibreOffice 2 |  |
 | `SIGN` | Đúng | 12 | Excel 9, Định nghĩa 3 |  |
 | `SIN` | Đúng | 14 | Excel 9, Microsoft 4, Định nghĩa 1 |  |
-| `SINGLE` | Đúng | 14 | Excel 10, Microsoft 4 |  |
+| `SINGLE` | Đã sửa | 16 | Excel 10, Microsoft 4, Định nghĩa 2 | `=OFFSET(@A1:A3,1,0)` ra `#VALUE!`, đúng là `6` |
 | `SINH` | Đúng | 13 | Excel 9, Microsoft 1, Định nghĩa 3 |  |
 | `SKEW` | Đúng | 11 | Excel 3, Microsoft 3, LibreOffice 3, Định nghĩa 2 |  |
 | `SKEW.P` | Đúng | 7 | Excel 3, LibreOffice 2, Định nghĩa 2 |  |

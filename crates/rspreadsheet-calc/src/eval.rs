@@ -59,11 +59,31 @@ pub struct AreaScanFlags {
     pub check_overlay: bool,
 }
 
+/// Grows `bounds` so that it holds the cell at `vr`, `vc`.
+#[inline(never)]
+pub(crate) fn extend_bounds(bounds: &mut Option<VisualRect>, vr: u32, vc: u32) {
+    let b = bounds.get_or_insert(VisualRect { top_row: vr, left_col: vc, bottom_row: vr, right_col: vc });
+    b.top_row = b.top_row.min(vr);
+    b.left_col = b.left_col.min(vc);
+    b.bottom_row = b.bottom_row.max(vr);
+    b.right_col = b.right_col.max(vc);
+}
+
+/// What one pass wrote to a column.
+#[derive(Default)]
+pub(crate) struct ColumnWrites {
+    /// Number of the latest write.
+    gen_id: u64,
+    /// Rows written so far, in order and with repeats.
+    log: Vec<u32>,
+    /// The cells written, each once.
+    pub(crate) cells: Vec<(u32, CellCoord)>,
+}
+
 #[derive(Default)]
 pub(crate) struct SheetOverlayBucket {
     pub(crate) bbox: Option<VisualRect>,
-    pub(crate) by_col: CoordHashMap<u32, Vec<(u32, CellCoord)>>,
-    pub(crate) seen_coords: CoordHashSet<CellCoord>,
+    pub(crate) by_col: CoordHashMap<u32, ColumnWrites>,
 }
 
 /// Per-recalc-pass spatial index of `overlay_values` + per-column/per-row write generations so
@@ -71,17 +91,14 @@ pub(crate) struct SheetOverlayBucket {
 #[derive(Default)]
 pub(crate) struct OverlaySheetIndex {
     pub(crate) sheets: CoordHashMap<SheetId, SheetOverlayBucket>,
-    pub(crate) col_gen: CoordHashMap<(SheetId, u32), u64>,
-    pub(crate) row_gen: CoordHashMap<(SheetId, u32), u64>,
-    pub(crate) next_gen: u64,
-    /// Rows written so far in each column, in order and with repeats.
-    log: CoordHashMap<(SheetId, u32), Vec<u32>>,
+    row_gen: CoordHashMap<(SheetId, u32), u64>,
+    next_gen: u64,
     /// Counts calculated formulas that went back into the queue.
     pub(crate) reopened: u64,
 }
 
 impl OverlaySheetIndex {
-    pub(crate) fn record_write(&mut self, wb: &Workbook, coord: CellCoord) {
+    pub(crate) fn record_write(&mut self, wb: &Workbook, coord: CellCoord, is_new: bool) {
         let Some(sheet) = wb.sheet(coord.sheet) else {
             return;
         };
@@ -89,48 +106,32 @@ impl OverlaySheetIndex {
         else {
             return;
         };
-        self.next_gen = self.next_gen.wrapping_add(1);
-        let gen_id = self.next_gen;
-        self.col_gen.insert((coord.sheet, vc), gen_id);
-        self.row_gen.insert((coord.sheet, vr), gen_id);
-        self.log.entry((coord.sheet, vc)).or_default().push(vr);
-
+        self.next_gen += 1;
+        self.row_gen.insert((coord.sheet, vr), self.next_gen);
         let bucket = self.sheets.entry(coord.sheet).or_default();
-        bucket.bbox = Some(match bucket.bbox {
-            None => VisualRect {
-                top_row: vr,
-                left_col: vc,
-                bottom_row: vr,
-                right_col: vc,
-            },
-            Some(b) => VisualRect {
-                top_row: b.top_row.min(vr),
-                left_col: b.left_col.min(vc),
-                bottom_row: b.bottom_row.max(vr),
-                right_col: b.right_col.max(vc),
-            },
-        });
-        if bucket.seen_coords.insert(coord) {
-            bucket.by_col.entry(vc).or_default().push((vr, coord));
+        extend_bounds(&mut bucket.bbox, vr, vc);
+        let column = bucket.by_col.entry(vc).or_default();
+        column.gen_id = self.next_gen;
+        column.log.push(vr);
+        if is_new {
+            column.cells.push((vr, coord));
         }
     }
 
+    fn writes(&self, sheet: SheetId, col: u32) -> Option<&ColumnWrites> {
+        self.sheets.get(&sheet)?.by_col.get(&col)
+    }
+
     pub(crate) fn write_log(&self, sheet: SheetId, col: u32) -> &[u32] {
-        self.log.get(&(sheet, col)).map_or(&[], Vec::as_slice)
+        self.writes(sheet, col).map_or(&[], |writes| &writes.log)
     }
 
     #[inline]
     pub(crate) fn axis_write_gen(&self, sheet: SheetId, rect: VisualRect, is_vertical: bool) -> u64 {
         if is_vertical {
-            self.col_gen
-                .get(&(sheet, rect.left_col))
-                .copied()
-                .unwrap_or(0)
+            self.writes(sheet, rect.left_col).map_or(0, |writes| writes.gen_id)
         } else {
-            self.row_gen
-                .get(&(sheet, rect.top_row))
-                .copied()
-                .unwrap_or(0)
+            self.row_gen.get(&(sheet, rect.top_row)).copied().unwrap_or(0)
         }
     }
 }
@@ -389,6 +390,19 @@ enum VmTask<'b> {
     ContinueByAxis(Box<ByAxisVmState>),
 }
 
+/// Everyday functions that treat a number or a text the same whether a cell or the formula holds it.
+fn reads_plain_values(name: &str) -> bool {
+    matches!(
+        name,
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "INT" | "ABS" | "MOD" | "SQRT" | "LEFT" | "RIGHT" | "MID"
+            | "LEN" | "TRIM" | "UPPER" | "LOWER" | "SUBSTITUTE" | "FIND" | "SEARCH" | "TEXT" | "VALUE"
+            | "DATE" | "YEAR" | "MONTH" | "DAY"
+    )
+}
+
+/// How deeply [`EvalSession::eval_simple`] recurses.
+const MAX_SIMPLE_DEPTH: u32 = 64;
+
 struct EvalVm<'b> {
     tasks: Vec<VmTask<'b>>,
     vals: Vec<EvalValue>,
@@ -401,14 +415,13 @@ impl<'b> EvalVm<'b> {
         env: &LexicalEnv,
         vals: Vec<EvalValue>,
     ) -> Self {
-        Self {
-            tasks: vec![VmTask::Eval {
-                sheet,
-                ast,
-                env: Arc::clone(env),
-            }],
-            vals,
-        }
+        let mut tasks = Vec::with_capacity(16);
+        tasks.push(VmTask::Eval {
+            sheet,
+            ast,
+            env: Arc::clone(env),
+        });
+        Self { tasks, vals }
     }
 }
 
@@ -688,28 +701,25 @@ impl<'a> EvalSession<'a> {
             if !bucket.bbox.is_some_and(|bb| bb.intersects(rect)) {
                 return;
             }
-            if (rect.col_span() as usize) <= bucket.by_col.len() {
-                for vc in rect.left_col..=rect.right_col {
-                    if let Some(entries) = bucket.by_col.get(&vc) {
-                        for &(vr, coord) in entries {
-                            if vr >= rect.top_row && vr <= rect.bottom_row {
-                                if let Some(ov) = self.overlay_values.get(&coord) {
-                                    f(coord, vr, vc, ov);
-                                }
-                            }
+            let mut visit = |vc: u32, writes: &ColumnWrites| {
+                for &(vr, coord) in &writes.cells {
+                    if vr >= rect.top_row && vr <= rect.bottom_row {
+                        if let Some(ov) = self.overlay_values.get(&coord) {
+                            f(coord, vr, vc, ov);
                         }
                     }
                 }
+            };
+            if (rect.col_span() as usize) <= bucket.by_col.len() {
+                for vc in rect.left_col..=rect.right_col {
+                    if let Some(writes) = bucket.by_col.get(&vc) {
+                        visit(vc, writes);
+                    }
+                }
             } else {
-                for (&vc, entries) in &bucket.by_col {
+                for (&vc, writes) in &bucket.by_col {
                     if vc >= rect.left_col && vc <= rect.right_col {
-                        for &(vr, coord) in entries {
-                            if vr >= rect.top_row && vr <= rect.bottom_row {
-                                if let Some(ov) = self.overlay_values.get(&coord) {
-                                    f(coord, vr, vc, ov);
-                                }
-                            }
-                        }
+                        visit(vc, writes);
                     }
                 }
             }
@@ -2056,54 +2066,58 @@ impl<'a> EvalSession<'a> {
         };
         if let SheetTarget::Local(sid) = *target {
             if let Some((rid, cid)) = sheet.cell_ids_at(visual_row, visual_col) {
-                let coord = CellCoord::new(sid, rid, cid);
-                if !self.active_cells.is_empty() {
-                    if let Some(hit) = self.active_cycle_owner_of(coord) {
-                        self.record_cycle_hit(hit);
-                        return EvalScalar::Error(CellError::Calc);
-                    }
-                }
-                let observe_reads = self.track_uneval_reads || self.queued_cells.is_some();
-                let cell_view = if !self.overlay_values.is_empty() {
-                    if let Some(ov) = self.overlay_values.get(&coord) {
-                        if observe_reads {
-                            if sheet.get_formula(rid, cid).is_some()
-                                || (self.graph.has_unattached_formulas()
-                                    && self.graph.has_formula_coord(coord))
-                            {
-                                self.record_unevaluated_formula_read(coord);
-                            } else if self.graph.has_any_spills() {
-                                if let Some(owner) =
-                                    self.graph.effective_spill_owner_coord(self.wb, coord)
-                                {
-                                    self.record_unevaluated_formula_read(owner);
-                                }
-                            }
-                        }
-                        return ov.clone();
-                    }
-                    sheet.get_cell(rid, cid)
-                } else {
-                    sheet.get_cell(rid, cid)
-                };
+                return self.read_live_cell(sheet, CellCoord::new(sid, rid, cid));
+            }
+            return EvalScalar::Empty;
+        }
+        EvalScalar::from_cell_value(&sheet.get_value_at(visual_row, visual_col), strings)
+    }
+
+    /// Reads a cell of a local sheet, noting that this formula did.
+    fn read_live_cell(&self, sheet: &SheetStore, coord: CellCoord) -> EvalScalar {
+        if !self.active_cells.is_empty() {
+            if let Some(hit) = self.active_cycle_owner_of(coord) {
+                self.record_cycle_hit(hit);
+                return EvalScalar::Error(CellError::Calc);
+            }
+        }
+        let observe_reads = self.track_uneval_reads || self.queued_cells.is_some();
+        let cell_view = if !self.overlay_values.is_empty() {
+            if let Some(ov) = self.overlay_values.get(&coord) {
                 if observe_reads {
-                    if cell_view.formula.is_some()
+                    if sheet.get_formula(coord.row, coord.col).is_some()
                         || (self.graph.has_unattached_formulas()
                             && self.graph.has_formula_coord(coord))
                     {
                         self.record_unevaluated_formula_read(coord);
                     } else if self.graph.has_any_spills() {
-                        if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord)
+                        if let Some(owner) =
+                            self.graph.effective_spill_owner_coord(self.wb, coord)
                         {
                             self.record_unevaluated_formula_read(owner);
                         }
                     }
                 }
-                return EvalScalar::from_cell_value(&cell_view.value, strings);
+                return ov.clone();
             }
-            return EvalScalar::Empty;
+            sheet.get_cell(coord.row, coord.col)
+        } else {
+            sheet.get_cell(coord.row, coord.col)
+        };
+        if observe_reads {
+            if cell_view.formula.is_some()
+                || (self.graph.has_unattached_formulas()
+                    && self.graph.has_formula_coord(coord))
+            {
+                self.record_unevaluated_formula_read(coord);
+            } else if self.graph.has_any_spills() {
+                if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord)
+                {
+                    self.record_unevaluated_formula_read(owner);
+                }
+            }
         }
-        EvalScalar::from_cell_value(&sheet.get_value_at(visual_row, visual_col), strings)
+        EvalScalar::from_cell_value(&cell_view.value, &self.wb.strings)
     }
 
     /// Immutable cell read variant used inside read-only closures that have already checked `active_cells`
@@ -2496,27 +2510,129 @@ impl<'a> EvalSession<'a> {
     /// Performs Excel `@` implicit intersection on a worksheet [`ResolvedArea`] (same-sheet and
     /// cross-sheet, e.g. `=@Sheet2!D1:D5` on `Sheet1!C3` resolves to `Sheet2!D3`).
     pub fn implicit_intersect_area(&mut self, area: &ResolvedArea) -> EvalScalar {
-        if area.rect.is_single_cell() {
-            return self.read_cell_at(&area.target, area.rect.top_row, area.rect.left_col);
+        match self.implicit_intersection_of(area) {
+            Some((vr, vc)) => self.read_cell_at(&area.target, vr, vc),
+            None => EvalScalar::Error(CellError::Value),
         }
-        if let Some(caller_sheet) = self.wb.sheet(self.caller.sheet) {
-            let caller_vr = caller_sheet.rows.index_of(self.caller.row);
-            let caller_vc = caller_sheet.cols.index_of(self.caller.col);
-            if area.rect.left_col == area.rect.right_col {
-                if let Some(vr) = caller_vr {
-                    if vr >= area.rect.top_row && vr <= area.rect.bottom_row {
-                        return self.read_cell_at(&area.target, vr, area.rect.left_col);
-                    }
+    }
+
+    /// `@reference`, still a reference, so that `OFFSET(@A:A,1,0)` and `FORMULATEXT(@A:A)` work.
+    pub(crate) fn implicit_intersection(&self, reference: &ResolvedRef) -> EvalValue {
+        let [area] = reference.areas.as_slice() else {
+            return EvalValue::error(CellError::Value);
+        };
+        let Some((vr, vc)) = self.implicit_intersection_of(area) else {
+            return EvalValue::error(CellError::Value);
+        };
+        let cell = VisualRect::normalized(vr, vc, vr, vc);
+        EvalValue::Reference(ResolvedRef::single(area.target.clone(), cell, false, false))
+    }
+
+    /// Row and column of the one cell `@area` stands for.
+    fn implicit_intersection_of(&self, area: &ResolvedArea) -> Option<(u32, u32)> {
+        let rect = area.rect;
+        if rect.is_single_cell() {
+            return Some((rect.top_row, rect.left_col));
+        }
+        let sheet = self.wb.sheet(self.caller.sheet)?;
+        if rect.left_col == rect.right_col {
+            let vr = sheet.rows.index_of(self.caller.row)?;
+            (rect.top_row..=rect.bottom_row).contains(&vr).then_some((vr, rect.left_col))
+        } else if rect.top_row == rect.bottom_row {
+            let vc = sheet.cols.index_of(self.caller.col)?;
+            (rect.left_col..=rect.right_col).contains(&vc).then_some((rect.top_row, vc))
+        } else {
+            None
+        }
+    }
+
+    /// Calculates an expression of single cells, constants, operators and everyday
+    /// functions directly. Anything
+    /// else, or any value that needs care, gives `None`, and [`Self::eval_expr`] starts over.
+    pub(crate) fn eval_simple(
+        &mut self,
+        owner_sheet: SheetId,
+        ast: &ExprAst,
+        depth: u32,
+    ) -> Option<EvalScalar> {
+        if depth > MAX_SIMPLE_DEPTH {
+            return None;
+        }
+        match ast {
+            ExprAst::Literal(value) if !value.is_empty() => {
+                Some(EvalScalar::from_cell_value(value, &self.wb.strings))
+            }
+            ExprAst::TextLiteral(text) => Some(EvalScalar::Text(Arc::from(text.as_ref()))),
+            ExprAst::CellRef(cell) if !cell.spill_range => {
+                let sheet_id = match cell.sheet {
+                    BoundSheet::Current => owner_sheet,
+                    BoundSheet::Local(id) => id,
+                    _ => return None,
+                };
+                let (BoundAxis::Live { id: row, .. }, BoundAxis::Live { id: col, .. }) =
+                    (&cell.row, &cell.col)
+                else {
+                    return None;
+                };
+                let wb = self.wb;
+                let sheet = wb.sheet(sheet_id)?;
+                if !sheet.rows.contains(*row) || !sheet.cols.contains(*col) {
+                    return None;
                 }
-            } else if area.rect.top_row == area.rect.bottom_row {
-                if let Some(vc) = caller_vc {
-                    if vc >= area.rect.left_col && vc <= area.rect.right_col {
-                        return self.read_cell_at(&area.target, area.rect.top_row, vc);
-                    }
+                Some(self.read_live_cell(sheet, CellCoord::new(sheet_id, *row, *col)))
+            }
+            ExprAst::UnaryOp { op: UnaryOp::Minus, expr } => {
+                match self.eval_simple(owner_sheet, expr, depth + 1)? {
+                    EvalScalar::Number(n) => Some(EvalScalar::from_f64(-n)),
+                    _ => None,
                 }
             }
+            ExprAst::BinaryOp { op, lhs, rhs } => {
+                if matches!(op, BinaryOp::Range | BinaryOp::Intersect | BinaryOp::Union) {
+                    return None;
+                }
+                let a = self.eval_simple(owner_sheet, lhs, depth + 1)?;
+                let b = self.eval_simple(owner_sheet, rhs, depth + 1)?;
+                Some(eval_scalar_binary_op(*op, &a, &b, self.wb.date_system_1904, self.culture))
+            }
+            ExprAst::FuncCall { func: BuiltinOrLambda::Named(name), args } => {
+                let logical = matches!(name.as_ref(), "IF" | "AND" | "OR");
+                if !(logical || reads_plain_values(name)) || self.graph.has_custom_function(name) {
+                    return None;
+                }
+                if name.as_ref() == "IF" {
+                    let (true, Some(cond)) = (matches!(args.len(), 2 | 3), args.first()) else {
+                        return None;
+                    };
+                    let branch = match self.eval_simple(owner_sheet, cond, depth + 1)? {
+                        EvalScalar::Bool(is_true) => args.get(if is_true { 1 } else { 2 }),
+                        _ => return None,
+                    };
+                    let Some(branch) = branch else {
+                        return Some(EvalScalar::Bool(false));
+                    };
+                    return self.eval_simple(owner_sheet, branch, depth + 1);
+                }
+                let mut values = Vec::with_capacity(args.len());
+                for arg in args {
+                    let value = self.eval_simple(owner_sheet, arg, depth + 1)?;
+                    let plain = match value {
+                        EvalScalar::Bool(_) => logical,
+                        EvalScalar::Number(_) | EvalScalar::Text(_) => !logical,
+                        _ => false,
+                    };
+                    if !plain {
+                        return None;
+                    }
+                    values.push(EvalValue::Scalar(value));
+                }
+                match functions::eval_eager_builtin(self, owner_sheet, name, &values) {
+                    EvalValue::Scalar(result) => Some(result),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
-        EvalScalar::Error(CellError::Value)
     }
 
     /// Evaluates `ast` anchored on `owner_sheet` with lexical `env` using an explicit heap-stack VM
@@ -2576,7 +2692,7 @@ impl<'a> EvalSession<'a> {
             _ => {}
         }
 
-        let mut vals = self.vm_vals_pool.pop().unwrap_or_default();
+        let mut vals = self.vm_vals_pool.pop().unwrap_or_else(|| Vec::with_capacity(8));
         vals.clear();
         let mut vm = EvalVm::with_vals(owner_sheet, ast, env, vals);
         loop {
@@ -3719,21 +3835,16 @@ impl<'a> EvalSession<'a> {
         let date1904 = self.date1904();
         while state.scan_pos < state.idx_arr.values.len() {
             let sc = &state.idx_arr.values[state.scan_pos];
-            let idx = match sc.to_i64_trunc(date1904) {
-                Ok(i) => i,
-                Err(e) => {
-                    vm.vals.push(EvalValue::error(e));
-                    return;
-                }
-            };
-            let Some(slot) = usize::try_from(idx)
+            state.scan_pos += 1;
+            // An index that picks nothing is an error in its own cell of the result only.
+            let Some(slot) = sc
+                .to_i64_trunc(date1904)
                 .ok()
+                .and_then(|i| usize::try_from(i).ok())
                 .filter(|&u| u >= 1 && u < state.args.len())
             else {
-                vm.vals.push(EvalValue::error(CellError::Value));
-                return;
+                continue;
             };
-            state.scan_pos += 1;
             if state.cached[slot].is_none() {
                 let sheet = state.sheet;
                 let slot_ast = &state.args[slot];
@@ -4578,13 +4689,7 @@ impl<'a> EvalSession<'a> {
                 EvalValue::Scalar(s) => EvalValue::Scalar(s),
                 EvalValue::Callable(_) => EvalValue::error(CellError::Calc),
                 EvalValue::Array(arr) => EvalValue::Scalar(arr.get(0, 0).clone()),
-                EvalValue::Reference(rref) => {
-                    if rref.areas.len() != 1 {
-                        EvalValue::error(CellError::Value)
-                    } else {
-                        EvalValue::Scalar(self.implicit_intersect_area(&rref.areas[0]))
-                    }
-                }
+                EvalValue::Reference(rref) => self.implicit_intersection(&rref),
             },
             UnaryOp::Plus => self.map_unary_value(val, |sc, _date1904| sc),
             UnaryOp::Minus => {

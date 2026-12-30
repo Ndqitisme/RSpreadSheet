@@ -266,7 +266,7 @@ where
     }
 }
 
-/// Excel reads the parts of `DATE` as 16-bit integers: anything larger counts as this.
+/// Excel reads the parts of `DATE` as 16-bit integers: a day outside their range counts as this.
 const MAX_DATE_PART: i64 = 32_767;
 
 fn eval_date_scalar(
@@ -277,11 +277,14 @@ fn eval_date_scalar(
 ) -> Result<f64, CellError> {
     let mut y = sc_y.to_i64_trunc(date1904)?;
     let m = sc_m.to_i64_trunc(date1904)?;
-    let d = sc_d.to_i64_trunc(date1904)?.min(MAX_DATE_PART);
+    let d = match sc_d.to_i64_trunc(date1904)? {
+        d if (-MAX_DATE_PART - 1..MAX_DATE_PART).contains(&d) => d,
+        _ => MAX_DATE_PART,
+    };
     if (0..=1899).contains(&y) {
         y += 1900;
     }
-    if !(1900..=9999).contains(&y) || m >= MAX_DATE_PART {
+    if !(1900..=9999).contains(&y) || !(-MAX_DATE_PART..MAX_DATE_PART).contains(&m) {
         return Err(CellError::Num);
     }
     let (year, month) = m

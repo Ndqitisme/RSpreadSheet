@@ -26,7 +26,7 @@ fn wasm32_large_i64_arguments_never_wrap_around() {
     // 2^32 + 1 = 4294967297 would silently truncate to `1` via `as usize` / `as u32` on wasm32!
     assert_eq!(
         eval_single("=SEQUENCE(4294967297, 1)"),
-        CellValue::Error(CellError::Num)
+        CellValue::Error(CellError::Value)
     );
     assert_eq!(
         eval_single("=CHOOSE(4294967297, \"a\", \"b\")"),

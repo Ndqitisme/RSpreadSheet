@@ -64,6 +64,11 @@ fn enforces_excel_32767_char_limit_across_string_builders() {
         "=TEXT(REPT(\"A\",32767),REPT(\"@\",32767))",
         "=VALUETOTEXT(REPT(\"\"\"\",32767),1)",
     ];
+    // Excel reads a day outside the 16-bit range as 32767.
+    assert_eq!(
+        eval_single("=DATE(2000,1,-9223372036854775808)"),
+        eval_single("=DATE(2000,1,32767)")
+    );
     for formula in overflow_cases {
         assert_eq!(
             eval_single(formula),
@@ -133,7 +138,6 @@ fn rejects_extreme_integer_overflow_inputs_with_num_error() {
         "=TIME(0,0,-9223372036854775808)",
         "=DATE(2000,51539607553,1)",
         "=DATE(2000,-9223372036854775808,1)",
-        "=DATE(2000,1,-9223372036854775808)",
         "=EDATE(DATE(2000,1,1),51539607552)",
         "=EOMONTH(DATE(2000,1,1),51539607552)",
         "=EDATE(DATE(2000,1,1),-9223372036854775808)",

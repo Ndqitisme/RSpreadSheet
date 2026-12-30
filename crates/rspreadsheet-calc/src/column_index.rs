@@ -513,7 +513,7 @@ impl EvalSession<'_> {
         };
         queue
             .borrow_mut()
-            .for_each_live_in_rect(sheet.id, rect, done, |c| {
+            .for_each_live_in_rect(self.wb, sheet.id, rect, done, |c| {
                 self.record_unevaluated_formula_read(c);
             });
         if !self.track_uneval_reads {
