@@ -78,8 +78,18 @@ export const pivot: Feature = {
   icon: 'table',
   menu: 'insert',
   edits: true,
-  isSupported: (backend) => Boolean(backend.describeData),
+  isSupported: (backend) => Boolean(backend.evaluate),
   run: onDemand('openPivot'),
+};
+
+export const pivotEdit: Feature = {
+  id: 'pivot-edit',
+  label: { vi: 'Sửa bảng tổng hợp…', en: 'Edit Pivot Table…', zh: '编辑数据透视表…' },
+  icon: 'table',
+  menu: 'insert',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.evaluate),
+  run: onDemand('openPivotEdit'),
 };
 
 export const cleanupSuggestions: Feature = {

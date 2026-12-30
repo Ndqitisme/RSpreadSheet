@@ -16,6 +16,7 @@ import {
   filterViewsFeature,
   goalSeek,
   pivot,
+  pivotEdit,
   subtotal,
   textToColumns,
 } from './on-demand.js';
@@ -30,7 +31,7 @@ import { viewFeatures } from './view.js';
 const GROUPS: readonly (readonly Feature[])[] = [
   [pasteSpecial, ...fillFeatures],
   [...noteFeatures, ...linkFeatures],
-  [nameManager, pivot],
+  [nameManager, pivot, pivotEdit],
   rowFeatures,
   columnFeatures,
   [newFormatRule, manageRules, clearFormatRules],

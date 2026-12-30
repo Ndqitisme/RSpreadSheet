@@ -230,6 +230,11 @@ export class WorkbookEngine {
      */
     ensure_grid(sheet: number, rows: number, cols: number): void;
     /**
+     * JSON rows of what `formula`, typed in the language of the workbook, would give in the first cell
+     * of `sheet`: at most `max_rows` of them. An error is `{"error":"#N/A"}`. Changes nothing.
+     */
+    evaluate(sheet: number, formula: string, max_rows: number): string;
+    /**
      * Exits any active local filter view on `sheet` and restores the sheet's true row visibility.
      */
     exit_local_filter_view(sheet: number): boolean;
@@ -311,6 +316,15 @@ export class WorkbookEngine {
      * `value` in the number format of a cell, or nothing when the cell has none.
      */
     format_like(sheet: number, row: number, col: number, value: number): string;
+    /**
+     * `value` in an Excel number format, as a cell of this workbook would show it.
+     */
+    format_number(value: number, code: string): string;
+    /**
+     * `[top, left, bottom, right]` of the cells filled by the formula that fills this one, which stands
+     * in the first of them. Empty when no formula does.
+     */
+    formula_area(sheet: number, row: number, col: number): Uint32Array;
     /**
      * Returns the formatted display string of cell `(sheet, row, col)` according to its Excel SSF
      * format and the active `NumberCulture` (`"vi-VN"` or `"en-US"`).
@@ -780,6 +794,10 @@ export class WorkbookEngine {
      */
     static supported_function_count(): number;
     /**
+     * JSON array of the tables of the workbook that have a title row. Their range is without totals.
+     */
+    tables(): string;
+    /**
      * Returns and clears the latest cross-workbook paste notice JSON (`""` if none, or
      * `{"code":"EXTERNAL_FORMULA_PASTED_AS_VALUES","count":N}`).
      */
@@ -943,6 +961,7 @@ export interface InitOutput {
     readonly workbookengine_duplicate_sheet: (a: number, b: number, c: number) => [number, number, number];
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
+    readonly workbookengine_evaluate: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly workbookengine_exit_local_filter_view: (a: number, b: number) => number;
     readonly workbookengine_export_rswb: (a: number) => [number, number];
     readonly workbookengine_external_link_count: (a: number) => number;
@@ -957,6 +976,8 @@ export interface InitOutput {
     readonly workbookengine_find: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_flash_fill: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_format_like: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_format_number: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly workbookengine_formula_area: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
@@ -1057,6 +1078,7 @@ export interface InitOutput {
     readonly workbookengine_split_text: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
     readonly workbookengine_stale_external_formula_count: (a: number) => number;
     readonly workbookengine_supported_function_count: () => number;
+    readonly workbookengine_tables: (a: number) => [number, number];
     readonly workbookengine_take_last_paste_notice_json: (a: number) => [number, number];
     readonly workbookengine_trim_whitespace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_undo: (a: number, b: number) => number;
