@@ -595,8 +595,17 @@ async function prepareAndVerifyEmbedWasms() {
     wasmOpt,
     true,
   );
+  const compactWasm = path.join(REPO_ROOT, 'packages', 'wasm', 'compact', 'pkg', 'rspreadsheet_wasm_bg.wasm');
+  const hasCompactWasm = fs.existsSync(compactWasm);
+  if (!hasCompactWasm) {
+    console.warn(
+      '[build-embed] WARNING: packages/wasm/compact is missing (run `pnpm --filter @rspreadsheet/wasm run build:wasm`); using the larger main engine.',
+    );
+  }
   const editorWasm = await prepareOptimizedWasm(
-    path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
+    hasCompactWasm
+      ? compactWasm
+      : path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg', 'rspreadsheet_wasm_bg.wasm'),
     EMBED_DIST_DIR,
     'rspreadsheet_wasm_bg',
     wasmOpt,

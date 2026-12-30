@@ -115,7 +115,8 @@ flowchart TD
 
 Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM và `bindings/ffi` xuất C-ABI có phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
 - `[profile.release]`: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`.
-- `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"` (giữ `opt-level = 3` riêng cho `rspreadsheet-locale`, `rspreadsheet-layout`, `miniz_oxide`).
+- `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"`, riêng `rspreadsheet-calc` và `rspreadsheet-model` ở mức `2`, `miniz_oxide` ở mức `3`: nhanh hơn khoảng 1,5 lần, đổi lại `.wasm` nén gzip lớn hơn 21% (mức `3` cho mọi crate lớn hơn 52%).
+- `[profile.wasm-compact]`: cùng engine với `opt-level = "z"` (trừ `miniz_oxide`), chỉ dùng cho `packages/embed` vì gói editor phải khởi động với tối đa 2,2 MiB. `build:wasm` của `@rspreadsheet/wasm` tạo cả hai bản (`packages/wasm/dist/pkg` và `packages/wasm/compact/pkg`) và kiểm tra glue JS của chúng giống hệt nhau.
 - `[profile.viewer-wasm]`: kế thừa `release` với `opt-level = "z"`, `strip = true`, kết hợp `wasm-opt -Oz --converge`.
 
 | Crate | MSRV | Phụ thuộc nội bộ | Trách nhiệm cốt lõi |
