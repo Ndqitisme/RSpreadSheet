@@ -1,6 +1,8 @@
 //! Charts: their formulas follow the cells, undo, sharing with others, and what the saved file holds.
 //! Licensed under MIT OR Apache-2.0.
 
+#![cfg(feature = "collab")]
+
 use rspreadsheet_wasm::WorkbookEngine;
 use rspreadsheet_xlsx::{OpcArchive, OpcWriter};
 
@@ -282,7 +284,6 @@ fn a_new_chart_also_travels_in_the_flat_bundle_of_the_desktop() {
     assert_eq!(formulas(&reopened(&other), 0), formulas(&eng, 0));
 }
 
-#[cfg(feature = "collab")]
 mod room {
     use super::*;
     use rspreadsheet_collab::StateVector;

@@ -362,6 +362,9 @@ pub(crate) fn serialize_sheet_drawings_json(
                     None => kind_label.clone(),
                 };
                 push_json_str(&mut out, &combined);
+                if d.chart.is_some() {
+                    out.push_str(",\"chart\":true");
+                }
             }
         }
         out.push('}');

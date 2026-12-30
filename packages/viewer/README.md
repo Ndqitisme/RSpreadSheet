@@ -135,7 +135,7 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 
 - `container`: CSS selector string or `HTMLElement`.
 - `source`: `ArrayBuffer | Uint8Array | ArrayBufferView | Blob | File | string` (URL).
-- `options` (`ViewerOptions`): `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
+- `options` (`ViewerOptions`): `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `chartsUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
 
 ### `ViewerInstance` Methods
 

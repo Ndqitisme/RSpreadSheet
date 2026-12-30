@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
+mod charts;
 mod clipboard;
 mod drawings;
 pub mod error;
@@ -783,6 +784,18 @@ impl ViewerEngine {
             return "[]".to_string();
         };
         drawings::serialize_sheet_drawings_json(&self.wb, store, sp)
+    }
+
+    /// The chart `id` as JSON of its XML, the theme colours and the values of its formulas.
+    #[must_use]
+    pub fn chart_json(&self, sheet: u32, id: u32) -> String {
+        charts::chart_json(&self.wb, &self.spatials, sheet as usize, id)
+    }
+
+    /// `values` in the number format `code`.
+    #[must_use]
+    pub fn format_values(&self, code: &str, values: &[f64]) -> Vec<String> {
+        charts::format_values(code, values, &self.culture, self.wb.date_system_1904)
     }
 
     /// Returns raw (lazily inflated) image bytes for `media_id` (`None` if missing).

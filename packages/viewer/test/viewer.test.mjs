@@ -8,7 +8,7 @@ import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 import {
@@ -1507,5 +1507,56 @@ describe('Criterion #4 drawings parity: horizontal/vertical connectors & arrow/p
     } finally {
       dom.cleanup();
     }
+  });
+});
+
+describe('Charts', () => {
+  const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const PKG = 'http://schemas.openxmlformats.org/package/2006';
+  const rels = (...items) =>
+    `<Relationships xmlns="${PKG}/relationships">${items.map(([kind, to], i) => `<Relationship Id="rId${i + 1}" Type="${REL}/${kind}" Target="${to}"/>`).join('')}</Relationships>`;
+  const cell = (at, v) => (typeof v === 'number' ? `<c r="${at}"><v>${v}</v></c>` : `<c r="${at}" t="inlineStr"><is><t>${v}</t></is></c>`);
+
+  /** A column chart without a copy of its values, as openpyxl writes it. */
+  const chartFile = (kind) =>
+    buildStoredZip([
+      ['[Content_Types].xml', `<Types xmlns="${PKG}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>`],
+      ['_rels/.rels', rels(['officeDocument', 'xl/workbook.xml'])],
+      ['xl/workbook.xml', `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+      ['xl/_rels/workbook.xml.rels', rels(['worksheet', 'worksheets/sheet1.xml'])],
+      ['xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${REL}"><sheetData>${[['', 'Sales'], ['Jan', 12], ['Feb', 30], ['Mar', 21]].map(([a, b], i) => `<row r="${i + 1}">${cell(`A${i + 1}`, a)}${cell(`B${i + 1}`, b)}</row>`).join('')}</sheetData><drawing r:id="rId1"/></worksheet>`],
+      ['xl/worksheets/_rels/sheet1.xml.rels', rels(['drawing', '../drawings/drawing1.xml'])],
+      ['xl/drawings/drawing1.xml', `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>14</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="${REL}" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>`],
+      ['xl/drawings/_rels/drawing1.xml.rels', rels(['chart', '../charts/chart1.xml'])],
+      ['xl/charts/chart1.xml', `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:${kind}><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:strRef><c:f>Data!$B$1</c:f></c:strRef></c:tx><c:cat><c:strRef><c:f>Data!$A$2:$A$4</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>Data!$B$2:$B$4</c:f></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:${kind}><c:catAx><c:axId val="1"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>`],
+    ]);
+
+  const textsOf = async (kind) => {
+    const dom = installMinimalMockDom();
+    try {
+      resetViewerWasmRuntime();
+      const viewer = await preview(dom.createHost(), chartFile(kind), {
+        wasmUrl: new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'rspreadsheet_viewer_bg.wasm.gz'))),
+        chartsUrl: pathToFileURL(path.join(DIST_DIR, 'rspreadsheet-charts.js')).href,
+        locale: 'en-US',
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const texts = dom.canvasOps.flat().filter((o) => o.op === 'fillText').map((o) => o.text);
+      viewer.destroy();
+      return texts;
+    } finally {
+      dom.cleanup();
+    }
+  };
+
+  test('a chart is drawn from the cells once its painter is loaded', async () => {
+    const texts = await textsOf('barChart');
+    // The categories stand in their cells and on the axis, the name in its cell and as the title.
+    assert.ok(texts.filter((t) => t === 'Feb').length >= 2, texts.join('|'));
+    assert.ok(texts.includes('35') && texts.filter((t) => t === 'Sales').length >= 2, texts.join('|'));
+  });
+
+  test('a kind that is not drawn keeps its labelled frame', async () => {
+    assert.ok((await textsOf('radarChart')).some((t) => t.startsWith('Chart')));
   });
 });

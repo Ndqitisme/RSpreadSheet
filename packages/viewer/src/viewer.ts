@@ -32,12 +32,14 @@ import {
   initViewerWasm,
   isWasmTrapError,
   lazyConvertXlsToXlsx,
+  lazyLoadChartPainter,
   lazyRecalculateUncachedXlsx,
   resetViewerWasmRuntime,
   type RawViewerEngine,
   type ViewerWasmBinding,
 } from './wasm-loader.js';
 import { Rsf1LiteView } from './rsf1-lite.js';
+import { ViewerCharts } from './charts-lite.js';
 import { ViewerDrawingLayer } from './drawings-lite.js';
 import {
   DARK_PALETTE,
@@ -327,6 +329,14 @@ export function mount(
 
   const ctx = canvas.getContext('2d', { alpha: false });
   const drawingLayer = new ViewerDrawingLayer();
+  drawingLayer.setCharts(
+    new ViewerCharts({
+      chart: (sheetIndex, id) => engine?.chart_json?.(sheetIndex, id) ?? '',
+      format: (code, values) => engine?.format_values?.(code, Float64Array.from(values)) ?? values.map(String),
+      load: () => lazyLoadChartPainter({ baseUrl: options.baseUrl, chartsUrl: options.chartsUrl }),
+      onReady: () => scheduleRender(),
+    }),
+  );
 
   // Engine & Viewport state
   let binding: ViewerWasmBinding | null = null;
@@ -595,6 +605,7 @@ export function mount(
       metrics = { ...DEFAULT_METRICS, ...parsed };
       const dRaw = engine.get_sheet_drawings_json(activeSheet);
       const dParsed = JSON.parse(dRaw) as SheetDrawingItem[];
+      drawingLayer.setSheet(activeSheet);
       sheetDrawings = Array.isArray(dParsed) ? dParsed : [];
       sheetDrawings.sort((a, b) => a.zOrder - b.zOrder);
     } catch (err) {
