@@ -4243,8 +4243,15 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const root = this.rootEl;
     if (!root) return;
     const box = root.getBoundingClientRect?.();
+    const toolbar = this.toolbarEl;
+    // A host may hide the toolbar with a style of its own; its rail would stand empty.
+    const toolbarShown =
+      !!toolbar && (typeof getComputedStyle !== 'function' || getComputedStyle(toolbar).display !== 'none');
     const wantsRail =
-      !this.isViewerMode && !this.hasAttribute('compact-toolbar') && this.getAttribute('ribbon') !== 'top';
+      toolbarShown &&
+      !this.isViewerMode &&
+      !this.hasAttribute('compact-toolbar') &&
+      this.getAttribute('ribbon') !== 'top';
     const next = wantsRail && box && box.width >= RAIL_MIN_WIDTH_PX && box.height >= RAIL_MIN_HEIGHT_PX ? 'rail' : 'top';
     if (root.dataset['nav'] !== next) root.dataset['nav'] = next;
   }

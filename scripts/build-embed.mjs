@@ -276,10 +276,13 @@ export function unpackB91Deflate(str, rawLen) {
 }
 `;
 
+const zopfli = () => createRequire(path.join(EMBED_PKG_DIR, 'package.json'))('@gfx/zopfli');
+
 let cachedVerifyUnpacker = null;
-function packDeflateBase91CallExpr(rawText, fnIdent = '__rsUnpackB91') {
+async function packDeflateBase91CallExpr(rawText, fnIdent = '__rsUnpackB91') {
   const rawBuf = Buffer.from(rawText, 'utf8');
-  const deflated = zlib.deflateRawSync(rawBuf, { level: 9, memLevel: 9 });
+  // Plain deflate to the browser, about 4% smaller than level 9.
+  const deflated = Buffer.from(await zopfli().deflateAsync(rawBuf, { numiterations: 15 }));
   const encoded = encodeBase91(deflated);
   if (!cachedVerifyUnpacker) {
     const sandbox = { Uint8Array, Int32Array, TextDecoder };
@@ -320,7 +323,7 @@ async function packCoreChromeModule(filePath, esbuild) {
     const enVals = keys.map((k) => chromeMod.EN_US_MESSAGES[k]).join('\0');
     const zhVals = keys.map((k) => chromeMod.ZH_CN_MESSAGES[k]).join('\0');
     const combined = `${keys.join('|')}\x01${viVals}\x01${enVals}\x01${zhVals}`;
-    const unpackExpr = packDeflateBase91CallExpr(combined, '__rsUnpackB91');
+    const unpackExpr = await packDeflateBase91CallExpr(combined, '__rsUnpackB91');
     const packed =
       `const [_KS,_VS,_ES,_ZS]=${unpackExpr}.split("\\x01");` +
       `const _K=_KS.split("|");` +
@@ -335,7 +338,7 @@ async function packCoreChromeModule(filePath, esbuild) {
     const minCss = (
       await esbuild.transform(chromeMod.buildSpreadsheetShadowCss(), { loader: 'css', minify: true })
     ).code.trim();
-    const cssExpr = packDeflateBase91CallExpr(minCss, '__rsUnpackB91');
+    const cssExpr = await packDeflateBase91CallExpr(minCss, '__rsUnpackB91');
     src =
       src.slice(0, cssIdx) +
       `let _rsCssCache;export function buildSpreadsheetShadowCss(){return _rsCssCache??(_rsCssCache=${cssExpr});}\n`;
@@ -343,7 +346,7 @@ async function packCoreChromeModule(filePath, esbuild) {
   return { contents: src, loader: 'js' };
 }
 
-function packFormulaCatalogModule(filePath) {
+async function packFormulaCatalogModule(filePath) {
   let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   const m = src.match(/const RAW_FUNCTIONS = \[([\s\S]*?)\n\];/);
   if (m) {
@@ -357,7 +360,7 @@ function packFormulaCatalogModule(filePath) {
     if (safe) {
       const cats = [...new Set(rows.map((r) => r[1]))];
       const table = rows.map((r) => `${r[0]}\t${cats.indexOf(r[1])}\t${r[2]}\t${r[3]}\t${r[4]}\t${r[5]}`).join('\n');
-      const tableExpr = packDeflateBase91CallExpr(table, '__rsUnpackB91');
+      const tableExpr = await packDeflateBase91CallExpr(table, '__rsUnpackB91');
       const repl =
         `const _C=${JSON.stringify(cats)};` +
         `const RAW_FUNCTIONS=${tableExpr}.split('\\n').map((l)=>{` +
@@ -370,7 +373,7 @@ function packFormulaCatalogModule(filePath) {
   return { contents: src, loader: 'js' };
 }
 
-function packEngineErrorsModule(filePath) {
+async function packEngineErrorsModule(filePath) {
   let src = fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n');
   const m = src.match(/const STATIC_WASM_ERRORS = (\{[\s\S]*?\n\});/);
   const errors = m ? Object.entries(vm.runInNewContext(`(${m[1]})`, Object.create(null))) : [];
@@ -381,7 +384,7 @@ function packEngineErrorsModule(filePath) {
   if (safe) {
     const table = rows.map((r) => r.join('\t')).join('\n');
     const repl =
-      `const STATIC_WASM_ERRORS=Object.fromEntries(${packDeflateBase91CallExpr(table, '__rsUnpackB91')}` +
+      `const STATIC_WASM_ERRORS=Object.fromEntries(${await packDeflateBase91CallExpr(table, '__rsUnpackB91')}` +
       `.split('\\n').map((l)=>{const[c,vi,en,zh]=l.split('\\t');return[c,{vi,en,zh}];}));`;
     src =
       `import { unpackB91Deflate as __rsUnpackB91 } from "${B91_INFLATE_MODULE_ID}";\n` +
@@ -402,7 +405,7 @@ async function packThemeIconsModule(filePath) {
     entries.every(([k, v]) => !k.includes('\t') && !k.includes('\n') && !String(v).includes('\n'));
   if (safe) {
     const table = entries.map(([k, v]) => `${k}\t${v}`).join('\n');
-    const expr = packDeflateBase91CallExpr(table, '__rsUnpackB91');
+    const expr = await packDeflateBase91CallExpr(table, '__rsUnpackB91');
     const repl =
       `export const ICONS=Object.freeze(Object.fromEntries(${expr}.split('\\n').map((l)=>{` +
       `const i=l.indexOf('\\t');return[l.slice(0,i),l.slice(i+1)];})));\n`;
@@ -524,8 +527,7 @@ async function prepareOptimizedWasm(srcPath, outDir, baseStem, wasmOpt, alreadyO
   const gzDest = path.join(outDir, gzName);
   fs.renameSync(tmpRaw, rawDest);
   // Plain gzip to the browser, about 5% smaller than level 9.
-  const { gzipAsync } = createRequire(path.join(EMBED_PKG_DIR, 'package.json'))('@gfx/zopfli');
-  const gzBuf = Buffer.from(await gzipAsync(rawBuf, { numiterations: 5 }));
+  const gzBuf = Buffer.from(await zopfli().gzipAsync(rawBuf, { numiterations: 5 }));
   fs.writeFileSync(gzDest, gzBuf);
   return { hash, rawName, gzName, rawDest, gzDest, rawBytes: rawBuf.length, gzBytes: gzBuf.length };
 }

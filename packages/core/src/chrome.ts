@@ -2075,7 +2075,7 @@ export function buildSpreadsheetShadowCss(): string {
   flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 40px;
   min-height: 40px;
   margin: 8px 10px 0;
@@ -2360,7 +2360,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-track {
   display: flex;
   align-items: stretch;
-  gap: 6px;
+  gap: 5px;
   flex: 1 1 auto;
   min-width: 0;
   padding: 1px 1px 2px;
@@ -2411,7 +2411,7 @@ export function buildSpreadsheetShadowCss(): string {
 /* A group is a card with its name along the foot; the bar on top leaves the names out to stay low. */
 .rs-ribbon-group {
   position: relative;
-  padding: 6px 8px;
+  padding: 6px;
   border-radius: var(--rs-radius-card);
   background: var(--rs-bg-card);
   box-shadow: 0 0 0 1px var(--rs-separator), var(--rs-shadow-e1);
@@ -2451,9 +2451,9 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 48px;
+  min-width: 46px;
   height: 60px;
-  padding: 5px 6px;
+  padding: 5px 4px;
   border-radius: var(--rs-radius-sm);
   flex: 0 0 auto;
 }
@@ -2526,7 +2526,7 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-rb-menu-grid {
   display: grid;
   grid-template-columns: repeat(2, max-content);
-  gap: 4px;
+  gap: 4px 2px;
   align-content: center;
 }
 
@@ -2540,8 +2540,9 @@ export function buildSpreadsheetShadowCss(): string {
   white-space: nowrap;
 }
 
+/* Only the narrowest step, which leaves the names out, shows the icons. */
 .rs-rb-menu-pill-icon {
-  display: inline-flex;
+  display: none;
   align-items: center;
   flex: 0 0 auto;
 }
@@ -2564,10 +2565,6 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 /* Adaptive Ribbon Density Tiers (medium < 1200px, compact < 890px) */
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-ribbon-group {
-  padding-inline: 6px;
-}
-
 .rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-matrix, .rs-rb-matrix-row) {
   gap: 2px;
 }
@@ -2618,7 +2615,7 @@ export function buildSpreadsheetShadowCss(): string {
   width: 112px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is([data-cmd="conditional-format-tile"] .rs-rb-tile-label > span:first-child, .rs-rb-menu-pill-icon) {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) [data-cmd="conditional-format-tile"] .rs-rb-tile-label > span:first-child {
   display: none;
 }
 
@@ -2642,7 +2639,7 @@ export function buildSpreadsheetShadowCss(): string {
   display: none;
 }
 
-.rs-toolbar[data-ribbon-tight="true"] .rs-btn .rs-rb-menu-pill-icon {
+.rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-pill-icon {
   display: inline-flex;
 }
 

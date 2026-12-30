@@ -8,7 +8,7 @@
 
 ## 1. Hướng phong cách & Mẫu đối chiếu
 
-- **Hướng đã chọn** (1 hướng duy nhất): **Ứng dụng Mac — Tác nghiệp tinh gọn, mềm mại, hiện đại** (*calm operational precision*). Yên tĩnh, rõ thứ bậc, phản hồi tức thì, mật độ dữ liệu cao nhưng thoáng mắt; không bóng đổ lòe loẹt, không dải màu tím–xanh, không thẻ lồng thẻ, không emoji thay biểu tượng.
+- **Hướng đã chọn** (1 hướng duy nhất): **Ứng dụng Mac — Tác nghiệp tinh gọn, mềm mại, hiện đại** (*calm operational precision*). Yên tĩnh, rõ thứ bậc, phản hồi tức thì, mật độ dữ liệu cao nhưng thoáng mắt; không bóng đổ lòe loẹt, không dải màu tím–xanh, không thẻ lồng thẻ (thẻ nhóm lệnh, tấm bảng tính và viên ở chân trang đều nằm thẳng trên nền trang), không emoji thay biểu tượng.
 - **Sản phẩm thật dùng để đối chiếu:**
   1. **Các ứng dụng bảng tính cộng tác hiện đại theo phong cách Warm Stone desktop** (thanh công cụ tinh gọn, bảng lọc ảo hóa, hệ màu tách biệt Light/Dark, bóng đổ nhiều lớp ấm).
   2. **unvell.ReoGrid (MIT)** (`ReoGridLooks` / `GridPalette`, `CellInkMap`, `CellTextFallback`, `NormalViewportController`, `CellsViewport`).
@@ -17,7 +17,7 @@
   2. **Hai diện mạo lưới (`Sheet` và `Table`) có kích thước chuẩn hóa theo 96 DPI:** hàng mặc định `30px`, cột mặc định `120px`, header cột `28px` (Sheet, căn giữa) hoặc `32px` (Table, căn trái), cột số dòng `44px` (Sheet) / `40px` (Table), đệm ô ngang `8px` (Sheet) / `10px` (Table), căn dọc mặc định giữa ô (`middle`) và cắt tràn trong ô (`clip`).
   3. **Một màu nhấn duy nhất (`#107EB7` / `#44A2D9`) cho chọn và thao tác chính:** vùng chọn phủ `rgba(16, 126, 183, 0.10)` vẽ **dưới** vạch lưới và nội dung (`SelectionFillUnderContent = true`), viền vùng `1px`, viền ô hiện hành `2px` giữ nguyên nền ô, nút kéo fill-handle `8×8px` có viền `1px` trùng nền ô; header cột/dòng chứa vùng chọn tô `#CFEAFA` (Sáng) / `#1C3A4E` (Tối) kèm thanh nhấn `2px` ở mép trong.
   4. **Cố định hàng/cột và khung sao chép không gây nhiễu thị giác:** thay đường kẻ xám cứng toàn khung bằng bóng cạnh mềm `6px` (`FrozenEdgeShadow`) chỉ xuất hiện khi khung chính đã cuộn qua vị trí cố định; khung kiến bò sao chép (`MarchingAnts`) dùng nét đứt `2px` kèm viền lót `4px` (`MarchingAntsGapColor`) để luôn nổi rõ trên cả viền vùng chọn lẫn Dark Mode.
-  5. **Khung công cụ và popup chặt chẽ theo bội số 4:** thanh tiêu đề `64px` (nút `36px` bo `8px`), ribbon `96px` (2 hàng nút `28px` bo `6px`), thanh công thức `48px` (Name Box `88×32px` + ô công thức bo `8px`, kéo giãn 1–3 dòng), chân thẻ `32px` chứa sheet tabs cao `30px` (rộng tối đa `200px`, chấm hiện diện `6px`), filter popup rộng `296px` bo `8px` và bóng đổ 2 lớp E2 `rgba(15, 35, 50, ...)`, thanh cuộn nổi dày `6px` bo `3px` cách mép `3px`.
+  5. **Một khung đậm ôm một mặt làm việc sáng:** thanh danh mục dọc và thanh tiêu đề cùng màu petrol đậm (`--rs-frame`) tạo thành khung chữ L; trong khung là nền trang sáng, trên đó mỗi nhóm lệnh là một thẻ có tên, thanh công thức và lưới là một tấm duy nhất, chân trang là các viên nổi. Mắt đi theo một đường: danh mục, lệnh, ô.
 - **Khoảnh khắc đáng nhớ duy nhất của sản phẩm:** **Trải nghiệm chọn, gõ và cộng tác trực tiếp mượt 60fps trên Canvas** — di chuyển ô, kéo fill-handle, cuộn 100.000+ dòng ở `0ms` độ trễ cảm nhận, đồng thời hiển thị con trỏ đồng đội (viền `2px` + thẻ tên bo `4-4-4-0` tự căn độ tương phản) và đổi Sáng/Tối tức thì qua `CellInkMap` không nháy khung.
 
 ---
@@ -43,7 +43,7 @@
 | `md` | `13px` | `20px` | `400` / `600` | `0` | Nút thanh tiêu đề (`600`), ô Name Box (`600`), nội dung Formula Bar (`JetBrains Mono`), mục menu ngữ cảnh, tên người đang xem. |
 | `base` | `15px` | `22px` | `400` / `600` | `0` | Nhãn `fx`, nội dung hộp thoại/tấm cài đặt, trạng thái trống. |
 | `lg` | `17px` | `24px` | `700` | `-0.01em` | Tiêu đề sổ tính trên thanh tiêu đề chính, tiêu đề hộp thoại. |
-| `xl` | `20px` | `28px` | `700` | `-0.015em` | Tiêu đề trang danh sách bảng tính / màn chào mừng. |
+| `xl` | `28px` | `36px` | `700` | `-0.02em` | Tiêu đề màn hình bắt đầu. |
 
 - **Quy tắc chống cắt dấu tiếng Việt:** tỉ lệ `line-height / font-size` luôn `>= 1.45` ở chữ nhỏ (`12/18`, `13/20`) để dấu chồng trên (`Ấ`, `Ể`, `Ỡ`) và đuôi dưới (`g`, `y`, `ệ`) không bị xén bởi `clip` của ô hay đường viền nút.
 - **Quy tắc di động:** mọi `<input>` / `<textarea>` (ô tìm kiếm, thanh công thức, ô sửa nội dung) trên màn hình cảm ứng `max-width: 768px` đặt cỡ chữ tối thiểu `16px` (`line-height: 24px`) để Safari/iOS không tự động phóng to khung trang khi chạm.
@@ -61,7 +61,8 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 
 - **Một họ màu trung tính:** mọi nền, viền và chữ cùng nghiêng nhẹ về sắc xanh của màu nhấn (OKLCH hue 240–250, chroma 0,003–0,02), nên các lớp cạnh nhau không lệch tông ấm / lạnh.
 - **Màu nhấn xanh petrol** (hue 240) đối diện với cam gỉ của logo (hue 42) trên vòng màu: hai màu cân nhau mà không tranh chấp.
-- **Cam gỉ `--rs-ember`** (`#D75A21` / `#F18D57`) chỉ dành cho tín hiệu ngắn: chấm chưa lưu và đầu thanh tải. Không dùng cho nút hay chữ.
+- **Cam gỉ `--rs-ember`** (`#D75A21` / `#F18D57`) chỉ dành cho tín hiệu ngắn: chấm chưa lưu và đầu thanh tải. Trên khung đậm nó còn là vạch của danh mục đang mở (`--rs-frame-mark`, `#F18D57`). Không dùng cho nút hay chữ.
+- **Khung `--rs-frame`** (`#13384C` / `#0E1D28`) cùng sắc với màu nhấn, tối hơn nhiều. Chữ trên khung: `--rs-on-frame` `#BFD6E3` (8,2:1 / 11,4:1) và `--rs-on-frame-strong` `#FFFFFF` (12,4:1 / 17,1:1); nền rê chuột và đang chọn là trắng 8% / 16%.
 - **Màu trạng thái** (xanh lá, hổ phách, đỏ) cùng độ sáng và độ rực với nhau trong mỗi chế độ, nên không màu nào nổi hơn màu nào.
 - `packages/theme/src/palette.ts` và `packages/theme/src/tokens.css` là nguồn; bảng dưới chép lại từ đó.
 
@@ -71,6 +72,7 @@ Mọi tỉ lệ tương phản dưới đây tính bằng công thức WCAG 2.1:
 |---|---|---:|---:|---|---|
 | `--rs-bg-page` | `pageBg` | `#EAF0F5` | `#13171A` | — | Nền trang ngoài thẻ lưới (`ContentSurface`). |
 | `--rs-bg-surface` | `cellBg` | `#FFFFFF` | `#1A1F23` | — | Nền ô mặc định, thẻ, thanh công cụ, popup (`CardSurface`). |
+| `--rs-bg-card` | — | `#FFFFFF` | `#20262B` | — | Thẻ nhóm lệnh; chế độ tối sáng hơn nền ô một bậc để thẻ tách khỏi nền trang. |
 | `--rs-bg-header` | `headerBg` | `#F4F7F9` | `#22282D` | — | Nền header cột/dòng (`GridSheetHeaderBg`). |
 | `--rs-bg-subtle` | `footerBg` | `#F7F9FA` | `#161A1F` | — | Nền chân thẻ, dòng xen kẽ kiểu Table, ô chọn trên ribbon. |
 | `--rs-bg-hover` | `hoverBg` | `#E8F0F5` | `#283038` | — | Nền rê chuột cho nút, mục menu, hàng bộ lọc. |
@@ -197,11 +199,16 @@ export interface CanvasThemeTokens {
 
 ### 4.1. Nhịp khoảng cách & Bo góc
 - **Nhịp khoảng cách (bội số của 4):** cực sát `4px` · trong nhóm `8px / 12px` · lề trang / giữa thẻ `16px` · giữa nhóm `24px / 32px` · giữa phần `>= 48px`.
-- **Ba mức bo góc:**
-  - Nhỏ (`--rs-radius-sm`): `6px` — nút ribbon, ô lọc, input nhỏ, nút trong popup.
-  - Vừa (`--rs-radius-md`): `8px` — nút thanh tiêu đề, ô Name Box, ô Formula Bar, filter popup, context menu (`10px` với menu nhiều mục có viền trong `4px` để giữ quy tắc góc trong = `max(0, 10 - 4) = 6px`).
-  - Lớn (`--rs-radius-lg`): `12px` — thẻ lưới chính, bảng người đang xem, hộp thoại.
+- **Bốn mức bo góc:**
+  - Nhỏ (`--rs-radius-sm`): `7px` — nút lệnh, ô nhập, nút trong popup, hàng menu.
+  - Vừa (`--rs-radius-md`): `10px` — thẻ trang tính, ô số liệu, nút trong chân hộp thoại.
+  - Thẻ (`--rs-radius-card`, `--rs-radius-menu`): `12px` — thẻ nhóm lệnh, tấm bảng tính, mục danh mục, menu, bảng lọc.
+  - Lớn (`--rs-radius-lg`): `16px` — hộp thoại, thẻ mẫu, thẻ tệp gần đây.
   - Quy tắc góc lồng nhau: `innerRadius = max(0, outerRadius - padding)`.
+
+- **Hai bố cục, một bộ thành phần:** `.rs-root[data-nav]` do `element.ts` đặt theo kích thước vùng chứa.
+  - `rail` khi rộng `>= 960px` và cao `>= 560px`: danh mục đứng dọc bên trái, mặt làm việc bo góc `14px` phía khung, lề `10px`, các tấm cách nhau `8px`.
+  - `top` ở vùng nhỏ hơn, hoặc khi có `ribbon="top"`: danh mục nằm trong thanh đậm phía trên, lưới dùng trọn chiều rộng, thẻ lệnh bỏ tên nhóm. Dưới `640px` các nhóm dùng chung một thẻ.
 
 ### 4.2. Bảng kích thước chuẩn các thành phần (px ở 96 DPI / 100% zoom)
 
@@ -211,14 +218,15 @@ export interface CanvasThemeTokens {
 | **Cột dữ liệu (`Column`)** | Rộng mặc định `120px` (tối thiểu `36px`) | Vùng bắt kéo giãn cột `±4px` tại mép phải header; nháy đúp tự động auto-fit cộng đệm + nút lọc. |
 | **Header cột (`Column Header`)** | Cao `28px` (Sheet) · `32px` (Table) | Chữ `12px/600`; Sheet căn giữa (`A, B, C`), Table căn trái đệm `10px`; nút phễu lọc `18×18px` bo `4px` cách mép phải `4px`. |
 | **Header dòng (`Row Header`)** | Rộng `44px` (Sheet) · `40px` (Table) | Chữ `11px/600` `tabular-nums` căn giữa; tự mở rộng khi số dòng vượt 5 chữ số (`>= 100.000`). Ô góc `44×28px` chứa tam giác `8px` cách mép `4px`. |
-| **Thanh đỉnh Tầng 1 (`Desktop Topbar`)** | Cao `40px`, lề ngang `12px` | Logo `24×24px` (chữ `RSpreadsheet` chỉ hiện ở trạng thái `0`-tab) + nút `Mẫu mới` cao `28px` + dải tab tài liệu rộng (`flex: 1`, thẻ cao `32px`, thẻ đang chọn `33px` nền `--rs-bg-subtle` nối liền Tầng 2) + nút `+` `28×28px` + cụm phải (`Ngôn ngữ` `28px` + `Giao diện Sáng/Tối` `28×28px`). Không lặp lại các nút Tệp/Lưu/In/LAN của Tầng 2. |
-| **Thanh điều hướng Tầng 2 (`Ribbon Bar`)** | Cao `36px`, lề ngang `12px`, nền `--rs-bg-subtle` | Cụm trái Quick Access (`≡ Tệp` + vạch `1×16px` + 5 nút `28×28px`: `Lưu`, `Lưu thành`, `In & PDF`, `Hoàn tác`, `Thực hiện lại`) + 6 thẻ danh mục `<div role="tab">` (`Trang đầu`, `Chèn`, `Bố cục trang`, `Công thức`, `Dữ liệu`, `Xem`, gạch chân `2px` `--rs-accent`) + cụm phải (`Tìm kiếm` `28×28px`, nút thu gọn Ribbon `^`/`v` `28×28px`). Chia sẻ LAN nằm trong menu `Tệp`. |
-| **Thẻ Ribbon nhóm lệnh Tầng 3 (`Grouped Ribbon Card`)** | Cao `78px` (`margin: 0 12px 6px 12px`, `padding: 8px 12px`), bo `8px`, nền `--rs-bg-surface`, viền `1px`, bóng `E1` | Luật đối xứng vàng `60px`: mọi nhóm lệnh cao đúng `60px`, kết hợp nút lớn dọc (`.rs-rb-tile` cao `60px`, icon `20×20px` + nhãn `11px/600`) và ma trận 2 hàng (`.rs-rb-matrix`: hàng 1 `28px` + khe `4px` + hàng 2 `28px` = `60px`, tổng chiều rộng Hàng 1 == Hàng 2 không lệch pixel); vạch ngăn nhóm `1×48px`. Chỉ mount DOM của tab đang chọn; khi bật `compact-toolbar` thu gọn còn 1 dòng `40px`. |
-| **Thanh công thức Tầng 4 (`Formula Bar`)** | Cao `36px` (`padding: 0 12px 6px 12px`, kéo giãn 1–3 dòng), nền `--rs-bg-subtle` | Thẳng trục dọc tuyệt đối `12px` trái/phải với `.rs-ribbon-card` phía trên: `Name Box` `96×30px` bo `6px` nền `--rs-bg-surface` + viên nang công thức hợp nhất `.rs-formula-capsule` (`flex: 1`, cao tối thiểu `30px`, bo `6px`, chứa nhãn `fx` `30×28px` có vạch dọc `1px` + ô nhập công thức + huy hiệu trạng thái); tay nắm kéo giãn `5px` ở mép dưới. |
-| **Thanh thẻ trang tính & Chân thẻ (`Sheet Tabs & Footer`)** | Chân thẻ cao `32px`, thẻ cao `30px` | Lề trái `8px`: nút Danh sách tất cả `28×28px`, `<` `>` `22×28px`, dải thẻ (mỗi thẻ đệm ngang `12px`, rộng tối đa `200px`, chấm hiện diện `6px` tối đa 3 chấm + `+N`), nút `+` `28×28px`. Góc phải: trạng thái đồng bộ + `Đếm | Tổng | Trung bình` ngăn bằng vạch `1×14px`. |
-| **Menu ngữ cảnh (`Context Menu`)** | Rộng tối thiểu `188px`, hàng cao `32px` | Đệm khung `4px`, bo góc `10px`, bóng E2, không cột check dư thừa; đệm hàng ngang `8px`, bo `6px` khi hover, biểu tượng `16px` cách chữ `12px`, phím tắt căn phải màu `--rs-text-muted`, vạch ngăn cao `9px` (đường `1px` ở giữa). Mục xóa dùng `--rs-error`. |
+| **Thanh tiêu đề (`Desktop Topbar`)** | Cao `40px`, lề ngang `12px`, nền `--rs-frame` | Logo `24×24px` (chữ `RSpreadsheet` chỉ hiện khi chưa mở tài liệu) + nút `Mẫu mới` cao `28px` + dải tài liệu (thẻ cao `30px` bo `10px`; tài liệu đang mở là viên sáng `--rs-bg-surface`) + nút `+` `28×28px` + `Ngôn ngữ` và `Sáng/Tối`. Không lặp lại các nút Tệp/Lưu/In/LAN của thanh danh mục. |
+| **Thanh danh mục (`Category Rail`, `.rs-ribbon-bar`)** | Dọc: rộng `76px` (cảm ứng `112px`) · Ngang: cao `40px`; nền `--rs-frame` | Trên cùng nút `Tệp` `60×46px`; giữa là 6 danh mục `role="radio"` rộng `60px`, cao tối thiểu `50px`, biểu tượng `20px` trên nhãn `11px`, vạch `3px` `--rs-frame-mark` ở mép trái mục đang mở; dưới cùng các nút hằng ngày xếp hai cột (`Hoàn tác`, `Làm lại`, `Lưu`, `Lưu thành`, `In`, `Tìm kiếm`, `Sáng/Tối`, thu gọn). Mũi tên lên/xuống và trái/phải đều chuyển danh mục. Bản ngang bỏ biểu tượng, vạch nằm dưới nhãn. |
+| **Thẻ nhóm lệnh (`.rs-ribbon-group`)** | Cao `86px` có tên nhóm (`72px` ở bản ngang), bo `12px`, nền `--rs-bg-card`, cách nhau `5px` | Ruột luôn cao đúng `60px`: nút lớn dọc (`.rs-rb-tile`, biểu tượng `20px` màu nhấn + nhãn `11px/600`) hoặc ma trận hai hàng `28px` + khe `4px`. Tên nhóm `10,5px` ở đáy lấy từ `aria-label`, nên trình đọc màn hình và mắt thấy cùng một tên. Chỉ gắn DOM của danh mục đang mở. `compact-toolbar` thu lại còn một thẻ `40px`. |
+| **Tấm bảng tính (`Formula Bar` + lưới)** | Bo `12px`, viền `1px`, lề `10px` (tràn viền ở bản ngang) | Thanh công thức cao `34px` là đầu tấm: `Name Box` `104×28px` dạng viên nền `--rs-bg-page`, vạch dọc `1px`, nhãn `fx`, ô nhập không viền có vạch nhấn `2px` khi đang gõ; kéo mép dưới để giãn. Lưới là thân tấm. |
+| **Chân trang (`Sheet Tabs & Footer`)** | Cao `42px` (`36px` ở bản ngang), nằm trên nền trang | Trái: nút Danh sách tất cả, dải thẻ dạng viên cao `28px`, thẻ đang mở nền trắng trượt từ thẻ cũ sang, màu thẻ là vạch `3px` ở đáy, nút `+`. Phải: `Đếm`, `Tổng`, `TB`, `Min`, `Max` trong một viên trắng (bấm để chép), nút chế độ xem liền khối, thu phóng. |
+| **Menu ngữ cảnh (`Context Menu`)** | Rộng tối thiểu `188px`, hàng cao `32px` | Đệm khung `6px`, bo góc `12px`, bóng E2; đệm hàng ngang `8px`, bo `7px` khi rê chuột, biểu tượng `16px` cách chữ `12px`, phím tắt căn phải màu `--rs-text-muted`, vạch ngăn `1px`. Mục xóa dùng `--rs-error`. |
+| **Hộp thoại (`.rs-dialog`)** | Bo `16px`, lề `20px` | Tiêu đề `17px/700` không có vạch dưới; chân hộp thoại là dải nền `--rs-bg-page` với nút cao `34px`, rộng tối thiểu `84px`. Bảng neo bên phải (thống kê cột) dùng cùng khuôn, chân nằm sát đáy. |
 | **Bảng lọc cột (`Filter Popup`)** | Rộng `296px`, mở cách header `4px` | Bo `8px`, bóng E2; cụm Sắp xếp & Xóa lọc (hàng `32px`); ô tìm kiếm `32px` bo `6px` kèm nút xóa `20×20px`; danh sách ảo hóa `4–8` hàng hiển thị (mỗi hàng `28px`, checkbox `16×16px` bo `4px`, số đếm bên phải `tabular-nums`, thanh cuộn `6px` cách mép `2px`); chân popup đệm `12px` chứa nút `Hủy` / `OK` cao `30px`, rộng tối thiểu `76px` bo `6px`. |
-| **Màn hình Bắt đầu & Kho Mẫu (`Start Screen`)** | Cột trái `280px` + Vùng lưới mẫu `repeat(auto-fill, minmax(216px, 1fr))` | Hiển thị mặc định khi mở lạnh `0` tab (`0` WASM engine) hoặc khi đóng hết tab; có thể mở như lớp phủ qua nút `Mẫu mới` (`#btn-template-gallery`). Cột trái `Gần đây` lưu bền vững tối đa `15` tệp (`recent-files.json`), mỗi hàng cao `52px` bo `6px` kèm nhãn định dạng và nút gỡ `24×24px`, đáy gắn cố định nút `Mở bảng tính khác...` (`Ctrl+O`). Vùng phải hiển thị 8 thẻ mẫu, mỗi thẻ chứa khung lưới bảng tính thu nhỏ thực tế tỷ lệ `16:10` (thanh cột `A..D`, số dòng `1..7`, cột số `tabular-nums`; thẻ `Bảng tính trống` có khung nền nhấn `--rs-accent-soft` và ô `A1` viền `2px` + fill-handle). |
+| **Màn hình Bắt đầu & Kho Mẫu (`Start Screen`)** | Dải đầu màu khung + lưới mẫu `repeat(auto-fill, minmax(216px, 1fr))` + thẻ `Gần đây` rộng `312px` | Hiển thị khi chưa mở tài liệu nào (`0` WASM engine) hoặc như lớp phủ qua nút `Mẫu mới`. Dải đầu nối liền thanh tiêu đề, có lưới kẻ mờ, tiêu đề `28px/700` và hai việc hay làm nhất: `Bảng tính trống` (`Ctrl+N`), `Mở bảng tính khác...` (`Ctrl+O`). Hàng thẻ mẫu đầu tiên đứng nửa trên dải đầu, nửa trên nền trang. Mỗi mẫu là một thẻ bo `16px` chứa bảng tính thu nhỏ thật tỷ lệ `16:10`. `Gần đây` lưu tối đa `15` tệp, đứng yên khi cuộn. |
 | **Vùng chạm (Hit Target)** | Chuột `>= 24×24px` · Cảm ứng `>= 44×44px` | Mọi nút công cụ, đóng mở tab, nút lọc, thẻ mẫu và nút gỡ tệp gần đây đều giữ vùng bấm tối thiểu theo chuẩn thiết bị. |
 
 ### 4.3. Chiều sâu & Kính mờ
@@ -241,8 +249,8 @@ Mỗi chuyển động phải cho biết phần tử từ đâu ra, đi về đ�
 | **Thao tác lặp tần suất cao** (mũi tên, Tab, Enter, gõ/xóa ô, chọn chuột, kéo fill-handle, cuộn) | **`0ms`** | Không chuyển động | — |
 | **Nhấn nút** (`--rs-duration-press`) | `80ms` | Nút lệnh: chỉ biểu tượng thu nhỏ, nút giữ nguyên cỡ. Hoàn tác / Làm lại xoay theo chiều của nó. Nút chính và phụ: `scale(0.97)` | Animate UI (Icons) |
 | **Rê chuột, đổi màu, viền ô nhập** (`--rs-duration-hover`) | `120ms` | Chỉ đổi màu; ô đang gõ có quầng sáng `4px` | Cult UI (Halo Input) |
-| **Vạch dưới thẻ ribbon và thẻ trang tính, nút chế độ xem, hàng đang trỏ trong menu, gợi ý hàm** (`--rs-duration-glide`) | `160ms` | Một vệt chọn duy nhất trượt từ mục cũ sang mục mới, đi tiếp từ giữa đường khi bị ngắt | Motion Primitives (Animated Background), Animate UI (Tabs, Dropdown Menu), Aceternity UI (Tabs) |
-| **Đổi thẻ ribbon** | `180ms` | Nhóm lệnh vào từ phía của thẻ vừa chọn (`12px`) | Cult UI (Direction Aware Tabs) |
+| **Nền và vạch của danh mục, viên thẻ trang tính, nút chế độ xem, hàng đang trỏ trong menu, gợi ý hàm** (`--rs-duration-glide`) | `160ms` | Một vệt chọn duy nhất trượt từ mục cũ sang mục mới, đi tiếp từ giữa đường khi bị ngắt | Motion Primitives (Animated Background), Animate UI (Tabs, Dropdown Menu), Aceternity UI (Tabs) |
+| **Đổi danh mục** | `180ms` | Nhóm lệnh vào từ phía của thẻ vừa chọn (`12px`) | Cult UI (Direction Aware Tabs) |
 | **Menu, popup lọc, gợi ý, tìm kiếm** | Vào `150ms` · Ra `100ms` | Mở từ đúng nút hoặc điểm bấm | Animate UI (Dropdown Menu), Cult UI (Popover) |
 | **Hộp thoại** | Vào `220ms` · Ra `140ms` | Dâng `10px`, nền tối mờ dần cùng lúc; hộp thoại nối tiếp giữ nguyên nền | Aceternity UI (Animated Modal) |
 | **Ô đánh dấu** | `160ms` | Dấu tích bật từ giữa ô | Animate UI (Checkbox) |
