@@ -166,20 +166,16 @@ impl UnknownPartsStore {
         if self.outline_flags(sheet) == flags {
             return;
         }
-        let old = self.raw_zip_entries.remove(OUTLINE_FLAGS_PATH);
+        let old = self.raw_zip_entries.get(OUTLINE_FLAGS_PATH).cloned();
         let mut raw: Vec<u8> = Vec::new();
         for record in old.iter().flat_map(|raw| raw.chunks_exact(3)) {
             if !is_of(record, sheet) {
                 raw.extend_from_slice(record);
             }
         }
-        if flags != 0 {
-            raw.extend_from_slice(&sheet.0.to_le_bytes());
-            raw.push(flags);
-        }
-        if !raw.is_empty() {
-            self.raw_zip_entries.insert(OUTLINE_FLAGS_PATH.to_owned(), Arc::from(raw));
-        }
+        raw.extend_from_slice(&sheet.0.to_le_bytes());
+        raw.push(flags);
+        self.raw_zip_entries.insert(OUTLINE_FLAGS_PATH.to_owned(), Arc::from(raw));
     }
 }
 
@@ -312,7 +308,7 @@ mod tests {
         assert_eq!(parts.outline_flags(SheetId(300)), OUTLINE_SUMMARY_LEFT);
         assert_eq!(parts.outline_flags(SheetId(2)), 0);
         parts.set_outline_flags(SheetId(1), 0);
-        parts.set_outline_flags(SheetId(300), 0);
-        assert!(parts.raw_zip_entries.is_empty());
+        assert_eq!(parts.outline_flags(SheetId(1)), 0);
+        assert_eq!(parts.outline_flags(SheetId(300)), OUTLINE_SUMMARY_LEFT);
     }
 }

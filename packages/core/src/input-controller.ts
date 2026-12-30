@@ -421,6 +421,8 @@ const COMMAND_KEYS: Readonly<Record<string, string>> = {
   'Ctrl+Shift+9': 'unhide-rows',
   'Ctrl+0': 'hide-cols',
   'Ctrl+Shift+0': 'unhide-cols',
+  'Alt+Shift+ARROWRIGHT': 'group',
+  'Alt+Shift+ARROWLEFT': 'ungroup',
   'Ctrl+Alt+V': 'paste-special',
   'Shift+F2': 'edit-note',
   'Ctrl+K': 'edit-link',

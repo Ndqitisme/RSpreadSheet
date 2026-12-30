@@ -151,6 +151,8 @@ import {
   tabPositions,
   turnIcon,
 } from './motion.js';
+import { withExtras } from './lazy-extras.js';
+import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
   type HostFileMenuItem,
@@ -1057,6 +1059,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private findBarEl: HTMLDivElement | null = null;
   private workspaceEl: HTMLDivElement | null = null;
   private canvasStageEl: HTMLDivElement | null = null;
+  private outlineGutter: OutlineGutter | null = null;
+  private outlineAskedFor: unknown = null;
   private cellPrompt: CellPrompt | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private mirrorEl: HTMLTextAreaElement | null = null;
@@ -3060,6 +3064,45 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.rebuildToolbarDom();
   }
 
+  /** Brackets and buttons of row and column groups; loaded with the first sheet that has any. */
+  private syncOutlineGutter(): void {
+    if (this.outlineGutter) return this.outlineGutter.update();
+    const outline = this.backend.getOutline?.(this.backend.getActiveSheetIndex());
+    const stage = this.canvasStageEl;
+    if (!stage || !outline?.some((axis) => axis.depth) || outline === this.outlineAskedFor) return;
+    this.outlineAskedFor = outline;
+    const element = this;
+    withExtras(this.featureHost(), (extras) => {
+      this.outlineGutter ??= new extras.OutlineGutter(stage, {
+        get backend() {
+          return element.backend;
+        },
+        get readOnly() {
+          return element.readOnly;
+        },
+        get viewport() {
+          return element.currentViewMode === 'page-layout' ? null : (element.renderer?.viewport ?? null);
+        },
+        say: (text) => this.featureHost().say(text),
+        act: (axis, action, level, first) => {
+          if (this.inputController?.isEditing) this.inputController.commitEdit();
+          const host = this.featureHost();
+          const spans = [[first, first]] as const;
+          host.edit((b) =>
+            b.editOutline!(host.sheet, axis === 'row' ? spans : [], axis === 'col' ? spans : [], action, level),
+          );
+        },
+        addStyles: (css) => applyShadowCss(this.shadowRoot!, css),
+        resized: () => {
+          this.resizeViewport();
+          this.inputController?.repositionTextareaMirror();
+        },
+        focusGrid: () => this.mirrorEl?.focus({ preventScroll: true }),
+      });
+      this.outlineGutter.update();
+    });
+  }
+
   private rebindRuntimeControllers(): void {
     const canvas = this.canvasEl;
     const mirror = this.mirrorEl;
@@ -3078,6 +3121,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       pluginRegistry: this.plugins,
       reducedMotion,
     });
+    this.renderer.onFrame = () => this.syncOutlineGutter();
     this.lastPageBreakOverlayKey = '';
     if (this.animationsPaused) {
       this.renderer.setExternalPaused(true);
@@ -7824,8 +7868,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (stageW <= 0) return;
     const barW = bar.offsetWidth || 440;
     const barH = bar.offsetHeight || (bar.querySelector('[data-replace-only]') ? 78 : 44);
-    const barLeft = Number.parseFloat(bar.style.left || '') || Math.max(8, stageW - barW - 22);
-    const barTop = Number.parseFloat(bar.style.top || '') || 8;
+    // The bar is placed in the workspace, the cell in the stage.
+    const { offsetLeft = 0, offsetTop = 0 } = this.canvasStageEl;
+    const barLeft = (Number.parseFloat(bar.style.left || '') || Math.max(8, stageW + offsetLeft - barW - 22)) - offsetLeft;
+    const barTop = (Number.parseFloat(bar.style.top || '') || 8) - offsetTop;
     const barRight = barLeft + barW;
     const barBottom = barTop + barH;
     const cellBox = this.stageRect({
@@ -9886,7 +9932,7 @@ function applyShadowCss(shadow: ShadowRoot, css: string): void {
   if (view && 'adoptedStyleSheets' in shadow && 'replaceSync' in view.CSSStyleSheet.prototype) {
     const sheet = new view.CSSStyleSheet();
     sheet.replaceSync(css);
-    shadow.adoptedStyleSheets = [sheet];
+    shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, sheet];
     return;
   }
   const style = shadow.ownerDocument.createElement('style');

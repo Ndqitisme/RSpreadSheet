@@ -9,6 +9,7 @@ import { clearFilters, reapplyFilters } from './filter.js';
 import { flashFill } from './flash-fill.js';
 import { linkFeatures } from './links.js';
 import { nameManager } from './names.js';
+import { outlineFeatures } from './outline.js';
 import { noteFeatures } from './notes.js';
 import {
   columnStatsFeature,
@@ -39,6 +40,7 @@ const GROUPS: readonly (readonly Feature[])[] = [
   [flashFill, textToColumns, removeDuplicates, dataValidation],
   dataCleanupFeatures,
   [columnStatsFeature, subtotal, goalSeek],
+  outlineFeatures,
   viewFeatures,
 ];
 

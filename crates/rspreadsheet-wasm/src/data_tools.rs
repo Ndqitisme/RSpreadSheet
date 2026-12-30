@@ -11,7 +11,7 @@ use rspreadsheet_model::{SortOrder, SortSpec, MAX_OUTLINE_LEVEL};
 
 use super::filter::ColumnKind;
 use super::rules::CellPos;
-use super::ui::outline::CLEAR;
+use super::ui::outline::{CLEAR, SHOW_DETAIL};
 use super::ui::{
     CellRecord, JsonFields, SheetEdit, flat_rect, push_css_color, push_json_str, rect_from,
 };
@@ -1016,7 +1016,8 @@ impl WorkbookEngine {
         if groups > MAX_SUBTOTALS && !effective_cols.is_empty() {
             return Err(WasmEngineError::TooManyGroups);
         }
-        self.open_groups_within(sheet, rect.top_row, rect.bottom_row, now_ms)?;
+        // Outer groups first: those inside open once they can be seen.
+        while self.edit_outline_native(sheet, &[rect.top_row, rect.bottom_row], &[], SHOW_DETAIL, 0, now_ms)? {}
         if replace && !existing.is_empty() {
             if existing.len() as u32 == rect.row_span() {
                 return Ok(());
@@ -1024,7 +1025,7 @@ impl WorkbookEngine {
             self.delete_row_set(sheet, &existing, now_ms)?;
             rect.bottom_row -= existing.len() as u32;
             existing.clear();
-            self.edit_outline_native(sheet, &[rect.top_row, rect.bottom_row], &[], CLEAR, now_ms)?;
+            self.edit_outline_native(sheet, &[rect.top_row, rect.bottom_row], &[], CLEAR, 0, now_ms)?;
         }
 
         if effective_cols.is_empty() {

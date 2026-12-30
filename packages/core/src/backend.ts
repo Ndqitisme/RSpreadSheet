@@ -54,6 +54,7 @@ import {
   type ParsedClipboardGrid,
   type SupportedLocaleId,
 } from './clipboard.js';
+import { parseOutline, type AxisOutline } from './outline.js';
 import {
   encodeFields,
   type CellHyperlink,
@@ -510,6 +511,9 @@ export interface FillSteps {
 export type Axis = 'row' | 'col';
 /** First and last row or column. */
 export type AxisSpan = readonly [first: number, last: number];
+
+const OUTLINE_ACTIONS = ['group', 'ungroup', 'clear', 'show', 'hide', 'open', 'shut', 'levels'] as const;
+export type OutlineAction = (typeof OUTLINE_ACTIONS)[number];
 
 export interface SelectionAggregates {
   readonly count: number;
@@ -1196,6 +1200,20 @@ export interface SheetBackend {
   ): SplitPreview;
   splitText?(sheet: number, source: CellRange, split: TextSplit, target: CellCoord): void;
   addSubtotals?(sheet: number, range: CellRange, options: SubtotalOptions): void;
+  /** Groups of rows and of columns. The same object as before while nothing about them changed. */
+  getOutline?(sheet: number): readonly [rows: AxisOutline, cols: AxisOutline] | null;
+  /**
+   * Groups or ungroups lines, clears their levels, shows or hides the detail they belong to, opens or
+   * shuts the group of `level` that starts there, or shows everything up to `level`. False when nothing
+   * changed.
+   */
+  editOutline?(
+    sheet: number,
+    rows: readonly AxisSpan[],
+    cols: readonly AxisSpan[],
+    action: OutlineAction,
+    level?: number,
+  ): boolean;
 
   findMatches(
     sheet: number,
@@ -1449,6 +1467,7 @@ const EDIT_METHODS: EditMethods = {
     found === null ? null : { kind: 'cell-input', sheetIndex, ...input },
   setHidden: editOf('size'),
   setAxisSize: editOf('size'),
+  editOutline: editIfDone('size'),
   autoFit: editOf('size'),
   sortColumn: editOf('sort'),
   setAutoFilterRange: editOf('filter'),
@@ -1845,6 +1864,15 @@ export interface WasmWorkbookEngineInstance {
     labels: string[],
     nowMs: number,
   ): void;
+  outline?(sheet: number, cols: boolean): Uint32Array;
+  edit_outline(
+    sheet: number,
+    rows: FlatCells,
+    cols: FlatCells,
+    action: number,
+    level: number,
+    nowMs: number,
+  ): boolean;
   find(sheet: number, query: string, matchCase: boolean): Uint32Array;
   parse_number(text: string): number | undefined;
   goal_seek(sheet: number, formula: FlatCells, goal: number, input: FlatCells, nowMs: number): number | undefined;
@@ -2265,6 +2293,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'auto_fit_col',
   'set_hidden',
   'set_axis_size',
+  'edit_outline',
   'auto_fit',
   'set_freeze',
   'begin_edit_group',
@@ -2425,6 +2454,7 @@ export class WasmBackendAdapter implements SheetBackend {
   >();
   private contentVersion = 0;
   private fallbackLayoutGeometryEpoch = 0;
+  private outlineCache: { readonly key: unknown[]; readonly outline: readonly [AxisOutline, AxisOutline] } | null = null;
   private overlayVersion = 0;
   private inRoom = false;
   private roomTimezoneOffsetMinutes = 0;
@@ -4499,6 +4529,28 @@ export class WasmBackendAdapter implements SheetBackend {
         e.split_text(sheet, flattenRange(source), ...splitArguments(split), [target.row, target.col], Date.now()),
       undefined,
     );
+  }
+
+  getOutline(sheet: number): readonly [AxisOutline, AxisOutline] | null {
+    const engine = this.liveEngine();
+    if (!engine?.outline) return null;
+    const key = [engine, sheet, this.fallbackLayoutGeometryEpoch];
+    if (!this.outlineCache || key.some((part, i) => part !== this.outlineCache!.key[i])) {
+      const outline = [parseOutline(engine.outline(sheet, false)), parseOutline(engine.outline(sheet, true))] as const;
+      this.outlineCache = { key, outline };
+    }
+    return this.outlineCache.outline;
+  }
+
+  editOutline(
+    sheet: number,
+    rows: readonly AxisSpan[],
+    cols: readonly AxisSpan[],
+    action: OutlineAction,
+    level = 0,
+  ): boolean {
+    const code = OUTLINE_ACTIONS.indexOf(action);
+    return this.edit((e) => e.edit_outline(sheet, rows.flat(), cols.flat(), code, level, Date.now()), false);
   }
 
   addSubtotals(sheet: number, range: CellRange, options: SubtotalOptions): void {

@@ -10,6 +10,9 @@ const UNGROUP: u8 = 1;
 const CLEAR: u8 = 2;
 const SHOW: u8 = 3;
 const HIDE: u8 = 4;
+const OPEN: u8 = 5;
+const SHUT: u8 = 6;
+const LEVELS: u8 = 7;
 const NONE: u32 = u32::MAX;
 
 type Group = (u32, u32, u32, u32, bool);
@@ -32,7 +35,7 @@ fn hidden(e: &WorkbookEngine, count: u32) -> Vec<u32> {
 
 fn level(e: &mut WorkbookEngine, rows: [u32; 2], times: u32) {
     for _ in 0..times {
-        assert!(e.edit_outline_native(0, &rows, &[], GROUP, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &rows, &[], GROUP, 0, NOW).unwrap());
     }
 }
 
@@ -49,7 +52,7 @@ fn nested(mut e: WorkbookEngine) -> WorkbookEngine {
 }
 
 fn toggle(e: &mut WorkbookEngine, level: u8, first: u32, shut: bool) {
-    assert!(e.set_outline_shut_native(0, false, level, Some(first), shut, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[first, first], &[], if shut { SHUT } else { OPEN }, level, NOW).unwrap());
 }
 
 #[cfg(feature = "collab")]
@@ -98,10 +101,10 @@ fn every_command_is_one_undo_step() {
         let mut e = nested(e);
         let depth = e.undo_depth();
         toggle(&mut e, 2, 4, true);
-        assert!(e.set_outline_shut_native(0, false, 1, None, true, NOW).unwrap());
-        assert!(e.set_outline_shut_native(0, false, 2, None, true, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 1, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 2, NOW).unwrap());
         assert_eq!((hidden(&e, 9), shut(&e)), (vec![1, 2, 4, 5], vec![(2, 1), (2, 4)]));
-        assert!(e.edit_outline_native(0, &[0, 20], &[0, 5], CLEAR, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[0, 20], &[0, 5], CLEAR, 0, NOW).unwrap());
         assert_eq!((hidden(&e, 9), groups(&e, false)), (vec![], vec![]));
         assert_eq!(e.undo_depth(), depth + 4);
 
@@ -126,7 +129,7 @@ fn rows_hidden_by_hand_or_by_a_filter_are_not_taken_for_shut_groups() {
         e.set_hidden_native(0, false, &[1, 1], true, NOW).unwrap();
         assert_eq!(shut(&e), []);
         // Every group open: the row hidden by hand stays so.
-        assert!(!e.set_outline_shut_native(0, false, 8, None, true, NOW).unwrap());
+        assert!(!e.edit_outline_native(0, &[0, 0], &[], LEVELS, 8, NOW).unwrap());
         toggle(&mut e, 2, 4, true);
         toggle(&mut e, 2, 4, false);
         assert_eq!(hidden(&e, 9), [1]);
@@ -158,36 +161,36 @@ fn unhiding_opens_and_ungrouping_shows() {
         e.set_hidden_native(0, false, &[0, 3], false, NOW).unwrap();
         assert_eq!((hidden(&e, 9), shut(&e)), (vec![], vec![]));
         toggle(&mut e, 1, 1, true);
-        assert!(e.edit_outline_native(0, &[1, 6], &[], UNGROUP, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[1, 6], &[], UNGROUP, 0, NOW).unwrap());
         assert_eq!(groups(&e, false), [(1, 1, 2, 3, false), (1, 4, 5, 6, false)]);
         assert_eq!(hidden(&e, 9), [] as [u32; 0]);
-        assert!(!e.edit_outline_native(0, &[10, 12], &[], UNGROUP, NOW).unwrap());
+        assert!(!e.edit_outline_native(0, &[10, 12], &[], UNGROUP, 0, NOW).unwrap());
     }
 }
 
 #[test]
 fn detail_commands_go_from_the_inside_out() {
     let mut e = nested(WorkbookEngine::new("en-US"));
-    assert!(e.edit_outline_native(0, &[3, 3], &[], HIDE, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[3, 3], &[], HIDE, 0, NOW).unwrap());
     assert_eq!(shut(&e), [(2, 1)]);
-    assert!(e.edit_outline_native(0, &[3, 3], &[], HIDE, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[3, 3], &[], HIDE, 0, NOW).unwrap());
     assert_eq!(shut(&e), [(2, 1), (1, 1)]);
-    assert!(!e.edit_outline_native(0, &[3, 3], &[], HIDE, NOW).unwrap());
-    assert!(e.edit_outline_native(0, &[7, 7], &[], SHOW, NOW).unwrap());
+    assert!(!e.edit_outline_native(0, &[3, 3], &[], HIDE, 0, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[7, 7], &[], SHOW, 0, NOW).unwrap());
     assert_eq!(shut(&e), [(2, 1)]);
     // A selection over several groups handles each.
-    assert!(e.edit_outline_native(0, &[0, 7], &[], SHOW, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[0, 7], &[], SHOW, 0, NOW).unwrap());
     assert_eq!(shut(&e), []);
-    assert!(e.edit_outline_native(0, &[1, 6], &[], HIDE, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[1, 6], &[], HIDE, 0, NOW).unwrap());
     assert_eq!(shut(&e), [(2, 1), (2, 4)]);
-    assert!(!e.edit_outline_native(0, &[10, 10], &[], HIDE, NOW).unwrap());
+    assert!(!e.edit_outline_native(0, &[10, 10], &[], HIDE, 0, NOW).unwrap());
 }
 
 #[test]
 fn seven_levels_and_groups_that_share_a_button() {
     let mut e = WorkbookEngine::new("en-US");
     level(&mut e, [2, 4], 7);
-    assert!(!e.edit_outline_native(0, &[2, 4], &[], GROUP, NOW).unwrap());
+    assert!(!e.edit_outline_native(0, &[2, 4], &[], GROUP, 0, NOW).unwrap());
     assert_eq!(groups(&e, false).len(), 7);
     toggle(&mut e, 7, 2, true);
     assert_eq!(shut(&e).len(), 7);
@@ -198,9 +201,9 @@ fn seven_levels_and_groups_that_share_a_button() {
 #[test]
 fn columns_group_like_rows() {
     for mut e in both() {
-        assert!(e.edit_outline_native(0, &[], &[1, 3], GROUP, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[], &[1, 3], GROUP, 0, NOW).unwrap());
         assert_eq!(groups(&e, true), [(1, 1, 3, 4, false)]);
-        assert!(e.set_outline_shut_native(0, true, 1, Some(1), true, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[], &[1, 1], SHUT, 1, NOW).unwrap());
         assert_eq!((0..6).filter(|&c| e.is_col_hidden(0, c)).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(groups(&e, true), [(1, 1, 3, 4, true)]);
         e.undo(NOW);
@@ -313,8 +316,8 @@ fn file(head: &str, rows: &str, tail: &str) -> Vec<u8> {
 #[test]
 fn a_file_keeps_its_groups() {
     let mut e = nested(WorkbookEngine::new("en-US"));
-    e.edit_outline_native(0, &[], &[1, 2], GROUP, NOW).unwrap();
-    e.set_outline_shut_native(0, true, 1, Some(1), true, NOW).unwrap();
+    e.edit_outline_native(0, &[], &[1, 2], GROUP, 0, NOW).unwrap();
+    e.edit_outline_native(0, &[], &[1, 1], SHUT, 1, NOW).unwrap();
     toggle(&mut e, 2, 1, true);
     toggle(&mut e, 1, 1, true);
     let saved = e.save_xlsx_native().unwrap();
@@ -382,9 +385,9 @@ fn a_group_at_the_edge_has_no_summary_line() {
     let mut e = WorkbookEngine::load_bytes_native(&file(head, rows, ""), true).unwrap();
     assert_eq!(groups(&e, false).len(), 7);
     assert_eq!(groups(&e, false)[6], (1, 0, 1, NONE, false));
-    assert!(e.set_outline_shut_native(0, false, 1, None, true, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 1, NOW).unwrap());
     assert_eq!(hidden(&e, 4), [0, 1]);
-    assert!(e.set_outline_shut_native(0, false, 8, None, true, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 8, NOW).unwrap());
     assert_eq!(hidden(&e, 4), [] as [u32; 0]);
 }
 
@@ -430,11 +433,11 @@ fn many_groups_stay_quick() {
     assert_eq!(groups(&e, false).len(), 20_001);
     println!("list: {:?}", start.elapsed());
     for (action, shut_count) in [(HIDE, 20_000), (SHOW, 0)] {
-        assert!(e.edit_outline_native(0, &[0, 99_999], &[], action, NOW).unwrap());
+        assert!(e.edit_outline_native(0, &[0, 99_999], &[], action, 0, NOW).unwrap());
         assert_eq!(shut(&e).len(), shut_count);
         println!("detail: {:?}", start.elapsed());
     }
-    assert!(e.set_outline_shut_native(0, false, 1, None, true, NOW).unwrap());
+    assert!(e.edit_outline_native(0, &[0, 0], &[], LEVELS, 1, NOW).unwrap());
     assert!(e.undo(NOW));
     assert_eq!(shut(&e).len(), 0);
     println!("level and undo: {:?}", start.elapsed());
