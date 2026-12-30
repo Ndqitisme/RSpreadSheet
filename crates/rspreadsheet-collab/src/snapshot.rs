@@ -10,7 +10,7 @@ use rspreadsheet_model::{
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
     DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
-    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset,
+    FilterCondition, FilterPeriod, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset,
     MediaId, MediaMime, MediaPayload, MediaStore, PageMargins, PageOrder, PageOrientation,
     PageSetup, PaperSize, RichTextRun, RowId, RuleId, SheetDrawing, SheetId, SheetVisibility,
     SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
@@ -1416,18 +1416,7 @@ pub(crate) fn encode_conditional_format(w: &mut VarWriter, rule: &ConditionalFor
             show_value,
         } => {
             w.write_u8(4);
-            w.write_u8(match kind {
-                IconSetKind::Arrows3 => 0,
-                IconSetKind::TrafficLights3 => 1,
-                IconSetKind::Flags3 => 2,
-                IconSetKind::Symbols3 => 3,
-                IconSetKind::Arrows4 => 4,
-                IconSetKind::Ratings4 => 5,
-                IconSetKind::TrafficLights4 => 6,
-                IconSetKind::Arrows5 => 7,
-                IconSetKind::Quarters5 => 8,
-                IconSetKind::Ratings5 => 9,
-            });
+            w.write_u8(*kind as u8);
             w.write_var_u32(thresholds.len() as u32);
             for (vo, gte) in thresholds {
                 encode_cfvo(w, vo);
@@ -1549,23 +1538,7 @@ pub(crate) fn decode_conditional_format(
             show_value: r.read_bool("CF.show_value")?,
         },
         4 => {
-            let icon_kind = match r.read_u8("CF.IconSetKind")? {
-                0 => IconSetKind::Arrows3,
-                1 => IconSetKind::TrafficLights3,
-                2 => IconSetKind::Flags3,
-                3 => IconSetKind::Symbols3,
-                4 => IconSetKind::Arrows4,
-                5 => IconSetKind::Ratings4,
-                6 => IconSetKind::TrafficLights4,
-                7 => IconSetKind::Arrows5,
-                8 => IconSetKind::Quarters5,
-                9 => IconSetKind::Ratings5,
-                _ => {
-                    return Err(CollabError::CorruptedPayload {
-                        context: "CF.IconSetKind",
-                    });
-                }
-            };
+            let icon_kind = decode_icon_set(r)?;
             let tc = r.read_var_u32("CF.thresholds")? as usize;
             if tc.saturating_mul(2) > r.remaining() {
                 return Err(CollabError::TruncatedBuffer {
@@ -1818,6 +1791,12 @@ pub(crate) fn decode_data_validation(
     })
 }
 
+fn decode_icon_set(r: &mut VarReader<'_>) -> Result<IconSetKind, CollabError> {
+    IconSetKind::from_code(r.read_u8("IconSetKind")?).ok_or(CollabError::CorruptedPayload {
+        context: "IconSetKind",
+    })
+}
+
 pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
     match opt {
         None => w.write_u8(0),
@@ -1886,6 +1865,23 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                                 w.write_u32_le(*argb);
                             }
                             None => w.write_u8(0),
+                        }
+                    }
+                    ColumnFilterKind::Period { period, window } => {
+                        w.write_u8(8);
+                        w.write_u8(period.code());
+                        w.write_bool(window.is_some());
+                        if let Some((first, end)) = window {
+                            w.write_u64_le(first.to_bits());
+                            w.write_u64_le(end.to_bits());
+                        }
+                    }
+                    ColumnFilterKind::Icon { set, icon } => {
+                        w.write_u8(9);
+                        w.write_u8(*set as u8);
+                        w.write_bool(icon.is_some());
+                        if let Some(icon) = icon {
+                            w.write_u8(*icon);
                         }
                     }
                 }
@@ -2006,6 +2002,31 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
                             cell_color,
                             color_argb,
                         }
+                    }
+                    8 => {
+                        let code = r.read_u8("ColumnFilter.period")?;
+                        let period =
+                            FilterPeriod::from_code(code).ok_or(CollabError::CorruptedPayload {
+                                context: "ColumnFilter.period",
+                            })?;
+                        let window = if r.read_bool("ColumnFilter.window_flag")? {
+                            Some((
+                                f64::from_bits(r.read_u64_le("ColumnFilter.first")?),
+                                f64::from_bits(r.read_u64_le("ColumnFilter.end")?),
+                            ))
+                        } else {
+                            None
+                        };
+                        ColumnFilterKind::Period { period, window }
+                    }
+                    9 => {
+                        let set = decode_icon_set(r)?;
+                        let icon = if r.read_bool("ColumnFilter.icon_flag")? {
+                            Some(r.read_u8("ColumnFilter.icon")?)
+                        } else {
+                            None
+                        };
+                        ColumnFilterKind::Icon { set, icon }
                     }
                     _ => {
                         return Err(CollabError::CorruptedPayload {

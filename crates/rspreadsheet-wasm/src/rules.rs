@@ -54,19 +54,6 @@ const ERROR_STYLES: Named<ValidationErrorStyle, 3> = [
     ("warning", ValidationErrorStyle::Warning),
     ("information", ValidationErrorStyle::Information),
 ];
-const ICON_SETS: Named<IconSetKind, 10> = [
-    ("3Arrows", IconSetKind::Arrows3),
-    ("3TrafficLights1", IconSetKind::TrafficLights3),
-    ("3Flags", IconSetKind::Flags3),
-    ("3Symbols", IconSetKind::Symbols3),
-    ("4Arrows", IconSetKind::Arrows4),
-    ("4Rating", IconSetKind::Ratings4),
-    ("4TrafficLights", IconSetKind::TrafficLights4),
-    ("5Arrows", IconSetKind::Arrows5),
-    ("5Quarters", IconSetKind::Quarters5),
-    ("5Rating", IconSetKind::Ratings5),
-];
-
 fn name_of<T: PartialEq>(table: &[(&'static str, T)], value: &T) -> &'static str {
     table
         .iter()
@@ -1080,12 +1067,7 @@ impl WorkbookEngine {
         };
         let coord = CellCoord::new(store.id, row, col);
         let place = (coord, at);
-        let formulas = CalcRuleFormulas {
-            wb: &self.wb,
-            calc: &self.calc,
-            verbatim_formulas: &self.verbatim_formulas,
-            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
-        };
+        let formulas = self.rule_formulas();
         let none = CoordHashMap::default();
 
         let is_text = is_explicit_text_style(self.wb.styles.get(store.get_cell(row, col).style));
@@ -1222,12 +1204,7 @@ impl WorkbookEngine {
         ) else {
             return Vec::new();
         };
-        let formulas = CalcRuleFormulas {
-            wb: &self.wb,
-            calc: &self.calc,
-            verbatim_formulas: &self.verbatim_formulas,
-            verbatim_fid_to_coord: &self.verbatim_fid_to_coord,
-        };
+        let formulas = self.rule_formulas();
         let place = (CellCoord::new(store.id, row, col), at);
         let value = formulas.with_value(source, base, place, &CoordHashMap::default(), |_, value| value);
         match value {
@@ -1396,7 +1373,7 @@ impl WorkbookEngine {
                         .iter()
                         .map(|(point, or_equal)| (point, None, *or_equal)),
                 );
-                push_json_str(json.key("icons"), name_of(&ICON_SETS, kind));
+                push_json_str(json.key("icons"), kind.name());
                 let _ = write!(json.key("reverse"), "{reverse}");
                 let _ = write!(json.key("showValue"), "{show_value}");
                 "iconSet"
@@ -1603,7 +1580,8 @@ impl WorkbookEngine {
                 }
             }
             "iconSet" => ConditionalFormatKind::IconSet {
-                kind: fields.choice("icons", &ICON_SETS)?,
+                kind: IconSetKind::from_name(fields.text("icons"))
+                    .ok_or_else(|| fields.invalid("icons"))?,
                 thresholds: (0..point_count)
                     .map(|n| Ok((point(n)?, fields.flag(&format!("points.{n}.orEqual")))))
                     .collect::<Result<_, WasmEngineError>>()?,

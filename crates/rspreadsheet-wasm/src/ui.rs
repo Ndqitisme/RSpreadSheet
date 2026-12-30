@@ -930,14 +930,21 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
         if store.rows.custom_metric_count() == 0 {
             continue;
         }
+        // Without the dates a period stood for, or the formulas of icon rules, the file does not tell
+        // which rows the filter let through: the reader has marked them all as hidden by it.
+        let is_open = |f: &ColumnFilter| match &f.kind {
+            ColumnFilterKind::Period { period, window } => window.is_none() && period.months().is_none(),
+            ColumnFilterKind::Icon { .. } => true,
+            _ => false,
+        };
         let active_filter = store
             .auto_filter
             .as_ref()
-            .filter(|af| !af.column_filters.is_empty())
+            .filter(|af| !af.column_filters.is_empty() && !af.column_filters.iter().any(is_open))
             .and_then(|af| {
                 let rect = resolve_stable_range(&af.range, &store.rows, &store.cols)?;
                 let rows = rect.top_row + 1..=rect.bottom_row;
-                let tests = column_tests(wb, store, af, &rows);
+                let tests = column_tests(wb, store, af, &rows, None);
                 Some((rows, tests))
             });
         for (row, rid) in store.rows.iter() {
@@ -2363,10 +2370,12 @@ impl WorkbookEngine {
             return "[]".to_string();
         }
         let row_range = r_start..=r_end;
+        let formulas = self.rule_formulas();
+        let rules = self.rule_context(&formulas);
         let tests = store
             .auto_filter
             .as_ref()
-            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &row_range));
+            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &row_range, Some(rules)));
         let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
         let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
             tests.iter().filter(|(c, _)| *c != col).collect();

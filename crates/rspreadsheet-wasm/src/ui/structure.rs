@@ -179,7 +179,9 @@ impl WorkbookEngine {
             let store = &self.wb.sheets[sheet as usize];
             if let Some(state) = &store.auto_filter {
                 let rows = r.top_row + 1..=r.bottom_row;
-                let tests = column_tests(&self.wb, store, state, &rows);
+                let formulas = self.rule_formulas();
+                let rules = self.rule_context(&formulas);
+                let tests = column_tests(&self.wb, store, state, &rows, Some(rules));
                 filtered_out.extend(
                     indices(spans, store.rows.len())
                         .filter(|row| rows.contains(row))

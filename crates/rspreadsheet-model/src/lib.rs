@@ -35,8 +35,8 @@ pub use drawing::{
 pub use features::{
     AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind,
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
-    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DxfStyle,
-    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
+    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DateUnit, DxfStyle,
+    FilterCondition, FilterPeriod, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
     PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder, SortSpec,
     TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction,
     ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name, resolve_stable_range,

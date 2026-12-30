@@ -3320,6 +3320,27 @@ fn write_column_filter<W: Write>(
                 .write_event(Event::Empty(item))
                 .map_err(|e| IoError::Xml(e.to_string()));
         }
+        ColumnFilterKind::Period { period, window } => {
+            let mut item = BytesStart::new("dynamicFilter");
+            item.push_attribute(("type", period.name()));
+            if let Some((first, end)) = window {
+                item.push_attribute(("val", first.to_string().as_str()));
+                item.push_attribute(("maxVal", end.to_string().as_str()));
+            }
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
+        ColumnFilterKind::Icon { set, icon } => {
+            let mut item = BytesStart::new("iconFilter");
+            item.push_attribute(("iconSet", set.name()));
+            if let Some(icon) = icon {
+                item.push_attribute(("iconId", icon.to_string().as_str()));
+            }
+            return writer
+                .write_event(Event::Empty(item))
+                .map_err(|e| IoError::Xml(e.to_string()));
+        }
         ColumnFilterKind::Color { cell_color, .. } => {
             let mut item = BytesStart::new("colorFilter");
             if let Some(dxf_id) = color_dxf_id {
@@ -3673,19 +3694,7 @@ fn write_conditional_format_rule<W: Write>(
                 .write_event(Event::Start(r_elem))
                 .map_err(|e| IoError::Xml(e.to_string()))?;
             let mut is_elem = BytesStart::new("iconSet");
-            let name = match kind {
-                IconSetKind::Arrows3 => "3Arrows",
-                IconSetKind::TrafficLights3 => "3TrafficLights1",
-                IconSetKind::Flags3 => "3Flags",
-                IconSetKind::Symbols3 => "3Symbols",
-                IconSetKind::Arrows4 => "4Arrows",
-                IconSetKind::Ratings4 => "4Rating",
-                IconSetKind::TrafficLights4 => "4TrafficLights",
-                IconSetKind::Arrows5 => "5Arrows",
-                IconSetKind::Quarters5 => "5Quarters",
-                IconSetKind::Ratings5 => "5Rating",
-            };
-            is_elem.push_attribute(("iconSet", name));
+            is_elem.push_attribute(("iconSet", kind.name()));
             if !*show_value {
                 is_elem.push_attribute(("showValue", "0"));
             }

@@ -3032,6 +3032,27 @@ fn regression_r1_color_filter_hidden_by_filter_copy_defined_names_and_compact_bo
                     color_argb: None,
                 },
             },
+            ColumnFilter {
+                col: c1,
+                kind: ColumnFilterKind::Period {
+                    period: rspreadsheet_model::FilterPeriod::from_name("thisMonth").unwrap(),
+                    window: Some((46357.0, 46388.0)),
+                },
+            },
+            ColumnFilter {
+                col: c0,
+                kind: ColumnFilterKind::Icon {
+                    set: rspreadsheet_model::IconSetKind::Quarters5,
+                    icon: Some(4),
+                },
+            },
+            ColumnFilter {
+                col: c0,
+                kind: ColumnFilterKind::Icon {
+                    set: rspreadsheet_model::IconSetKind::Flags3,
+                    icon: None,
+                },
+            },
         ],
         sort_specs: Vec::new(),
     };
