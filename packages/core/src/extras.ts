@@ -6,6 +6,6 @@ export { openFilterCondition } from './features/filter-condition.js';
 export { openFilterViewsDialog } from './features/filter-views.js';
 export { openGoalSeek } from './features/goal-seek.js';
 export { openSubtotal } from './features/subtotal.js';
-export { openPivot } from './features/pivot.js';
+export { openPivot, openPivotEdit } from './features/pivot.js';
 export { openCleanupSuggestionsDialog, runTrimWhitespace, runConvertTextToNumbers, openChangeCaseDialog, runRemoveBlankRows, runRandomizeRange } from './features/data-cleanup.js';
 export { OutlineGutter, changeOutline } from './outline-gutter.js';

@@ -591,6 +591,18 @@ export interface ColumnColorOptions {
 
 export type ColumnKind = 'text' | 'number' | 'date';
 
+/** A table of the workbook that has a row of titles. */
+export interface TableInfo {
+  readonly name: string;
+  readonly sheet: number;
+  /** With the titles and without the total row. */
+  readonly range: CellRange;
+  readonly columns: readonly string[];
+}
+
+/** One value of the result of a formula. */
+export type FormulaResult = string | number | boolean | null | { readonly error: string };
+
 export interface DataColumn {
   /** What the first row of the range shows. */
   readonly title: string;
@@ -1206,6 +1218,13 @@ export interface SheetBackend {
   /** The filled block around a cell. */
   getCurrentRegion?(sheet: number, row: number, col: number): CellRange;
   describeData?(sheet: number, range: CellRange): DataDescription;
+  /** Rows of what `formula` would give on `sheet`, at most `maxRows` of them. Changes nothing. */
+  evaluate?(sheet: number, formula: string, maxRows: number): readonly (readonly FormulaResult[])[];
+  listTables?(): readonly TableInfo[];
+  /** The cells filled by the formula that fills this one; it stands in the first of them. */
+  getFormulaArea?(sheet: number, row: number, col: number): CellRange | null;
+  /** `value` as a cell with this Excel number format shows it. */
+  formatNumber?(value: number, code: string): string;
   sortRange?(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase?: boolean): void;
   /** Removes rows that repeat an earlier one in `cols` and returns how many. */
   removeDuplicates?(sheet: number, range: CellRange, cols: readonly number[]): number;
@@ -1844,6 +1863,10 @@ export interface WasmWorkbookEngineInstance {
   reapply_filter(sheet: number, nowMs: number): void;
   current_region(sheet: number, row: number, col: number): Uint32Array;
   describe_data(sheet: number, range: FlatCells): string;
+  evaluate(sheet: number, formula: string, maxRows: number): string;
+  tables(): string;
+  formula_area(sheet: number, row: number, col: number): Uint32Array;
+  format_number(value: number, code: string): string;
   sort_texts(sheet: number, range: FlatCells, cols: FlatCells): string[];
   sort_range(
     sheet: number,
@@ -4525,6 +4548,22 @@ export class WasmBackendAdapter implements SheetBackend {
   describeData(sheet: number, range: CellRange): DataDescription {
     if (!this.engine) return { hasHeader: false, columns: [] };
     return JSON.parse(this.engine.describe_data(sheet, flattenRange(range))) as DataDescription;
+  }
+
+  evaluate(sheet: number, formula: string, maxRows: number): readonly (readonly FormulaResult[])[] {
+    return JSON.parse(this.engine?.evaluate(sheet, formula, maxRows) ?? '[]');
+  }
+
+  listTables(): readonly TableInfo[] {
+    return JSON.parse(this.engine?.tables() ?? '[]');
+  }
+
+  getFormulaArea(sheet: number, row: number, col: number): CellRange | null {
+    return rangesFromFlat(this.engine?.formula_area(sheet, row, col) ?? [])[0] ?? null;
+  }
+
+  formatNumber(value: number, code: string): string {
+    return this.engine?.format_number(value, code) ?? '';
   }
 
   sortRange(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase = false): void {
