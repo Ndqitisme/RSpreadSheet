@@ -172,6 +172,11 @@ const STATIC_WASM_ERRORS: Readonly<Record<string, LocalizedTriple>> = {
     en: 'The pasted area reaches past the last row or column; select another starting cell, then paste again.',
     zh: '粘贴区域超出工作表最后一行或最后一列；请选择其他起始单元格后重新粘贴。',
   },
+  WASM_INSERT_DOES_NOT_FIT: {
+    vi: 'Không đủ chỗ để chèn: các ô có dữ liệu ở cuối trang tính sẽ bị đẩy ra ngoài. Xóa dữ liệu ở các dòng hoặc cột cuối cùng, sau đó chèn lại.',
+    en: 'No room to insert: cells with contents at the end of the sheet would be pushed off it. Clear the last rows or columns, then insert again.',
+    zh: '空间不足，无法插入：工作表末尾包含内容的单元格将被移出工作表。请清除最后几行或几列的内容，然后重新插入。',
+  },
   WASM_CUT_CELLS_GONE: {
     vi: 'Các ô đã cắt không còn trong bảng tính; cắt lại, sau đó dán.',
     en: 'The cut cells are no longer in the workbook; cut again, then paste.',

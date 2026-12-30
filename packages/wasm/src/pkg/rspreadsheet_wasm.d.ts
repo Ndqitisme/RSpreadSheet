@@ -72,6 +72,11 @@ export class WorkbookEngine {
      */
     change_case(sheet: number, r1: number, c1: number, r2: number, c2: number, mode: string): string;
     /**
+     * Fails when inserting `count` rows (`cols` false) or columns before `at` would push cells with
+     * contents off the sheet.
+     */
+    check_insert(sheet: number, cols: boolean, at: number, count: number): void;
+    /**
      * Takes `ranges` out of every conditional format of the sheet.
      */
     clear_conditional_formats(sheet: number, ranges: Uint32Array | number[], now_ms: number): void;
@@ -895,6 +900,7 @@ export interface InitOutput {
     readonly workbookengine_begin_edit_group: (a: number) => void;
     readonly workbookengine_cell_snapshot: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_change_case: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly workbookengine_check_insert: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_clear_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];

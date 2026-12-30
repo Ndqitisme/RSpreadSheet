@@ -1182,8 +1182,17 @@ impl WorkbookEngine {
         else {
             return;
         };
-        let effective_rows = cur_rows.max(at_row);
-        if (effective_rows as u64).saturating_add(count as u64) > EXCEL_MAX_ROWS as u64 {
+        let overflow = cur_rows
+            .max(at_row)
+            .saturating_add(count)
+            .saturating_sub(EXCEL_MAX_ROWS);
+        if overflow > 0 {
+            if let Ok(true) = self.end_can_give_way(sheet, false, at_row, count) {
+                self.begin_edit_group();
+                self.drop_blank_end(sheet, false, cur_rows - overflow, overflow, now_ms);
+                self.insert_rows(sheet, at_row, count, now_ms);
+                self.end_edit_group();
+            }
             return;
         }
         let now_u64 = sanitize_now_ms(now_ms);
@@ -1437,8 +1446,17 @@ impl WorkbookEngine {
         else {
             return;
         };
-        let effective_cols = cur_cols.max(at_col);
-        if (effective_cols as u64).saturating_add(count as u64) > EXCEL_MAX_COLS as u64 {
+        let overflow = cur_cols
+            .max(at_col)
+            .saturating_add(count)
+            .saturating_sub(EXCEL_MAX_COLS);
+        if overflow > 0 {
+            if let Ok(true) = self.end_can_give_way(sheet, true, at_col, count) {
+                self.begin_edit_group();
+                self.drop_blank_end(sheet, true, cur_cols - overflow, overflow, now_ms);
+                self.insert_cols(sheet, at_col, count, now_ms);
+                self.end_edit_group();
+            }
             return;
         }
         let now_u64 = sanitize_now_ms(now_ms);

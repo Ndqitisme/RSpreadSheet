@@ -334,3 +334,19 @@ test('a hundred thousand rows open and scroll to the end', async (t) => {
   const texts = await s.drawnTexts();
   assert.ok(texts.includes('dòng 100000'), texts.slice(-20).join());
 });
+
+test('a column can be inserted on a sheet that already has all 16,384 columns', async (t) => {
+  const s = await open(t);
+  await s.fill([['a', 'b']]);
+  await s.call('ensureGridSize', 0, 1, 16384);
+  await s.settle();
+  const cell = await s.box(0, 1);
+  await s.page.mouse.click(cell.x + 20, cell.y - 12, { button: 'right' });
+  await s.menu('Chèn cột bên trái').click();
+  await s.settle();
+  assert.deepEqual([await s.show(0, 0), await s.show(0, 1), await s.show(0, 2)], ['a', '', 'b']);
+  await s.page.keyboard.press('Control+z');
+  await s.settle();
+  assert.deepEqual([await s.show(0, 1), await s.show(0, 2)], ['b', '']);
+});
+

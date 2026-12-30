@@ -1700,6 +1700,8 @@ export interface WasmWorkbookEngineInstance {
   delete_row_spans(sheet: number, spans: Uint32Array, nowMs: number): void;
   undo_depth(): number;
   insert_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
+  /** Throws when inserting would push cells with contents off the sheet. */
+  check_insert(sheet: number, cols: boolean, at: number, count: number): void;
   delete_cols(sheet: number, atCol: number, count: number, nowMs: number): void;
   clear_range(sheet: number, range: FlatCells, nowMs: number): void;
   apply_styles(sheet: number, patches: string, nowMs: number): void;
@@ -2251,6 +2253,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'delete_rows',
   'delete_row_spans',
   'insert_cols',
+  'check_insert',
   'delete_cols',
   'clear_range',
   'apply_styles',
@@ -3226,7 +3229,10 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   insertRows(sheet: number, atRow: number, count: number, nowMs = Date.now()): void {
-    this.edit((e) => e.insert_rows(sheet, atRow, count, nowMs), undefined);
+    this.edit((e) => {
+      e.check_insert(sheet, false, atRow, count);
+      e.insert_rows(sheet, atRow, count, nowMs);
+    }, undefined);
   }
 
   deleteRows(sheet: number, atRow: number, count: number, nowMs = Date.now()): void {
@@ -3247,7 +3253,10 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   insertCols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {
-    this.edit((e) => e.insert_cols(sheet, atCol, count, nowMs), undefined);
+    this.edit((e) => {
+      e.check_insert(sheet, true, atCol, count);
+      e.insert_cols(sheet, atCol, count, nowMs);
+    }, undefined);
   }
 
   deleteCols(sheet: number, atCol: number, count: number, nowMs = Date.now()): void {

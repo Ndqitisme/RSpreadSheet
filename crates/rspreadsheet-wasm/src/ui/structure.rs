@@ -32,6 +32,14 @@ impl WorkbookEngine {
             .map_err(js_err)
     }
 
+    /// Fails when inserting `count` rows (`cols` false) or columns before `at` would push cells with
+    /// contents off the sheet.
+    pub fn check_insert(&self, sheet: u16, cols: bool, at: u32, count: u32) -> Result<(), JsValue> {
+        self.end_can_give_way(sheet, cols, at, count)
+            .map(|_| ())
+            .map_err(js_err)
+    }
+
     /// Gives rows or columns the same size.
     pub fn set_axis_size(
         &mut self,
@@ -232,6 +240,47 @@ impl WorkbookEngine {
             metric.size_px = clamp_axis_px(px, min);
             metric.explicitly_sized = true;
         })
+    }
+
+    /// Whether the last lines of the sheet can be dropped to insert `count` lines before `at`, as
+    /// Excel does with blank ones. `false` when the new lines would themselves be the dropped ones.
+    pub fn end_can_give_way(
+        &self,
+        sheet: u16,
+        cols: bool,
+        at: u32,
+        count: u32,
+    ) -> Result<bool, WasmEngineError> {
+        self.require_sheet_id(sheet)?;
+        let store = &self.wb.sheets[sheet as usize];
+        let used = store.used_visual_bounds();
+        let (len, max, used_len) = if cols {
+            let used_len = used.map_or(0, |r| r.right_col + 1);
+            (store.cols.len(), EXCEL_MAX_COLS, used_len)
+        } else {
+            let used_len = used.map_or(0, |r| r.bottom_row + 1);
+            (store.rows.len(), EXCEL_MAX_ROWS, used_len)
+        };
+        if at < used_len && used_len.saturating_add(count) > max {
+            return Err(WasmEngineError::InsertDoesNotFit);
+        }
+        Ok(len.max(at).saturating_add(count).saturating_sub(max) <= len.saturating_sub(at))
+    }
+
+    pub(crate) fn drop_blank_end(&mut self, sheet: u16, cols: bool, at: u32, count: u32, now_ms: f64) {
+        // Otherwise the grid grows back to where the user had scrolled.
+        if let Some(floor) = self
+            .sheet_id_at(sheet)
+            .and_then(|id| self.view.grid_floor.get_mut(&id))
+        {
+            let len = if cols { &mut floor.1 } else { &mut floor.0 };
+            *len = (*len).min(at);
+        }
+        if cols {
+            self.delete_cols(sheet, at, count, now_ms);
+        } else {
+            self.delete_rows(sheet, at, count, now_ms);
+        }
     }
 
     pub fn auto_fit_native(

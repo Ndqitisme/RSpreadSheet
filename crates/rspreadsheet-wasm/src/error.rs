@@ -57,6 +57,8 @@ pub enum WasmEngineError {
     LastVisibleSheet,
     /// A pasted block would reach past the last row or column.
     PasteDoesNotFit,
+    /// Inserting rows or columns would push cells with contents off the sheet.
+    InsertDoesNotFit,
     /// Cut cells were deleted before they were pasted.
     CutCellsGone,
     /// Cutting and moving across rows hidden by AutoFilter or a Filter View is rejected to protect hidden data.
@@ -107,6 +109,7 @@ impl WasmEngineError {
             Self::InvalidRule(_) => "WASM_INVALID_RULE",
             Self::LastVisibleSheet => "WASM_LAST_VISIBLE_SHEET",
             Self::PasteDoesNotFit => "WASM_PASTE_DOES_NOT_FIT",
+            Self::InsertDoesNotFit => "WASM_INSERT_DOES_NOT_FIT",
             Self::CutCellsGone => "WASM_CUT_CELLS_GONE",
             Self::CutMoveAcrossFilteredRows => "WASM_CUT_FILTERED_ROWS",
             Self::SeriesNeedsStart => "WASM_SERIES_START",
@@ -204,6 +207,10 @@ impl fmt::Display for WasmEngineError {
             Self::PasteDoesNotFit => write!(
                 f,
                 "[{code}] Vùng dán vượt quá dòng hoặc cột cuối cùng của trang tính; chọn ô bắt đầu khác, sau đó dán lại / The pasted area reaches past the last row or column; select another starting cell, then paste again."
+            ),
+            Self::InsertDoesNotFit => write!(
+                f,
+                "[{code}] Không đủ chỗ để chèn: các ô có dữ liệu ở cuối trang tính sẽ bị đẩy ra ngoài; xóa dữ liệu ở các dòng hoặc cột cuối cùng, sau đó chèn lại / No room to insert: cells with contents at the end of the sheet would be pushed off it; clear the last rows or columns, then insert again."
             ),
             Self::CutCellsGone => write!(
                 f,

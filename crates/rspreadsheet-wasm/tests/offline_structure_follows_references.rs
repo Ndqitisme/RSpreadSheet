@@ -311,3 +311,34 @@ fn a_copied_sheet_keeps_ranges_whose_ends_were_deleted() {
         assert_eq!(eng.get_cell_display(copy, row, 2), value);
     }
 }
+
+/// The grid grows as the user scrolls, and Excel writes `<cols>` up to XFD.
+#[test]
+fn a_full_sheet_makes_room_from_its_blank_end() {
+    for opened_from_file in [true, false] {
+        let mut eng = WorkbookEngine::new("vi-VN");
+        for (col, text) in [(0, "a"), (1, "b"), (3, "=B1")] {
+            eng.set_cell_input_native(0, 0, col, text, NOW).unwrap();
+        }
+        if opened_from_file {
+            eng = reopen(&eng);
+        }
+        eng.ensure_grid(0, 1_048_576, 16_384);
+        let before = shown(&eng);
+        eng.insert_cols(0, 1, 2, NOW);
+        assert_eq!(eng.get_cell_display(0, 0, 3), "b", "{opened_from_file}");
+        assert_eq!(eng.get_cell_formula(0, 0, 5).as_deref(), Some("=D1"));
+        assert!(eng.undo(NOW));
+        assert_eq!(shown(&eng), before);
+        eng.insert_rows(0, 0, 1, NOW);
+        assert_eq!(eng.get_cell_display(0, 1, 1), "b");
+        assert!(eng.undo(NOW));
+        assert_eq!(shown(&eng), before);
+
+        eng.set_cell_input_native(0, 0, 16_383, "cuối", NOW).unwrap();
+        assert!(eng.end_can_give_way(0, true, 1, 1).is_err());
+        eng.insert_cols(0, 1, 1, NOW);
+        assert_eq!(eng.get_cell_display(0, 0, 1), "b");
+        assert_eq!(eng.get_cell_display(0, 0, 16_383), "cuối");
+    }
+}
