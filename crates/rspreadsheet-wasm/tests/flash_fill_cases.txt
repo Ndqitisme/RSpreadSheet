@@ -128,6 +128,13 @@ Lê Văn Cường => Anh Cường
 Phạm Thị Dung => Chị Dung
 Hoàng Văn Em -> Anh Em
 Đỗ Thị Giang -> Chị Giang
+# short form that skips the legal words
+Công ty Cổ phần Sữa Việt Nam => SVN
+Công ty TNHH Thép Miền Nam -> TMN
+# company without its legal form
+Công ty TNHH MTV Bình Minh => Bình Minh
+Công ty Cổ phần Hoà Phát -> Hoà Phát
+CTCP Sao Mai -> Sao Mai
 
 ## split
 # product code from a description
@@ -183,6 +190,10 @@ A7 -> A
 SP001 => '001
 KHO23 -> '23
 A7 -> '7
+# house number
+12 Lê Lợi, Quận 1 => 12
+45/7 Nguyễn Huệ, Quận 3 -> 45/7
+8B Trần Phú, Đà Nẵng -> 8B
 
 ## combine
 # two columns with a space
@@ -247,6 +258,9 @@ Ke hoach quy 4 -> Ke_hoach_quy_4
 Phòng Kế Toán => PKT
 Phòng Nhân Sự -> PNS
 Ban Giám Đốc Điều Hành -> BGĐĐH
+# camel case
+customer full name => customerFullName
+order total -> orderTotal
 
 ## email
 # user
@@ -500,6 +514,30 @@ Hẹn 25/08/2025 -> 25/08/2025
 '14:30 => '2:30 PM
 '08:05 -> '8:05 AM
 '21:45 -> '9:45 PM
+# start of the quarter hour
+'08:22 => '08:15
+'14:47 => '14:45
+'09:05 -> '09:00
+# week of the month
+02/11/2026 => Tuần 1
+16/11/2026 => Tuần 3
+25/11/2026 -> Tuần 4
+# a month later
+15/01/2026 => 15/02/2026
+03/04/2026 => 03/05/2026
+20/12/2026 -> 20/01/2027
+# thirty days later
+01/03/2026 => 31/03/2026
+10/01/2026 => 09/02/2026
+15/12/2026 -> 14/01/2027
+# last day of the month
+05/02/2026 => 28/02/2026
+12/04/2026 => 30/04/2026
+01/12/2026 -> 31/12/2026
+# the hour that it falls in
+'08:22 => '08:00-09:00
+'14:47 => '14:00-15:00
+'09:05 -> '09:00-10:00
 
 ## number
 # money as text to a plain number
@@ -551,6 +589,22 @@ Chuyển khoản 12.000.000 đ ngày 1 -> '12.000.000
 '1500000 => 1500k
 '250000 -> 250k
 '99000 -> 99k
+# amount in millions
+'1500000 => 1,5 triệu
+'2000000 => 2 triệu
+'750000 -> 0,75 triệu
+# range of ten
+23 => '20-29
+47 => '40-49
+61 -> '60-69
+# grams to kilograms
+'1500 g => 1,5 kg
+'750 g => 0,75 kg
+'12000 g -> 12 kg
+# plus tax of 10%
+200000 => 220000
+350000 => 385000
+90000 -> 99000
 
 ## text
 # district from an address
@@ -714,28 +768,3 @@ Giày (SKU-3) -> SKU-3
 5 | 20 => 100
 3 | 15 => 45
 4 | 25 ->
-
-## not yet
-# house number
-12 Lê Lợi, Quận 1 => 12
-45/7 Nguyễn Huệ, Quận 3 -> 45/7
-8B Trần Phú, Đà Nẵng -> 8B
-# start of the quarter hour
-'08:22 => '08:15
-'14:47 => '14:45
-'09:05 -> '09:00
-# week of the month
-02/11/2026 => Tuần 1
-16/11/2026 => Tuần 3
-25/11/2026 -> Tuần 4
-# amount in millions
-'1500000 => 1,5 triệu
-'2000000 => 2 triệu
-'750000 -> 0,75 triệu
-# range of ten
-23 => '20-29
-47 => '40-49
-61 -> '60-69
-# short form that skips the legal words
-Công ty Cổ phần Sữa Việt Nam => SVN
-Công ty TNHH Thép Miền Nam -> TMN

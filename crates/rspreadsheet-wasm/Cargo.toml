@@ -34,3 +34,12 @@ wasm-opt = [
     "--enable-reference-types",
     "--converge",
 ]
+
+# wasm-pack reads this one for `wasm-release` and `wasm-compact`. With the functions of a module next
+# to each other the .wasm.gz is about 3% smaller. wasm-opt drops the names that this goes by, so no
+# later run can do it.
+[package.metadata.wasm-pack.profile.custom]
+wasm-opt = [
+    "--reorder-functions-by-name",
+    "-O",
+]
