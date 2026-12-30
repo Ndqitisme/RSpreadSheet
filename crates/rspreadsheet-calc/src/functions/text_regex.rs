@@ -1485,7 +1485,7 @@ fn fn_find_or_search(
     }
     let date1904 = session.date1904();
     let culture = *session.culture;
-    let start_arg = args.get(2).filter(|v| !v.is_omitted());
+    let start_arg = args.get(2);
     let base_opts = FindSearchOpts {
         case_sensitive_no_wildcards,
         byte_mode,
