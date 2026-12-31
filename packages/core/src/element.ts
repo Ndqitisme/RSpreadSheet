@@ -4234,6 +4234,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const width = Math.round(rectW > 0 ? rectW : (fallbackWidthPx ?? this.cachedStageWidth));
     if (width > 0) {
       fitRibbonDensity(this.toolbarEl, width);
+      this.toolbarEl.dataset['ribbonSnug'] = String(width < 1080);
       const nextNarrow = width < 640 ? 'true' : 'false';
       if (this.toolbarEl.dataset['ribbonNarrow'] !== nextNarrow) {
         this.toolbarEl.dataset['ribbonNarrow'] = nextNarrow;
@@ -4888,6 +4889,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       printSetup: this.controller.printSetup,
       showPageBreaks: this.isActiveSheetShowingPageBreaks(),
       zoomPercent: Math.round((this.renderer?.viewport.zoom ?? 1) * 100),
+      viewMode: this.currentViewMode,
       toolbarCmdButtons: this.toolbarCmdButtons,
       toolbarCmdSelects: this.toolbarCmdSelects,
       editControls: this.editControls,
@@ -4995,6 +4997,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.applyPrintSetup({ titleRows: [startRow, endRow] });
       },
       onSetZoomPercent: (pct) => this.setZoomPercent(pct),
+      onSetViewMode: (mode) => this.setViewMode(mode),
       onTogglePrintGridlines: () => {
         this.edit(() => {
           this.controller.updatePrintSetup({
@@ -5086,6 +5089,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     setPressed('toggle-page-breaks', showBreaks);
     setPressed('toggle-show-formulas', viewFlags?.showFormulas ?? false);
     setPressed('toggle-focus-crosshair', this.focusCrosshairEnabled);
+    for (const mode of ['normal', 'page-break', 'page-layout']) setPressed(`view-${mode}`, mode === this.currentViewMode);
 
     const paBtn = this.toolbarCmdButtons.get('print-area');
     if (paBtn) {

@@ -644,6 +644,34 @@ test('the home ribbon fits common window widths in every language, and never cut
     }
     const narrow = await measure(locale, 800);
     assert.equal(narrow.cut, 0, `${locale} at 800px cuts a group in half`);
+    const regrown = await measure(locale, 1000);
+    assert.ok(regrown.hiddenPx <= 2, `${locale} back at 1000px still hides ${regrown.hiddenPx}px`);
+  }
+});
+
+test('every ribbon tab keeps its groups together in the middle of a wide window', async (t) => {
+  const s = await open(t, { context: { viewport: { width: 2000, height: 700 } } });
+  await s.host.evaluate((el) => {
+    for (let box = el; box && box !== document.body; box = box.parentElement) {
+      box.style.width = '1920px';
+      box.style.maxWidth = 'none';
+    }
+  });
+  for (const tab of ['home', 'insert', 'page-layout', 'formulas', 'data', 'view']) {
+    const { gaps, left, right } = await s.host.evaluate(async (el, id) => {
+      el.shadowRoot.querySelector(`[data-ribbon-tab="${id}"]`).click();
+      await new Promise((r) => setTimeout(r, 300));
+      const track = el.shadowRoot.querySelector('.rs-ribbon-track');
+      const view = track.getBoundingClientRect();
+      const boxes = [...track.children].map((child) => child.getBoundingClientRect());
+      return {
+        gaps: [...track.querySelectorAll('.rs-rb-sep')].map((sep) => sep.getBoundingClientRect().width),
+        left: boxes[0].left - view.left,
+        right: view.right - boxes.at(-1).right,
+      };
+    }, tab);
+    assert.ok(Math.max(...gaps) <= 44.5 && Math.max(...gaps) - Math.min(...gaps) < 1, `${tab}: gaps ${gaps}`);
+    assert.ok(Math.abs(left - right) <= 1, `${tab}: ${left}px left of the groups, ${right}px right of them`);
   }
 });
 

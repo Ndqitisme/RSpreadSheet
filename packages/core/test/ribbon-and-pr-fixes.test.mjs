@@ -391,7 +391,7 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
     assert.ok(toolbar.querySelector('[data-cmd="save-file"]'));
     assert.ok(toolbar.querySelector('[data-cmd="save-as"]'));
     assert.ok(toolbar.querySelector('[data-cmd="print"]'));
-    assert.equal(toolbar.querySelector('[data-cmd="share-lan"]'), null, 'LAN Share lives in the File menu only');
+    assert.ok(toolbar.querySelector('[data-cmd="share-lan"]'), 'LAN Share stands at the right end of the bar');
     assert.equal(toolbar.querySelector('[data-cmd="toggle-theme"]'), null);
 
     // Cancelable `rs-host-action` dispatches cleanly for Save, Save As, Print, and LAN Share
@@ -408,7 +408,8 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
       return el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.innerHTML.includes(label));
     };
     lanItem('Chia sẻ mạng LAN').click();
-    assert.deepEqual(receivedActions, ['save-file', 'save-as', 'print', 'share-lan']);
+    toolbar.querySelector('[data-cmd="share-lan"]').click();
+    assert.deepEqual(receivedActions, ['save-file', 'save-as', 'print', 'share-lan', 'share-lan']);
 
     // `setHostLanState` shows in the File menu
     el.setHostLanState({ active: true, peers: 3 });
@@ -417,7 +418,7 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
     // 3. Live formatting, Freeze Panes icon on Home tab, Vietnamese glossary labels & tab switching across all 6 Ribbon tabs
     const homeFreezeBtn = toolbar.querySelector('[data-cmd="freeze"]');
     assert.ok(homeFreezeBtn, 'Home tab Group 5 must expose Freeze Panes button with freeze icon');
-    assert.match(homeFreezeBtn.innerHTML, /M2 12h20/, 'Freeze Panes button must render Lucide freeze SVG path');
+    assert.match(homeFreezeBtn.children[0].innerHTML, /M2 12h20/, 'Freeze Panes button must render Lucide freeze SVG path');
     toolbar.querySelector('[data-cmd="valign-top"]').click();
     assert.equal(el.backend.getCellSnapshot(0, 0, 0).style.vAlign, 'top');
 

@@ -166,7 +166,7 @@ function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
   return qat;
 }
 
-function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
+function buildRibbonCategoryTabs(ctx: RibbonRenderContext, h: RibbonDomHelpers): {
   readonly shell: HTMLDivElement;
   readonly viewport: HTMLDivElement;
   readonly prevBtn: HTMLDivElement;
@@ -199,7 +199,9 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
     const selected = tabId === ctx.activeTab;
     tab.setAttribute('aria-checked', selected ? 'true' : 'false');
     tab.tabIndex = selected ? 0 : -1;
-    tab.textContent = tabLabels[tabId];
+    const label = document.createElement('span');
+    label.textContent = label.dataset['text'] = tabLabels[tabId];
+    tab.append(label);
     tab.addEventListener('click', () => {
       if (ctx.ribbonCollapsed || ctx.activeTab !== tabId) ctx.onSelectRibbonTab(tabId);
     });
@@ -228,7 +230,10 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext): {
     tablist.appendChild(tab);
   }
 
-  shell.append(prevBtn, tablist, nextBtn);
+  const sep = document.createElement('span');
+  sep.className = 'rs-qat-sep';
+  sep.setAttribute('aria-hidden', 'true');
+  shell.append(prevBtn, tablist, nextBtn, sep, h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(false), 'find'));
   return { shell, viewport: tablist, prevBtn, nextBtn };
 }
 
@@ -236,7 +241,6 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
   const msg = ctx.messages;
   const right = document.createElement('div');
   right.className = 'rs-ribbon-right';
-  right.appendChild(h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(false), 'find'));
 
   if (!ctx.hideAppActions) {
     const isDark = ctx.themeMode === 'dark';
@@ -248,6 +252,13 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
   right.appendChild(
     makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next)),
   );
+  if (!ctx.hideAppActions || ctx.hostActions) {
+    const share = h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan', 'rs-ribbon-share'));
+    const label = document.createElement('span');
+    label.textContent = msg.shareShort;
+    share.append(label);
+    right.append(share);
+  }
   return right;
 }
 
@@ -418,7 +429,7 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStr
 
   const bar = document.createElement('div');
   bar.className = 'rs-ribbon-bar';
-  const tabsBundle = buildRibbonCategoryTabs(ctx);
+  const tabsBundle = buildRibbonCategoryTabs(ctx, helpers);
   bar.append(
     buildRibbonQuickAccess(ctx, helpers),
     tabsBundle.shell,
