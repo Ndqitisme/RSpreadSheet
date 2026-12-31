@@ -43,9 +43,9 @@ function readPackageVersion(): string {
     if (typeof parsed.version === 'string' && parsed.version.length > 0) {
       return parsed.version;
     }
-    return '0.1.0';
+    return 'unknown';
   } catch {
-    return '0.1.0';
+    return 'unknown';
   }
 }
 

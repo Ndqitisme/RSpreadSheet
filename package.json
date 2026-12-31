@@ -18,7 +18,7 @@
     "clean": "pnpm -r --if-present clean",
     "clean:target": "node scripts/trim-target.mjs",
     "changeset": "changeset",
-    "version-packages": "changeset version",
+    "version-packages": "changeset version && node scripts/sync-versions.mjs",
     "release": "changeset publish"
   },
   "devDependencies": {

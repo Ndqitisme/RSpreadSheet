@@ -1751,7 +1751,7 @@ export function createLanCollabPlugin(options: LanCollabPluginOptions = {}): Syn
   return {
     id: options.id ?? LAN_COLLAB_PLUGIN_ID,
     name: 'RSpreadsheet LAN Collaboration',
-    version: '0.1.0',
+    version: '0.1.3',
     apiVersion: '^1.0.0',
     description: 'Local-First LAN WebSocket (RSWS v1) collaboration adapter with offline delta queue.',
     license: 'MIT OR Apache-2.0',
