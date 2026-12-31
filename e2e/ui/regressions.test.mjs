@@ -644,6 +644,8 @@ test('the home ribbon fits common window widths in every language, and never cut
     }
     const narrow = await measure(locale, 800);
     assert.equal(narrow.cut, 0, `${locale} at 800px cuts a group in half`);
+    const regrown = await measure(locale, 1000);
+    assert.ok(regrown.hiddenPx <= 2, `${locale} back at 1000px still hides ${regrown.hiddenPx}px`);
   }
 });
 

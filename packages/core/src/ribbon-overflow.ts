@@ -37,6 +37,10 @@ export function fitRibbonDensity(toolbar: HTMLElement, toolbarWidthPx: number): 
     ['medium', false, 4],
     [resolveRibbonDensityTier(toolbarWidthPx) === 'compact' ? 'compact' : 'medium', true, 4],
   ];
+  // Measured without the arrows: they take room themselves, and would keep a ribbon that fits from going back.
+  for (const arrow of Array.from(toolbar.querySelectorAll?.<HTMLElement>('.rs-ribbon-card > [data-ribbon-nav]') ?? [])) {
+    arrow.hidden = true;
+  }
   const pairs = Array.from(toolbar.querySelectorAll?.<HTMLElement>('[data-fold]') ?? []);
   for (const [tier, tight, fold] of steps) {
     toolbar.dataset['ribbonDensity'] = tier;
