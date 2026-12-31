@@ -234,7 +234,16 @@ jobs:
           fc-pattern --config --format '%{family[0]}\n' "Segoe UI" | tee /dev/stderr | grep -qx "Liberation Sans"
 
       - name: Test the grid in Chrome and against the collaboration server
-        run: pnpm --filter rspreadsheet-e2e run e2e
+        env:
+          SHOTS: ${{ runner.temp }}/shots
+        run: mkdir -p "$SHOTS" && pnpm --filter rspreadsheet-e2e run e2e
+
+      - name: Temporary pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots
+          path: ${{ runner.temp }}/shots
 
       - name: Install the packed packages into an empty project
         run: pnpm --filter rspreadsheet-e2e run consumer
