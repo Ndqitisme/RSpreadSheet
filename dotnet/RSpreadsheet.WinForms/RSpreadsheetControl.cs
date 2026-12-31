@@ -70,6 +70,7 @@ public class RSpreadsheetControl : UserControl
     private string? _assetDirectory;
     private string? _loadedFilePath;
     private TimeSpan _bridgeTimeout = RSpreadsheetBridgeProtocol.DefaultRequestTimeout;
+    private long _workbookByteLength;
     private int _maxTransferBytes = RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes;
 
     private bool _initialized;
@@ -338,7 +339,10 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
-    /// <summary>Gets or sets the per-request JSON-RPC timeout. Default: 30 seconds.</summary>
+    /// <summary>
+    /// Gets or sets the per-request JSON-RPC timeout. Default: 30 seconds. Loading and exporting a workbook
+    /// get one more second for every MiB of the file.
+    /// </summary>
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public TimeSpan BridgeTimeout
@@ -588,8 +592,9 @@ public class RSpreadsheetControl : UserControl
                 bytes,
                 fileName,
                 recalculate: recalculate,
-                timeout: _bridgeTimeout,
+                timeout: WorkbookTimeout(bytes.Length),
                 cancellationToken: cancellationToken);
+            _workbookByteLength = bytes.Length;
             SyncActiveSheetIndexFromResult(ack);
             return;
         }
@@ -603,6 +608,8 @@ public class RSpreadsheetControl : UserControl
             cancellationToken);
         SyncActiveSheetIndexFromResult(result);
     }
+
+    private TimeSpan WorkbookTimeout(long byteLength) => _bridgeTimeout + TimeSpan.FromSeconds(byteLength >> 20);
 
     /// <summary>
     /// Exports the current workbook as binary <c>.xlsx</c> bytes. When <see cref="SaveWarning"/> has subscribers
@@ -666,7 +673,7 @@ public class RSpreadsheetControl : UserControl
         ExportXlsxResponse response = await RequireChannel().SendRequestAsync<ExportXlsxResponse>(
             "exportXlsx",
             parameters: null,
-            timeout: _bridgeTimeout,
+            timeout: WorkbookTimeout(_workbookByteLength),
             cancellationToken: cancellationToken);
 
         RSpreadsheetBridgeProtocol.ValidateBufferSize(response.ByteLength, _maxTransferBytes);
@@ -739,7 +746,7 @@ public class RSpreadsheetControl : UserControl
                 delimiter = (int)delimiter,
                 includeUtf8Bom,
             },
-            _bridgeTimeout,
+            WorkbookTimeout(_workbookByteLength),
             cancellationToken);
 
         RSpreadsheetBridgeProtocol.ValidateBufferSize(response.ByteLength, _maxTransferBytes);
