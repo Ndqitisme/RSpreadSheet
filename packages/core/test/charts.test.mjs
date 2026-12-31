@@ -6,7 +6,7 @@ import { initWasm } from '@rspreadsheet/wasm';
 import { WasmBackendAdapter } from '../dist/index.js';
 import { blankChart, editChart, readForm } from '../dist/charts/edit.js';
 import { chartSvg } from '../dist/charts/index.js';
-import { thin } from '../dist/charts/paint.js';
+import { inkOn, thin } from '../dist/charts/paint.js';
 import { ChartPictures } from '../dist/charts/pictures.js';
 import { blockText, guessSplit, joinSeries, parseBlock, splitBlock } from '../dist/charts/ranges.js';
 import { along, axisScale } from '../dist/charts/scale.js';
@@ -97,6 +97,14 @@ test('series take the theme colours, or their own', () => {
   const picture = svg(space(bars('clustered', own)));
   assert.match(picture, /#70ad47/i);
   assert.doesNotMatch(picture, /#4472c4/i);
+});
+
+test('a label on a slice or a bar can be read on its colour', () => {
+  assert.equal(inkOn('#ffc000', '#595959'), '#595959');
+  assert.equal(inkOn('#264478', '#595959'), '#ffffff');
+  assert.equal(inkOn('#a5a5a5', '#a0a0a0'), '#222222');
+  assert.equal(inkOn(null, '#595959'), '#595959');
+  assert.equal(inkOn('rgba(1,2,3,0.5)', '#595959'), '#595959');
 });
 
 test('a formula that leads nowhere falls back to the values kept in the file', () => {

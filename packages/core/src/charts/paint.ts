@@ -34,6 +34,20 @@ function plotted(cell: ChartCell | undefined, blank: number): number {
   return typeof cell === 'string' ? 0 : Number(cell);
 }
 
+const brightness = (color: string): number => {
+  const n = parseInt(color.slice(1), 16);
+  return [n >> 16, (n >> 8) & 255, n & 255].reduce((sum, c, i) => sum + [0.2126, 0.7152, 0.0722][i]! * (c / 255) ** 2.2, 0.05);
+};
+
+/** `ink`, or white or near black where it cannot be read on `back`. */
+export function inkOn(back: string | null | undefined, ink: string): string {
+  if (![back, ink].every((c) => /^#[\da-f]{6}$/i.test(c ?? ''))) return ink;
+  const under = brightness(back!);
+  const contrast = (color: string): number => Math.max(brightness(color), under) / Math.min(brightness(color), under);
+  if (contrast(ink) >= 3) return ink;
+  return contrast('#ffffff') > contrast('#222222') ? '#ffffff' : '#222222';
+}
+
 const lineHeight = (look: TextLook): number => look.size * 1.35;
 
 /** The first, lowest, highest and last point of every pixel: the line looks the same without the rest. */
@@ -900,7 +914,7 @@ class Painter {
       const whole = beside * thick - (beside - 1) * overlap * thick;
       const shift = -whole / 2 + nth * thick * (1 - overlap);
       const count = series.vals.cells.length;
-      const shown: [i: number, box: Box, up: boolean][] = [];
+      const shown: [i: number, box: Box, up: boolean, fill: string | null | undefined][] = [];
       const groups = new Map<string, { look: Look; boxes: Box[] }>();
       for (let i = 0; i < count; i += 1) {
         const v = to[s]![i]!;
@@ -926,7 +940,7 @@ class Painter {
           const [x, y] = [Math.min(last.x, box.x), Math.min(last.y, box.y)];
           group.boxes[group.boxes.length - 1] = { x, y, w: Math.max(last.x + last.w, box.x + box.w) - x, h: Math.max(last.y + last.h, box.y + box.h) - y };
         } else group.boxes.push(box);
-        shown.push([i, box, !below]);
+        shown.push([i, box, !below, look.fill]);
       }
       for (const { look, boxes } of groups.values()) {
         pen.beginPath();
@@ -945,7 +959,7 @@ class Painter {
       if (!series.labels || shown.length > 2000) return;
       labels.push(() => {
         const place = series.labels!.place ?? (plot.stacked ? 'ctr' : 'outEnd');
-        for (const [i, { x, y, w, h }, up] of shown) {
+        for (const [i, { x, y, w, h }, up, fill] of shown) {
           // Along the bar: outside its end, inside the end or the start, or in the middle.
           const grows = up !== frame.value.axis.backwards;
           const [near, far] = sideways ? (grows ? [x, x + w] : [x + w, x]) : grows ? [y + h, y] : [y, y + h];
@@ -953,7 +967,7 @@ class Painter {
           const off = sideways ? 5 : series.labels!.text.size * 0.7;
           const at = place === 'outEnd' ? far + off * away : place === 'inEnd' ? far - off * away : place === 'inBase' ? near + off * away : (near + far) / 2;
           const align = !sideways || place === 'ctr' ? 'center' : (place === 'inEnd') === (away > 0) ? 'right' : 'left';
-          this.label(series, i, sideways ? at : x + w / 2, sideways ? y + h / 2 : at, align);
+          this.label(series, i, sideways ? at : x + w / 2, sideways ? y + h / 2 : at, align, place === 'outEnd' ? null : fill);
         }
       });
     });
@@ -972,8 +986,9 @@ class Painter {
     return parts.join(between);
   }
 
-  private label(series: Series, i: number, x: number, y: number, align = 'center'): void {
+  private label(series: Series, i: number, x: number, y: number, align = 'center', on: string | null | undefined = null): void {
     this.font(series.labels!.text);
+    this.pen.fillStyle = inkOn(on, series.labels!.text.color);
     const lines = this.labelText(series, i, 0).split('\n');
     const step = lineHeight(series.labels!.text);
     lines.forEach((line, n) => line && this.write(line, x, y + step * (n - (lines.length - 1) / 2), align));
@@ -1060,6 +1075,7 @@ class Painter {
             const inside = plot.kind === 'doughnut' || place === 'ctr' || place === 'inEnd' || (place !== 'outEnd' && Math.max(wide, tall) + 6 < arc && wide < high * 0.7);
             const [cos, sin] = [Math.cos(middle), Math.sin(middle)];
             const at = inside ? (plot.kind === 'doughnut' || place === 'ctr' ? (low + high) / 2 : high * 0.72) : high + 5;
+            if (inside) pen.fillStyle = inkOn(look.fill, series.labels!.text.color);
             // The middle of the label: beside the pie it touches the rim with its near side.
             let left = x + at * cos + (inside ? 0 : (wide / 2) * cos) - wide / 2;
             let top = y + at * sin + (inside ? 0 : (tall / 2) * sin) - tall / 2;

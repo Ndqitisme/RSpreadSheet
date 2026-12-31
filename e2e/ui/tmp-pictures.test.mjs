@@ -7,7 +7,7 @@ const step=async(name,f)=>{try{await f()}catch(e){console.log('PICTURE',name,Str
 for (const theme of ['light','dark']) test('pictures '+theme, async (t) => {
   const s = await open(t);
   await s.page.setViewportSize({width:1440,height:900});
-  await s.host.evaluate((el,th)=>el.setAttribute('theme',th),theme);
+  await s.host.evaluate((el,th)=>{el.setAttribute('theme',th);el.style.width='1440px';el.style.height='900px';el.parentElement.style.cssText='width:1440px;height:900px'},theme);
   await s.fill([['Tháng','Doanh thu','Chi phí'],...Array.from({length:12},(_,i)=>[`T${i+1}`,String([320,280,410,390,520,610,580,640,600,710,690,820][i]),String([250,260,300,310,350,420,400,430,440,480,470,520][i])])]);
   const kinds=['Cột','Đường','Tròn','Vùng'];
   const at=[[230,30],[760,30],[230,360],[760,360]];
@@ -29,7 +29,7 @@ for (const theme of ['light','dark']) test('pictures '+theme, async (t) => {
   await s.page.waitForTimeout(800); await shot(s,`${theme}-charts`);
   await step('outline',async()=>{
     const o=await open(t); await o.page.setViewportSize({width:1440,height:900});
-    await o.host.evaluate((el,th)=>el.setAttribute('theme',th),theme);
+    await o.host.evaluate((el,th)=>{el.setAttribute('theme',th);el.style.width='1440px';el.style.height='900px';el.parentElement.style.cssText='width:1440px;height:900px'},theme);
     await o.fill(DATA);
     await o.call('editOutline',0,[[1,8],[10,16],[2,4]],[[3,4]],'group'); await o.settle(); await o.page.waitForTimeout(500);
     await shot(o,`${theme}-outline`);
@@ -41,7 +41,7 @@ for (const theme of ['light','dark']) test('pictures '+theme, async (t) => {
   });
   await step('filter',async()=>{
     const o=await open(t); await o.page.setViewportSize({width:1440,height:900});
-    await o.host.evaluate((el,th)=>el.setAttribute('theme',th),theme);
+    await o.host.evaluate((el,th)=>{el.setAttribute('theme',th);el.style.width='1440px';el.style.height='900px';el.parentElement.style.cssText='width:1440px;height:900px'},theme);
     await o.fill(DATA); await o.call('setAutoFilterRange',0,{startRow:0,startCol:0,endRow:24,endCol:5}); await o.click(1,5);
     const b=await o.box(0,5); await o.page.mouse.click(b.x+b.width-10,b.y+b.height/2); await o.page.waitForTimeout(600); await shot(o,`${theme}-filter`);
     await o.host.getByText('Bộ lọc ngày…').click(); await o.page.waitForTimeout(600); await shot(o,`${theme}-filter-dialog`);

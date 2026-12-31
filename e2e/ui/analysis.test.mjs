@@ -96,6 +96,7 @@ test('a pivot table is changed from any of its cells, in one Undo step', async (
   await s.click(2, 1);
   await command(s, 'Chèn', 'Bảng tổng hợp…');
   const dialog = s.host.getByRole('dialog');
+  await dialog.waitFor();
   await s.keys.press('Enter');
   await dialog.waitFor({ state: 'detached' });
   const before = await table(s, 5, 2);

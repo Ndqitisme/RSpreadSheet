@@ -254,7 +254,7 @@ function show(host: FeatureHost, { sheet, id, source, was, block: firstBlock, sp
       });
 
       const canvas = document.createElement('canvas');
-      canvas.style.cssText = `display:block;width:100%;aspect-ratio:${SIZE.w}/${SIZE.h};border-radius:var(--rs-radius-sm)`;
+      canvas.style.cssText = `display:block;width:100%;aspect-ratio:${SIZE.w}/${SIZE.h}`;
       canvas.setAttribute('role', 'img');
       canvas.setAttribute('aria-label', host.say({ vi: 'Xem trước biểu đồ', en: 'Chart preview', zh: '图表预览' }));
       right.append(canvas);

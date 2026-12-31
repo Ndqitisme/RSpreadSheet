@@ -153,7 +153,7 @@ import {
   tabPositions,
   turnIcon,
 } from './motion.js';
-import { withExtras } from './lazy-extras.js';
+import { loadExtras, withExtras } from './lazy-extras.js';
 import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
@@ -8827,6 +8827,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private showFeatureMenu(anchorBtn: HTMLButtonElement, menu: FeatureMenu): void {
     const host = this.featureHost();
+    // While the menu is read, so that the dialog of the chosen command opens at once.
+    void loadExtras().catch(() => undefined);
     this.openMenu(
       featuresFor({ menu }, this.backend, this.readOnly).flatMap((group, i) => [
         ...(i > 0 ? (['separator'] as const) : []),
