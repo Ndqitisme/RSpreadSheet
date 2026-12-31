@@ -236,6 +236,8 @@ public sealed class RSpreadsheetControlTests
             control.ShowFormulaBar = false;
             control.ShowToolbar = false;
             control.CompactToolbar = true;
+            Assert.False(control.IsShareLan);
+            control.IsShareLan = true;
             control.ShowSheetTabs = false;
             control.ShowStatusBar = false;
             control.ActiveSheetIndex = 2;
@@ -249,6 +251,7 @@ public sealed class RSpreadsheetControlTests
             Assert.False(control.ShowFormulaBar);
             Assert.False(control.ShowToolbar);
             Assert.True(control.CompactToolbar);
+            Assert.True(control.IsShareLan);
             Assert.False(control.ShowSheetTabs);
             Assert.False(control.ShowStatusBar);
             Assert.Equal(2, control.ActiveSheetIndex);

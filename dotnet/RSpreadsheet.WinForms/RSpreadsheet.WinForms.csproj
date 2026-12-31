@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>RSpreadsheet.WinForms</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.1.3</Version>
     <Authors>RSpreadsheet Contributors</Authors>
     <Company>RSpreadsheet</Company>
     <Product>RSpreadsheet.WinForms</Product>
@@ -106,7 +106,7 @@
              PackageCopyToOutput="true"
              PackageFlatten="false" />
 
-    <!-- Optional Wave 4 drop-in WASM packages (automatically bundled when present, zero C# changes required) -->
+    <!-- WASM packages, bundled when present -->
     <Content Include="$(RSpreadsheetPackagesDir)\wasm\dist\**\*"
              Exclude="$(RSpreadsheetPackagesDir)\wasm\dist\**\*.d.ts;$(RSpreadsheetPackagesDir)\wasm\dist\**\*.map"
              Condition="Exists('$(RSpreadsheetPackagesDir)\wasm\dist')"

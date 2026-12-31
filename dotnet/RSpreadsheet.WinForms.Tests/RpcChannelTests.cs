@@ -154,7 +154,7 @@ public sealed class RpcChannelTests
     [Theory]
     [InlineData(-1, 1024)]
     [InlineData(1025, 1024)]
-    [InlineData(64 * 1024 * 1024 + 1, RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes)]
+    [InlineData(512 * 1024 * 1024 + 1, RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes)]
     public void ValidateBufferSize_RejectsNegativeAndOversizedPayloads(long length, long limit)
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => RSpreadsheetBridgeProtocol.ValidateBufferSize(length, limit));
@@ -163,7 +163,7 @@ public sealed class RpcChannelTests
     [Theory]
     [InlineData(0, 1024)]
     [InlineData(1024, 1024)]
-    [InlineData(16 * 1024 * 1024, RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes)]
+    [InlineData(512 * 1024 * 1024, RSpreadsheetBridgeProtocol.DefaultMaxBufferBytes)]
     public void ValidateBufferSize_AllowsWithinBounds(long length, long limit)
     {
         RSpreadsheetBridgeProtocol.ValidateBufferSize(length, limit);

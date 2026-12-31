@@ -40,5 +40,5 @@ dotnet run --project examples/winforms-net10/RSpreadsheetSample.csproj
 > rồi thêm thư mục `artifacts/nuget` làm nguồn NuGet cục bộ (ví dụ `dotnet nuget add source <đường-dẫn>/artifacts/nuget`) trước khi thay `<ProjectReference>` trong `RSpreadsheetSample.csproj` bằng:
 
 ```xml
-<PackageReference Include="RSpreadsheet.WinForms" Version="0.1.0" />
+<PackageReference Include="RSpreadsheet.WinForms" Version="0.1.3" />
 ```

@@ -213,7 +213,7 @@ public sealed class AssetAndEnvironmentTests
             Assert.False(withoutWasm.HasWasmBackend);
             Assert.False(withoutWasm.HasWasmXlsLazyModule);
 
-            // Drop in Wave 4 WASM files
+            // Add the WASM files
             foreach (string optRel in RSpreadsheetAssetResolver.OptionalWasmRelativePaths)
             {
                 string path = Path.Combine(tempDir, optRel.Replace('/', Path.DirectorySeparatorChar));

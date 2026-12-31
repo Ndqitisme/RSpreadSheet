@@ -44,7 +44,7 @@ public sealed class RSpreadsheetAssetManifest
     /// <summary>Gets a value indicating whether all required assets exist and the entry URL is valid.</summary>
     public bool IsValid => MissingRequiredFiles.Count == 0;
 
-    /// <summary>Gets a value indicating whether drop-in Wave 4 <c>@rspreadsheet/wasm</c> assets are present.</summary>
+    /// <summary>Gets a value indicating whether the <c>@rspreadsheet/wasm</c> assets are present.</summary>
     public bool HasWasmBackend { get; }
 
     /// <summary>Gets a value indicating whether lazy <c>@rspreadsheet/wasm-xls</c> assets are present.</summary>
@@ -77,7 +77,7 @@ public static class RSpreadsheetAssetResolver
         "assets/core/print-dialog.js",
     ];
 
-    /// <summary>Optional Wave 4 drop-in WASM asset entry points detected automatically at runtime.</summary>
+    /// <summary>WASM asset entry points, detected at runtime.</summary>
     public static IReadOnlyList<string> OptionalWasmRelativePaths { get; } =
     [
         "assets/wasm/index.js",

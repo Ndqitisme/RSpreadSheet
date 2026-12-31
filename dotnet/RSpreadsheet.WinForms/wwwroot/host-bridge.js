@@ -13,7 +13,7 @@ import {
 } from '@rspreadsheet/core';
 import { LanCollabClient } from '@rspreadsheet/collab';
 
-const DEFAULT_MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_TRANSFER_BYTES = 512 * 1024 * 1024;
 const webview = window.chrome?.webview ?? null;
 
 function postToHost(message) {
@@ -123,7 +123,7 @@ function serializeSnapshot(snap) {
 }
 
 /**
- * Probes for optional Wave 4 `@rspreadsheet/wasm` (and lazy `@rspreadsheet/wasm-xls`)
+ * Probes for the `@rspreadsheet/wasm` (and lazy `@rspreadsheet/wasm-xls`)
  * assets without requiring any C# code changes when dropped into `wwwroot/assets/wasm/`.
  */
 async function tryCreateOptionalWasmBackend(localeId) {
@@ -323,7 +323,7 @@ async function bootstrap() {
   let bridgeReady = false;
   let maxTransferBytes = DEFAULT_MAX_TRANSFER_BYTES;
 
-  // Optional Wave 4 WASM drop-in detection
+  // WASM asset detection
   let hasWasm = false;
   const wasmBackend = await tryCreateOptionalWasmBackend(el.getAttribute('locale') || 'vi-VN');
   if (wasmBackend) {
@@ -406,6 +406,7 @@ async function bootstrap() {
   });
 
   el.addEventListener('rs-export', (ev) => {
+    ev.preventDefault();
     const d = ev.detail || {};
     const bytes = d.bytes instanceof Uint8Array ? d.bytes : null;
     if (!bytes) return;
@@ -604,6 +605,9 @@ async function bootstrap() {
       } else {
         el.removeAttribute('compact-toolbar');
       }
+    }
+    if (typeof params.isShareLan === 'boolean') {
+      el.toggleAttribute('is-share-lan', params.isShareLan);
     }
 
     currentVisibility = {
@@ -989,14 +993,6 @@ async function bootstrap() {
           syncUiAfterProgrammaticMutation(false);
           postResponseOk(requestId, {
             activeSheetIndex: el.backend.getActiveSheetIndex(),
-          });
-          return;
-        }
-
-        case 'getSheets': {
-          postResponseOk(requestId, {
-            activeSheetIndex: el.backend.getActiveSheetIndex(),
-            sheets: serializeSheets(el.backend),
           });
           return;
         }

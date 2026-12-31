@@ -64,6 +64,7 @@ public class RSpreadsheetControl : UserControl
     private bool _showSheetTabs = true;
     private bool _showStatusBar = true;
     private bool _compactToolbar;
+    private bool _isShareLan;
     private int _activeSheetIndex;
     private bool _activeSheetIndexExplicitlySet;
     private string? _assetDirectory;
@@ -246,6 +247,21 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
+    /// <summary>Gets or sets whether the LAN Share button and its File menu entry are visible. Default: <c>false</c>.</summary>
+    [Category("RSpreadsheet")]
+    [DefaultValue(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
+    public bool IsShareLan
+    {
+        get => _isShareLan;
+        set
+        {
+            if (_isShareLan == value) return;
+            _isShareLan = value;
+            PushConfigIfInitialized();
+        }
+    }
+
     /// <summary>Gets or sets whether the bottom worksheet tab strip is visible. Default: <c>true</c>.</summary>
     [Category("RSpreadsheet")]
     [DefaultValue(true)]
@@ -339,7 +355,7 @@ public class RSpreadsheetControl : UserControl
         }
     }
 
-    /// <summary>Gets or sets the maximum binary payload size in bytes (anti-OOM guard). Default: 64 MiB.</summary>
+    /// <summary>Gets or sets the maximum binary payload size in bytes (anti-OOM guard). Default: 512 MiB.</summary>
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int MaxTransferBytes
@@ -1162,6 +1178,7 @@ public class RSpreadsheetControl : UserControl
             ["showFormulaBar"] = _showFormulaBar,
             ["showToolbar"] = _showToolbar,
             ["compactToolbar"] = _compactToolbar,
+            ["isShareLan"] = _isShareLan,
             ["showSheetTabs"] = _showSheetTabs,
             ["showStatusBar"] = _showStatusBar,
             ["maxTransferBytes"] = _maxTransferBytes,

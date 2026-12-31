@@ -13,8 +13,8 @@ public static class RSpreadsheetBridgeProtocol
     /// <summary>Default per-request timeout for JSON-RPC bridge calls.</summary>
     public static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
 
-    /// <summary>Default maximum binary transfer size (64 MiB) enforced to prevent OutOfMemoryException.</summary>
-    public const int DefaultMaxBufferBytes = 64 * 1024 * 1024;
+    /// <summary>Default maximum binary transfer size (512 MiB, the largest file RSpreadsheet opens) enforced to prevent OutOfMemoryException.</summary>
+    public const int DefaultMaxBufferBytes = 512 * 1024 * 1024;
 
     /// <summary>Shared JSON serializer options (camelCase, ignore null properties).</summary>
     public static readonly JsonSerializerOptions JsonOptions = new()
