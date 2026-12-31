@@ -4234,6 +4234,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const width = Math.round(rectW > 0 ? rectW : (fallbackWidthPx ?? this.cachedStageWidth));
     if (width > 0) {
       fitRibbonDensity(this.toolbarEl, width);
+      this.toolbarEl.dataset['ribbonSnug'] = String(width < 1080);
       const nextNarrow = width < 640 ? 'true' : 'false';
       if (this.toolbarEl.dataset['ribbonNarrow'] !== nextNarrow) {
         this.toolbarEl.dataset['ribbonNarrow'] = nextNarrow;
