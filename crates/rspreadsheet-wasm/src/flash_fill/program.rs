@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 
-use super::text::{at_index, dress, phone_core, split_on, trim_span, Cell, Class, Span};
+use super::linear::{operand, Linear};
+use super::moment::Shift;
+use super::text::{at_index, dress, firm_name, phone_core, split_on, trim_span, Cell, Class, Span};
 use super::value::{DatePart, NumberFormat};
 
 /// Ways to cut a cell into numbered parts.
@@ -91,6 +93,8 @@ pub(super) enum Base {
     LocalPhone,
     Between(char, char),
     Find(Thing),
+    /// A company name without its legal form.
+    Firm,
     Slice(Left, Right),
 }
 
@@ -114,10 +118,16 @@ pub(super) enum Kind {
         to: i8,
         join: &'static str,
         ending: bool,
+        /// Leaves out the words for the legal form of a company.
+        firm: bool,
     },
+    /// The words in one, each with a capital: `activeRecord`, or `ActiveRecord` when set.
+    Camel(bool),
     Date {
         month_first: bool,
         part: DatePart,
+        /// How the moment is moved, before the part is taken.
+        shift: Option<Shift>,
     },
     /// A run of digits written with at least this many digits.
     Padded(i8, u8),
@@ -125,6 +135,11 @@ pub(super) enum Kind {
         index: i8,
         comma_decimal: bool,
         format: NumberFormat,
+    },
+    /// The first number of the cell, calculated with.
+    Linear {
+        comma_decimal: bool,
+        map: Linear,
     },
 }
 
@@ -193,6 +208,7 @@ impl Base {
                 slice(trim_span(text, (from, to)))
             }
             Self::Find(thing) => slice(thing.find(cell)?),
+            Self::Firm => slice(firm_name(text)?),
             Self::Slice(left, right) => {
                 let from = match left {
                     Left::Start => 0,
@@ -312,8 +328,15 @@ impl Kind {
                 to,
                 join,
                 ending,
+                firm,
             } => {
-                let words = cell.words();
+                let mut words = cell.words();
+                if *firm {
+                    let (start, end) = firm_name(&cell.text)?;
+                    let first = words.iter().position(|w| w.0 >= start)?;
+                    let last = words.iter().rposition(|w| w.0 < end)?;
+                    words = words.get(first..=last)?;
+                }
                 let picked =
                     words.get(at_index(words.len(), *from)?..=at_index(words.len(), *to)?)?;
                 let mut out = String::new();
@@ -331,9 +354,44 @@ impl Kind {
                 }
                 Some(Cow::Owned(out))
             }
-            Self::Date { month_first, part } => {
-                cell.date(*month_first)?.part(*part).map(Cow::Owned)
+            Self::Camel(pascal) => {
+                let mut out = String::with_capacity(cell.text.len());
+                for &(from, to) in cell.runs(Class::Alnum) {
+                    let lower = out.is_empty() && !pascal;
+                    let word = &cell.text[from..to];
+                    // `userID` keeps the capitals that it has.
+                    let mixed = cell.text.chars().any(char::is_lowercase);
+                    out.push_str(&match word.chars().next() {
+                        _ if lower => word.to_lowercase(),
+                        Some(first) => {
+                            let rest = &word[first.len_utf8()..];
+                            let rest = if mixed {
+                                rest.to_string()
+                            } else {
+                                rest.to_lowercase()
+                            };
+                            first.to_uppercase().collect::<String>() + &rest
+                        }
+                        None => String::new(),
+                    });
+                }
+                Some(Cow::Owned(out))
             }
+            Self::Date {
+                month_first,
+                part,
+                shift,
+            } => {
+                let date = cell.date(*month_first)?;
+                match shift {
+                    None => date.part(*part),
+                    Some(shift) => shift.apply(date)?.part(*part),
+                }
+                .map(Cow::Owned)
+            }
+            Self::Linear { comma_decimal, map } => operand(cell, *comma_decimal)
+                .and_then(|n| map.write(n))
+                .map(Cow::Owned),
             Self::Padded(index, width) => {
                 let runs = cell.runs(Class::Digit);
                 let (from, to) = *runs.get(at_index(runs.len(), *index)?)?;
@@ -358,6 +416,31 @@ impl Kind {
         }
     }
 
+    /// Whether the piece is a number out of something longer, like `45` out of `45/7`.
+    pub(super) fn cuts_number(&self, cell: &Cell) -> bool {
+        if !matches!(self, Self::Text(..) | Self::Padded(..)) {
+            return false;
+        }
+        let Some(piece) = self.raw(cell) else {
+            return false;
+        };
+        if !piece.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let mut glued = false;
+        for &(from, to) in cell.words() {
+            let word = cell.text[from..to].trim_matches(|c: char| !c.is_alphanumeric());
+            if word == piece {
+                return false;
+            }
+            glued |= word.match_indices(&*piece).any(|(at, _)| {
+                let joins = |c: char| c.is_alphanumeric() || c == '/';
+                word[..at].ends_with(joins) || word[at + piece.len()..].starts_with(joins)
+            });
+        }
+        glued
+    }
+
     pub(super) fn dressed(&self, raw: &str, look: u8) -> String {
         match self {
             Self::Date { part, .. } if part.has_zero() => {
@@ -367,6 +450,7 @@ impl Kind {
                     raw.to_string()
                 }
             }
+            Self::Camel(_) => raw.to_string(),
             _ => dress(raw, look),
         }
     }
@@ -385,6 +469,8 @@ pub(super) enum Guard {
     Contains(usize, String),
     StartsWithDigit(usize),
     Words(usize, usize),
+    /// How many times a character stands in the cell.
+    Count(usize, char, usize),
 }
 
 impl Guard {
@@ -399,6 +485,9 @@ impl Guard {
                     .starts_with(|c: char| c.is_ascii_digit())
             }),
             Self::Words(col, n) => cell(col).is_some_and(|c| c.words().len() == *n),
+            Self::Count(col, mark, n) => {
+                cell(col).is_some_and(|c| c.text.matches(*mark).count() == *n)
+            }
         }
     }
 
@@ -407,7 +496,8 @@ impl Guard {
             Self::Blank(col)
             | Self::Contains(col, _)
             | Self::StartsWithDigit(col)
-            | Self::Words(col, _) => col,
+            | Self::Words(col, _)
+            | Self::Count(col, _, _) => col,
         }
     }
 }
@@ -416,6 +506,8 @@ impl Guard {
 pub(super) enum Program {
     Join(Vec<Part>),
     If(Guard, Box<Program>, Box<Program>),
+    /// One side of a condition that a single example shows.
+    Weak(Box<Program>),
     /// One program per value of a column; other values give nothing.
     Match(usize, Vec<(String, Program)>),
 }
@@ -435,10 +527,33 @@ impl Program {
                 Some(out)
             }
             Self::If(guard, yes, no) => if guard.test(row) { yes } else { no }.run(row),
+            Self::Weak(program) => program.run(row),
             Self::Match(col, arms) => {
                 let key = row.get(*col)?.text.trim();
                 arms.iter().find(|(value, _)| value == key)?.1.run(row)
             }
+        }
+    }
+
+    /// Whether the row takes a side that a single example shows.
+    pub(super) fn is_weak(&self, row: &[Cell]) -> bool {
+        match self {
+            Self::If(guard, yes, no) => if guard.test(row) { yes } else { no }.is_weak(row),
+            Self::Weak(_) => true,
+            Self::Join(_) | Self::Match(..) => false,
+        }
+    }
+
+    /// Whether a piece is cut out of a longer word or number.
+    pub(super) fn cuts_number(&self, row: &[Cell]) -> bool {
+        match self {
+            Self::Join(parts) => parts.iter().any(|part| match part {
+                Part::Atom(atom) => row.get(atom.col).is_some_and(|c| atom.kind.cuts_number(c)),
+                Part::Text(_) => false,
+            }),
+            Self::If(guard, yes, no) => if guard.test(row) { yes } else { no }.cuts_number(row),
+            Self::Weak(program) => program.cuts_number(row),
+            Self::Match(..) => false,
         }
     }
 
@@ -456,6 +571,7 @@ impl Program {
                     }
                 }
             }
+            Self::Weak(program) => program.columns(out),
             Self::If(guard, yes, no) => {
                 add(guard.col());
                 yes.columns(out);
@@ -470,11 +586,27 @@ impl Program {
         }
     }
 
+    /// Whether a number is calculated or a moment moved.
+    pub(super) fn calculates(&self) -> bool {
+        let Self::Join(parts) = self else {
+            return false;
+        };
+        parts.iter().any(|part| match part {
+            Part::Atom(atom) => match &atom.kind {
+                Kind::Linear { .. } => true,
+                Kind::Number { format, .. } => format.step.is_some(),
+                Kind::Date { shift, .. } => shift.is_some(),
+                _ => false,
+            },
+            Part::Text(_) => false,
+        })
+    }
+
     /// Identifier of the kind of pattern, named for people by `localizeFlashFillPattern`.
     pub(super) fn label(&self) -> &'static str {
         let parts = match self {
             Self::Join(parts) => parts,
-            Self::If(..) | Self::Match(..) => return "conditional",
+            Self::If(..) | Self::Weak(_) | Self::Match(..) => return "conditional",
         };
         let mut atoms = parts.iter().filter_map(|part| match part {
             Part::Atom(atom) => Some(atom),
@@ -494,7 +626,8 @@ impl Program {
         match &first.kind {
             Kind::Initials { .. } => "initials",
             Kind::Date { .. } => "date-reformat",
-            Kind::Padded(..) | Kind::Number { .. } => "number-format",
+            Kind::Padded(..) | Kind::Number { .. } | Kind::Linear { .. } => "number-format",
+            Kind::Camel(_) => "case",
             Kind::Text(_, Take::First(1)) => "initials",
             Kind::Text(base, take) if *take == Take::All => match base {
                 Base::Whole | Base::Clean if first.look > 0 => "case",
@@ -506,7 +639,7 @@ impl Program {
                 Base::Run(Class::Letter, _) => "letters",
                 Base::Run(..) | Base::Digits | Base::Phone | Base::LocalPhone => "digits",
                 Base::Between(..) => "between",
-                Base::Find(_) | Base::Slice(..) => "extract",
+                Base::Find(_) | Base::Firm | Base::Slice(..) => "extract",
             },
             Kind::Text(Base::Run(Class::Digit, _) | Base::Digits, _) => "digits",
             Kind::Text(..) => "extract",

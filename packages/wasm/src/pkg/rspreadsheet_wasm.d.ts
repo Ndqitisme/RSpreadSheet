@@ -338,7 +338,8 @@ export class WorkbookEngine {
      * `{"filled": number, "pattern": string, "appliedRange": {"startRow": number, "startCol": number, "endRow": number, "endCol": number} | null}`,
      * and after a fill also `"skipped"` (rows left as they were because they lack what the
      * pattern needs), `"uncertain"` (filled rows for which the examples also allow another
-     * value) and `"checkRow"` (the first of these, or `null`).
+     * value), `"uncertainRows"` (the first thousand of these) and `"checkRow"` (the first one, or
+     * `null`).
      */
     flash_fill(sheet: number, start_row: number, start_col: number, end_row: number, end_col: number): string;
     /**

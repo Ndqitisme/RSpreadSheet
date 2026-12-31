@@ -6846,6 +6846,17 @@ test('Phase 3 Canvas & Smart Data Fixes: DV chip narrow/error fallback & batchin
     el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
     const doubts = el.shadowRoot.querySelector('.rs-notice').textContent;
     assert.match(doubts, /7 ô \(theo điều kiện\)\. 2 ô chưa chắc, bắt đầu từ B5: .* Bỏ qua 1 dòng/);
+    el.backend.flashFill = () => ({
+      filled: 7,
+      pattern: 'split',
+      appliedRange: applied,
+      skipped: 0,
+      uncertain: 3,
+      uncertainRows: [2, 4, 7],
+      checkRow: 2,
+    });
+    el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
+    assert.match(el.shadowRoot.querySelector('.rs-notice').textContent, /3 ô chưa chắc \(B3, B5, B8\):/);
     el.backend.flashFill = () => ({ filled: 7, pattern: 'split', appliedRange: applied, skipped: 0, uncertain: 0, checkRow: null });
     el.inputController.handleKeyDown({ key: 'e', ctrlKey: true, preventDefault() {} });
     assert.equal(el.shadowRoot.querySelector('.rs-notice').textContent, 'Đã điền tự động 7 ô (tách từ).');

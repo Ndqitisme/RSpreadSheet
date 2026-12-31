@@ -18,7 +18,8 @@ fn text_program(text: &str) -> Learned {
         rivals: Vec::new(),
         guess: false,
         cost: 40,
-        form: None,
+        forms: Vec::new(),
+        whole_numbers: false,
     }
 }
 
@@ -83,6 +84,16 @@ pub(super) fn learn_if(
             })
             .clone()
     };
+    // An answer that one example shows, on one side of a condition that we chose ourselves.
+    let trusted = |mask: u64, learned: Learned| {
+        if mask.count_ones() > 1 {
+            return learned;
+        }
+        Learned {
+            program: Program::Weak(Box::new(learned.program)),
+            ..learned
+        }
+    };
     let mut best: Option<Learned> = None;
     for (mask, same) in &partitions {
         let (guard, guard_cost) = &same[0];
@@ -100,6 +111,8 @@ pub(super) fn learn_if(
             continue;
         }
         let cost = yes.cost + no.cost + guard_cost + 12;
+        let yes = if blank { yes } else { trusted(*mask, yes) };
+        let no = trusted(everyone & !mask, no);
         if best.as_ref().is_some_and(|b| b.cost <= cost) {
             continue;
         }
@@ -128,7 +141,8 @@ pub(super) fn learn_if(
             rivals,
             guess: yes.guess || no.guess,
             cost,
-            form: None,
+            forms: Vec::new(),
+            whole_numbers: false,
         });
     }
     best
@@ -153,6 +167,8 @@ fn guards(examples: &[&Example]) -> Vec<(Guard, u32)> {
             for c in cell.text.chars().take(200) {
                 if !c.is_alphanumeric() && !c.is_whitespace() {
                     add(Guard::Contains(col, c.to_string()), 2 + far);
+                    let count = cell.text.matches(c).count();
+                    add(Guard::Count(col, c, count), 9 + far);
                 }
             }
             for &(from, to) in cell.runs(Class::Alnum).iter().take(12) {
@@ -234,6 +250,7 @@ fn match_on(
         rivals: Vec::new(),
         guess: false,
         cost,
-        form: None,
+        forms: Vec::new(),
+        whole_numbers: false,
     })
 }

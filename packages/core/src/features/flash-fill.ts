@@ -90,13 +90,23 @@ function clampFlashFillSelection(host: FeatureHost): CellRange {
   };
 }
 
+/** Up to this many uncertain cells are named one by one. */
+const MAX_NAMED_CELLS = 6;
+
 /** Tells which filled cells to check and how many rows were left, when there are any. */
 function describeDoubts(result: FlashFillResult, host: FeatureHost): string {
-  const { uncertain = 0, skipped = 0, checkRow, appliedRange } = result;
+  const { uncertain = 0, uncertainRows = [], skipped = 0, checkRow, appliedRange } = result;
   let text = '';
   if (uncertain > 0 && appliedRange && checkRow !== undefined && checkRow !== null) {
-    const cell = `${colIndexToLetters(appliedRange.startCol)}${checkRow + 1}`;
-    text += host.say({
+    const column = colIndexToLetters(appliedRange.startCol);
+    const cell = `${column}${checkRow + 1}`;
+    const isShort = uncertain > 1 && uncertain <= MAX_NAMED_CELLS && uncertainRows.length === uncertain;
+    const cells = uncertainRows.slice(0, MAX_NAMED_CELLS).map((row) => `${column}${row + 1}`).join(', ');
+    text += isShort ? host.say({
+      vi: ` ${uncertain} ô chưa chắc (${cells}): nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.`,
+      en: ` ${uncertain} cells are uncertain (${cells}): if one is wrong, correct it and press Ctrl+E to fill again.`,
+      zh: ` ${uncertain} 个单元格不确定（${cells}）：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。`,
+    }) : host.say({
       vi: ` ${uncertain} ô chưa chắc, bắt đầu từ ${cell}: nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.`,
       en: ` ${uncertain} cells are uncertain, starting at ${cell}: if one is wrong, correct it and press Ctrl+E to fill again.`,
       zh: ` ${uncertain} 个单元格不确定，从 ${cell} 开始：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。`,

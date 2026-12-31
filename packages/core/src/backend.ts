@@ -670,6 +670,8 @@ export interface FlashFillResult {
   readonly skipped?: number;
   /** Filled rows for which the examples also allow another value. */
   readonly uncertain?: number;
+  /** The first thousand of these rows. */
+  readonly uncertainRows?: readonly number[];
   /** First uncertain row. */
   readonly checkRow?: number | null;
 }
