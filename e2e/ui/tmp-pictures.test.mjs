@@ -47,3 +47,14 @@ for (const theme of ['light','dark']) test('pictures '+theme, async (t) => {
     await o.host.getByText('Bộ lọc ngày…').click(); await o.page.waitForTimeout(600); await shot(o,`${theme}-filter-dialog`);
   });
 });
+
+for (const theme of ['light','dark']) for (const width of [1920,1366]) test(`tabs ${theme} ${width}`, async (t) => {
+  const s = await open(t);
+  await s.page.setViewportSize({width,height:500});
+  await s.host.evaluate((el,[th,w])=>{el.setAttribute('theme',th);el.style.width=w+'px';el.style.height='500px';el.parentElement.style.cssText=`width:${w}px;height:500px`},[theme,width]);
+  await s.fill(DATA);
+  for (const name of ['Trang đầu','Chèn','Dữ liệu']) await step('tab '+name, async()=>{
+    await s.host.locator('.rs-ribbon-tab',{hasText:name}).click(); await s.page.waitForTimeout(300);
+    await shot(s,`tab-${theme}-${width}-${['Trang đầu','Chèn','Dữ liệu'].indexOf(name)}`);
+  });
+});

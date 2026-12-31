@@ -4938,6 +4938,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       printSetup: this.controller.printSetup,
       showPageBreaks: this.isActiveSheetShowingPageBreaks(),
       zoomPercent: Math.round((this.renderer?.viewport.zoom ?? 1) * 100),
+      viewMode: this.currentViewMode,
       toolbarCmdButtons: this.toolbarCmdButtons,
       toolbarCmdSelects: this.toolbarCmdSelects,
       editControls: this.editControls,
@@ -5045,6 +5046,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.applyPrintSetup({ titleRows: [startRow, endRow] });
       },
       onSetZoomPercent: (pct) => this.setZoomPercent(pct),
+      onSetViewMode: (mode) => this.setViewMode(mode),
       onTogglePrintGridlines: () => {
         this.edit(() => {
           this.controller.updatePrintSetup({
@@ -5136,6 +5138,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     setPressed('toggle-page-breaks', showBreaks);
     setPressed('toggle-show-formulas', viewFlags?.showFormulas ?? false);
     setPressed('toggle-focus-crosshair', this.focusCrosshairEnabled);
+    for (const mode of ['normal', 'page-break', 'page-layout']) setPressed(`view-${mode}`, mode === this.currentViewMode);
 
     const paBtn = this.toolbarCmdButtons.get('print-area');
     if (paBtn) {

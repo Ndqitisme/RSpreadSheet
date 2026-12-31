@@ -98,6 +98,14 @@ export interface ChromeMessages {
   readonly exportCsv: string;
   readonly printPdf: string;
   readonly shareLan: string;
+  readonly btnClearCells: string;
+  readonly btnDeleteRows: string;
+  readonly btnDeleteCols: string;
+  readonly btnPasteSpecial: string;
+  readonly btnFillDown: string;
+  readonly btnFillRight: string;
+  readonly btnHideSheet: string;
+  readonly shareShort: string;
   readonly toggleTheme: string;
   readonly nameBoxLabel: string;
   readonly cellEditorLabel: string;
@@ -219,6 +227,24 @@ export interface ChromeMessages {
   readonly unshiftedFormulaHint: string;
   readonly ribbonCategoriesLabel: string;
   readonly ribbonHome: string;
+  readonly groupClipboard: string;
+  readonly groupFont: string;
+  readonly groupAlign: string;
+  readonly groupNumber: string;
+  readonly groupStyles: string;
+  readonly groupEditing: string;
+  readonly groupMore: string;
+  readonly groupTables: string;
+  readonly groupCells: string;
+  readonly groupLinks: string;
+  readonly groupSheet: string;
+  readonly groupPrint: string;
+  readonly groupNames: string;
+  readonly groupFunctions: string;
+  readonly groupTools: string;
+  readonly groupSortFilter: string;
+  readonly groupCleanup: string;
+  readonly groupShow: string;
   readonly ribbonInsert: string;
   readonly ribbonPageLayout: string;
   readonly ribbonFormulas: string;
@@ -347,6 +373,8 @@ export interface ChromeMessages {
   readonly btnTextToNum: string;
   readonly tileColStats: string;
   readonly tileSubtotal: string;
+  readonly btnGroup: string;
+  readonly btnUngroup: string;
   readonly tileFreeze: string;
   readonly tileCrosshair: string;
   readonly tileZoom100: string;
@@ -453,6 +481,14 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   exportCsv: 'Xuất tệp CSV',
   printPdf: 'Xem trước và in / PDF (Ctrl+P)',
   shareLan: 'Chia sẻ mạng LAN',
+  btnClearCells: 'Xóa nội dung',
+  btnDeleteRows: 'Xóa dòng',
+  btnDeleteCols: 'Xóa cột',
+  btnPasteSpecial: 'Dán đặc biệt',
+  btnFillDown: 'Điền xuống',
+  btnFillRight: 'Điền sang phải',
+  btnHideSheet: 'Ẩn trang',
+  shareShort: 'Chia sẻ',
   toggleTheme: 'Chuyển giao diện Sáng / Tối',
   nameBoxLabel: 'Địa chỉ vùng chọn',
   cellEditorLabel: 'Trình chỉnh sửa ô bảng tính',
@@ -608,6 +644,24 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
     'Tham chiếu công thức chưa tự cập nhật sau khi chèn/xóa dòng hoặc cột',
   ribbonCategoriesLabel: 'Nhóm thanh công cụ',
   ribbonHome: 'Trang đầu',
+  groupClipboard: 'Bảng tạm',
+  groupFont: 'Phông chữ',
+  groupAlign: 'Căn chỉnh',
+  groupNumber: 'Kiểu số',
+  groupStyles: 'Kiểu',
+  groupEditing: 'Chỉnh sửa',
+  groupMore: 'Thêm',
+  groupTables: 'Bảng',
+  groupCells: 'Dòng và cột',
+  groupLinks: 'Liên kết và ghi chú',
+  groupSheet: 'Trang tính',
+  groupPrint: 'Trang in',
+  groupNames: 'Tên',
+  groupFunctions: 'Hàm',
+  groupTools: 'Công cụ',
+  groupSortFilter: 'Sắp xếp và lọc',
+  groupCleanup: 'Làm sạch và tổng hợp',
+  groupShow: 'Hiển thị',
   ribbonInsert: 'Chèn',
   ribbonPageLayout: 'Bố cục trang',
   ribbonFormulas: 'Công thức',
@@ -736,6 +790,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: 'Chuyển sang số',
   tileColStats: 'Thống kê cột',
   tileSubtotal: 'Tổng phụ',
+  btnGroup: 'Nhóm',
+  btnUngroup: 'Bỏ nhóm',
   tileFreeze: 'Cố định ô',
   tileCrosshair: 'Tâm điểm ô',
   tileZoom100: '100%',
@@ -844,6 +900,14 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   exportCsv: 'Export CSV',
   printPdf: 'Print Preview & PDF (Ctrl+P)',
   shareLan: 'LAN Collaboration',
+  btnClearCells: 'Clear',
+  btnDeleteRows: 'Delete Rows',
+  btnDeleteCols: 'Delete Columns',
+  btnPasteSpecial: 'Paste Special',
+  btnFillDown: 'Fill Down',
+  btnFillRight: 'Fill Right',
+  btnHideSheet: 'Hide Sheet',
+  shareShort: 'Share',
   toggleTheme: 'Switch Light / Dark Theme',
   nameBoxLabel: 'Selection Address',
   cellEditorLabel: 'Spreadsheet Cell Editor',
@@ -999,6 +1063,24 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
     'Formula references were not shifted after row/column edit',
   ribbonCategoriesLabel: 'Ribbon Categories',
   ribbonHome: 'Home',
+  groupClipboard: 'Clipboard',
+  groupFont: 'Font',
+  groupAlign: 'Alignment',
+  groupNumber: 'Number',
+  groupStyles: 'Styles',
+  groupEditing: 'Editing',
+  groupMore: 'More',
+  groupTables: 'Tables',
+  groupCells: 'Rows and columns',
+  groupLinks: 'Links and notes',
+  groupSheet: 'Sheet',
+  groupPrint: 'Page setup',
+  groupNames: 'Names',
+  groupFunctions: 'Functions',
+  groupTools: 'Tools',
+  groupSortFilter: 'Sort and filter',
+  groupCleanup: 'Clean and summarise',
+  groupShow: 'Show',
   ribbonInsert: 'Insert',
   ribbonPageLayout: 'Page Layout',
   ribbonFormulas: 'Formulas',
@@ -1127,6 +1209,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: 'Text to Number',
   tileColStats: 'Column Stats',
   tileSubtotal: 'Subtotal',
+  btnGroup: 'Group',
+  btnUngroup: 'Ungroup',
   tileFreeze: 'Freeze Panes',
   tileCrosshair: 'Crosshair',
   tileZoom100: '100%',
@@ -1236,6 +1320,14 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   exportCsv: '导出 CSV',
   printPdf: '打印预览与导出 PDF (Ctrl+P)',
   shareLan: '局域网协作',
+  btnClearCells: '清除',
+  btnDeleteRows: '删除行',
+  btnDeleteCols: '删除列',
+  btnPasteSpecial: '选择性粘贴',
+  btnFillDown: '向下填充',
+  btnFillRight: '向右填充',
+  btnHideSheet: '隐藏工作表',
+  shareShort: '共享',
   toggleTheme: '切换浅色 / 深色主题',
   nameBoxLabel: '选区地址',
   cellEditorLabel: '电子表格单元格编辑器',
@@ -1391,6 +1483,24 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
     '插入/删除行或列后该公式引用未自动调整',
   ribbonCategoriesLabel: '功能区选项卡',
   ribbonHome: '开始',
+  groupClipboard: '剪贴板',
+  groupFont: '字体',
+  groupAlign: '对齐',
+  groupNumber: '数字',
+  groupStyles: '样式',
+  groupEditing: '编辑',
+  groupMore: '更多',
+  groupTables: '表格',
+  groupCells: '行和列',
+  groupLinks: '链接和批注',
+  groupSheet: '工作表',
+  groupPrint: '页面设置',
+  groupNames: '名称',
+  groupFunctions: '函数',
+  groupTools: '工具',
+  groupSortFilter: '排序和筛选',
+  groupCleanup: '清理和汇总',
+  groupShow: '显示',
   ribbonInsert: '插入',
   ribbonPageLayout: '页面布局',
   ribbonFormulas: '公式',
@@ -1519,6 +1629,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: '文本转数值',
   tileColStats: '列统计',
   tileSubtotal: '分类汇总',
+  btnGroup: '组合',
+  btnUngroup: '取消组合',
   tileFreeze: '冻结窗格',
   tileCrosshair: '焦点十字线',
   tileZoom100: '原始 100%',
@@ -1813,6 +1925,10 @@ function emitThemeTokenVars(tokens: CanvasThemeTokens, isDark: boolean): string 
     `--rs-surface:${tokens.cellBg};` +
     `--rs-bg-header:${tokens.headerBg};` +
     `--rs-bg-subtle:${tokens.footerBg};` +
+    `--rs-bar:${isDark ? '#101418' : '#E9EDF1'};` +
+    `--rs-bar-hover:${isDark ? '#22282E' : '#D9E0E6'};` +
+    `--rs-toggle:${isDark ? '#343D46' : '#E3E8EC'};` +
+    `--rs-line:${isDark ? '#343C44' : '#D3DADF'};` +
     `--rs-bg-hover:${tokens.hoverBg};` +
     `--rs-bg-active:${tokens.pressedBg};` +
     `--rs-text-primary:${tokens.cellText};` +
@@ -1977,7 +2093,7 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 0;
   min-height: 0;
   padding: 0;
-  background: var(--rs-bg-subtle);
+  background: var(--rs-bar);
   border-bottom: none;
 }
 
@@ -2000,13 +2116,16 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-ribbon-bar {
-  display: flex;
+  /* The side columns share what the tabs leave, so the tabs sit in the middle of the window. */
+  display: grid;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
   align-items: center;
-  gap: 6px;
-  height: 36px;
-  min-height: 36px;
-  padding: 0 12px;
-  background: var(--rs-bg-subtle);
+  gap: 12px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 10px;
+  --rs-bg-hover: var(--rs-bar-hover);
+  --rs-bg-active: var(--rs-bar-hover);
   overflow: hidden;
 }
 
@@ -2055,9 +2174,8 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: center;
   gap: 2px;
-  flex: 1 1 auto;
   min-width: 0;
-  height: 36px;
+  height: 38px;
 }
 
 .rs-ribbon-tabs {
@@ -2066,9 +2184,8 @@ export function buildSpreadsheetShadowCss(): string {
   display: flex;
   align-items: stretch;
   gap: 2px;
-  height: 36px;
-  margin-left: 2px;
-  flex: 1 1 auto;
+  height: 38px;
+  flex: 0 1 auto;
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -2080,12 +2197,12 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 36px;
-  padding: 0 11px;
-  color: var(--rs-text-secondary);
+  height: 38px;
+  padding: 0 16px;
+  color: var(--rs-text-primary);
   font-family: var(--rs-font-ui);
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   line-height: 20px;
   white-space: nowrap;
   cursor: pointer;
@@ -2096,12 +2213,22 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-tab::before {
   content: "";
   position: absolute;
-  inset: 5px 2px;
+  inset: 5px 3px;
   z-index: -1;
   border-radius: var(--rs-radius-sm);
   background: var(--rs-bg-hover);
   opacity: 0;
   transition: opacity var(--rs-duration-hover) var(--rs-ease-out);
+}
+
+/* The bold word is measured from the start, so choosing a tab doesn't move the others. */
+.rs-ribbon-tab > span::after {
+  content: attr(data-text);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  font-weight: 700;
+  visibility: hidden;
 }
 
 .rs-ribbon-tab:hover {
@@ -2115,17 +2242,18 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-tab[aria-checked="true"],
 .rs-ribbon-tab[aria-selected="true"] {
   color: var(--rs-accent-text);
+  font-weight: 700;
 }
 
 .rs-ribbon-tab[aria-checked="true"]::after,
 .rs-ribbon-tab[aria-selected="true"]::after {
   content: "";
   position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
+  left: 16px;
+  right: 16px;
+  bottom: 4px;
+  height: 2.5px;
+  border-radius: 2px;
   background: var(--rs-accent);
   transform-origin: left center;
 }
@@ -2133,9 +2261,27 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-ribbon-right {
   display: inline-flex;
   align-items: center;
+  justify-self: end;
   gap: 6px;
-  margin-left: auto;
   flex: 0 0 auto;
+}
+
+.rs-btn.rs-ribbon-share {
+  height: 28px;
+  padding: 0 12px 0 10px;
+  gap: 6px;
+  background: var(--rs-accent-strong);
+  color: var(--rs-on-accent);
+}
+
+.rs-btn.rs-ribbon-share:hover:not(:disabled) {
+  background: var(--rs-accent-strong-hover);
+  color: var(--rs-on-accent);
+}
+
+.rs-btn.rs-ribbon-share:disabled {
+  background: var(--rs-toggle);
+  color: var(--rs-text-disabled);
 }
 
 .rs-btn.rs-ribbon-collapse-btn {
@@ -2150,8 +2296,8 @@ export function buildSpreadsheetShadowCss(): string {
   position: sticky;
   right: 0;
   z-index: 2;
-  background: var(--rs-bg-subtle);
-  box-shadow: -8px 0 8px var(--rs-bg-subtle);
+  background: var(--rs-bar);
+  box-shadow: -8px 0 8px var(--rs-bar);
 }
 
 .rs-compact-spacer {
@@ -2165,17 +2311,18 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 4px;
   min-height: 76px;
   margin: 0 10px 6px 10px;
-  padding: 8px 10px;
+  padding: 7px 14px;
   background: var(--rs-bg-surface);
-  border: 1px solid var(--rs-border);
-  border-radius: var(--rs-radius-md);
-  box-shadow: var(--rs-shadow-e1);
+  border: 1px solid var(--rs-line);
+  border-radius: var(--rs-radius-menu);
+  box-shadow: 0 1px 3px rgba(15, 35, 50, 0.08);
   overflow: hidden;
 }
 
 .rs-ribbon-track {
   display: flex;
   align-items: center;
+  justify-content: safe center;
   gap: 0;
   flex: 1 1 auto;
   min-width: 0;
@@ -2191,7 +2338,7 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0;
   flex: 0 0 auto;
   border: 1px solid var(--rs-border);
-  background: var(--rs-bg-subtle);
+  background: var(--rs-bg-surface);
   color: var(--rs-text-secondary);
 }
 
@@ -2218,12 +2365,13 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
+/* Every tab keeps the same moderate gap between its groups. What is left over goes to the two ends of the card. */
 .rs-rb-sep {
-  width: 1px;
-  height: 48px;
-  margin: 0 5px;
-  background: var(--rs-separator);
-  flex: 0 0 auto;
+  height: 56px;
+  min-width: 11px;
+  max-width: 44px;
+  background: linear-gradient(var(--rs-line), var(--rs-line)) center / 1px 100% no-repeat;
+  flex: 1 1 11px;
   align-self: center;
 }
 
@@ -2231,21 +2379,22 @@ export function buildSpreadsheetShadowCss(): string {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   gap: 4px;
-  min-width: 48px;
+  min-width: 54px;
   height: 60px;
-  padding: 5px 6px;
+  padding: 3px 8px 5px;
   border-radius: var(--rs-radius-sm);
   flex: 0 0 auto;
 }
 
+/* The icon is level with the upper row of small buttons, the label with the lower one. */
 .rs-rb-tile-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   flex: 0 0 auto;
 }
 
@@ -2254,9 +2403,9 @@ export function buildSpreadsheetShadowCss(): string {
   align-items: center;
   justify-content: center;
   gap: 2px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 14px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
   white-space: nowrap;
 }
 
@@ -2293,27 +2442,34 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-select.rs-rb-font-family { width: 100px; }
+.rs-select.rs-rb-font-family { width: 128px; flex: 1 1 auto; }
 .rs-select.rs-tb-font-family { width: 110px; }
 .rs-select.rs-rb-font-size,
 .rs-select.rs-tb-font-size { width: 52px; padding: 0 18px 0 6px; }
-.rs-select.rs-rb-num-format { width: 132px; }
+.rs-select.rs-rb-num-format { width: 100%; }
 .rs-select.rs-tb-num-format { width: 132px; }
 
 .rs-rb-menu-grid {
   display: grid;
-  grid-template-columns: repeat(2, max-content);
-  gap: 4px;
+  grid-template-columns: repeat(var(--rs-columns, 2), max-content);
+  gap: 4px 6px;
   align-content: center;
+}
+
+.rs-rb-text-stack {
+  display: grid;
+  align-content: space-between;
+  height: 60px;
+  flex: 0 0 auto;
 }
 
 .rs-btn.rs-rb-menu-pill {
   width: 100%;
-  min-width: 72px;
+  min-width: 0;
   height: 28px;
   justify-content: flex-start;
-  padding: 0 6px;
-  gap: 5px;
+  padding: 0 7px;
+  gap: 6px;
   white-space: nowrap;
 }
 
@@ -2323,9 +2479,8 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-rb-menu-pill-text,
-.rs-rb-pill-text {
-  flex: 1 1 auto;
+.rs-rb-menu-pill-text {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2342,12 +2497,13 @@ export function buildSpreadsheetShadowCss(): string {
 
 /* Adaptive Ribbon Density Tiers (medium < 1200px, compact < 890px) */
 .rs-toolbar[data-ribbon-density="medium"] .rs-ribbon-card {
-  margin: 0 8px 6px 8px;
+  min-height: 74px;
   padding: 6px 8px;
 }
 
 .rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-sep {
-  margin: 0 4px;
+  min-width: 9px;
+  flex-basis: 9px;
 }
 
 .rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-matrix, .rs-rb-matrix-row) {
@@ -2360,29 +2516,37 @@ export function buildSpreadsheetShadowCss(): string {
   min-width: 26px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack {
+:is(.rs-rb-pair-stack, .rs-rb-text-stack).rs-folded {
+  display: inline-flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: space-between;
   align-items: center;
   gap: 2px;
-  height: 56px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-pair-stack, .rs-rb-text-stack) {
+  justify-content: center;
+}
+
+.rs-folded > .rs-btn:is(.rs-rb-tile, .rs-rb-menu-pill) {
   flex-direction: row;
   justify-content: center;
   width: 28px;
-  height: 26px;
+  height: 28px;
   min-width: 28px;
   padding: 0;
   gap: 0;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile .rs-rb-tile-label {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-folded > .rs-btn:is(.rs-rb-tile, .rs-rb-menu-pill) {
+  height: 26px;
+}
+
+.rs-folded > .rs-btn :is(.rs-rb-tile-label, .rs-rb-menu-pill-text, .rs-rb-menu-pill-chev) {
   display: none;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-pair-stack > .rs-btn.rs-rb-tile :is(.rs-rb-tile-icon, .rs-rb-tile-icon svg) {
+.rs-folded > .rs-btn :is(.rs-rb-tile-icon, .rs-rb-tile-icon svg) {
   width: 16px;
   height: 16px;
 }
@@ -2400,7 +2564,7 @@ export function buildSpreadsheetShadowCss(): string {
   width: 112px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is([data-cmd="conditional-format-tile"] .rs-rb-tile-label > span:first-child, .rs-rb-menu-pill-icon) {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is([data-cmd="conditional-format-tile"] .rs-rb-tile-label > span:first-child, .rs-rb-menu-grid > [aria-haspopup] .rs-rb-menu-pill-icon) {
   display: none;
 }
 
@@ -2413,8 +2577,8 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 2px 4px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-btn.rs-rb-menu-pill {
-  min-width: 74px;
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-menu-grid > .rs-btn.rs-rb-menu-pill {
+  min-width: 0;
   height: 26px;
   padding: 0 6px;
   gap: 4px;
@@ -2444,10 +2608,6 @@ export function buildSpreadsheetShadowCss(): string {
   width: 132px;
 }
 
-.rs-toolbar[data-ribbon-density="medium"] .rs-btn.rs-rb-pill-lg {
-  width: 124px;
-}
-
 .rs-toolbar[data-ribbon-density="compact"] .rs-qat-secondary {
   display: none;
 }
@@ -2458,16 +2618,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-card {
-  margin: 0 8px 6px 8px;
   padding: 6px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-md {
-  width: 100px;
-}
-
-.rs-toolbar[data-ribbon-density="compact"] .rs-btn.rs-rb-pill-lg {
-  width: 112px;
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-select.rs-rb-page-sel-a {
@@ -2479,6 +2630,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-bar {
+  display: flex;
   flex-wrap: wrap;
   height: auto;
   min-height: 66px;
@@ -2502,16 +2654,14 @@ export function buildSpreadsheetShadowCss(): string {
   height: 32px;
 }
 
-.rs-btn:is(.rs-rb-pill-sm, .rs-rb-pill-md, .rs-rb-pill-lg) {
-  height: 28px;
-  justify-content: flex-start;
-  padding: 0 7px;
-  gap: 5px;
-  white-space: nowrap;
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tab {
+  height: 32px;
 }
-.rs-btn.rs-rb-pill-sm { min-width: 96px; width: auto; }
-.rs-btn.rs-rb-pill-md { width: 132px; }
-.rs-btn.rs-rb-pill-lg { width: 148px; }
+
+/* No room for the word beside the other buttons; the File menu still names it. */
+.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-share {
+  display: none;
+}
 
 .rs-select.rs-rb-page-sel-a {
   width: 172px;
@@ -2554,7 +2704,7 @@ export function buildSpreadsheetShadowCss(): string {
   color: var(--rs-text-label);
   font-family: var(--rs-font-ui);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 18px;
   cursor: pointer;
   transition: background-color var(--rs-duration-hover) var(--rs-ease-out),
@@ -2567,6 +2717,18 @@ export function buildSpreadsheetShadowCss(): string {
   transition: scale var(--rs-duration-press) var(--rs-ease-out),
               rotate var(--rs-duration-glide) var(--rs-ease-pop),
               translate var(--rs-duration-press) var(--rs-ease-out);
+}
+
+.rs-btn > span[aria-hidden] {
+  display: inline-flex;
+}
+
+.rs-icon-accent {
+  stroke: var(--rs-accent);
+}
+
+.rs-btn:disabled .rs-icon-accent {
+  stroke: currentColor;
 }
 
 .rs-btn:active:not(:disabled) svg {
@@ -2610,8 +2772,9 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-btn[aria-pressed="true"],
 .rs-btn[aria-pressed="true"]:hover:not(:disabled),
 .rs-btn.rs-active {
-  background: var(--rs-accent-soft);
-  color: var(--rs-accent-text);
+  background: var(--rs-toggle);
+  border-color: var(--rs-line);
+  color: var(--rs-text-primary);
 }
 
 .rs-btn:disabled {
@@ -2709,6 +2872,10 @@ export function buildSpreadsheetShadowCss(): string {
 :host([theme="dark"]) .rs-select,
 .rs-root[data-rs-theme="dark"] .rs-select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23A3AEB7' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+}
+
+:is(.rs-toolbar, .rs-footer) .rs-select {
+  border-color: var(--rs-border);
 }
 
 .rs-zoom-select {
@@ -2873,7 +3040,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-btn.rs-swatch-arrow {
   width: 13px;
-  min-width: 13px;
+  min-width: 11px;
   height: 26px;
   padding: 0;
   border-radius: 0 5px 5px 0;
@@ -2916,34 +3083,37 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 2px 6px;
 }
 
-/* Tier 4 Formula Bar (36px compact capsule aligned to exact 12px horizontal axis of .rs-ribbon-card) */
+/* The name box and the formula box line up with the two edges of the ribbon card. */
 .rs-formula-bar {
   position: relative;
   display: flex;
   align-items: flex-start;
   gap: 8px;
   min-height: 36px;
-  padding: 0 12px 6px 12px;
-  background: var(--rs-bg-subtle);
+  padding: 0 10px 6px 10px;
+  background: var(--rs-bar);
   border-bottom: 1px solid var(--rs-border);
 }
 
-.rs-root[data-compact="true"] .rs-formula-bar,
-.rs-root[data-ribbon-collapsed="true"] .rs-formula-bar {
+.rs-root[data-compact="true"] .rs-formula-bar {
   padding-top: 6px;
 }
 
+.rs-root[data-ribbon-collapsed="true"] .rs-formula-bar {
+  padding-top: 4px;
+}
+
 .rs-name-box {
-  width: 96px;
+  width: 148px;
   height: 30px;
   padding: 0 8px;
-  border: 1px solid var(--rs-border-control);
+  border: 1px solid var(--rs-line);
   border-radius: var(--rs-radius-sm);
   background: var(--rs-bg-surface);
   color: var(--rs-text-primary);
   font-family: var(--rs-font-mono);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   line-height: 20px;
   text-align: center;
   flex: 0 0 auto;
@@ -2956,7 +3126,7 @@ export function buildSpreadsheetShadowCss(): string {
   min-height: 30px;
   display: flex;
   align-items: stretch;
-  border: 1px solid var(--rs-border-control);
+  border: 1px solid var(--rs-line);
   border-radius: var(--rs-radius-sm);
   background: var(--rs-bg-surface);
   transition: border-color var(--rs-duration-hover) var(--rs-ease-out),
@@ -3436,8 +3606,9 @@ export function buildSpreadsheetShadowCss(): string {
   justify-content: space-between;
   gap: 12px;
   height: 32px;
-  padding: 0 12px 0 8px;
-  background: var(--rs-bg-subtle);
+  padding: 0 10px;
+  --rs-bg-hover: var(--rs-bar-hover);
+  background: var(--rs-bar);
   border-top: 1px solid var(--rs-border);
   overflow: hidden;
 }
@@ -3731,7 +3902,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-view-mode-btn[aria-pressed="true"]::before {
-  background: var(--rs-accent-soft);
+  background: var(--rs-toggle);
 }
 
 .rs-btn.rs-view-mode-btn {

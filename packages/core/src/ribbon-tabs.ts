@@ -17,6 +17,7 @@ import {
   repeatedRowsChoice,
   type PrintPaperSize,
 } from './print.js';
+import type { SpreadsheetViewMode } from './element.js';
 import type { RibbonDomHelpers, RibbonRenderContext } from './ribbon-dom.js';
 
 function buildHomeClipboardAndFontGroups(
@@ -41,7 +42,7 @@ function buildHomeClipboardAndFontGroups(
         h.edits(h.iconBtn('paste', `${msg.tilePaste} (Ctrl+Alt+V)`, () => ctx.onRunFeature('paste-special'), undefined, 'rs-rb-icon-cell')),
       ],
     ]),
-  ]);
+  ], msg.groupClipboard);
 
   const [fontSel, sizeSel] = h.fontSelectPair('rs-rb-font-family', 'rs-rb-font-size');
   const fontGroup = h.group([
@@ -76,7 +77,7 @@ function buildHomeClipboardAndFontGroups(
         }),
       ],
     ]),
-  ]);
+  ], msg.groupFont);
 
   return [clipboardGroup, fontGroup];
 }
@@ -104,8 +105,9 @@ function buildHomeAlignAndNumberGroups(
     h.pairStack(
       h.edits(h.tileBtn({ icon: 'wrap', caption: msg.tileWrap, ariaLabel: msg.wrapText, cmdId: 'wrap', onClick: () => ctx.onToggleStyleBool('wrap') })),
       h.edits(h.tileBtn({ icon: 'merge', caption: msg.tileMerge, ariaLabel: msg.mergeCells, cmdId: 'merge', onClick: () => ctx.onToggleMerge() })),
+      3,
     ),
-  ]);
+  ], msg.groupAlign);
 
   const numberGroup = h.group([
     h.matrix([
@@ -118,7 +120,7 @@ function buildHomeAlignAndNumberGroups(
         h.edits(h.iconBtn('decimal-dec', msg.decimalDec, () => ctx.onStepDecimals(-1), 'decimal-dec', 'rs-rb-icon-cell')),
       ],
     ]),
-  ]);
+  ], msg.groupNumber);
 
   return [alignGroup, numberGroup];
 }
@@ -136,26 +138,28 @@ function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
         onClick: (btn) => ctx.onOpenCondFormatMenu(btn),
       }),
     ),
-  ]);
+    h.textStack(
+      h.edits(h.menuPillBtn({ icon: 'eraser', label: msg.btnClearCells, title: msg.clearMenuTitle, cmdId: 'clear', onClick: (btn) => ctx.onOpenClearMenu(btn) })),
+      h.edits(h.menuPillBtn({ icon: 'delete', label: msg.deleteCellsMenu, cmdId: 'delete-cells-menu', onClick: (btn) => ctx.onOpenDeleteCellsMenu(btn) })),
+    ),
+  ], msg.groupStyles);
 
   const editingGroup = h.group([
+    h.textStack(
+      h.edits(h.pillBtn({ icon: 'sort-asc', label: 'A → Z', title: msg.sortAsc, cmdId: 'sort-asc', onClick: () => ctx.onQuickSort(false) })),
+      h.edits(h.pillBtn({ icon: 'sort-desc', label: 'Z → A', title: msg.sortDesc, cmdId: 'sort-desc', onClick: () => ctx.onQuickSort(true) })),
+    ),
+    h.pairStack(
+      h.edits(h.tileBtn({ icon: 'freeze', caption: msg.tileFreeze, ariaLabel: msg.freezePanes, cmdId: 'freeze', hasPopup: true, onClick: (btn) => ctx.onOpenFreezeMenu(btn) })),
+      h.tileBtn({ icon: 'search', caption: msg.findOnly, ariaLabel: msg.findReplace, cmdId: 'find-replace', onClick: () => ctx.onOpenFind(!ctx.readOnly) }),
+      2,
+    ),
     h.pairStack(
       h.edits(h.tileBtn({ icon: 'sum', caption: msg.tileAutoSum, ariaLabel: msg.quickSum, onClick: () => ctx.onQuickSum() })),
       h.edits(h.tileBtn({ icon: 'filter', caption: msg.tileFilter, ariaLabel: msg.filter, cmdId: 'filter', onClick: () => ctx.onToggleAutoFilter() })),
+      4,
     ),
-    h.matrix([
-      [
-        h.edits(h.iconBtn('sort-asc', msg.sortAsc, () => ctx.onQuickSort(false), 'sort-asc', 'rs-rb-icon-cell')),
-        h.edits(h.iconBtn('sort-desc', msg.sortDesc, () => ctx.onQuickSort(true), 'sort-desc', 'rs-rb-icon-cell')),
-        h.iconBtn('search', msg.findReplace, () => ctx.onOpenFind(!ctx.readOnly), 'find-replace', 'rs-rb-icon-cell'),
-      ],
-      [
-        h.edits(h.iconBtn('freeze', msg.freezePanes, (btn) => ctx.onOpenFreezeMenu(btn), 'freeze', 'rs-rb-icon-cell')),
-        h.edits(h.iconBtn('eraser', msg.clearMenuTitle, (btn) => ctx.onOpenClearMenu(btn), 'clear', 'rs-rb-icon-cell')),
-        h.edits(h.iconBtn('delete', msg.deleteCellsMenu, (btn) => ctx.onOpenDeleteCellsMenu(btn), 'delete-cells-menu', 'rs-rb-icon-cell')),
-      ],
-    ]),
-  ]);
+  ], msg.groupEditing);
 
   const menuDefs: readonly [menu: 'insert' | 'format' | 'data' | 'view', icon: IconName, title: string][] = [
     ['insert', 'plus', msg.insertMenu],
@@ -175,32 +179,46 @@ function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
     menuBtns.push(featuresFor({ menu }, ctx.backend, true).length === 0 ? h.edits(pill) : pill);
   }
   if (menuBtns.length === 0) return [stylesGroup, editingGroup];
-  const grid = document.createElement('div');
-  grid.className = 'rs-rb-menu-grid';
-  for (const btn of menuBtns) grid.appendChild(btn);
-  return [stylesGroup, editingGroup, h.group([grid])];
+  return [h.group([h.textGrid(...menuBtns)], msg.groupMore), stylesGroup, editingGroup];
 }
 
 function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
   const msg = ctx.messages;
+  const text = (icon: IconName, label: string, onClick: () => void): HTMLButtonElement =>
+    h.edits(h.pillBtn({ icon, label, title: label, onClick }));
   return [
     h.group([
       h.edits(h.tileBtn({ icon: 'table', caption: msg.tilePivot, ariaLabel: msg.tilePivot, onClick: () => ctx.onRunFeature('pivot') })),
       h.edits(h.tileBtn({ icon: 'chart', caption: msg.tileChart, ariaLabel: msg.tileChart, cmdId: 'chart', onClick: () => ctx.onRunFeature('chart') })),
       h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
-    ]),
+    ], msg.groupTables),
     h.group([
       h.edits(h.tileBtn({ icon: 'insert-row', caption: msg.tileInsertRow, ariaLabel: msg.insertRowAbove, cmdId: 'insert-row', onClick: () => ctx.onInsertRows() })),
       h.edits(h.tileBtn({ icon: 'insert-col', caption: msg.tileInsertCol, ariaLabel: msg.insertColLeft, cmdId: 'insert-col', onClick: () => ctx.onInsertCols() })),
-    ]),
+      h.textStack(
+        text('delete', msg.btnDeleteRows, () => ctx.onDeleteRows()),
+        text('delete', msg.btnDeleteCols, () => ctx.onDeleteCols()),
+      ),
+    ], msg.groupCells),
+    h.group([
+      h.edits(h.tileBtn({ icon: 'paste', caption: msg.btnPasteSpecial, ariaLabel: msg.btnPasteSpecial, onClick: () => ctx.onRunFeature('paste-special') })),
+      h.textStack(
+        text('insert-row', msg.btnFillDown, () => ctx.onRunFeature('fill-down')),
+        text('insert-col', msg.btnFillRight, () => ctx.onRunFeature('fill-right')),
+      ),
+    ], msg.groupEditing),
     h.group([
       h.edits(h.tileBtn({ icon: 'link', caption: msg.tileLink, ariaLabel: msg.tileLink, onClick: () => ctx.onRunFeature('edit-link') })),
       h.edits(h.tileBtn({ icon: 'comment', caption: msg.tileNote, ariaLabel: msg.tileNote, onClick: () => ctx.onRunFeature('edit-note') })),
-    ]),
+    ], msg.groupLinks),
     h.group([
       h.edits(h.tileBtn({ icon: 'file-spreadsheet', caption: msg.tileNewSheet, ariaLabel: msg.addSheet, onClick: () => ctx.onAddSheet() })),
       h.edits(h.tileBtn({ icon: 'copy', caption: msg.tileDuplicateSheet, ariaLabel: msg.tileDuplicateSheet, onClick: () => ctx.onRunFeature('duplicate-sheet') })),
-    ]),
+      h.textStack(
+        text('fill-color', msg.tileTabColor, () => ctx.onRunFeature('sheet-color')),
+        text('eye-off', msg.btnHideSheet, () => ctx.onRunFeature('hide-sheet')),
+      ),
+    ], msg.groupSheet),
   ];
 }
 
@@ -277,7 +295,7 @@ function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers)
       printAreaBtn,
       pageBreaksBtn,
       buildPageSetupMatrix(ctx, h),
-    ]),
+    ], msg.groupPrint),
     h.group([
       h.pairStack(
         h.tileBtn({ icon: 'grid-3x3', caption: msg.tileGridlines, ariaLabel: msg.tileGridlines, cmdId: 'toggle-gridlines', onClick: () => ctx.onRunFeature('toggle-gridlines') }),
@@ -293,19 +311,15 @@ function buildPageLayoutTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers)
           onClick: () => ctx.onRunFeature('sheet-color'),
         }),
       ),
-    ]),
+    ], msg.groupSheet),
     h.group([
-      h.matrix([
-        [
-          h.edits(h.pillBtn({ icon: 'insert-row', label: msg.btnRowHeight, title: msg.btnRowHeight, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('row-height') })),
-          h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitRows, title: msg.btnFitRows, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('fit-rows') })),
-        ],
-        [
-          h.edits(h.pillBtn({ icon: 'insert-col', label: msg.btnColWidth, title: msg.btnColWidth, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('col-width') })),
-          h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitCols, title: msg.btnFitCols, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('fit-cols') })),
-        ],
-      ]),
-    ]),
+      h.textGrid(
+        h.edits(h.pillBtn({ icon: 'insert-row', label: msg.btnRowHeight, title: msg.btnRowHeight, onClick: () => ctx.onRunFeature('row-height') })),
+        h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitRows, title: msg.btnFitRows, onClick: () => ctx.onRunFeature('fit-rows') })),
+        h.edits(h.pillBtn({ icon: 'insert-col', label: msg.btnColWidth, title: msg.btnColWidth, onClick: () => ctx.onRunFeature('col-width') })),
+        h.edits(h.pillBtn({ icon: 'wrap', label: msg.btnFitCols, title: msg.btnFitCols, onClick: () => ctx.onRunFeature('fit-cols') })),
+      ),
+    ], msg.groupCells),
   ];
 }
 
@@ -314,10 +328,8 @@ function buildFormulasTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
   const fnPill = (fnName: string): HTMLButtonElement =>
     h.edits(
       h.pillBtn({
-        icon: 'calculator',
         label: fnName,
         title: msg.insertFuncTip.replace('{0}', fnName),
-        sizeClass: 'rs-rb-pill-sm',
         onClick: () => ctx.onBeginFormulaFunction(fnName),
       }),
     );
@@ -325,18 +337,16 @@ function buildFormulasTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
   return [
     h.group([
       h.edits(h.tileBtn({ icon: 'sum', caption: msg.tileAutoSum, ariaLabel: msg.quickSum, onClick: () => ctx.onQuickSum() })),
-      h.matrix([
-        [fnPill('AVERAGE'), fnPill('COUNT')],
-        [fnPill('IF'), fnPill('XLOOKUP')],
-      ]),
-    ]),
+      h.textGrid(...['AVERAGE', 'COUNT', 'MAX', 'SUMIFS', 'TEXT', 'IF', 'XLOOKUP', 'MIN', 'COUNTIFS', 'TODAY'].map(fnPill)),
+    ], msg.groupFunctions),
     h.group([
       h.edits(h.tileBtn({ icon: 'layers', caption: msg.tileNameManager, ariaLabel: msg.tileNameManager, onClick: () => ctx.onRunFeature('names') })),
-    ]),
+    ], msg.groupNames),
     h.group([
       h.tileBtn({ icon: 'eye', caption: msg.tileShowFormulas, ariaLabel: msg.tileShowFormulas, cmdId: 'toggle-show-formulas', onClick: () => ctx.onRunFeature('toggle-show-formulas') }),
       h.edits(h.tileBtn({ icon: 'calculator', caption: msg.tileGoalSeek, ariaLabel: msg.tileGoalSeek, onClick: () => ctx.onRunFeature('goal-seek') })),
-    ]),
+      h.tileBtn({ icon: 'chart', caption: msg.tileColStats, ariaLabel: msg.tileColStats, onClick: () => ctx.onRunFeature('column-stats') }),
+    ], msg.groupTools),
   ];
 }
 
@@ -348,17 +358,13 @@ function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
         h.edits(h.tileBtn({ icon: 'filter', caption: msg.tileFilter, ariaLabel: msg.filter, cmdId: 'filter', onClick: () => ctx.onToggleAutoFilter() })),
         h.edits(h.tileBtn({ icon: 'sort-asc', caption: msg.tileCustomSort, ariaLabel: msg.tileCustomSort, onClick: () => ctx.onRunFeature('custom-sort') })),
       ),
-      h.matrix([
-        [
-          h.edits(h.pillBtn({ icon: 'sort-asc', label: 'A → Z', title: msg.sortAsc, sizeClass: 'rs-rb-pill-md', cmdId: 'sort-asc', onClick: () => ctx.onQuickSort(false) })),
-          h.edits(h.pillBtn({ icon: 'sort-desc', label: 'Z → A', title: msg.sortDesc, sizeClass: 'rs-rb-pill-md', cmdId: 'sort-desc', onClick: () => ctx.onQuickSort(true) })),
-        ],
-        [
-          h.edits(h.pillBtn({ icon: 'x', label: msg.btnClearFilter, title: msg.clearFilter, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('clear-filters') })),
-          h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('filter-views') }),
-        ],
-      ]),
-    ]),
+      h.textGrid(
+        h.edits(h.pillBtn({ icon: 'sort-asc', label: 'A → Z', title: msg.sortAsc, cmdId: 'sort-asc', onClick: () => ctx.onQuickSort(false) })),
+        h.edits(h.pillBtn({ icon: 'sort-desc', label: 'Z → A', title: msg.sortDesc, cmdId: 'sort-desc', onClick: () => ctx.onQuickSort(true) })),
+        h.edits(h.pillBtn({ icon: 'x', label: msg.btnClearFilter, title: msg.clearFilter, onClick: () => ctx.onRunFeature('clear-filters') })),
+        h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, onClick: () => ctx.onRunFeature('filter-views') }),
+      ),
+    ], msg.groupSortFilter),
     h.group([
       h.pairStack(
         h.edits(h.tileBtn({ icon: 'columns-2', caption: msg.tileTextToCols, ariaLabel: msg.tileTextToCols, onClick: () => ctx.onRunFeature('text-to-columns') })),
@@ -368,25 +374,39 @@ function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
         h.edits(h.tileBtn({ icon: 'copy-x', caption: msg.tileRemoveDups, ariaLabel: msg.tileRemoveDups, onClick: () => ctx.onRunFeature('remove-duplicates') })),
         h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileValidation, ariaLabel: msg.tileValidation, onClick: () => ctx.onRunFeature('data-validation') })),
       ),
-    ]),
+    ], msg.groupTools),
     h.group([
       h.edits(h.tileBtn({ icon: 'sparkles', caption: msg.tileCleanup, ariaLabel: msg.tileCleanup, onClick: () => ctx.onRunFeature('cleanup-suggestions') })),
-      h.matrix([
-        [h.edits(h.pillBtn({ icon: 'eraser', label: msg.btnTrimSpace, title: msg.btnTrimSpace, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('trim-whitespace') }))],
-        [h.edits(h.pillBtn({ icon: 'hash', label: msg.btnTextToNum, title: msg.btnTextToNum, sizeClass: 'rs-rb-pill-lg', onClick: () => ctx.onRunFeature('convert-text-to-numbers') }))],
-      ]),
+      h.textGrid(
+        h.edits(h.pillBtn({ icon: 'eraser', label: msg.btnTrimSpace, title: msg.btnTrimSpace, onClick: () => ctx.onRunFeature('trim-whitespace') })),
+        h.edits(h.pillBtn({ icon: 'hash', label: msg.btnTextToNum, title: msg.btnTextToNum, onClick: () => ctx.onRunFeature('convert-text-to-numbers') })),
+      ),
       h.pairStack(
         h.tileBtn({ icon: 'calculator', caption: msg.tileColStats, ariaLabel: msg.tileColStats, onClick: () => ctx.onRunFeature('column-stats') }),
         h.edits(h.tileBtn({ icon: 'layers', caption: msg.tileSubtotal, ariaLabel: msg.tileSubtotal, onClick: () => ctx.onRunFeature('subtotal') })),
       ),
-    ]),
+      h.textStack(
+        h.edits(h.pillBtn({ icon: 'indent-increase', label: msg.btnGroup, title: `${msg.btnGroup} (Shift+Alt+→)`, onClick: () => ctx.onRunFeature('group') })),
+        h.edits(h.pillBtn({ icon: 'indent-decrease', label: msg.btnUngroup, title: `${msg.btnUngroup} (Shift+Alt+←)`, onClick: () => ctx.onRunFeature('ungroup') })),
+      ),
+    ], msg.groupCleanup),
   ];
 }
 
 function buildViewTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
   const msg = ctx.messages;
   const zoomPcts = [50, 75, 100, 125, 150, 200] as const;
+  const modeTile = (mode: SpreadsheetViewMode, icon: IconName, label: string): HTMLButtonElement => {
+    const btn = h.tileBtn({ icon, caption: label, ariaLabel: label, cmdId: `view-${mode}`, onClick: () => ctx.onSetViewMode(mode) });
+    btn.setAttribute('aria-pressed', String(ctx.viewMode === mode));
+    return btn;
+  };
   return [
+    h.group([
+      modeTile('normal', 'file-spreadsheet', msg.viewModeNormal),
+      modeTile('page-break', 'columns-2', msg.viewModePageBreak),
+      modeTile('page-layout', 'layout-template', msg.viewModePageLayout),
+    ], msg.viewModeGroupLabel),
     h.group([
       h.edits(h.tileBtn({ icon: 'freeze', caption: msg.tileFreeze, ariaLabel: msg.freezePanes, hasPopup: true, onClick: (btn) => ctx.onOpenFreezeMenu(btn) })),
       h.pairStack(
@@ -394,7 +414,7 @@ function buildViewTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
         h.tileBtn({ icon: 'eye', caption: msg.tileShowFormulas, ariaLabel: msg.tileShowFormulas, cmdId: 'toggle-show-formulas', onClick: () => ctx.onRunFeature('toggle-show-formulas') }),
       ),
       h.tileBtn({ icon: 'crosshair', caption: msg.tileCrosshair, ariaLabel: msg.tileCrosshair, cmdId: 'toggle-focus-crosshair', onClick: () => ctx.onRunFeature('toggle-focus-crosshair') }),
-    ]),
+    ], msg.groupShow),
     h.group([
       h.tileBtn({ icon: 'zoom-in', caption: msg.tileZoom100, ariaLabel: `${msg.zoomLabel} 100%`, onClick: () => ctx.onSetZoomPercent(100) }),
       h.matrix([
@@ -409,13 +429,13 @@ function buildViewTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
           ),
         ],
         [
-          h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, sizeClass: 'rs-rb-pill-md', onClick: () => ctx.onRunFeature('filter-views') }),
+          h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, onClick: () => ctx.onRunFeature('filter-views') }),
         ],
       ]),
-    ]),
+    ], msg.zoomLabel),
     h.group([
       h.tileBtn({ icon: 'search', caption: msg.findOnly, ariaLabel: msg.findReplace, onClick: () => ctx.onOpenFind(!ctx.readOnly) }),
-    ]),
+    ], msg.groupEditing),
   ];
 }
 

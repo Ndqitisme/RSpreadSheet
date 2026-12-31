@@ -11,6 +11,7 @@ import { renderIconSvg, type IconName, type ThemeMode } from '@rspreadsheet/them
 import type { CellStylePatch, SheetBackend } from './backend.js';
 import type { ChromeMessages } from './chrome.js';
 import type { FeatureMenu } from './features/index.js';
+import type { SpreadsheetViewMode } from './element.js';
 import { EXCEL_FONT_SIZE_STEPS } from './number-format-step.js';
 import type { PrintPageSetup } from './print.js';
 
@@ -84,6 +85,7 @@ export interface RibbonRenderContext {
   readonly printSetup: PrintPageSetup;
   readonly showPageBreaks: boolean;
   readonly zoomPercent: number;
+  readonly viewMode: SpreadsheetViewMode;
   readonly toolbarCmdButtons: Map<string, HTMLButtonElement>;
   readonly toolbarCmdSelects: Map<string, HTMLSelectElement>;
   readonly editControls: (HTMLButtonElement | HTMLSelectElement)[];
@@ -129,6 +131,7 @@ export interface RibbonRenderContext {
   onOpenPageBreaksMenu(btn: HTMLButtonElement): void;
   onRepeatSelectedRows(): void;
   onSetZoomPercent(pct: number): void;
+  onSetViewMode(mode: SpreadsheetViewMode): void;
   onTogglePrintGridlines(): void;
   onOpenFind(replaceMode: boolean): void;
   onToggleTheme(): void;
@@ -148,7 +151,6 @@ export interface PillBtnOptions {
   readonly icon?: IconName;
   readonly label: string;
   readonly title: string;
-  readonly sizeClass: 'rs-rb-pill-sm' | 'rs-rb-pill-md' | 'rs-rb-pill-lg';
   readonly onClick: (btn: HTMLButtonElement, event: MouseEvent) => void;
   readonly cmdId?: string;
 }
@@ -156,7 +158,9 @@ export interface PillBtnOptions {
 export interface MenuPillBtnOptions {
   readonly icon: IconName;
   readonly label: string;
-  readonly cmdId: string;
+  /** Said and shown on hover, when the label leaves something out. */
+  readonly title?: string;
+  readonly cmdId?: string;
   readonly onClick: (btn: HTMLButtonElement, event: MouseEvent) => void;
 }
 
@@ -172,7 +176,13 @@ export interface RibbonDomHelpers {
   tileBtn(opts: TileBtnOptions): HTMLButtonElement;
   pillBtn(opts: PillBtnOptions): HTMLButtonElement;
   menuPillBtn(opts: MenuPillBtnOptions): HTMLButtonElement;
-  pairStack(first: HTMLElement, second: HTMLElement): HTMLDivElement;
+  /**
+   * Two buttons that fold into one narrow column of icons when the window has no room for their labels.
+   * Pairs with a lower `fold` give way first.
+   */
+  pairStack(first: HTMLElement, second: HTMLElement, fold?: 1 | 2 | 3 | 4): HTMLDivElement;
+  /** Two buttons with the label beside the icon, one above the other. Folds like `pairStack`. */
+  textStack(first: HTMLElement, second: HTMLElement, fold?: 1 | 2 | 3): HTMLDivElement;
   swatchBtn(
     icon: IconName,
     title: string,
@@ -200,7 +210,10 @@ export interface RibbonDomHelpers {
   fontSelectPair(fontExtraClass?: string, sizeExtraClass?: string): [HTMLSelectElement, HTMLSelectElement];
   numberFormatSelect(extraClass?: string): HTMLSelectElement;
   matrix(rows: readonly [HTMLElement[], HTMLElement[]]): HTMLDivElement;
-  group(children: readonly HTMLElement[]): HTMLDivElement;
+  /** Two rows of labelled buttons, given row by row, each column as wide as its longest label. */
+  textGrid(...buttons: readonly HTMLElement[]): HTMLDivElement;
+  /** `caption` names the group: read out with its buttons. */
+  group(children: readonly HTMLElement[], caption?: string): HTMLDivElement;
   sep(): HTMLSpanElement;
 }
 
@@ -212,6 +225,45 @@ function registerCmdBtn(
   if (!cmdId) return;
   btn.dataset['cmd'] = cmdId;
   ctx.toolbarCmdButtons.set(cmdId, btn);
+}
+
+/** The strokes of an icon that carry the accent colour, by their place in its path. */
+const ACCENT_STROKES: Partial<Record<IconName, readonly number[]>> = {
+  paste: [0],
+  copy: [0],
+  cut: [0, 1],
+  wrap: [1, 2],
+  merge: [2, 3],
+  borders: [0, 1],
+  table: [2, 3],
+  'grid-3x3': [1, 2, 3, 4],
+  'columns-2': [1],
+  'layout-template': [0],
+  'insert-row': [1],
+  'insert-col': [1],
+  'check-square': [0],
+  'file-spreadsheet': [2, 3, 4, 5],
+  'rule-format': [1, 2, 3],
+  'sort-asc': [0, 1],
+  'sort-desc': [0, 1],
+  'copy-x': [0, 1],
+  chart: [1, 2, 3],
+  calculator: [1],
+  crosshair: [1, 2, 3, 4],
+  'zoom-in': [2, 3],
+  print: [1],
+  eye: [1],
+};
+
+function ribbonIcon(icon: IconName, options: { readonly size: number; readonly strokeWidth: number }): string {
+  const svg = renderIconSvg(icon, options);
+  const accents = ACCENT_STROKES[icon];
+  if (!accents) return svg;
+  return svg.replace(/<path d="([^"]*)"\/>/, (_all, d: string) => {
+    const strokes = d.split(/ (?=[Mm])/);
+    const pick = (accent: boolean): string => strokes.filter((_s, i) => accents.includes(i) === accent).join(' ');
+    return `<path d="${pick(false)}"/><path class="rs-icon-accent" d="${pick(true)}"/>`;
+  });
 }
 
 function buildIconBtn(
@@ -228,7 +280,7 @@ function buildIconBtn(
   btn.title = title;
   btn.setAttribute('aria-label', title);
   registerCmdBtn(ctx, cmdId, btn);
-  btn.innerHTML = renderIconSvg(icon, { size: 16, strokeWidth: 1.5 });
+  btn.innerHTML = ribbonIcon(icon, { size: 16, strokeWidth: 1.75 });
   btn.addEventListener('click', (ev) => onClick(btn, ev));
   return btn;
 }
@@ -245,7 +297,7 @@ function buildTileBtn(ctx: RibbonRenderContext, opts: TileBtnOptions): HTMLButto
   const iconWrap = document.createElement('span');
   iconWrap.className = 'rs-rb-tile-icon';
   iconWrap.setAttribute('aria-hidden', 'true');
-  iconWrap.innerHTML = renderIconSvg(opts.icon, { size: 20, strokeWidth: 1.5 });
+  iconWrap.innerHTML = ribbonIcon(opts.icon, { size: 22, strokeWidth: 1.35 });
 
   const labelWrap = document.createElement('span');
   labelWrap.className = 'rs-rb-tile-label';
@@ -266,18 +318,19 @@ function buildTileBtn(ctx: RibbonRenderContext, opts: TileBtnOptions): HTMLButto
 function buildPillBtn(ctx: RibbonRenderContext, opts: PillBtnOptions): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = `rs-btn ${opts.sizeClass}`;
+  btn.className = 'rs-btn rs-rb-menu-pill';
   btn.title = opts.title;
   btn.setAttribute('aria-label', opts.title);
   registerCmdBtn(ctx, opts.cmdId, btn);
   if (opts.icon) {
     const ic = document.createElement('span');
+    ic.className = 'rs-rb-menu-pill-icon';
     ic.setAttribute('aria-hidden', 'true');
-    ic.innerHTML = renderIconSvg(opts.icon, { size: 15, strokeWidth: 1.5 });
+    ic.innerHTML = ribbonIcon(opts.icon, { size: 16, strokeWidth: 1.75 });
     btn.appendChild(ic);
   }
   const lbl = document.createElement('span');
-  lbl.className = 'rs-rb-pill-text';
+  lbl.className = 'rs-rb-menu-pill-text';
   lbl.textContent = opts.label;
   btn.appendChild(lbl);
   btn.addEventListener('click', (ev) => opts.onClick(btn, ev));
@@ -291,15 +344,15 @@ function buildMenuPillBtn(
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'rs-btn rs-menu-btn rs-rb-menu-pill';
-  btn.title = opts.label;
-  btn.setAttribute('aria-label', opts.label);
+  btn.title = opts.title ?? opts.label;
+  btn.setAttribute('aria-label', btn.title);
   btn.setAttribute('aria-haspopup', 'menu');
   registerCmdBtn(ctx, opts.cmdId, btn);
 
   const ic = document.createElement('span');
   ic.className = 'rs-rb-menu-pill-icon';
   ic.setAttribute('aria-hidden', 'true');
-  ic.innerHTML = renderIconSvg(opts.icon, { size: 14, strokeWidth: 1.5 });
+  ic.innerHTML = ribbonIcon(opts.icon, { size: 16, strokeWidth: 1.75 });
 
   const lbl = document.createElement('span');
   lbl.className = 'rs-rb-menu-pill-text';
@@ -308,7 +361,7 @@ function buildMenuPillBtn(
   const chev = document.createElement('span');
   chev.className = 'rs-rb-menu-pill-chev';
   chev.setAttribute('aria-hidden', 'true');
-  chev.innerHTML = renderIconSvg('chevron-down', { size: 11, strokeWidth: 1.5 });
+  chev.innerHTML = renderIconSvg('chevron-down', { size: 11, strokeWidth: 1.75 });
 
   btn.append(ic, lbl, chev);
   btn.addEventListener('click', (ev) => opts.onClick(btn, ev));
@@ -330,7 +383,7 @@ function buildSwatchBtn(
   btn.setAttribute('aria-label', title);
   registerCmdBtn(ctx, icon, btn);
   btn.innerHTML =
-    renderIconSvg(icon, { size: 14, strokeWidth: 1.5 }) + '<span class="rs-swatch-bar"></span>';
+    ribbonIcon(icon, { size: 14, strokeWidth: 1.5 }) + '<span class="rs-swatch-bar"></span>';
   const bar = btn.querySelector<HTMLElement>('.rs-swatch-bar');
   if (bar) bar.style.background = color;
   btn.addEventListener('click', () => onOpen(btn));
@@ -360,7 +413,7 @@ function buildSwatchSplit(
   applyBtn.setAttribute('aria-label', opts.applyTitle);
   registerCmdBtn(ctx, opts.icon, applyBtn);
   applyBtn.innerHTML =
-    renderIconSvg(opts.icon, { size: 14, strokeWidth: 1.5 }) + '<span class="rs-swatch-bar"></span>';
+    ribbonIcon(opts.icon, { size: 15, strokeWidth: 1.75 }) + '<span class="rs-swatch-bar"></span>';
   const bar = applyBtn.querySelector<HTMLElement>('.rs-swatch-bar');
   if (bar) bar.style.background = opts.color;
   applyBtn.addEventListener('click', () => opts.onApply());
@@ -476,6 +529,14 @@ function buildNumberFormatSelect(
   );
 }
 
+function buildFoldingPair(className: string, first: HTMLElement, second: HTMLElement, fold: number): HTMLDivElement {
+  const pair = document.createElement('div');
+  pair.className = className;
+  pair.dataset['fold'] = String(fold);
+  pair.append(first, second);
+  return pair;
+}
+
 function buildMatrix([row1, row2]: readonly [HTMLElement[], HTMLElement[]]): HTMLDivElement {
   const box = document.createElement('div');
   box.className = 'rs-rb-matrix';
@@ -502,12 +563,8 @@ export function createRibbonDomHelpers(ctx: RibbonRenderContext): RibbonDomHelpe
     tileBtn: (opts) => buildTileBtn(ctx, opts),
     pillBtn: (opts) => buildPillBtn(ctx, opts),
     menuPillBtn: (opts) => buildMenuPillBtn(ctx, opts),
-    pairStack: (first, second) => {
-      const pair = document.createElement('div');
-      pair.className = 'rs-rb-pair-stack';
-      pair.append(first, second);
-      return pair;
-    },
+    pairStack: (first, second, fold = 3) => buildFoldingPair('rs-rb-pair-stack', first, second, fold),
+    textStack: (first, second, fold = 1) => buildFoldingPair('rs-rb-text-stack', first, second, fold),
     swatchBtn: (icon, title, color, onOpen, extra) =>
       edits(buildSwatchBtn(ctx, icon, title, color, onOpen, extra)),
     swatchSplit: (opts) => buildSwatchSplit(ctx, edits, opts),
@@ -516,9 +573,20 @@ export function createRibbonDomHelpers(ctx: RibbonRenderContext): RibbonDomHelpe
     fontSelectPair: (fontExtra, sizeExtra) => buildFontSelectPair(ctx, edits, fontExtra, sizeExtra),
     numberFormatSelect: (extra) => buildNumberFormatSelect(ctx, edits, extra),
     matrix: buildMatrix,
-    group: (children) => {
+    textGrid: (...buttons) => {
+      const grid = document.createElement('div');
+      grid.className = 'rs-rb-menu-grid';
+      grid.style.setProperty('--rs-columns', String(Math.ceil(buttons.length / 2)));
+      grid.append(...buttons);
+      return grid;
+    },
+    group: (children, caption) => {
       const g = document.createElement('div');
       g.className = 'rs-ribbon-group';
+      if (caption) {
+        g.setAttribute('role', 'group');
+        g.setAttribute('aria-label', caption);
+      }
       g.append(...children);
       return g;
     },
