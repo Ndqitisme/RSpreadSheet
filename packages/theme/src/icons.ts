@@ -113,31 +113,36 @@ export const DEFAULT_ICON_SIZE = 16;
 export const DEFAULT_ICON_STROKE_WIDTH = 1.5;
 
 /**
- * Single-source-of-truth RSpreadsheet brand mark (`viewBox="0 0 64 64"`):
- * Forged Warm Rust / Copper-Terracotta spreadsheet grid frame with a bold centered geometric "R".
- * High-contrast on Light (`#F6F3EF`), Dark (`#322E29`), white browser tabs, and Windows taskbars,
- * remaining legible down to `16×16`.
+ * Single source of the RSpreadsheet brand mark (`viewBox="0 0 1024 1024"`, transparent background):
+ * a white slab "R" over a slanted sheet that turns into a flying arrow, in red, orange, cyan and navy.
+ * `docs/images/logo.svg` is the same drawing with finer coordinates.
  */
 export const BRAND_LOGO_SVG =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">' +
-  '<defs>' +
-  '<linearGradient id="rs-brand-bg" x1="0" y1="0" x2="0.16" y2="1">' +
-  '<stop offset="0%" stop-color="#E25D2E"/>' +
-  '<stop offset="52%" stop-color="#C2410C"/>' +
-  '<stop offset="100%" stop-color="#9A3412"/>' +
-  '</linearGradient>' +
-  '<clipPath id="rs-brand-clip"><rect x="3" y="3" width="58" height="58" rx="13"/></clipPath>' +
-  '</defs>' +
-  '<rect x="3" y="3" width="58" height="58" rx="13" fill="url(#rs-brand-bg)"/>' +
-  '<g clip-path="url(#rs-brand-clip)">' +
-  '<rect x="3" y="3" width="58" height="13" fill="#7C2D12" fill-opacity="0.46"/>' +
-  '<rect x="3" y="16" width="12" height="45" fill="#7C2D12" fill-opacity="0.22"/>' +
-  '<rect x="3" y="3" width="12" height="13" fill="#FFF7ED" fill-opacity="0.14"/>' +
-  '<path d="M3 16H61M3 31H61M3 46H61M15 3V61M38 3V61" stroke="#FFF7ED" stroke-opacity="0.28" stroke-width="1.8"/>' +
-  '</g>' +
-  '<rect x="3.75" y="3.75" width="56.5" height="56.5" rx="12.25" fill="none" stroke="#FFF7ED" stroke-opacity="0.26" stroke-width="1.5"/>' +
-  '<path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#5A1A06" fill-opacity="0.38" transform="translate(0,1.6)"/>' +
-  '<path d="M19.8 22.8H34.2C40.5 22.8 44.7 26.5 44.7 32.1C44.7 36.5 42 39.7 37.7 40.9L45.4 53.8H37.8L30.9 41.7H26.6V53.8H19.8V22.8ZM26.6 28.4V36.2H33.6C36.5 36.2 38.2 34.7 38.2 32.3C38.2 29.9 36.5 28.4 33.6 28.4H26.6Z" fill="#FFFDFB"/>' +
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="64" height="64">' +
+  '<path fill="#162133" d="M12 894l187-398c16-38 45-64 84-76l442-138 82-8 15 27v65l-19 50-1 17 69-70-5 67-87 92c-51 55-98 77-170 98l-92 34c-36 12-45 32-60 60-13 26-37 46-64 57zM757 235l20-2 73-16-49 47-66 6z"/>' +
+  '<path fill="#0F1629" d="M1011 137l-72 141-55 56 6-78 56-65zM1012 159l-93 344-19-72-23-9 5-71 53-53-15 68 28-81zM533 750l-31 75c-25 12-53 18-80 23l30-73zM435 780l-28 68c-41 2-81-5-118-21zM456 760c29-30 25-62 66-82l41-2-24 57z"/>' +
+  '<path fill="#E74722" d="M219 531l17-35c10-20 28-34 48-43l57-17-31 66zM185 605l28-60 91-28-28 60zM149 680l29-61 91-28-28 60zM114 755l29-61 92-29-28 61zM76 837l31-68 93-29-30 67zM325 498l31-67 104-32-30 66zM461 425l14-31 104-32-30 66-32 23h-56zM810 335l32-34 36-33-6 78-69 70zM676 461c-20 22-48 65-74 76l-20-15v-28l45-14c17-5 33-12 49-19zM698 130c-6 46-28 85-64 113l-117 69 141-57c-6 14-13 28-23 39l-352 110c-46 14-76 39-97 83l-54 115c13-64 23-142 67-193 30-35 57-44 98-60 141-53 282-125 401-219zM623 721l-29 74-74 23 31-74z"/>' +
+  '<path fill="#07B1D0" d="M291 572l28-60 94-29v51zM257 647l28-61 105-32-28 59zM470 490h51l-9 14-42 12zM470 529l40-13-11 23h-29zM378 609l16-39h6v32zM222 721l28-60 106-33-28 60zM343 683l28-61 20-6v52zM185 802l30-66 107-34-30 65zM307 762l30-65 31-9 13-13h56c-7 31-29 55-59 65zM564 423l30-66 15-5 103-2c-43 42-91 58-148 73zM549 440l80-25c39-14 72-37 102-66l65-1-32 38-34 25c-37 30-81 53-128 64l-33 11zM644 340c37-15 74-35 105-60l40-4-63 62zM1010 138l-120 117-70 7 52-51zM842 498l-66 111c-32 49-71 75-128 89l29-70c48-18 91-49 126-88z"/>' +
+  '<path fill="#0F86AA" d="M797 348l-8 81c-20 22-43 44-69 60l10-76zM658 634l-28 70-73 23 25-61 18-14z"/>' +
+  '<path fill="#D13F23" d="M663 235l55-4 59 4-38 35h-9zM917 379l2 122-42-79z"/>' +
+  '<path fill="#FE7430" d="M744 337l64-63 70-6-68 67zM774 462c-50 74-99 122-188 148l-121 35 26-58 107-34c70-18 123-41 176-91zM663 235l323-97-118 62-91 35zM771 640l-18 41c-29 61-76 94-141 109l30-75c52-13 94-33 129-75z"/>' +
+  '<path fill="#fff" fill-rule="evenodd" stroke="#0F1629" stroke-width="32" stroke-miterlimit="6" paint-order="stroke" d="M386 442h125c44 0 81 20 81 69 0 31-16 53-45 66l35 55 20 4v37h-64l-46-89h-31v47l19 4v38h-94v-38l19-4v-148l-19-3zM461 484h43c19 0 31 12 31 30 0 20-12 30-31 32h-43z"/>' +
+  '</svg>';
+
+/**
+ * The same mark for small sizes (below 32px): the "R" is 1.5 times larger and the slivers around it
+ * are left out, so the letter still reads at 16px. Also used for `favicon.svg` and the small `.ico` sizes.
+ */
+export const BRAND_LOGO_SMALL_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="64" height="64">' +
+  '<path fill="#162133" d="M0 903l192-408c16-38 46-65 85-77l453-141 84-8 16 27v67l-20 51-1 17 71-72-5 69-89 94c-53 57-101 79-174 100l-95 35c-37 13-46 33-61 62-14 27-38 47-65 58zM763 228l21-2 74-16-50 48-68 6z"/>' +
+  '<path fill="#0F1629" d="M1023 128l-74 144-56 58 6-81 57-66zM1024 151l-95 351-19-73-24-9 5-73 54-54-15 70 28-84zM533 756l-31 76c-26 13-54 19-82 24l30-74zM433 787l-29 69c-41 3-83-5-121-21zM454 766c31-31 26-63 68-84l42-2-24 59z"/>' +
+  '<path fill="#E74722" d="M212 531l17-36c11-20 29-34 50-43l58-18-32 68zM177 607l29-62 93-28-29 61zM141 684l29-62 94-29-29 62zM105 761l29-62 94-30-29 62zM65 845l33-69 95-30-32 68zM817 331l33-35 37-34-6 80-71 72zM680 459c-21 23-50 67-76 78l-20-15v-28l46-15c17-5 34-12 50-20zM702 121c-5 47-28 87-66 116l-119 71 145-59c-6 14-14 29-24 40l-361 112c-46 15-78 41-98 85l-56 118c14-65 24-145 69-197 31-36 57-46 99-62 146-54 289-127 411-224zM626 726l-30 76-75 24 30-76z"/>' +
+  '<path fill="#07B1D0" d="M286 574l28-62 97-30v53zM251 650l28-62 108-33-28 61zM215 726l29-62 108-34-28 62zM339 688l29-63 20-7v54zM177 809l31-68 109-34-31 66zM302 768l31-66 31-10 14-13h57c-7 32-29 56-61 66zM566 421l30-68 16-5 105-2c-44 43-94 59-151 75zM550 439l82-26c39-14 74-38 104-68l67-1-33 39-35 25c-38 32-83 55-131 66l-33 11zM648 336c37-16 75-36 107-62l40-3-64 62zM1022 129l-123 120-72 7 54-52zM850 498l-67 113c-33 51-73 77-131 92l29-73c49-18 93-50 129-89z"/>' +
+  '<path fill="#0F86AA" d="M803 344l-7 83c-21 23-45 45-71 62l10-79zM662 637l-29 72-74 23 25-62 19-14z"/>' +
+  '<path fill="#D13F23" d="M667 229l56-4 60 4-39 35-9 1zM926 376l2 125-42-81z"/>' +
+  '<path fill="#FE7430" d="M749 333l66-64 72-7-70 69zM781 461c-52 76-102 125-193 151l-124 36 26-60 110-34c72-19 126-42 181-93zM667 229l330-100-121 64-93 36zM777 643l-19 42c-29 63-77 97-143 112l30-77c53-13 97-34 132-77z"/>' +
+  '<path fill="#fff" fill-rule="evenodd" stroke="#0F1629" stroke-width="44" stroke-miterlimit="6" paint-order="stroke" d="M327 377h192c68 0 125 32 125 107 0 47-24 81-68 100l52 85 32 6v57h-99l-70-136h-48v72l29 6v58h-145v-58l30-6v-227l-30-6zM443 441h66c29 0 47 19 47 48 0 29-18 46-47 48h-66z"/>' +
   '</svg>';
 
 export interface RenderBrandLogoOptions {
@@ -148,7 +153,8 @@ export interface RenderBrandLogoOptions {
 }
 
 /**
- * Renders the self-contained RSpreadsheet "Spreadsheet Grid + R" brand emblem at the requested pixel size.
+ * Renders the self-contained RSpreadsheet brand mark at the requested pixel size. Below 32px it uses
+ * `BRAND_LOGO_SMALL_SVG`.
  */
 export function renderBrandLogoSvg(
   size: number = 28,
@@ -160,7 +166,7 @@ export function renderBrandLogoSvg(
     ? ` role="img" aria-label="${escapeAttr(options.ariaLabel)}"`
     : ' aria-hidden="true"';
 
-  return BRAND_LOGO_SVG.replace(
+  return (safeSize < 32 ? BRAND_LOGO_SMALL_SVG : BRAND_LOGO_SVG).replace(
     'width="64" height="64">',
     `width="${safeSize}" height="${safeSize}"${classAttr}${ariaAttr}>`,
   );

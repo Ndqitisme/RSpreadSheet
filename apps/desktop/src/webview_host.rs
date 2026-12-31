@@ -51,7 +51,7 @@ use crate::win_webview2::{
     trim_host_process_memory,
 };
 
-/// Embedded multi-resolution brand icon (`16/24/32/48` DIB + `256` PNG) kept in strict single-source sync
+/// Embedded multi-resolution brand icon (`16` to `64` DIB + `256` PNG) kept in strict single-source sync
 /// with PE resource `1 ICON` (`build.rs`) and `@rspreadsheet/theme`'s `BRAND_LOGO_SVG`.
 const EMBEDDED_APP_ICON_ICO: &[u8] = include_bytes!("../assets/rspreadsheet.ico");
 

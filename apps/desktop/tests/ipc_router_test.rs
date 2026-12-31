@@ -288,7 +288,7 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
         fav_svg_resp.headers().get("cache-control").unwrap(),
         "public, max-age=86400, immutable"
     );
-    assert!(String::from_utf8_lossy(fav_svg_resp.body()).contains("#C2410C"));
+    assert!(String::from_utf8_lossy(fav_svg_resp.body()).contains("#E74722"));
 
     let fav_ico_resp = resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/favicon.ico");
     assert_eq!(fav_ico_resp.status(), StatusCode::OK);
@@ -302,17 +302,17 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     );
 
     // Multi-resolution ICO decoder must parse every DIB size cleanly from rspreadsheet.ico
-    for expected_sz in [16u32, 24, 32, 48] {
+    for expected_sz in [16u32, 20, 24, 32, 40, 48, 64] {
         let (rgba, w, h) = decode_ico_dib_rgba(fav_ico_resp.body(), expected_sz)
             .expect("decode embedded ICO DIB entry");
         assert_eq!((w, h), (expected_sz, expected_sz));
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        let has_rust_pixel = rgba
+        let has_red_pixel = rgba
             .as_chunks::<4>()
             .0
             .iter()
             .any(|p| p[3] == 255 && p[0] > 150 && p[1] < 110 && p[2] < 60);
-        assert!(has_rust_pixel, "ICO {expected_sz}x{expected_sz} must contain Warm Rust pixels");
+        assert!(has_red_pixel, "ICO {expected_sz}x{expected_sz} must contain the logo's red");
     }
 
     let core_resp =

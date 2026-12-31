@@ -42,6 +42,7 @@ export {
 } from './palette.js';
 
 export {
+  BRAND_LOGO_SMALL_SVG,
   BRAND_LOGO_SVG,
   DEFAULT_ICON_SIZE,
   DEFAULT_ICON_STROKE_WIDTH,

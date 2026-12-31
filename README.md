@@ -1,3 +1,5 @@
+<img src="docs/images/logo.svg" alt="RSpreadsheet logo" width="160">
+
 # RSpreadsheet
 
 [![CI](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml/badge.svg)](https://github.com/Ndqitisme/RSpreadSheet/actions/workflows/ci.yml)
@@ -53,7 +55,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 - **Hosts**: `<r-spreadsheet>` Web Component (including `viewer`-only mode, `hide-app-actions`, and `flat`), React 18/19 (`<RSpreadsheet />`), ultra-light standalone `@rspreadsheet/viewer` (single `<script>` tag plus Vue 2.7 and Vue 3 components), WinForms (.NET 8/10 WebView2), and standalone Desktop application (native Windows COM STA file dialogs with 0% idle/dialog CPU, custom Rust-"R" brand icon, binary crash-recovery IPC, and 1-click LAN Share).
 - **Localization**: `vi-VN` (default), `en-US`, and `zh-CN` (Simplified Chinese, including `[$-804]` and `yyyy"年"m"月"d"日"` date formatting) across UI chrome, dialogs, number/date formatting, argument separators, and formula autocomplete.
-- **Themes**: Warm Stone light and dark themes with WCAG 2.1 contrast-lifting `CellInkMap`, adjustable design tokens, and shared Rust-"R" brand icon.
+- **Themes**: Warm Stone light and dark themes with WCAG 2.1 contrast-lifting `CellInkMap`, adjustable design tokens, and shared brand logo.
 - **Collaboration**: 2D CRDT synchronization through a self-hosted server (`RSWS v2` protocol with version-compatibility handshake, room time zone sync, bounded attachment chunking, and rejected-op quarantine), with PIN, bearer token, or HMAC authentication. Per-peer Undo affects only the user's own changes.
 - **Plugins**: typed plugin SDK for custom functions, cell decorators, toolbar and menu items, locales, themes, and synchronization adapters.
 
@@ -111,7 +113,7 @@ Install [`@rspreadsheet/embed`](packages/embed) instead for a page without a bun
 | [`@rspreadsheet/sdk`](packages/sdk) | High-level headless TypeScript/JavaScript SDK over `@rspreadsheet/wasm` (A1 addressing, typed values, `fromRows`/`toObjects`, zero DOM dependency) |
 | [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (506 functions) |
 | [`@rspreadsheet/wasm-xls`](packages/wasm-xls) | Optional `.xls` reader, loaded on demand |
-| [`@rspreadsheet/theme`](packages/theme) | Design tokens, WCAG 2.1 palettes, Lucide SVG icons, and `BRAND_LOGO_SVG` |
+| [`@rspreadsheet/theme`](packages/theme) | Design tokens, WCAG 2.1 palettes, Lucide SVG icons, and the brand logo (`BRAND_LOGO_SVG`) |
 | [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and error-isolated `PluginRegistry` |
 | [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v2` + IndexedDB offline & rejected-op quarantine store) |
 | [`@rspreadsheet/server`](packages/server) | Node.js wrapper and Docker bundle for the collaboration server |
