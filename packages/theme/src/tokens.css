@@ -74,6 +74,7 @@
   --rs-bg-surface: #FFFFFF;
   --rs-bg-header: #F4F7F9;
   --rs-bg-subtle: #F7F9FA;
+  --rs-bar: #E9EDF1;
   --rs-bg-hover: #E8F0F5;
   --rs-bg-active: #DAE5EE;
 
@@ -200,6 +201,7 @@
   --rs-bg-surface: #1A1F23;
   --rs-bg-header: #22282D;
   --rs-bg-subtle: #161A1F;
+  --rs-bar: #101418;
   --rs-bg-hover: #283038;
   --rs-bg-active: #303A44;
 

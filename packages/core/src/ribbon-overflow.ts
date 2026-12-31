@@ -24,19 +24,30 @@ export function resolveRibbonDensityTier(toolbarWidthPx: number): RibbonDensityT
 
 /**
  * Applies the roomiest density whose active tab fits: labels differ in width per locale and per tab,
- * so a short tab keeps its labels in a narrow window. `data-ribbon-tight` is the last step before arrows.
+ * so a short tab keeps its labels in a narrow window. Pairs of buttons fold into icons first, in the order
+ * of their `data-fold`, before anything else shrinks. `data-ribbon-tight` is the last step before arrows.
  */
 export function fitRibbonDensity(toolbar: HTMLElement, toolbarWidthPx: number): void {
-  const steps: readonly (readonly [RibbonDensityTier, boolean])[] = [
-    ['full', false],
-    ['medium', false],
-    [resolveRibbonDensityTier(toolbarWidthPx) === 'compact' ? 'compact' : 'medium', true],
+  const steps: readonly (readonly [RibbonDensityTier, boolean, number])[] = [
+    ['full', false, 0],
+    ['full', false, 1],
+    ['full', false, 2],
+    ['full', false, 3],
+    ['full', false, 4],
+    ['medium', false, 4],
+    [resolveRibbonDensityTier(toolbarWidthPx) === 'compact' ? 'compact' : 'medium', true, 4],
   ];
-  for (const [tier, tight] of steps) {
+  // Measured without the arrows: they take room themselves, and would keep a ribbon that fits from going back.
+  for (const arrow of Array.from(toolbar.querySelectorAll?.<HTMLElement>('.rs-ribbon-card > [data-ribbon-nav]') ?? [])) {
+    arrow.hidden = true;
+  }
+  const pairs = Array.from(toolbar.querySelectorAll?.<HTMLElement>('[data-fold]') ?? []);
+  for (const [tier, tight, fold] of steps) {
     toolbar.dataset['ribbonDensity'] = tier;
     toolbar.dataset['ribbonTight'] = String(tight);
+    for (const pair of pairs) pair.classList.toggle('rs-folded', Number(pair.dataset['fold']) <= fold);
     const track = toolbar.querySelector?.<HTMLElement>('.rs-ribbon-track');
-    if (!track || track.scrollWidth <= track.clientWidth + 2) return;
+    if (!track || track.scrollWidth <= track.clientWidth) return;
   }
 }
 
