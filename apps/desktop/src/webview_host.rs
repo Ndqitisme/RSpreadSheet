@@ -44,7 +44,7 @@ use crate::single_instance::{
 use crate::win_webview2::{
     DEFAULT_SHARED_BUFFER_TTL, MAX_SHARED_BUFFER_BYTES, SHARED_BUFFER_REAP_INTERVAL,
     SharedBufferRegistry, focus_window_or_active_popup, open_address, pick_open_spreadsheet_files,
-    pick_save_file, post_json_to_webview, restore_and_focus_window, show_system_print_dialog,
+    pick_save_file, post_json_to_webview, restore_and_focus_window,
     trim_host_process_memory,
 };
 
@@ -67,6 +67,14 @@ pub const BINARY_RECOVERY_SAVE_PATH: &str = "/__ipc/recovery-save";
 
 /// Binary custom-protocol IPC endpoint staging raw `RSWB\x01`/`.xlsx` bytes for `file.save` / `lan.start` (`0` Base64).
 pub const BINARY_STAGE_PAYLOAD_PATH: &str = "/__ipc/stage-payload";
+
+/// Endpoint from which the page fetches a workbook where the WebView has no shared memory (`GET ?id=<id>`).
+#[cfg(not(windows))]
+const PARKED_WORKBOOK_PATH: &str = "/__ipc/workbook";
+
+/// Workbooks that wait for the page to fetch them, by the id in the event that announced them.
+#[cfg(not(windows))]
+static PARKED_WORKBOOKS: std::sync::Mutex<Vec<(u64, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Streamlined WebView2 browser arguments combining `wry 0.58`'s defaults (`msWebOOUI`, `msPdfOOUI`,
 /// `msSmartScreenProtection`, `autoplay-policy`) with safe single-window low-RAM flags while keeping
@@ -294,6 +302,36 @@ pub fn is_binary_recovery_save_uri(raw_uri: &str) -> bool {
 #[inline]
 pub fn is_binary_stage_payload_uri(raw_uri: &str) -> bool {
     normalize_protocol_path(raw_uri) == BINARY_STAGE_PAYLOAD_PATH
+}
+
+/// Keeps `bytes` until the page fetches them, and returns the id to fetch them by.
+#[cfg(not(windows))]
+fn park_workbook(bytes: &[u8]) -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut parked) = PARKED_WORKBOOKS.lock() {
+        parked.push((id, bytes.to_vec()));
+    }
+    id
+}
+
+/// Hands a parked workbook to the page, once.
+#[cfg(not(windows))]
+fn take_parked_workbook(uri: &str, headers: &HeaderMap, expected_token: &str) -> Response<Vec<u8>> {
+    const BINARY: &str = "application/octet-stream";
+    let token = headers.get(IPC_TOKEN_HEADER).map_or(&[][..], |v| v.as_bytes());
+    if expected_token.is_empty() || !constant_time_eq(token, expected_token.as_bytes()) {
+        return build_http_response(StatusCode::UNAUTHORIZED, BINARY, Vec::new());
+    }
+    let id = uri.split_once("?id=").and_then(|(_, id)| id.parse::<u64>().ok());
+    let bytes = PARKED_WORKBOOKS.lock().ok().and_then(|mut parked| {
+        let index = parked.iter().position(|(parked_id, _)| Some(*parked_id) == id)?;
+        Some(parked.swap_remove(index).1)
+    });
+    match bytes {
+        Some(bytes) => build_http_response(StatusCode::OK, BINARY, bytes),
+        None => build_http_response(StatusCode::NOT_FOUND, BINARY, Vec::new()),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1374,6 +1412,15 @@ pub enum DesktopUserEvent {
         payload_bytes: Vec<u8>,
         responder: RequestAsyncResponder,
     },
+    /// The user quits from the menu bar or the Dock of macOS.
+    #[cfg(target_os = "macos")]
+    QuitRequested,
+    /// An item of the File menu of macOS, by its key.
+    #[cfg(target_os = "macos")]
+    MenuKey(String),
+    /// The print dialog of macOS closed.
+    #[cfg(target_os = "macos")]
+    PrintDialogClosed { request_id: String },
     /// Files dropped onto the window from Windows Explorer.
     FilesDropped(Vec<PathBuf>),
     /// Secondary process forwarded file paths over the Single-Instance Named Pipe.
@@ -1421,6 +1468,15 @@ impl fmt::Debug for DesktopUserEvent {
                 .debug_struct("StageBinaryPayload")
                 .field("tab_id", tab_id)
                 .field("byte_len", &payload_bytes.len())
+                .finish(),
+            #[cfg(target_os = "macos")]
+            Self::QuitRequested => f.write_str("QuitRequested"),
+            #[cfg(target_os = "macos")]
+            Self::MenuKey(key) => f.debug_tuple("MenuKey").field(key).finish(),
+            #[cfg(target_os = "macos")]
+            Self::PrintDialogClosed { request_id } => f
+                .debug_struct("PrintDialogClosed")
+                .field("request_id", request_id)
                 .finish(),
             Self::FilesDropped(paths) => f.debug_tuple("FilesDropped").field(paths).finish(),
             Self::SingleInstanceWake(wake) => {
@@ -1496,10 +1552,8 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         UiSource::Embedded => Some(embedded_ui::read),
         UiSource::Workspace(_) => None,
     };
-    let use_shared_buffer = cfg!(windows);
-
     let mut router =
-        IpcRouter::new(&app_data_dir, lan_ui, use_shared_buffer).map_err(|e| e.to_string())?;
+        IpcRouter::new(&app_data_dir, lan_ui, true).map_err(|e| e.to_string())?;
     router.async_file_open = true;
 
     // Cold launch without CLI files starts in 0-tab Start Screen mode (`0` blank tabs and `0` WASM
@@ -1654,6 +1708,16 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     return;
                 }
 
+                #[cfg(not(windows))]
+                if normalize_protocol_path(&uri_str) == PARKED_WORKBOOK_PATH {
+                    responder.respond(take_parked_workbook(
+                        &uri_str,
+                        request.headers(),
+                        &protocol_ipc_token,
+                    ));
+                    return;
+                }
+
                 if let Some(cached) = protocol_cache.get(&uri_str) {
                     responder.respond(cached.into_http_response());
                     return;
@@ -1702,7 +1766,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     let webview = builder
         .build(&window)
-        .map_err(|e| format!("Không khởi tạo được nhân hiển thị WebView2: {e}"))?;
+        .map_err(|e| format!("Không khởi tạo được nhân hiển thị của hệ thống: {e}"))?;
 
     let router_rc = Rc::new(RefCell::new(router));
     let shared_buffers_rc = Rc::new(RefCell::new(SharedBufferRegistry::new()));
@@ -1720,7 +1784,32 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let close_state_rc: Rc<RefCell<Option<Option<Instant>>>> = Rc::new(RefCell::new(None));
     let should_exit_rc = Rc::new(RefCell::new(false));
 
+    #[cfg(target_os = "macos")]
+    {
+        let menu_proxy = proxy.clone();
+        crate::macos::on_menu_key(move |key| {
+            let _ = menu_proxy.send_event(DesktopUserEvent::MenuKey(key));
+        });
+        let quit_proxy = proxy.clone();
+        crate::macos::intercept_quit(move || {
+            let _ = quit_proxy.send_event(DesktopUserEvent::QuitRequested);
+        });
+    }
+
     event_loop.run(move |event, _, control_flow| {
+        // Files opened in Finder take the path of a second launch.
+        #[cfg(target_os = "macos")]
+        let event = match event {
+            Event::Opened { urls } => Event::UserEvent(DesktopUserEvent::SingleInstanceWake(
+                SingleInstancePayload::from_paths(
+                    urls.iter()
+                        .filter_map(|url| url.to_file_path().ok())
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect(),
+                ),
+            )),
+            other => other,
+        };
         let keep_recovery_and_exit = || {
             router_rc.borrow_mut().drain_pending_recovery_writes();
             router_rc.borrow().docs.flush_dirty_tabs_recovery();
@@ -1729,8 +1818,39 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             router_rc.borrow_mut().shutdown();
             *should_exit_rc.borrow_mut() = true;
         };
+        let request_close = || {
+            // Never destroy `owner_hwnd` or exit the event loop while `rs-file-dialog` holds
+            // `owner_hwnd` inside COM `dialog.Show(owner_hwnd)`.
+            if !lifecycle_rc.borrow().can_accept_close_request() {
+                *close_state_rc.borrow_mut() = None;
+                if let Some(h) = owner_hwnd {
+                    focus_window_or_active_popup(h);
+                }
+            } else if !*ui_ready_rc.borrow() {
+                *close_state_rc.borrow_mut() = None;
+                keep_recovery_and_exit();
+            } else {
+                let already_waiting = close_state_rc.borrow().is_some();
+                if !already_waiting {
+                    *close_state_rc.borrow_mut() =
+                        Some(Some(Instant::now() + CLOSE_HANDSHAKE_WATCHDOG));
+                    let close_ev = json!({
+                        "type": "event",
+                        "event": "desktop-window-close-requested",
+                        "payload": {}
+                    });
+                    if post_json_to_webview(&webview, &close_ev.to_string()).is_err() {
+                        *close_state_rc.borrow_mut() = None;
+                        keep_recovery_and_exit();
+                    }
+                }
+            }
+        };
         match event {
-            Event::NewEvents(StartCause::Init) => {}
+            Event::NewEvents(StartCause::Init) => {
+                #[cfg(target_os = "macos")]
+                let _ = crate::macos::install_menu(&router_rc.borrow().ui_locale);
+            }
 
             Event::NewEvents(
                 StartCause::ResumeTimeReached { .. } | StartCause::WaitCancelled { .. },
@@ -1848,35 +1968,30 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Never destroy `owner_hwnd` or exit the event loop while `rs-file-dialog` holds
-                // `owner_hwnd` inside COM `dialog.Show(owner_hwnd)`.
-                if !lifecycle_rc.borrow().can_accept_close_request() {
-                    *close_state_rc.borrow_mut() = None;
-                    if let Some(h) = owner_hwnd {
-                        focus_window_or_active_popup(h);
-                    }
-                } else if !*ui_ready_rc.borrow() {
-                    *close_state_rc.borrow_mut() = None;
-                    keep_recovery_and_exit();
-                } else {
-                    let already_waiting = close_state_rc.borrow().is_some();
-                    if !already_waiting {
-                        *close_state_rc.borrow_mut() =
-                            Some(Some(Instant::now() + CLOSE_HANDSHAKE_WATCHDOG));
-                        let close_ev = json!({
-                            "type": "event",
-                            "event": "desktop-window-close-requested",
-                            "payload": {}
-                        });
-                        if post_json_to_webview(&webview, &close_ev.to_string()).is_err() {
-                            *close_state_rc.borrow_mut() = None;
-                            keep_recovery_and_exit();
-                        }
-                    }
-                }
+                request_close();
             }
 
             Event::UserEvent(user_ev) => match user_ev {
+                #[cfg(target_os = "macos")]
+                DesktopUserEvent::QuitRequested => request_close(),
+
+                #[cfg(target_os = "macos")]
+                DesktopUserEvent::MenuKey(key) => {
+                    let init = json!({
+                        "key": key,
+                        "metaKey": true,
+                        "shiftKey": key.chars().all(char::is_uppercase),
+                    });
+                    let _ = webview.evaluate_script(&format!(
+                        "window.dispatchEvent(new KeyboardEvent('keydown', {init}));"
+                    ));
+                }
+
+                #[cfg(target_os = "macos")]
+                DesktopUserEvent::PrintDialogClosed { request_id } => {
+                    respond(&webview, &IpcResponse::ok(request_id, json!({ "closed": true })));
+                }
+
                 DesktopUserEvent::IpcMessage(raw_json) => {
                     {
                         let mut sb = shared_buffers_rc.borrow_mut();
@@ -1893,6 +2008,10 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     let is_tab_close = ipc_method.as_deref() == Some("tab.close");
                     let is_reclaim_mem = ipc_method.as_deref() == Some("app.reclaimMemory");
                     let outcome = router_rc.borrow_mut().handle_raw_json(&raw_json);
+                    #[cfg(target_os = "macos")]
+                    if ipc_method.as_deref() == Some("app.setLocale") {
+                        let _ = crate::macos::install_menu(&router_rc.borrow().ui_locale);
+                    }
                     if ipc_method
                         .as_deref()
                         .is_some_and(is_manual_tab_focus_ipc_method)
@@ -2801,8 +2920,21 @@ fn apply_dispatch_outcome(
             }
         }
 
-        HostSideEffect::ShowSystemPrintDialog { request_id } => {
-            let resp = match show_system_print_dialog(webview) {
+        #[cfg(target_os = "macos")]
+        HostSideEffect::ShowSystemPrintDialog { request_id, setup, title } => {
+            let cb_proxy = proxy.clone();
+            let req_copy = request_id.clone();
+            let shown = crate::macos::print_webview(webview, &setup, &title, None, move |_| {
+                let _ = cb_proxy.send_event(DesktopUserEvent::PrintDialogClosed { request_id: req_copy });
+            });
+            if let Err(err) = shown {
+                respond(webview, &IpcResponse::err(request_id, "PRINT_UI_FAILED", err, true));
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        HostSideEffect::ShowSystemPrintDialog { request_id, .. } => {
+            let resp = match crate::win_webview2::show_system_print_dialog(webview) {
                 Ok(()) => IpcResponse::ok(request_id, json!({ "opened": true })),
                 Err(e) => IpcResponse::err(request_id, "PRINT_UI_FAILED", e.to_string(), true),
             };
@@ -3222,20 +3354,31 @@ fn start_pdf_export_to_path(
     pdf_path: PathBuf,
     setup: &DesktopPrintSetup,
 ) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let cb_proxy = proxy.clone();
         let req_copy = request_id.clone();
         let path_copy = pdf_path.clone();
-        let call_res = crate::win_webview2::export_webview_to_pdf(
+        let on_complete = move |res| {
+            let _ = cb_proxy.send_event(DesktopUserEvent::PdfExportCompleted {
+                request_id: req_copy,
+                output_path: path_copy,
+                result: res,
+            });
+        };
+        #[cfg(windows)]
+        let call_res = crate::win_webview2::export_webview_to_pdf(webview, &pdf_path, setup, on_complete);
+        #[cfg(target_os = "macos")]
+        let call_res = crate::macos::print_webview(
             webview,
-            &pdf_path,
             setup,
-            move |res| {
-                let _ = cb_proxy.send_event(DesktopUserEvent::PdfExportCompleted {
-                    request_id: req_copy,
-                    output_path: path_copy,
-                    result: res,
+            &pdf_path.file_stem().unwrap_or_default().to_string_lossy(),
+            Some(&pdf_path),
+            move |written| {
+                on_complete(if written {
+                    Ok(())
+                } else {
+                    Err("Không ghi được tệp PDF.".to_string())
                 });
             },
         );
@@ -3247,14 +3390,14 @@ fn start_pdf_export_to_path(
             true
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (proxy, setup);
         let resp = IpcResponse::err(
             request_id,
             "UNSUPPORTED_PLATFORM",
             format!(
-                "Xuất trực tiếp tệp PDF {:?} chỉ khả dụng qua WebView2 trên Windows; sử dụng hộp thoại In hệ thống để lưu PDF.",
+                "Xuất trực tiếp tệp PDF {:?} chỉ khả dụng trên Windows và macOS; sử dụng hộp thoại In hệ thống để lưu PDF.",
                 pdf_path
             ),
             false,
@@ -3649,14 +3792,21 @@ fn deliver_bytes_via_shared_buffer_or_fallback(
     #[cfg(not(windows))]
     let _ = (shared_buffers_rc, shared_buffer_next_reap_rc);
 
-    // Safe inline Base64 fallback if SharedBuffer is unavailable
     let mut payload = json!({
         "tabId": tab_id,
         "title": title,
         "formatBadge": format_badge,
-        "xlsxBase64": crate::ipc_router::encode_base64(bytes),
         "fromAsyncOpen": from_async_open,
     });
+    // Safe inline Base64 fallback if SharedBuffer is unavailable
+    #[cfg(windows)]
+    {
+        payload["xlsxBase64"] = json!(crate::ipc_router::encode_base64(bytes));
+    }
+    #[cfg(not(windows))]
+    {
+        payload["parkedId"] = json!(park_workbook(bytes));
+    }
     if !journal_ops.is_empty() {
         payload["journalOps"] = json!(journal_ops);
     }

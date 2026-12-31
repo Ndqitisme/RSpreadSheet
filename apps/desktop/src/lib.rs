@@ -8,6 +8,8 @@ pub mod embedded_ui;
 pub mod file_assoc;
 pub mod ipc_router;
 pub mod lan_server;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod print_bridge;
 pub mod single_instance;
 pub mod webview_host;
@@ -107,13 +109,20 @@ pub fn format_help_text() -> String {
                --check-env          In thông tin môi trường & đường dẫn (JSON) không mở cửa sổ GUI\n  \
                --register-files     Đăng ký định dạng .csv / .xls / .xlsx cho người dùng hiện tại (HKCU, 0 cần Admin)\n  \
                --unregister-files   Gỡ đăng ký định dạng .csv / .xls / .xlsx khỏi HKCU sạch sẽ\n",
-        ver = env!("CARGO_PKG_VERSION"),
+        ver = APP_VERSION,
     )
 }
 
+/// The version shown to the user. The macOS application is a beta.
+pub const APP_VERSION: &str = if cfg!(target_os = "macos") {
+    concat!(env!("CARGO_PKG_VERSION"), "-beta")
+} else {
+    env!("CARGO_PKG_VERSION")
+};
+
 /// Renders `--version` output line.
 pub fn format_version_text() -> String {
-    format!("rspreadsheet-desktop {}", env!("CARGO_PKG_VERSION"))
+    format!("rspreadsheet-desktop {APP_VERSION}")
 }
 
 /// Collects headless environment diagnostics (`--check-env`) as pretty-printed JSON without opening any GUI window.
@@ -128,7 +137,7 @@ pub fn build_check_env_json() -> Result<String, String> {
 
     let report = json!({
         "name": "rspreadsheet-desktop",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": APP_VERSION,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "exePath": exe_path,

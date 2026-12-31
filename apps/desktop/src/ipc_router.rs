@@ -284,8 +284,12 @@ pub enum HostSideEffect {
         target_path: Option<PathBuf>,
         locale: String,
     },
-    /// Trigger WebView2 `ShowPrintUI(SYSTEM)`.
-    ShowSystemPrintDialog { request_id: String },
+    /// Trigger WebView2 `ShowPrintUI(SYSTEM)`, or the print dialog of macOS, which needs the paper and a title.
+    ShowSystemPrintDialog {
+        request_id: String,
+        setup: DesktopPrintSetup,
+        title: String,
+    },
     /// Synchronize native window chrome theme (`Light` / `Dark`).
     SetWindowTheme { theme: ActiveUiTheme },
     /// Notifies the window host that JS received `CloseRequested`, flushed pending debounce edits,
@@ -1296,7 +1300,7 @@ impl IpcRouter {
                 IpcDispatchOutcome::respond(IpcResponse::ok(
                     rid,
                     json!({
-                        "version": env!("CARGO_PKG_VERSION"),
+                        "version": crate::APP_VERSION,
                         "platform": std::env::consts::OS,
                         "arch": std::env::consts::ARCH,
                         "appDataDir": self.docs.app_data_dir().to_string_lossy(),
@@ -2304,30 +2308,7 @@ impl IpcRouter {
                 else {
                     return missing_param_outcome(rid, "tabId");
                 };
-                let mut setup: DesktopPrintSetup = req
-                    .params
-                    .get("setup")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                if (setup.paper_size == DesktopPrintPaperSize::Custom
-                    && setup.custom_paper_mm.is_none())
-                    || setup.preserve_sheet_paper_size
-                {
-                    if let Ok((wb, _, _, _)) = self.docs.tab_workbook_snapshot(tab_id) {
-                        let sheet_opt = match setup.sheet_index {
-                            Some(idx) => wb.sheets.get(idx),
-                            None => wb
-                                .sheets
-                                .iter()
-                                .find(|s| s.id == wb.active_sheet)
-                                .or_else(|| wb.sheets.first()),
-                        };
-                        let (w, h) = setup.base_paper_mm_for_sheet(sheet_opt);
-                        setup.paper_size = DesktopPrintPaperSize::Custom;
-                        setup.custom_paper_mm = Some([w, h]);
-                    }
-                }
+                let setup = self.print_setup(&req.params, tab_id);
                 let target_path = req
                     .params
                     .get("outputPath")
@@ -2355,8 +2336,14 @@ impl IpcRouter {
             }
 
             "print.showSystemDialog" => {
+                let tab_id = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id());
                 IpcDispatchOutcome::defer_to_host(HostSideEffect::ShowSystemPrintDialog {
                     request_id: rid,
+                    setup: tab_id.map(|id| self.print_setup(&req.params, id)).unwrap_or_default(),
+                    title: tab_id
+                        .and_then(|id| self.docs.tab_info(id).ok())
+                        .map(|tab| tab.title)
+                        .unwrap_or_default(),
                 })
             }
 
@@ -2422,6 +2409,34 @@ impl IpcRouter {
             }
             IpcDispatchOutcome::respond(IpcResponse::ok(request_id, body))
         }
+    }
+
+    /// The print setup in `params`, with the paper of the sheet when the setup leaves it to the sheet.
+    fn print_setup(&self, params: &Value, tab_id: TabId) -> DesktopPrintSetup {
+        let mut setup: DesktopPrintSetup = params
+            .get("setup")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        if (setup.paper_size == DesktopPrintPaperSize::Custom
+            && setup.custom_paper_mm.is_none())
+            || setup.preserve_sheet_paper_size
+        {
+            if let Ok((wb, _, _, _)) = self.docs.tab_workbook_snapshot(tab_id) {
+                let sheet_opt = match setup.sheet_index {
+                    Some(idx) => wb.sheets.get(idx),
+                    None => wb
+                        .sheets
+                        .iter()
+                        .find(|s| s.id == wb.active_sheet)
+                        .or_else(|| wb.sheets.first()),
+                };
+                let (w, h) = setup.base_paper_mm_for_sheet(sheet_opt);
+                setup.paper_size = DesktopPrintPaperSize::Custom;
+                setup.custom_paper_mm = Some([w, h]);
+            }
+        }
+        setup
     }
 
     pub fn build_opened_tab_outcome_for_host(

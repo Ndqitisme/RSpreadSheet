@@ -10,7 +10,8 @@
     "e2e": "pnpm run app && node --test --test-concurrency=4 \"ui/*.test.mjs\" \"node/*.test.mjs\" && pnpm run embed",
     "embed": "node --test --test-concurrency=1 \"embed/*.test.mjs\"",
     "consumer": "node --test consumer/consumer.test.mjs",
-    "windows": "node --test --test-concurrency=1 \"windows/*.test.mjs\""
+    "windows": "node --test --test-concurrency=1 \"windows/*.test.mjs\"",
+    "macos": "node --test \"macos/*.test.mjs\""
   },
   "dependencies": {
     "@rspreadsheet/collab": "workspace:*",

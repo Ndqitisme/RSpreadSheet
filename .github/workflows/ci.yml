@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, macos]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -405,4 +405,73 @@ jobs:
         with:
           name: rspreadsheet-desktop-portable-win-x64
           path: artifacts/portable/RSpreadsheet.exe
+          if-no-files-found: error
+
+  desktop-macos:
+    name: Standalone Desktop for macOS (Beta)
+    needs: [wasm-and-npm]
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built NPM packages
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-dist
+          path: packages
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Lint and test the desktop application
+        run: |
+          cargo clippy -p rspreadsheet-desktop --all-targets -- -D warnings
+          cargo test -p rspreadsheet-desktop
+
+      - name: Build for Apple silicon and Intel (path-remapped)
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            node scripts/build-wasm.mjs --cargo-release --target $target -p rspreadsheet-desktop
+            node scripts/build-wasm.mjs --verify-binaries target/$target/release/rspreadsheet
+          done
+
+      - name: Pack RSpreadsheet.app and the disk image
+        run: |
+          bash apps/desktop/installer/macos.sh artifacts/macos \
+            target/aarch64-apple-darwin/release/rspreadsheet target/x86_64-apple-darwin/release/rspreadsheet
+
+      - name: Drive the application
+        env:
+          RSPREADSHEET_APP: ${{ github.workspace }}/artifacts/macos/RSpreadsheet.app
+          SHOTS: ${{ github.workspace }}/artifacts/macos-shots
+        run: node --test --test-reporter=spec e2e/macos/desktop.test.mjs
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-screenshots
+          path: artifacts/macos-shots
+          if-no-files-found: ignore
+
+      - name: Upload the disk image
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rspreadsheet-desktop-macos
+          path: artifacts/macos/*.dmg
           if-no-files-found: error

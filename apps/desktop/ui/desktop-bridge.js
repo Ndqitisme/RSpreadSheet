@@ -1660,6 +1660,24 @@ async function bootstrap() {
     }
   }
 
+  /** Fetches a workbook from the host and shows it, where the WebView shares no memory with the host. */
+  async function loadParkedWorkbook({ parkedId, tabId, journalOps, fromAsyncOpen }) {
+    try {
+      const resp = await fetch(`/__ipc/workbook?id=${parkedId}`, {
+        headers: { 'X-RS-IPC-Token': ipcToken },
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const bytes = await resp.arrayBuffer();
+      if (typeof tabId === 'number') await waitForTabAnnouncement(tabId);
+      if (isStaleHostTabDelivery(tabId)) return;
+      await loadSharedBufferIntoGrid(bytes, bytes.byteLength, () => {}, tabId, journalOps ?? null);
+    } catch (err) {
+      presentDesktopError(err, l10n().errOpenFile);
+    } finally {
+      if (fromAsyncOpen) releaseHostLoadingIndicator(false);
+    }
+  }
+
   function loadWorkbookBytesIntoGrid(bytes, tabId, journalOps = null) {
     const gen = ++tabLoadGeneration;
     return trackTabHydration(
@@ -2959,6 +2977,10 @@ async function bootstrap() {
         case 'desktop-tab-bytes': {
           const fromAsyncOpen = msg.payload?.fromAsyncOpen === true;
           const incomingTabId = msg.payload?.tabId;
+          if (msg.payload?.parkedId) {
+            void loadParkedWorkbook(msg.payload);
+            break;
+          }
           if (!msg.payload?.xlsxBase64 || isStaleHostTabDelivery(incomingTabId)) {
             if (fromAsyncOpen) releaseHostLoadingIndicator(false);
             break;

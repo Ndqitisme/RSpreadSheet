@@ -628,7 +628,7 @@ export function createPrintDialog({
   }
 
   async function systemPrint() {
-    const { html } = renderPrintHtml();
+    const { setup, html } = renderPrintHtml();
     printDialog?.close();
     // Populate `#rs-print-host` synchronously BEFORE `window.print()` / `ShowPrintUI` so both
     // LAN browser colleagues (`/s/<room>`) and Desktop WebView2 render full vector Light-Paper output!
@@ -646,7 +646,9 @@ export function createPrintDialog({
 
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     try {
-      await callHostRpc('print.showSystemDialog', {}, 0);
+      const res = await callHostRpc('print.showSystemDialog', { tabId: selectedTabId(), setup }, 0);
+      // WebKit has no `afterprint` for a dialog that the host opened.
+      if (res?.closed) exitLightPaperPrintDom();
     } catch (err) {
       exitLightPaperPrintDom();
       presentError(err, l10n().errSystemPrint);

@@ -54,7 +54,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Integration**
 
-- **Hosts**: `<r-spreadsheet>` Web Component (including `viewer`-only mode, `hide-app-actions`, and `flat`), React 18/19 (`<RSpreadsheet />`), ultra-light standalone `@rspreadsheet/viewer` (single `<script>` tag plus Vue 2.7 and Vue 3 components), WinForms (.NET 8/10 WebView2), and standalone Desktop application (native Windows COM STA file dialogs with 0% idle/dialog CPU, custom brand logo, binary crash-recovery IPC, and 1-click LAN Share).
+- **Hosts**: `<r-spreadsheet>` Web Component (including `viewer`-only mode, `hide-app-actions`, and `flat`), React 18/19 (`<RSpreadsheet />`), ultra-light standalone `@rspreadsheet/viewer` (single `<script>` tag plus Vue 2.7 and Vue 3 components), WinForms (.NET 8/10 WebView2), and standalone Desktop application for Windows and, as a beta, macOS (native file dialogs with 0% idle/dialog CPU, custom brand logo, binary crash-recovery IPC, and 1-click LAN Share).
 - **Localization**: 32 languages (including `en-US`, `vi-VN`, `zh-CN`, `zh-TW`, `ja-JP`, `ko-KR`, European, South/Southeast Asian, and RTL locales) with automatic browser/OS locale detection (`en-US` fallback), lazy locale packs, and a Ribbon globe language switcher across UI chrome, dialogs, number/date formatting, argument separators, and formula autocomplete.
 - **Themes**: Warm Stone light and dark themes with WCAG 2.1 contrast-lifting `CellInkMap`, adjustable design tokens, and shared brand logo.
 - **Collaboration**: 2D CRDT synchronization through a self-hosted server (`RSWS v2` protocol with version-compatibility handshake, room time zone sync, bounded attachment chunking, and rejected-op quarantine), with PIN, bearer token, or HMAC authentication. Per-peer Undo affects only the user's own changes.
@@ -299,6 +299,16 @@ RSPREADSHEET_PIN=482910 ./target/release/rspreadsheet-server --bind 127.0.0.1 --
 
 See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for authentication, persistence, and Docker, and [`examples/collab-lan`](examples/collab-lan) for a client.
 
+## Desktop application on macOS (beta)
+
+The macOS application requires macOS 12 or later and runs on Apple silicon and Intel. It is a beta: report problems in the issue tracker.
+
+1. Open `RSpreadsheet-<version>-macos.dmg` and drag RSpreadsheet to Applications.
+2. Open RSpreadsheet. macOS blocks the first start, because the application is not notarized by Apple.
+3. In System Settings → Privacy & Security, select **Open Anyway** next to RSpreadsheet, then confirm.
+
+To build it on a Mac, run `pnpm build`, then `cargo build --release -p rspreadsheet-desktop` and `bash apps/desktop/installer/macos.sh <output folder> target/release/rspreadsheet`.
+
 ## Development
 
 ```bash
@@ -318,6 +328,8 @@ pnpm --filter rspreadsheet-e2e run consumer   # installation into an empty proje
 
 cargo build -p rspreadsheet-desktop           # rebuild after any change to apps/desktop: desktop test runs target/debug
 pnpm --filter rspreadsheet-e2e run windows    # WinForms control and desktop application (Windows only)
+RSPREADSHEET_APP=<path to RSpreadsheet.app> pnpm --filter rspreadsheet-e2e run macos  # desktop application (macOS only)
+E2E_BROWSER=webkit pnpm --filter rspreadsheet-e2e run e2e  # user interface on WebKit; clipboard and touch tests need Chrome
 ```
 
 ## Documentation

@@ -112,6 +112,8 @@ fn main() -> ExitCode {
                 let _ = io::stderr().flush();
                 #[cfg(windows)]
                 rspreadsheet_desktop::win_webview2::show_startup_error(&err);
+                #[cfg(target_os = "macos")]
+                rspreadsheet_desktop::macos::show_startup_error(&err);
                 ExitCode::from(1)
             }
         },

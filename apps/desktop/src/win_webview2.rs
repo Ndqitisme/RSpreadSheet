@@ -660,7 +660,14 @@ pub fn detect_system_locale() -> &'static str {
         }
         "en-US"
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::preferred_languages()
+            .iter()
+            .find_map(|tag| rspreadsheet_locale::LocaleId::from_locale_tag(tag))
+            .map_or("en-US", |locale| locale.tag())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(raw) = std::env::var(key) {
@@ -1124,6 +1131,9 @@ pub fn pick_open_spreadsheet_files(owner_hwnd: Option<isize>, locale: &str) -> V
     #[cfg(not(windows))]
     {
         let _ = (owner_hwnd, locale);
+        #[cfg(target_os = "macos")]
+        return crate::macos::open_files_dialog(locale);
+        #[cfg(not(target_os = "macos"))]
         Vec::new()
     }
 }
@@ -1143,6 +1153,9 @@ pub fn pick_save_file(
     #[cfg(not(windows))]
     {
         let _ = (owner_hwnd, suggested_file_name, pdf_mode, locale);
+        #[cfg(target_os = "macos")]
+        return crate::macos::save_file_dialog(suggested_file_name, pdf_mode, locale);
+        #[cfg(not(target_os = "macos"))]
         None
     }
 }
