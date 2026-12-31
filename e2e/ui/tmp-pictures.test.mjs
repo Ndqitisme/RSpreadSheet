@@ -46,7 +46,7 @@ for (const theme of ['light','dark']) test('pictures '+theme, async (t) => {
     await o.host.evaluate((el,th)=>{el.setAttribute('theme',th);el.style.width='1440px';el.style.height='900px';el.parentElement.style.cssText='width:1440px;height:900px'},theme);
     await o.fill(DATA); await o.call('setAutoFilterRange',0,{startRow:0,startCol:0,endRow:24,endCol:5}); await o.click(1,5);
     const b=await o.box(0,5); await o.page.mouse.click(b.x+b.width-10,b.y+b.height/2); await o.page.waitForTimeout(600); await shot(o,`${theme}-filter`);
-    await o.host.getByText('Bộ lọc ngày…').click(); await o.page.waitForTimeout(600); await o.host.getByRole('dialog').getByRole('combobox').first().selectOption({label:'tháng này'}).catch(async()=>console.log('PICTURE options',await o.host.getByRole('dialog').getByRole('combobox').first().innerText())); await o.page.waitForTimeout(300); await shot(o,`${theme}-filter-dialog`);
+    await o.host.getByText('Bộ lọc ngày…').click(); await o.page.waitForTimeout(600); await o.host.getByRole('dialog').getByRole('combobox').first().selectOption('thisMonth').catch(async()=>console.log('PICTURE options',await o.host.getByRole('dialog').getByRole('combobox').first().innerText())); await o.page.waitForTimeout(300); await shot(o,`${theme}-filter-dialog`);
   });
 });
 

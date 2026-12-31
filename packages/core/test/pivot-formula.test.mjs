@@ -124,9 +124,9 @@ test('several values with their own summaries, and subtotals', async () => {
       ['Bắc', 'Đinh', 1010, 3, 2],
       ['Bắc', 'Ốc', 300, '#DIV/0!', 1],
       ['Bắc', '', 1310, 3, 3],
-      ['Nam', 'Vít', 30, 2, 1],
       ['Nam', 'Đinh', 2000, 4, 1],
       ['Nam', 'Ốc', 400, 6, 1],
+      ['Nam', 'Vít', 30, 2, 1],
       ['Nam', '', 2430, 4, 3],
     ]));
     close(got.slice(-1), [[w.grand, '', 3810, 19 / 6, 7]]);
@@ -199,18 +199,18 @@ test('one value over columns names itself and its fields', async () => {
   const b = await open('en-US');
   close(calculate(b, settings(b, { cols: [plain(HANG)] })), [
     ['Sum: Tiền', 'Hàng', '', '', ''],
-    ['Kho', 'Vít', 'Đinh', 'Ốc', 'Total'],
-    ['(blank)', 70, '', '', 70],
-    ['Bắc', '', 1010, 300, 1310],
-    ['Nam', 30, 2000, 400, 2430],
-    ['Total', 100, 3010, 700, 3810],
+    ['Kho', 'Đinh', 'Ốc', 'Vít', 'Total'],
+    ['(blank)', '', '', 70, 70],
+    ['Bắc', 1010, 300, '', 1310],
+    ['Nam', 2000, 400, 30, 2430],
+    ['Total', 3010, 700, 100, 3810],
   ]);
   close(calculate(b, settings(b, { cols: [plain(HANG)], rowTotals: 0, colTotals: 0, colsDescending: true })), [
     ['Sum: Tiền', 'Hàng', '', ''],
-    ['Kho', 'Ốc', 'Đinh', 'Vít'],
-    ['(blank)', '', '', 70],
-    ['Bắc', 300, 1010, ''],
-    ['Nam', 400, 2000, 30],
+    ['Kho', 'Vít', 'Ốc', 'Đinh'],
+    ['(blank)', 70, '', ''],
+    ['Bắc', '', 300, 1010],
+    ['Nam', 30, 400, 2000],
   ]);
   b.dispose();
 });
@@ -219,10 +219,10 @@ test('parts of the grand total, of the row and of the column', async () => {
   const b = await open('vi-VN');
   const at = (share, fn = 'SUM', cols = [plain(HANG)]) => calculate(b, settings(b, { cols, values: [value(TIEN, fn, share)] }));
   const north = (table) => table.find((row) => row[0] === 'Bắc').slice(1);
-  close([north(at('grand'))], [['', 1010 / 3810, 300 / 3810, 1310 / 3810]]);
-  close([north(at('row'))], [['', 1010 / 1310, 300 / 1310, 1]]);
-  close([north(at('col'))], [['', 1010 / 3010, 300 / 700, 1310 / 3810]]);
-  close([north(at('col', 'COUNTA'))], [['', 2 / 3, 1 / 2, 3 / 7]]);
+  close([north(at('grand'))], [[1010 / 3810, 300 / 3810, '', 1310 / 3810]]);
+  close([north(at('row'))], [[1010 / 1310, 300 / 1310, '', 1]]);
+  close([north(at('col'))], [[1010 / 3010, 300 / 700, '', 1310 / 3810]]);
+  close([north(at('col', 'COUNTA'))], [[2 / 3, 1 / 2, '', 3 / 7]]);
   close([north(at('grand', 'SUM', []))], [[1310 / 3810]]);
   close([north(at('grand', 'COUNT', []))], [[3 / 7]]);
   const both = calculate(b, settings(b, { values: [value(TIEN), value(TIEN, 'SUM', 'grand')] }));
@@ -269,7 +269,7 @@ test('sorts by a label or a value and keeps the first groups', async () => {
   close(top(50, false), [['Nam', 2430], ['Bắc', 1310], ['(trống)', 70], ['Tổng', 3810]]);
   close(top(1, false, { filters: [{ field: plain(HANG), keep: true, values: ['Ốc', 'Vít'] }] }), [['Nam', 430], ['Tổng', 430]]);
   const pivoted = top(1, false, { cols: [plain(HANG)] });
-  assert.deepEqual(pivoted.at(-1), ['Tổng', 30, 2000, 400, 2430]);
+  assert.deepEqual(pivoted.at(-1), ['Tổng', 2000, 400, 30, 2430]);
   b.dispose();
 });
 

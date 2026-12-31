@@ -346,7 +346,7 @@ test('works in a shared workbook: others get the pivot and can change it', async
   set(other, 'Columns', 'Hàng');
   assert.equal(ok(other), undefined);
   backend.collabImportDelta(peer.collabExportDelta(backend.collabStateVector()));
-  assert.equal(grid(backend, 1)[1][1], 'Vít');
+  assert.equal(grid(backend, 1)[1][1], 'Đinh');
   peer.undo();
   backend.collabImportDelta(peer.collabExportDelta(backend.collabStateVector()));
   assert.deepEqual(grid(backend, 1), before);

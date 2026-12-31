@@ -637,8 +637,12 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
       for (const [c, value] of cellsOfRow.slice(0, PREVIEW_COLS).entries()) {
         const cell = document.createElement('td');
         cell.textContent = text(value, r, c);
-        if (typeof value === 'number' && c >= spec.rows.length) cell.style.textAlign = 'right';
-        if (r < titleRows(spec)) cell.style.fontWeight = '600';
+        cell.style.minWidth = '64px';
+        const isTitle = r < titleRows(spec);
+        if (c >= spec.rows.length && (isTitle ? r >= Number(spec.cols.length > 0) : typeof value === 'number')) {
+          cell.style.textAlign = 'right';
+        }
+        if (isTitle) cell.style.fontWeight = '600';
         line.append(cell);
       }
       table.append(line);

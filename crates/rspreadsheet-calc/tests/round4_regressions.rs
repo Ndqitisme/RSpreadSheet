@@ -1116,3 +1116,20 @@ fn regression_62_3_eval_overlay_dependents_all_three_cases() {
         assert_eq!(sp_blk.get(&coord(0, 1)), Some(&None));
     }
 }
+
+#[test]
+fn text_is_ordered_by_letters_before_marks() {
+    use rspreadsheet_calc::value::{unicode_cmp_ignore_case, unicode_eq_ignore_case};
+    let sorted = [
+        "", "1", "a", "à", "Áo", "áo dài", "ăn", "âm", "Bắc", "bằng", "co", "cô", "cơ", "d", "Dũng", "đá", "Đinh", "e", "ê", "Nam",
+        "ông", "Quần", "Trung", "ưa", "Vít", "Ý", "图",
+    ];
+    for (i, a) in sorted.iter().enumerate() {
+        for (j, b) in sorted.iter().enumerate() {
+            assert_eq!(unicode_cmp_ignore_case(a, b), i.cmp(&j), "{a} against {b}");
+            assert_eq!(unicode_eq_ignore_case(a, b), i == j);
+        }
+    }
+    assert!(unicode_cmp_ignore_case("Hoà An", "Hoa Bình").is_lt());
+    assert!(unicode_cmp_ignore_case("HOA", "hoa").is_eq());
+}
