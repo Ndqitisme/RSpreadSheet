@@ -15,6 +15,8 @@ const CORE_STUBS = `
 const normalizeSupportedLocale = (raw) =>
   ({ vi: 'vi-VN', en: 'en-US', zh: 'zh-CN' })[String(raw).slice(0, 2).toLowerCase()] ?? String(raw);
 const detectBrowserLocale = () => normalizeSupportedLocale(navigator?.language ?? 'en-US');
+const shortcutText = (text) => text;
+const shortcutTexts = (messages) => messages;
 const formatRangeAddress = (r) => \`R\${r.startRow}C\${r.startCol}:R\${r.endRow}C\${r.endCol}\`;
 `;
 

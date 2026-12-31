@@ -110,6 +110,8 @@ import {
   toggleFormulaReferenceLock,
   tryParseLocaleNumber,
   detectBrowserLocale,
+  shortcutText,
+  shortcutTexts,
   normalizeSupportedLocale,
 } from '../dist/index.js';
 import { CellPrompt } from '../dist/cell-prompt.js';
@@ -8928,7 +8930,7 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
       },
     },
   };
-  Object.assign(sandbox, { normalizeSupportedLocale, detectBrowserLocale, formatRangeAddress });
+  Object.assign(sandbox, { normalizeSupportedLocale, detectBrowserLocale, formatRangeAddress, shortcutText, shortcutTexts });
   sandbox.globalThis = sandbox;
 
   vm.runInNewContext(runnableSrc, sandbox, { filename: 'desktop-bridge.js' });

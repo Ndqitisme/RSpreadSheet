@@ -409,6 +409,8 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
     getChromeMessages: coreMod.getChromeMessages,
     normalizeSupportedLocale: coreMod.normalizeSupportedLocale,
     detectBrowserLocale: coreMod.detectBrowserLocale,
+    shortcutText: coreMod.shortcutText,
+    shortcutTexts: coreMod.shortcutTexts,
     formatRangeAddress: coreMod.formatRangeAddress,
     LanCollabClient,
     __rsWasmMod: {

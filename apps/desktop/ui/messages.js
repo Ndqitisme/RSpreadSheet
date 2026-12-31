@@ -1,6 +1,6 @@
 /** Texts of the desktop user interface: Vietnamese, English and Chinese here, the other languages in `locales/`. */
 
-import { detectBrowserLocale, normalizeSupportedLocale } from '@rspreadsheet/core';
+import { detectBrowserLocale, normalizeSupportedLocale, shortcutTexts } from '@rspreadsheet/core';
 import { tryDesktopProbe } from './util.js';
 
 export const DESKTOP_LOCALE_STORAGE_KEY = 'rs-desktop-locale';
@@ -793,6 +793,8 @@ export const DESKTOP_MESSAGES = {
   },
 };
 
+for (const [code, messages] of Object.entries(DESKTOP_MESSAGES)) DESKTOP_MESSAGES[code] = shortcutTexts(messages);
+
 export async function loadDesktopLocalePack(localeCode) {
   const code = normalizeSupportedLocale(localeCode);
   if (BUILTIN_DESKTOP_LOCALES.has(code) || DESKTOP_MESSAGES[code]) {
@@ -805,7 +807,7 @@ export async function loadDesktopLocalePack(localeCode) {
       inflightDesktopLocaleLoads.delete(code);
       const pack = mod?.default ?? mod?.DESKTOP_LOCALE_PACK ?? null;
       if (pack && typeof pack === 'object') {
-        DESKTOP_MESSAGES[code] = { ...DESKTOP_MESSAGES['en-US'], ...pack };
+        DESKTOP_MESSAGES[code] = { ...DESKTOP_MESSAGES['en-US'], ...shortcutTexts(pack) };
       }
       return DESKTOP_MESSAGES[code] || DESKTOP_MESSAGES['en-US'];
     })

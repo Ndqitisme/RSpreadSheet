@@ -258,6 +258,8 @@ export {
   parseActiveFormulaCall,
   queryFormulaAutocomplete,
   safeRenderIcon,
+  shortcutText,
+  shortcutTexts,
   type ChromeMessages,
 } from './chrome.js';
 

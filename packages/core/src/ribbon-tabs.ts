@@ -8,6 +8,7 @@
  */
 
 import type { IconName } from '@rspreadsheet/theme';
+import { shortcutText } from './chrome.js';
 import { featuresFor } from './features/index.js';
 import {
   PRINT_PAPER_SIZE_OPTIONS,
@@ -39,7 +40,7 @@ function buildHomeClipboardAndFontGroups(
       ],
       [
         painterBtn,
-        h.edits(h.iconBtn('paste', `${msg.tilePaste} (Ctrl+Alt+V)`, () => ctx.onRunFeature('paste-special'), undefined, 'rs-rb-icon-cell')),
+        h.edits(h.iconBtn('paste', shortcutText(`${msg.tilePaste} (Ctrl+Alt+V)`), () => ctx.onRunFeature('paste-special'), undefined, 'rs-rb-icon-cell')),
       ],
     ]),
   ], msg.groupClipboard);

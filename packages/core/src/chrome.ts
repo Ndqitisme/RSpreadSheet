@@ -1746,9 +1746,39 @@ export function formatUnsupportedContentItems(
   return items;
 }
 
+const IS_APPLE = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform ?? '');
+
+/** Writes the key combinations in `text` as Apple keyboards name them, on Apple devices. */
+export function shortcutText(text: string): string {
+  if (!IS_APPLE) return text;
+  return text.replace(/(?:(?:Ctrl|Alt|Shift)\+)+/g, (keys) =>
+    [['Alt', '⌥'], ['Shift', '⇧'], ['Ctrl', '⌘']].map(([key, sign]) => (keys.includes(key!) ? sign : '')).join(''),
+  );
+}
+
+/** Applies {@link shortcutText} to every text of a message table. */
+export function shortcutTexts<T extends object>(messages: T): T {
+  if (!IS_APPLE) return messages;
+  return Object.fromEntries(
+    Object.entries(messages).map(([key, text]) => [key, typeof text === 'string' ? shortcutText(text) : text]),
+  ) as T;
+}
+
 const MERGED_CHROME_MESSAGES_CACHE = new WeakMap<object, ChromeMessages>();
+const APPLE_CHROME_MESSAGES_CACHE = new WeakMap<ChromeMessages, ChromeMessages>();
 
 export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
+  const messages = getWrittenChromeMessages(localeId);
+  if (!IS_APPLE) return messages;
+  let translated = APPLE_CHROME_MESSAGES_CACHE.get(messages);
+  if (!translated) {
+    translated = shortcutTexts(messages);
+    APPLE_CHROME_MESSAGES_CACHE.set(messages, translated);
+  }
+  return translated;
+}
+
+function getWrittenChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
   const code = normalizeSupportedLocale(localeId);
   if (code === 'vi-VN') return VI_VN_MESSAGES;
   if (code === 'zh-CN') return ZH_CN_MESSAGES;

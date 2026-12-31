@@ -1,3 +1,4 @@
+import { shortcutText } from '@rspreadsheet/core';
 import { setElementText, setSelectOptionText } from './util.js';
 
 function setForLabel(forId, text) {
@@ -30,6 +31,8 @@ export function applyStaticTexts(m) {
   setElementText('rs-recent-empty-hint', m.startRecentEmptyHint);
   setElementText('rs-open-other-label', m.startOpenOtherLabel);
   const openOtherBtn = document.getElementById('btn-start-open-other');
+  const openKeys = openOtherBtn?.querySelector?.('kbd');
+  if (openKeys) openKeys.textContent = shortcutText('Ctrl+O');
   if (openOtherBtn) openOtherBtn.title = m.openTitle;
   const startErrorCloseBtn = document.getElementById('btn-start-error-close');
   if (startErrorCloseBtn) {

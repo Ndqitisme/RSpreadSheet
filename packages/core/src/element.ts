@@ -134,6 +134,7 @@ import {
   getFormulaParameterHint,
   queryFormulaAutocomplete,
   safeRenderIcon,
+  shortcutText,
   type ChromeMessages,
 } from './chrome.js';
 import type { FormulaParameterHint } from './formula-catalog.js';
@@ -233,7 +234,7 @@ function syncZoomSelectValue(select: HTMLSelectElement | null | undefined, pct: 
 }
 
 function stripTrailingShortcut(label: string): string {
-  return label.replace(/\s*\((?:Ctrl|Cmd|Shift|Alt)[^)]+\)\s*$/i, '').trim();
+  return label.replace(/\s*\((?:Ctrl|Cmd|Shift|Alt|[⌥⇧⌘])[^)]+\)\s*$/i, '').trim();
 }
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
@@ -7824,7 +7825,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           : '';
       btn.innerHTML =
         `<span class="rs-menu-item-left">${safeRenderIcon(item.icon, 16)}<span>${escapeHtml(item.label)}</span></span>` +
-        `<span class="rs-menu-item-left">${item.shortcut ? `<span class="rs-menu-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${checkMark}</span>`;
+        `<span class="rs-menu-item-left">${item.shortcut ? `<span class="rs-menu-shortcut">${escapeHtml(shortcutText(item.shortcut))}</span>` : ''}${checkMark}</span>`;
       btn.addEventListener('mousedown', (e) => {
         if (this.inputController?.canPointModeAcceptReference()) {
           e.preventDefault();
@@ -9104,7 +9105,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       get userName() {
         return element.controller.localDisplayName;
       },
-      say: (text) => element.sayLocalized(text),
+      say: (text) => shortcutText(element.sayLocalized(text)),
       edit: (change) => {
         const done = element.edit((b) => {
           let result: ReturnType<typeof change> | undefined;
