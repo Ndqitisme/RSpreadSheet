@@ -194,6 +194,9 @@ function resultFormat(data: PivotData, spec: PivotSpec, locale: string, row: num
     : valueFormat(data, values[(col - rows.length) % values.length]!);
 }
 
+/** Under the titles, as in Excel's own style for a pivot table. */
+const TITLE_FILL = '#D9E1F2';
+
 // --- Writing the result -------------------------------------------------------------------------------
 
 /** Formats the result at `at`. A part that is formatted alike is one call. */
@@ -223,7 +226,7 @@ function formatResult(b: SheetBackend, sheet: number, area: CellRange, data: Piv
   const alike = new Set(spec.values.map((value) => valueFormat(data, value))).size === 1;
   if (alike) format(titles, labels, height - titles, width - labels);
   else for (let col = labels; col < width; col += 1) format(titles, col, height - titles, 1);
-  style(0, 0, titles, area.endCol - area.startCol + 1, { bold: true });
+  style(0, 0, titles, area.endCol - area.startCol + 1, { bold: true, bgColor: TITLE_FILL });
   const top = Number(spec.cols.length > 0);
   style(top, labels, titles - top, area.endCol - area.startCol + 1 - labels, { hAlign: 'right' });
   for (let col = area.startCol; col <= Math.min(area.endCol, area.startCol + 100); col += 1) b.autoFitColumn(sheet, col);
@@ -270,7 +273,7 @@ function replace(host: FeatureHost, formula: string, data: PivotData, spec: Pivo
     const styled = alone
       ? { ...area, endRow: area.endRow + SPARE_ROWS, endCol: area.endCol + SPARE_COLS * existing.spec.values.length }
       : area;
-    b.setRangeStyle(sheet, styled, { numberFormatCode: 'General', bold: false, hAlign: 'general' });
+    b.setRangeStyle(sheet, styled, { numberFormatCode: 'General', bold: false, bgColor: null, hAlign: 'general' });
     b.setCellInput(sheet, startRow, startCol, `=${formula}`);
     formatResult(b, sheet, b.getFormulaArea!(sheet, startRow, startCol)!, data, spec, host.locale);
   });

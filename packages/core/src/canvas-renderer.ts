@@ -3266,7 +3266,7 @@ export class CanvasViewportRenderer {
         : this.getVisibleAxes(sheetIdx, contentVersion, metrics, frozenX, frozenY, vw, vh);
     }
 
-    // Pass E: Cell Text, DV List Colored Chips, Spill Ghost Borders, Comment Dots
+    // Pass E: Cell Text, DV List Colored Chips, Comment Dots
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     textState.lastFont = '';
@@ -3278,20 +3278,6 @@ export class CanvasViewportRenderer {
     for (let i = cellStart; i < cellEnd; i++) {
       const cell = frame.readCellStyleInto(i, this.cellScratch);
       const decorated = resolvedLooks?.get(i)?.look;
-
-      if (cell.spillGhost) {
-        ctx.save();
-        ctx.strokeStyle = tokens.accent;
-        ctx.globalAlpha = 0.35;
-        ctx.lineWidth = crispHairlineWidth(dpr);
-        ctx.strokeRect(
-          crispLine(cell.xPx, dpr),
-          crispLine(cell.yPx, dpr),
-          Math.max(0, cell.wPx - 1),
-          Math.max(0, cell.hPx - 1),
-        );
-        ctx.restore();
-      }
 
       if (cell.hasCommentDot) {
         if (textState.lastFillStyle !== tokens.warning) {
