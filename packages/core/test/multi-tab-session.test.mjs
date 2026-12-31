@@ -269,7 +269,6 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
     localStorage: { getItem: () => 'vi-VN', setItem() {} },
     navigator: { language: 'vi-VN' },
     matchMedia: () => ({ matches: false, addEventListener() {} }),
-    confirm: () => true,
     addEventListener() {},
     removeEventListener() {},
     requestAnimationFrame: (cb) => setTimeout(cb, 0),

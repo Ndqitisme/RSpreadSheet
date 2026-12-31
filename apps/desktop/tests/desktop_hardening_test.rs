@@ -385,7 +385,6 @@ function createDomHarness({ isDesktop, pathname = '/index.html', onRpc, onLoadBy
       if (!winListeners.has(ev)) winListeners.set(ev, []);
       winListeners.get(ev).push(fn);
     },
-    confirm: () => true,
     print: () => {},
     requestAnimationFrame: (cb) => { cb(); return 1; },
   };

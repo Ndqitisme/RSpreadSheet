@@ -526,6 +526,33 @@
     </div>
   </dialog>
 
+  <!-- Unsaved Workbook Confirmation (closing a tab or the app); texts are set by desktop-bridge.js -->
+  <dialog id="rs-confirm-dialog" class="rs-dialog rs-confirm-dialog" role="alertdialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-lead confirm-dialog-hint">
+    <div class="rs-dialog-header">
+      <div class="rs-dialog-title-warn">
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+          <path d="M12 9v4M12 17h.01" />
+        </svg>
+        <h2 id="confirm-dialog-title"></h2>
+      </div>
+      <button id="btn-confirm-close" type="button" class="rs-icon-btn">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+    <div class="rs-dialog-body">
+      <p id="confirm-dialog-lead" class="rs-dialog-desc"></p>
+      <ul id="confirm-dialog-list" class="rs-confirm-files"></ul>
+      <p id="confirm-dialog-hint" class="rs-dialog-desc"></p>
+    </div>
+    <div class="rs-dialog-footer">
+      <button id="btn-confirm-cancel" type="button" class="rs-action-btn"></button>
+      <button id="btn-confirm-accept" type="button" class="rs-primary-btn"></button>
+    </div>
+  </dialog>
+
   <!-- About & Support Author Modal (100% offline VietQR NAPAS 247 + Wise / Remitly details) -->
   <dialog id="rs-donate-dialog" class="rs-dialog rs-donate-dialog" aria-labelledby="donate-dialog-title">
     <div class="rs-dialog-header">

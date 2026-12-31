@@ -628,7 +628,7 @@ fn medium_2_browser_colleague_system_print_populates_print_dom_and_supports_esca
     //     verifying `#rs-print-host.innerHTML` contains the Light-Paper vector table AT THE EXACT MOMENT `window.print()` fires!
     // (b) Native Desktop Host mode (`window.ipc.postMessage` present, Dark Mode active)
     //     verifying `Escape` key and `#btn-exit-print-mode` exit `html.rs-print-mode` even when `afterprint` never fires,
-    //     AND verifying `desktop-window-close-requested` flushes the 1.8s debounce timer and invokes `window.confirm`!
+    //     AND verifying `desktop-window-close-requested` flushes the 1.8s debounce timer and opens `#rs-confirm-dialog`!
     let harness_script = r#"
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -724,8 +724,6 @@ function runScenario(isDesktop) {
     focusPrintHostAriaHidden: null,
     printSnapshots: [],
     ipcCalls: [],
-    confirmCalls: [],
-    confirmReturn: false,
   };
 
   for (const id of [
@@ -739,6 +737,8 @@ function runScenario(isDesktop) {
     'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
     'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
     'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
+    'rs-confirm-dialog', 'confirm-dialog-title', 'confirm-dialog-lead', 'confirm-dialog-list', 'confirm-dialog-hint',
+    'btn-confirm-close', 'btn-confirm-cancel', 'btn-confirm-accept',
     'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings'
   ]) {
     makeEl(id);
@@ -813,10 +813,6 @@ function runScenario(isDesktop) {
         htmlContent: ph.innerHTML,
         inPrintMode: docEl.classList.contains('rs-print-mode'),
       });
-    },
-    confirm: (msg) => {
-      state.confirmCalls.push(msg);
-      return state.confirmReturn;
     },
     requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
     DOMParser: class {
@@ -953,7 +949,6 @@ if (deskEnv.docEl.classList.contains('rs-print-mode')) {
 // --- Check C: Medium #3 `desktop-window-close-requested` flushes 1.8s debounce edit immediately & prompts confirm ---
 deskEnv.rsHost.dispatchEvent({ type: 'rs-cell-change', detail: { kind: 'edit' } });
 // Immediately (within < 10 ms, well before the 1800 ms autosaveTimer!) host sends CloseRequested:
-deskEnv.state.confirmReturn = false; // User clicks Cancel first
 deskEnv.win.__RS_DESKTOP_ON_HOST_MESSAGE__({
   type: 'event',
   event: 'desktop-window-close-requested',
@@ -965,12 +960,18 @@ const prepCall = deskEnv.state.ipcCalls.find((c) => c.method === 'app.prepareClo
 if (!prepCall || !prepCall.params.dirty || !prepCall.params.xlsxBase64) {
   throw new Error(`CloseRequested did not flush pending 1.8s debounce snapshot: ${JSON.stringify(prepCall)}`);
 }
-if (deskEnv.state.confirmCalls.length !== 1) {
-  throw new Error(`Expected dirty tab close to prompt window.confirm once, got ${deskEnv.state.confirmCalls.length}`);
+const confirmList = deskEnv.elements.get('confirm-dialog-list');
+if (!deskEnv.elements.get('rs-confirm-dialog').open || confirmList.children.length !== 1) {
+  throw new Error(`Expected closing with one unsaved workbook to open #rs-confirm-dialog listing it, got ${confirmList.outerHTML}`);
 }
+if (deskEnv.state.ipcCalls.some((c) => c.method === 'app.confirmClose')) {
+  throw new Error('app.confirmClose must wait for the answer');
+}
+deskEnv.elements.get('btn-confirm-cancel').click();
+await sleep(10);
 const cancelConfirmCall = deskEnv.state.ipcCalls.find((c) => c.method === 'app.confirmClose');
 if (!cancelConfirmCall || cancelConfirmCall.params.confirm !== false) {
-  throw new Error(`Expected Cancel on window.confirm to send confirm:false, got ${JSON.stringify(cancelConfirmCall)}`);
+  throw new Error(`Expected Cancel to send confirm:false, got ${JSON.stringify(cancelConfirmCall)}`);
 }
 
 console.log('UI_BRIDGE_REGRESSIONS_OK');

@@ -191,12 +191,12 @@ const DESKTOP_MESSAGES = {
     joinSubmit: 'Kết nối phòng',
     dirtyTooltip: 'Có thay đổi chưa lưu',
     closeTabAria: (title) => `Đóng thẻ ${title}`,
-    confirmCloseTab: (title) =>
-      `Bảng tính "${title}" có thay đổi chưa lưu. Đóng thẻ này và bỏ các thay đổi chưa lưu?`,
-    confirmCloseApp: (count, names, extra) =>
-      `Có ${count} bảng tính chưa lưu (${names}${extra}). Bản sao tự động đã được lưu tại thư mục phục hồi. Đóng ứng dụng ngay bây giờ?`,
-    confirmCloseExtra: (n) => ` và ${n} bảng tính khác`,
-    confirmCloseFallback: 'Có thay đổi chưa lưu trong bảng tính. Đóng ứng dụng ngay bây giờ?',
+    closeUnsavedLead: (count) => `Có ${count} bảng tính chưa lưu:`,
+    closeTabTitle: 'Đóng thẻ',
+    closeTabHint: 'Đóng thẻ sẽ xóa các thay đổi chưa lưu và bản sao tự động.',
+    closeTabAccept: 'Đóng và bỏ thay đổi',
+    closeAppTitle: 'Đóng ứng dụng',
+    closeAppHint: 'Bản sao tự động được giữ lại. Mở lại ứng dụng, sau đó bấm "Khôi\u00a0phục" để tiếp tục chỉnh sửa.',
     savedToast: (title) => `Đã lưu "${title}".`,
     defaultWorkbookName: 'bảng tính',
     errSwitchTab: 'Không chuyển được thẻ tài liệu.',
@@ -463,12 +463,12 @@ const DESKTOP_MESSAGES = {
     joinSubmit: 'Join Room',
     dirtyTooltip: 'Unsaved changes',
     closeTabAria: (title) => `Close tab ${title}`,
-    confirmCloseTab: (title) =>
-      `Workbook "${title}" has unsaved changes. Close this tab and discard unsaved changes?`,
-    confirmCloseApp: (count, names, extra) =>
-      `${count} unsaved workbook(s) (${names}${extra}). Autosave copies were written to recovery storage. Close the app now?`,
-    confirmCloseExtra: (n) => ` and ${n} more`,
-    confirmCloseFallback: 'There are unsaved workbook changes. Close the app now?',
+    closeUnsavedLead: (count) => (count === 1 ? '1 unsaved workbook:' : `${count} unsaved workbooks:`),
+    closeTabTitle: 'Close Tab',
+    closeTabHint: 'Closing the tab deletes the unsaved changes and the autosave copy.',
+    closeTabAccept: 'Close and Discard',
+    closeAppTitle: 'Close App',
+    closeAppHint: 'Autosave copies are kept. Reopen the app, then select "Restore" to continue editing.',
     savedToast: (title) => `Saved "${title}".`,
     defaultWorkbookName: 'workbook',
     errSwitchTab: 'Could not switch document tab.',
@@ -734,12 +734,12 @@ const DESKTOP_MESSAGES = {
     joinSubmit: '加入房间',
     dirtyTooltip: '有未保存的更改',
     closeTabAria: (title) => `关闭标签页 ${title}`,
-    confirmCloseTab: (title) =>
-      `工作簿“${title}”有未保存的更改。是否关闭此标签页并放弃未保存更改？`,
-    confirmCloseApp: (count, names, extra) =>
-      `有 ${count} 个工作簿尚未保存（${names}${extra}）。自动副本已写入恢复目录。是否立即关闭应用？`,
-    confirmCloseExtra: (n) => ` 等另外 ${n} 个工作簿`,
-    confirmCloseFallback: '当前工作簿有未保存的更改。是否立即关闭应用？',
+    closeUnsavedLead: (count) => `有 ${count} 个工作簿尚未保存：`,
+    closeTabTitle: '关闭标签页',
+    closeTabHint: '关闭标签页将删除未保存的更改和自动副本。',
+    closeTabAccept: '关闭并放弃更改',
+    closeAppTitle: '关闭应用',
+    closeAppHint: '自动副本将保留。重新打开应用，然后点击“恢复”以继续编辑。',
     savedToast: (title) => `已保存“${title}”。`,
     defaultWorkbookName: '工作簿',
     errSwitchTab: '无法切换文档标签页。',
@@ -1089,6 +1089,7 @@ async function bootstrap() {
   const printPreviewFrame = document.getElementById('rs-print-preview-frame');
   const saveWarningDialog = document.getElementById('rs-save-warning-dialog');
   const saveWarningList = document.getElementById('save-warning-list');
+  const confirmDialog = document.getElementById('rs-confirm-dialog');
   const localeSelectEl = document.getElementById('rs-locale-select');
   const startScreenEl = document.getElementById('rs-start-screen');
   const recentListEl = document.getElementById('rs-recent-list');
@@ -1168,6 +1169,7 @@ async function bootstrap() {
   let disposedTabEngineCount = 0;
   let activeSaveWarningReport = null;
   let activeSaveWarningCancel = null;
+  let settleCloseConfirm = null;
   let inFlightRecoveryUpload = null; // { tabId, seq, versionAtExport, editSeqAtExport, controller, promise }
 
   /**
@@ -1264,6 +1266,7 @@ async function bootstrap() {
       lanDialog?.open ||
       printDialog?.open ||
       saveWarningDialog?.open ||
+      confirmDialog?.open ||
       donateDialog?.open ||
       document.getElementById('rs-join-lan-dialog')?.open
     ) {
@@ -2425,6 +2428,43 @@ async function bootstrap() {
     });
   }
 
+  /** Asks before closing unsaved workbooks. Closing the window while a tab is being asked about replaces that question. */
+  function confirmCloseUnsaved(unsavedTabs, { title, hint, accept, discards }) {
+    settleCloseConfirm?.(false);
+    setElementText('confirm-dialog-title', title);
+    setElementText('confirm-dialog-lead', l10n().closeUnsavedLead(unsavedTabs.length));
+    setElementText('confirm-dialog-hint', hint);
+    setElementText('btn-confirm-cancel', l10n().cancel);
+    setElementText('btn-confirm-accept', accept);
+    document.getElementById('btn-confirm-close').setAttribute('aria-label', l10n().closeDialogAria);
+    const list = document.getElementById('confirm-dialog-list');
+    list.innerHTML = '';
+    for (const { tabId, title: fileName } of unsavedTabs) {
+      const badge = document.createElement('span');
+      badge.className = 'rs-tab-badge';
+      badge.textContent = tabs.find((t) => t.tabId === tabId)?.formatBadge || 'XLSX';
+      const name = document.createElement('span');
+      name.className = 'rs-confirm-file-name';
+      name.textContent = fileName;
+      name.title = fileName;
+      const item = document.createElement('li');
+      item.append(badge, name);
+      list.appendChild(item);
+    }
+    const acceptBtn = document.getElementById('btn-confirm-accept');
+    acceptBtn.className = discards ? 'rs-danger-btn' : 'rs-primary-btn';
+
+    return new Promise((resolve) => {
+      settleCloseConfirm = (accepted) => {
+        settleCloseConfirm = null;
+        if (confirmDialog.open) confirmDialog.close();
+        resolve(accepted);
+      };
+      confirmDialog.showModal();
+      (discards ? document.getElementById('btn-confirm-cancel') : acceptBtn).focus();
+    });
+  }
+
   function showToast(message, tone = 'info', durationMs = 3800) {
     if (!toastEl) return;
     if (toastTimer) clearTimeout(toastTimer);
@@ -3495,7 +3535,12 @@ async function bootstrap() {
     const tab = tabs.find((t) => t.tabId === targetTabId);
     const tabIsDirty = Boolean(tab && (tab.dirty || isTabDirtyByEditSeq(targetTabId)));
     if (tab && tabIsDirty) {
-      const ok = window.confirm(l10n().confirmCloseTab(tab.title));
+      const ok = await confirmCloseUnsaved([tab], {
+        title: l10n().closeTabTitle,
+        hint: l10n().closeTabHint,
+        accept: l10n().closeTabAccept,
+        discards: true,
+      });
       if (!ok) {
         focusMountedSpreadsheetGrid();
         return;
@@ -3781,17 +3826,13 @@ async function bootstrap() {
       const dirtyList = Array.isArray(prep?.dirtyTabs)
         ? prep.dirtyTabs
         : tabs.filter((t) => t.dirty || isTabDirtyByEditSeq(t.tabId));
-      const previewNames = dirtyList
-        .slice(0, 3)
-        .map((t) => `"${t.title}"`)
-        .join(', ');
-      const extraSuffix =
-        dirtyList.length > 3 ? l10n().confirmCloseExtra(dirtyList.length - 3) : '';
-      const confirmed = window.confirm(
-        l10n().confirmCloseApp(dirtyList.length, previewNames, extraSuffix),
-      );
+      const confirmed = await confirmCloseUnsaved(dirtyList, {
+        title: l10n().closeAppTitle,
+        hint: l10n().closeAppHint,
+        accept: l10n().closeAppTitle,
+      });
       await callHostRpc('app.confirmClose', {
-        confirm: Boolean(confirmed),
+        confirm: confirmed,
         discardRecovery: false,
       });
       if (!confirmed) {
@@ -3799,10 +3840,16 @@ async function bootstrap() {
       }
     } catch {
       await tryAsyncBestEffort(async () => {
-        const anyDirty = tabs.some((t) => t.dirty || isTabDirtyByEditSeq(t.tabId));
-        const ok = !anyDirty || window.confirm(l10n().confirmCloseFallback);
+        const dirtyList = tabs.filter((t) => t.dirty || isTabDirtyByEditSeq(t.tabId));
+        const ok =
+          dirtyList.length === 0 ||
+          (await confirmCloseUnsaved(dirtyList, {
+            title: l10n().closeAppTitle,
+            hint: '',
+            accept: l10n().closeAppTitle,
+          }));
         await callHostRpc('app.confirmClose', {
-          confirm: Boolean(ok),
+          confirm: ok,
           discardRecovery: false,
         });
       });
@@ -5457,6 +5504,7 @@ async function bootstrap() {
     lanDialog,
     printDialog,
     saveWarningDialog,
+    confirmDialog,
     donateDialog,
     document.getElementById('rs-join-lan-dialog'),
   ]) {
@@ -5466,6 +5514,16 @@ async function bootstrap() {
       });
     });
   }
+
+  document.getElementById('btn-confirm-accept')?.addEventListener('click', () => settleCloseConfirm?.(true));
+  for (const id of ['btn-confirm-cancel', 'btn-confirm-close']) {
+    document.getElementById(id)?.addEventListener('click', () => settleCloseConfirm?.(false));
+  }
+  // Chromium skips `cancel` and only fires `close` when Esc is pressed before any other input in the page.
+  // The event is queued, so the dialog can already be open again for the next question.
+  confirmDialog?.addEventListener('close', () => {
+    if (!confirmDialog.open) settleCloseConfirm?.(false);
+  });
 
   document.getElementById('btn-lan-start')?.addEventListener('click', () => void handleLanStart());
   document.getElementById('btn-lan-stop')?.addEventListener('click', () => void handleLanStop());

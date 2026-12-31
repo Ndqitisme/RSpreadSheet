@@ -841,7 +841,6 @@ const win = {
   dispatchWindowEvent: (evObj) => {
     for (const fn of (winListeners.get(evObj.type) || [])) fn(evObj);
   },
-  confirm: () => true,
   requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
   setTimeout,
   clearTimeout,
@@ -1548,7 +1547,6 @@ const win = {
     if (!winListeners.has(ev)) winListeners.set(ev, []);
     winListeners.get(ev).push(fn);
   },
-  confirm: () => true,
   requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
   setTimeout,
   clearTimeout,

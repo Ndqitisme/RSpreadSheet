@@ -1440,6 +1440,67 @@ body {
   color: var(--rs-text-secondary);
 }
 
+.rs-confirm-dialog {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.rs-confirm-dialog .rs-dialog-header,
+.rs-confirm-dialog .rs-dialog-footer {
+  padding: 14px 20px;
+}
+
+.rs-confirm-dialog .rs-dialog-body {
+  display: grid;
+  gap: 12px;
+}
+
+.rs-confirm-dialog .rs-dialog-desc {
+  margin: 0;
+}
+
+.rs-confirm-dialog .rs-dialog-desc:empty {
+  display: none;
+}
+
+.rs-confirm-dialog .rs-dialog-footer button {
+  min-width: 88px;
+}
+
+.rs-confirm-files {
+  margin: 0;
+  padding: 0;
+  max-height: 167px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rs-border-strong) transparent;
+  list-style: none;
+  border: 1px solid var(--rs-border);
+  border-radius: var(--rs-radius-md, 8px);
+  background-color: var(--rs-bg-subtle);
+}
+
+.rs-confirm-files li {
+  height: 36px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 36px of content plus the divider, so every row has the same pitch */
+.rs-confirm-files li + li {
+  height: 37px;
+  border-top: 1px solid var(--rs-border);
+}
+
+.rs-confirm-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
 .rs-dialog-footer {
   padding: 12px 20px 16px;
   border-top: 1px solid var(--rs-border);

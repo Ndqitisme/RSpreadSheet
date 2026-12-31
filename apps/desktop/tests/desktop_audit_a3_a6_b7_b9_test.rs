@@ -848,13 +848,21 @@ for (const id of [
   'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'lan-inactive-panel', 'lan-active-panel', 'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
   'rs-print-preview-frame', 'save-warning-list',
+  'confirm-dialog-title', 'confirm-dialog-lead', 'confirm-dialog-list', 'confirm-dialog-hint',
+  'btn-confirm-close', 'btn-confirm-cancel', 'btn-confirm-accept',
   'rs-locale-select', 'rs-start-screen', 'rs-recent-list', 'rs-recent-empty',
   'rs-template-grid', 'btn-template-gallery', 'btn-start-back', 'btn-start-donate',
   'donate-vietqr-box', 'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings'
 ]) makeEl(id);
 
+/** Presses Ctrl+W and discards the unsaved changes if the app asks about them. */
+function closeCurrentTab() {
+  win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 'w', preventDefault() {} });
+  if (elements.get('rs-confirm-dialog').open) elements.get('btn-confirm-accept').click();
+}
+
 for (const dlgId of [
-  'rs-lan-dialog', 'rs-print-dialog', 'rs-join-lan-dialog', 'rs-save-warning-dialog', 'rs-donate-dialog'
+  'rs-lan-dialog', 'rs-print-dialog', 'rs-join-lan-dialog', 'rs-save-warning-dialog', 'rs-donate-dialog', 'rs-confirm-dialog'
 ]) makeEl(dlgId, 'dialog');
 
 const rsHost = elements.get('rs-host');
@@ -924,7 +932,6 @@ let pendingSwitchResolver = null;
 let forceSharedBufferSwitchForTab = null;
 let delayCloseDelivery = false;
 let delayedCloseBytesDispatch = null;
-let confirmPrompts = [];
 const webviewListeners = new Map();
 
 function bumpHostMutationSeq(tid, explicitSeq) {
@@ -1244,10 +1251,6 @@ const win = {
   dispatchWindowEvent: (evObj) => {
     for (const fn of (winListeners.get(evObj.type) || [])) fn(evObj);
   },
-  confirm: (msg) => {
-    confirmPrompts.push(msg);
-    return true;
-  },
   requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
   setTimeout,
   clearTimeout,
@@ -1371,7 +1374,7 @@ if (rsHost.backend.cells.get('0:0:0') !== 'NEW_DISK_VERSION_V2') {
   throw new Error(`B9: discarding conflicted draft should open updated disk file, got ${rsHost.backend.cells?.get?.('0:0:0')}`);
 }
 // Close `Conflict.xlsx` tab to start clean for A6a
-win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 'w', preventDefault() {} });
+closeCurrentTab();
 await sleep(25);
 
 // --- CHECK A6(a): Creating workbook from template immediately seeds full base snapshot into recovery! ---
@@ -1385,8 +1388,7 @@ if (!tplRecovery || Object.keys(tplRecovery.baseCells || {}).length !== 46) {
   throw new Error(`A6a: Template creation MUST immediately seed all 46 template cells into crash recovery! Got ${JSON.stringify(tplRecovery)}`);
 }
 // Close template tab
-confirmPrompts.length = 0;
-win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 'w', preventDefault() {} });
+closeCurrentTab();
 await sleep(25);
 
 // --- CHECK A3 & A5: Cold tab B + Mounted tab C -> Close C -> Press Ctrl+S BEFORE B hydrates! ---
@@ -1450,7 +1452,7 @@ if (rsHost.backend.cells.get('0:0:0') !== 'DATA_OF_C') {
 
 // Now close Tab C with delayed delivery for Tab B, and IMMEDIATELY press `Ctrl+S` while B has NOT hydrated!
 delayCloseDelivery = true;
-win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 'w', preventDefault() {} });
+closeCurrentTab();
 await sleep(25);
 // At this exact moment: Tab C is closed, `selectedTabId === coldBId`, and Tab B's bytes have NOT arrived yet!
 win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 's', preventDefault() {} });
@@ -1508,7 +1510,7 @@ win.__RS_DESKTOP_ON_HOST_MESSAGE__({
 });
 await sleep(25);
 // Close Tab D, back on Tab B (which is dirty!)
-win.dispatchWindowEvent({ type: 'keydown', ctrlKey: true, key: 'w', preventDefault() {} });
+closeCurrentTab();
 await sleep(25);
 
 // --- CHECK C-1 & A4 (JS side): Uncommitted draft auto-committed on Ctrl+S + Typing DURING in-flight save! ---
@@ -1535,7 +1537,6 @@ if (diskFiles.get('C:\\Docs\\FileB.xlsx').cells['0:0:0'] !== 'COMMITTED_ON_CTRL_
   throw new Error(`C-1 FAILURE: Uncommitted cell edit was not committed before Ctrl+S! Disk=${JSON.stringify(diskFiles.get('C:\\Docs\\FileB.xlsx'))}`);
 }
 // 2) Tab B MUST STILL BE DIRTY because `TYPED_WHILE_SAVING` happened after `savingSeq`!
-confirmPrompts.length = 0;
 const bTabDom = elements.get('rs-doc-tabs').children.find((b) => b.dataset.tabId === String(coldBId));
 const hasDirtyDot = bTabDom?.children?.some((c) => c.className === 'rs-tab-dirty');
 if (!hasDirtyDot || !hostTabs.find((t) => t.tabId === coldBId).dirty) {
@@ -1730,6 +1731,7 @@ if (
 const fCloseBtn = elements.get('rs-doc-tabs').children.find((b) => b.dataset.tabId === String(fTabId))
   .children.find((c) => c.className === 'rs-tab-close');
 fCloseBtn.click();
+elements.get('btn-confirm-accept').click();
 await sleep(25);
 win.__RS_DESKTOP_ON_HOST_MESSAGE__({
   type: 'event',

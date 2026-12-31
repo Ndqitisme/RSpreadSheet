@@ -905,7 +905,6 @@ const win = {
   dispatchWindowEvent: (evObj) => {
     for (const fn of (winListeners.get(evObj.type) || [])) fn(evObj);
   },
-  confirm: () => true,
   requestAnimationFrame: (cb) => { setTimeout(cb, 0); return 1; },
   requestIdleCallback: (cb) => setTimeout(() => cb({ didTimeout: false, timeRemaining: () => 50 }), 0),
   cancelIdleCallback: (id) => clearTimeout(id),

@@ -8871,7 +8871,6 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   };
   sandbox.window = {
     location: { protocol: 'file:', pathname: '/', search: '' },
-    confirm: () => true,
     addEventListener: (type, fn) => {
       if (!listeners.win.has(type)) listeners.win.set(type, new Set());
       listeners.win.get(type).add(fn);

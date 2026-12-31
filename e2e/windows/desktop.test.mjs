@@ -23,6 +23,14 @@ const tabMounted = (page) =>
     return d.mountedTabId !== null && d.mountedTabId === d.selectedTabId && !d.isHydrating;
   });
 
+const confirmDialog = (page) => page.locator('#rs-confirm-dialog');
+
+/** Closes a tab and discards its unsaved changes. */
+async function closeUnsavedTab(page, index) {
+  await page.locator('.rs-doc-tab').nth(index).locator('.rs-tab-close').click();
+  await confirmDialog(page).locator('#btn-confirm-accept').click();
+}
+
 test('an edit marks the workbook as unsaved and survives a crash', async (t) => {
   assert.ok(existsSync(exe), 'run `cargo build -p rspreadsheet-desktop` first (expects target/debug/rspreadsheet.exe)');
   const data = dataDir('desktop');
@@ -85,7 +93,6 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   assert.ok(existsSync(targetExe), `expected desktop executable at ${targetExe}`);
   const data = dataDir('desktop-bugs-1234');
   const s = await startApp(t, `"${targetExe}"`, data);
-  s.page.on('dialog', (d) => d.accept());
   await s.page.waitForTimeout(400);
 
   // --- Bug 3 & Bug 4 baseline checks in real Windows WebView2 (DirectWrite / Skia) ---
@@ -237,7 +244,7 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
     () => document.querySelectorAll('.rs-doc-tab')[1]?.getAttribute('aria-selected') === 'true',
   );
   assert.equal(await s.show(1, 1), 'Dữ liệu Tab 2');
-  await s.page.locator('.rs-doc-tab').nth(1).locator('.rs-tab-close').click();
+  await closeUnsavedTab(s.page, 1);
   await s.page.waitForFunction(() => document.querySelectorAll('.rs-doc-tab').length === 1);
   const disposedAfterClose = await s.page.evaluate(
     () => window.__rsGetMultiTabDiagnostics().disposedTabEngineCount,
@@ -249,6 +256,57 @@ test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Ta
   );
   assert.equal(await s.show(0, 0), 'Mã đơn', 'closing Tab 2 returns to live Tab 1 with 0 reload');
   assert.equal(await s.show(3, 2), '0003', 'Tab 1 Flash Fill results remain intact');
+});
+
+test('closing an unsaved tab or the window asks inside the app, and every way out of the question keeps the workbook', async (t) => {
+  const s = await startApp(t, `"${exe}"`, dataDir('desktop-confirm-close'));
+  const native = [];
+  s.page.on('dialog', (d) => {
+    native.push(d.message());
+    void d.dismiss();
+  });
+  const dialog = confirmDialog(s.page);
+  const title = dialog.locator('#confirm-dialog-title');
+  const closeWindow = () =>
+    s.page.evaluate(() =>
+      window.__RS_DESKTOP_ON_HOST_MESSAGE__({ type: 'event', event: 'desktop-window-close-requested', payload: {} }),
+    );
+  await tabMounted(s.page);
+  await s.click(0, 0);
+  await s.type('chưa lưu');
+
+  for (const leave of [
+    () => s.keys.press('Escape'),
+    () => s.keys.press('Enter'), // discarding is never the default
+    () => dialog.locator('#btn-confirm-close').click(),
+  ]) {
+    await s.keys.press('Control+w');
+    await dialog.waitFor();
+    await leave();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await s.show(0, 0), 'chưa lưu');
+  }
+
+  await s.keys.press('Control+w');
+  await dialog.waitFor();
+  assert.equal(await title.textContent(), 'Đóng thẻ');
+  await closeWindow();
+  await s.page.waitForFunction(() => document.getElementById('confirm-dialog-title').textContent === 'Đóng ứng dụng');
+  assert.ok(await dialog.isVisible(), 'closing the window replaces the question about the tab');
+  // Without a prior key or click Chromium closes the dialog without a `cancel` event.
+  await dialog.evaluate((el) => el.close());
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await s.show(0, 0), 'chưa lưu');
+
+  await closeWindow();
+  await dialog.waitFor();
+  assert.deepEqual(await dialog.locator('.rs-confirm-file-name').allTextContents(), ['Bảng tính 1.xlsx']);
+  await dialog.locator('#btn-confirm-cancel').click();
+  await dialog.waitFor({ state: 'hidden' });
+
+  await closeUnsavedTab(s.page, 0);
+  await s.page.waitForFunction(() => document.querySelectorAll('.rs-doc-tab').length === 0);
+  assert.deepEqual(native, []);
 });
 
 test('opening a file twice reads it once, and opening an open file keeps its unsaved edits', async (t) => {
@@ -291,7 +349,6 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
 
   // 1. Cold startup without CLI files: 0 tabs, 0 WASM engines loaded, Start Screen & 8 mini-grid cards visible
   const s = await startApp(t, `"${targetExe}"`, data, { stayOnStartScreen: true });
-  s.page.on('dialog', (d) => d.accept());
 
   const coldState = await s.page.evaluate(() => {
     const diag = window.__rsGetMultiTabDiagnostics();
@@ -386,7 +443,7 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
   // 5. Close Tab 2 and Tab 1 -> returns cleanly to 0-tab Start Screen with 0 live WASM engines & Recent entry!
   await s.page.locator('.rs-doc-tab').nth(1).locator('.rs-tab-close').click();
   await s.page.waitForFunction(() => document.querySelectorAll('#rs-doc-tabs .rs-doc-tab').length === 1);
-  await s.page.locator('.rs-doc-tab').nth(0).locator('.rs-tab-close').click();
+  await closeUnsavedTab(s.page, 0);
   await s.page.waitForFunction(
     () =>
       document.querySelectorAll('#rs-doc-tabs .rs-doc-tab').length === 0 &&
