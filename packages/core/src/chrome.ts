@@ -5496,25 +5496,6 @@ export function buildSpreadsheetShadowCss(): string {
   50% { opacity: 0.55; }
 }
 
-/* 1280px..1360px compact density preserving exact Row 1 == Row 2 matrix parity (220px == 220px) */
-@media (max-width: 1360px) {
-  .rs-rb-sep {
-    margin: 0 6px;
-  }
-  .rs-btn.rs-rb-tile {
-    min-width: 46px;
-    padding: 6px 5px;
-  }
-  .rs-select.rs-rb-font-family {
-    width: 104px;
-  }
-  .rs-btn.rs-rb-swatch {
-    width: 28px;
-    min-width: 28px;
-    padding: 2px 3px;
-  }
-}
-
 /* Touch targets & iOS Safari zoom prevention (Mobile 44x44px hit targets) */
 @media (pointer: coarse) {
   .rs-btn,
