@@ -223,6 +223,7 @@ async function buildViewerJs() {
     entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'index.ts')],
     outfile: path.join(VIEWER_DIST_DIR, 'index.js'),
     format: 'esm',
+    external: ['./rspreadsheet-*.js'],
     platform: 'neutral',
     mainFields: ['module', 'main'],
   });

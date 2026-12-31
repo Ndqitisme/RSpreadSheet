@@ -129,6 +129,7 @@ let defaultBaseUrl = '';
 let defaultWasmGzUrl = '';
 let defaultWasmRawUrl = '';
 let registeredPkgLoader: (() => Promise<ViewerPkgGlue>) | null = null;
+let lazyChunks: LazyChunks | null = null;
 
 let viewerRuntimeGeneration = 0;
 let cachedBinding: ViewerWasmBinding | null = null;
@@ -144,6 +145,18 @@ export function setDefaultAssetBaseUrl(url: string): void {
 export function setDefaultWasmAssetUrls(gzUrl: string, rawUrl: string): void {
   if (gzUrl) defaultWasmGzUrl = gzUrl;
   if (rawUrl) defaultWasmRawUrl = rawUrl;
+}
+
+/** The parts loaded on demand, when a bundler has packed them with the page. */
+export interface LazyChunks {
+  charts(): Promise<{ drawChart: DrawChart }>;
+  xls(): Promise<{ convertXlsToXlsx(bytes: Uint8Array): Promise<Uint8Array> }>;
+  full(): Promise<{ recalculateXlsx(bytes: Uint8Array): Promise<Uint8Array> }>;
+}
+
+/** Registers bundler-resolvable lazy chunks. A `baseUrl` or loader URL given by the page comes first. */
+export function registerLazyChunks(chunks: LazyChunks): void {
+  lazyChunks = chunks;
 }
 
 /** Registers the viewer WASM JS glue provider (inlined in IIFE or relative import in ESM). */
@@ -355,6 +368,7 @@ export async function lazyConvertXlsToXlsx(
   return lazyConvertXlsToXlsxShared({
     ole2Bytes,
     loaderUrl,
+    importLoader: options.baseUrl || options.xlsLoaderUrl ? undefined : lazyChunks?.xls,
     customConverter: options.xlsConverter,
     getCached: () => cachedXlsConverter,
     setCached: (fn) => {
@@ -371,6 +385,7 @@ export async function lazyConvertXlsToXlsx(
 
 /** Loads the chart painter, when the first chart comes into view. */
 export async function lazyLoadChartPainter(options: { readonly baseUrl?: string; readonly chartsUrl?: string } = {}): Promise<DrawChart> {
+  if (lazyChunks && !options.baseUrl && !options.chartsUrl) return (await lazyChunks.charts()).drawChart;
   const url = options.chartsUrl
     ? resolveUrlAgainstPage(options.chartsUrl)
     : `${resolveAssetBaseUrl(options.baseUrl)}${CHARTS_JS_NAME}`;
@@ -400,7 +415,8 @@ export async function lazyRecalculateUncachedXlsx(
       ? resolveUrlAgainstPage(options.fullLoaderUrl)
       : `${base}${FULL_LOADER_JS_NAME}`;
     try {
-      const mod = (await dynamicImportRuntime([loaderUrl])) as {
+      const bundled = options.baseUrl || options.fullLoaderUrl ? undefined : lazyChunks?.full;
+      const mod = (await (bundled ? bundled() : dynamicImportRuntime([loaderUrl]))) as {
         recalculateXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
       };
       if (typeof mod.recalculateXlsx === 'function') {

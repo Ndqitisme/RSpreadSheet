@@ -24,6 +24,12 @@ interface ResettableWasmPkg {
 }
 
 let initPromise: Promise<void> | null = null;
+let wasmUrls: readonly [gz: string, raw: string] | null = null;
+
+/** For a bundler, which renames the `.wasm` files. Without it they are next to this script. */
+export function setWasmUrls(gzUrl: string, rawUrl: string): void {
+  wasmUrls = [gzUrl, rawUrl];
+}
 
 function resetXlsRuntime(): void {
   initPromise = null;
@@ -38,10 +44,8 @@ async function ensureXlsReady(): Promise<void> {
   if (!initPromise) {
     const run = (async () => {
       const base = new URL('./', import.meta.url).href;
-      const bytes = await fetchWasmBinary(
-        `${base}${XLS_WASM_GZ_NAME}`,
-        `${base}${XLS_WASM_RAW_NAME}`,
-      );
+      const [gzUrl, rawUrl] = wasmUrls ?? [`${base}${XLS_WASM_GZ_NAME}`, `${base}${XLS_WASM_RAW_NAME}`];
+      const bytes = await fetchWasmBinary(gzUrl, rawUrl);
       await xlsPkg.default({ module_or_path: bytes });
     })().catch((err) => {
       if (initPromise === run) {

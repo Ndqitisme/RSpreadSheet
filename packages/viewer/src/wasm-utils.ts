@@ -291,19 +291,21 @@ export interface LazyXlsConversionErrorFactory {
 export async function lazyConvertXlsToXlsxShared(params: {
   readonly ole2Bytes: Uint8Array;
   readonly loaderUrl: string;
+  /** Used instead of `loaderUrl` when a bundler has packed the loader with the page. */
+  readonly importLoader?: () => Promise<unknown>;
   readonly customConverter?: (bytes: Uint8Array) => Promise<Uint8Array>;
   readonly getCached: () => ((bytes: Uint8Array) => Promise<Uint8Array>) | null;
   readonly setCached: (fn: (bytes: Uint8Array) => Promise<Uint8Array>) => void;
   readonly errors: LazyXlsConversionErrorFactory;
 }): Promise<Uint8Array> {
-  const { ole2Bytes, loaderUrl, customConverter, getCached, setCached, errors } = params;
+  const { ole2Bytes, loaderUrl, importLoader, customConverter, getCached, setCached, errors } = params;
   if (customConverter) {
     return customConverter(ole2Bytes);
   }
   let converter = getCached();
   if (!converter) {
     try {
-      const mod = (await dynamicImportRuntime([loaderUrl])) as {
+      const mod = (await (importLoader ? importLoader() : dynamicImportRuntime([loaderUrl]))) as {
         convertXlsToXlsx?: (bytes: Uint8Array) => Promise<Uint8Array>;
       };
       if (typeof mod.convertXlsToXlsx === 'function') {
