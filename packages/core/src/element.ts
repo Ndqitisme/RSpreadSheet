@@ -3103,7 +3103,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         focusGrid: () => this.mirrorEl?.focus({ preventScroll: true }),
       });
       this.outlineGutter.update();
-    });
+    }, true);
   }
 
   private rebindRuntimeControllers(): void {

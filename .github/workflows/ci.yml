@@ -240,10 +240,7 @@ jobs:
 
       - name: Temporary pictures
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: shots
-          path: ${{ runner.temp }}/shots
+        run: cd "$RUNNER_TEMP/shots" && echo SHOTS-BEGIN && tar cz *.jpg | base64 -w 3000 && echo && echo SHOTS-END
 
       - name: Install the packed packages into an empty project
         run: pnpm --filter rspreadsheet-e2e run consumer

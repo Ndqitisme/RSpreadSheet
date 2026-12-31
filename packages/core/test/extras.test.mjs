@@ -45,3 +45,19 @@ test('a failed load is told to the user and tried again', async () => {
   assert.equal(ran, 1);
   assert.equal(h.told.length, 1);
 });
+
+test('Escape calls off a command that is still loading, and nothing else', async () => {
+  setExtrasLoader(async () => extras);
+  const page = new EventTarget();
+  globalThis.document = page;
+  try {
+    const ran = [];
+    withExtras(host(), () => ran.push('command'));
+    withExtras(host(), () => ran.push('kept'), true);
+    page.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' }));
+    await settle();
+    assert.deepEqual(ran, ['kept']);
+  } finally {
+    delete globalThis.document;
+  }
+});

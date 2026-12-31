@@ -22,7 +22,7 @@ async function openWithData(t, options) {
     s.host.evaluate((el) =>
       el.backend
         .getSheetDrawings(0)
-        .filter((d) => d.chart)
+        .filter((d) => d.chart && !d.hidden)
         .map((d) => ({ id: d.id, x: d.xPx, y: d.yPx, w: d.wPx, h: d.hPx, xml: JSON.parse(el.backend.getChart(0, d.id)).xml })),
     );
   /** A point within the first chart, from its corner. */
