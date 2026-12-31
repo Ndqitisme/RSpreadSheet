@@ -286,6 +286,69 @@ pub(super) fn same_class(a: Option<char>, b: Option<char>) -> bool {
     }
 }
 
+/// Words for the legal form of a company, which come first in Vietnamese and last in English.
+const FIRM_FIRST: [&str; 14] = [
+    "tong cong ty",
+    "cong ty",
+    "cty",
+    "ctcp",
+    "tap doan",
+    "doanh nghiep tu nhan",
+    "dntn",
+    "trach nhiem huu han",
+    "tnhh",
+    "co phan",
+    "cp",
+    "mot thanh vien",
+    "mtv",
+    "hop danh",
+];
+const FIRM_LAST: [&str; 14] = [
+    "incorporated",
+    "inc",
+    "corporation",
+    "corp",
+    "company",
+    "co",
+    "limited",
+    "ltd",
+    "llc",
+    "llp",
+    "plc",
+    "gmbh",
+    "jsc",
+    "&",
+];
+
+/// Where the name of a company stands in `text`, without its legal form.
+pub(super) fn firm_name(text: &str) -> Option<Span> {
+    let words = class_runs(text, Class::NotSpace);
+    let keys: Vec<String> = words
+        .iter()
+        .map(|&(from, to)| {
+            let word = text[from..to].trim_matches(|c: char| matches!(c, '.' | ','));
+            fold_key(word)
+        })
+        .collect();
+    let (mut first, mut end) = (0, words.len());
+    // The number of words of a legal form at the start of `keys`.
+    let form = |keys: &[String]| {
+        FIRM_FIRST.iter().find_map(|form| {
+            let len = form.split(' ').count();
+            let same = keys.len() > len && form.split(' ').zip(keys).all(|(a, b)| a == b);
+            same.then_some(len)
+        })
+    };
+    while let Some(len) = form(&keys[first..end]) {
+        first += len;
+    }
+    while end > first + 1 && FIRM_LAST.contains(&keys[end - 1].as_str()) {
+        end -= 1;
+    }
+    let (from, to) = (words.get(first)?.0, words.get(end.checked_sub(1)?)?.1);
+    Some((from, from + text[from..to].trim_end_matches(',').len()))
+}
+
 /// Digits of a Vietnamese phone number without `0`, `84` or `+84` in front.
 pub(super) fn phone_core(text: &str) -> Option<String> {
     if text.len() > 40 || text.chars().any(char::is_alphabetic) {
@@ -300,7 +363,8 @@ pub(super) fn phone_core(text: &str) -> Option<String> {
 }
 
 /// How a text is written, with the length of its words and numbers left out: `W (N)` for both
-/// `Green Bay (2)` and `Hà Nội (15)`. `X` is a word with letters and digits in it.
+/// `Green Bay (2)` and `Hà Nội (15)`. `X` is a word with letters and digits in it, and `C` one in
+/// capitals, like a code.
 pub(super) fn form(text: &str) -> String {
     let text = text.trim();
     let mut form: Vec<char> = Vec::new();
@@ -316,7 +380,8 @@ pub(super) fn form(text: &str) -> String {
         let mark = match digits {
             0 => 'W',
             n if n == run.len() => 'N',
-            _ => 'X',
+            _ if run.chars().any(char::is_lowercase) => 'X',
+            _ => 'C',
         };
         let between = &text[end..from];
         end = to;
@@ -341,6 +406,15 @@ pub(super) fn form(text: &str) -> String {
     }
     form.extend(marks(&text[end..]));
     form.into_iter().collect()
+}
+
+/// Whether a text of the form `b` can stand among texts of the form `a`. The next code after `39V`
+/// and `AI7` can be `VDB` or `264`.
+pub(super) fn same_form(a: &str, b: &str) -> bool {
+    a.chars().count() == b.chars().count()
+        && a.chars()
+            .zip(b.chars())
+            .all(|(a, b)| a == b || a == 'C' && matches!(b, 'W' | 'N'))
 }
 
 /// Kind of value a text is, for noticing outputs that are not like the examples.
@@ -392,6 +466,21 @@ mod tests {
         );
         assert_eq!(compose("Đặng"), "Đặng");
         assert_eq!(fold_accents("Đặng Thị Ứng"), "Dang Thi Ung");
+    }
+
+    #[test]
+    fn legal_forms_are_left_out() {
+        for (text, name) in [
+            ("Công ty TNHH MTV Thép Miền Nam", "Thép Miền Nam"),
+            ("CÔNG TY CỔ PHẦN SỮA VIỆT NAM", "SỮA VIỆT NAM"),
+            ("Tổng công ty Điện lực", "Điện lực"),
+            ("Acme Trading Co., Ltd.", "Acme Trading"),
+            ("Microsoft", "Microsoft"),
+            ("Công ty", "Công ty"),
+        ] {
+            let (from, to) = firm_name(text).unwrap();
+            assert_eq!(&text[from..to], name);
+        }
     }
 
     #[test]
