@@ -1,5 +1,11 @@
 # @rspreadsheet/wasm-xls
 
+## 0.1.3
+
+### Patch Changes
+
+- Shorter error messages when an `.xls` file cannot be opened.
+
 ## 0.1.2
 
 ## 0.1.1

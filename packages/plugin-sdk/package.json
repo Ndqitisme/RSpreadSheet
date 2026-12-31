@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/plugin-sdk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Zero-dependency strict TypeScript Plugin SDK and error-isolated PluginRegistry for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

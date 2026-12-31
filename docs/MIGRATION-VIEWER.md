@@ -60,7 +60,7 @@ Copy the built files from `packages/viewer/dist/` into your static assets direct
 
 <script>
   RSpreadsheetViewer.preview('#excel-box', '/api/files/order.xlsx', {
-    locale: 'zh-CN', // 'vi-VN' (default), 'zh-CN', or 'en-US'
+    locale: 'zh-CN', // 32 supported tags; default: the browser language, otherwise 'en-US'
     onReady: function (info) {
       console.log('Visible sheets:', info.visibleSheetCount, '/', info.sheetCount);
     },
@@ -314,7 +314,7 @@ Key pattern used in `examples/iframe-vue2-preview/`:
 ## 7. Key Feature & Compatibility Checklist
 
 ### Simplified Chinese (`zh-CN`), Vietnamese (`vi-VN`), English (`en-US`)
-- Pass `locale: 'zh-CN'` (default is `'vi-VN'`).
+- Pass `locale: 'zh-CN'` (default: the browser language, otherwise `'en-US'`).
 - All UI controls (Find bar, right-click menu, zoom tooltips, sheet loading/error banners, toasts) are localized with zero untranslated fallback strings.
 - Excel Chinese date formats (`yyyy"年"m"月"d"日"`, `[$-804]`, `[$¥-804]`, CJK built-in date/time IDs `27..36`, `50..58`) format accurately in the Rust locale engine.
 

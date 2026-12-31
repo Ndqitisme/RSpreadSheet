@@ -1,5 +1,17 @@
 # @rspreadsheet/react
 
+## 0.1.3
+
+### Patch Changes
+
+- LAN Share is hidden by default. Turn it on with `isShareLan: true` in `RSpreadsheetEditor.init`, the `isShareLan` prop of `<RSpreadsheet />`, or the `is-share-lan` attribute of `<r-spreadsheet>`; the Ribbon button and the File menu entry then appear, also together with `hide-app-actions`. The single-`<script>` editor now includes the LAN client, loaded only when the user connects.
+- Files of up to 512 MiB open, four times the previous limit of 128 MiB. Loading grows the WebAssembly memory in larger steps, and cells and strings written with a namespace prefix, as the Open XML SDK writes them, take the fast path: a 361 MiB workbook of 951,774 rows loads about three times faster.
+- Save, Export XLSX and Export CSV download the file when the page does not handle `rs-export`. A page that saves the file itself calls `preventDefault()` on the event, or uses `onExport` in React.
+- Updated dependencies
+  - @rspreadsheet/core@0.1.3
+  - @rspreadsheet/collab@0.1.3
+  - @rspreadsheet/plugin-sdk@0.1.3
+
 ## 0.1.2
 
 ### Patch Changes

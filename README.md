@@ -106,9 +106,9 @@ Install [`@rspreadsheet/embed`](packages/embed) instead for a page without a bun
 | Package | Description |
 |---|---|
 | [`rspreadsheet`](packages/rspreadsheet) (npm) | Editor, React component, viewer, and headless SDK in one package without dependencies |
-| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~441 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~382 KiB` gzip-9) |
-| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~798 KiB` IIFE + `~1.36 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
-| [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
+| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~473 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~384 KiB` gzip-9) |
+| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~812 KiB` IIFE + `~1.37 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
+| [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `is-share-lan`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
 | [`@rspreadsheet/sdk`](packages/sdk) | High-level headless TypeScript/JavaScript SDK over `@rspreadsheet/wasm` (A1 addressing, typed values, `fromRows`/`toObjects`, zero DOM dependency) |
 | [`@rspreadsheet/wasm`](packages/wasm) | Full WebAssembly engine (506 functions) |
@@ -195,13 +195,14 @@ Formulas in a file show the results saved with it. For files written by a librar
 
 | Attribute | Values |
 |---|---|
-| `locale` | `vi-VN` (default), `en-US`, `zh-CN` |
+| `locale` | One of the 32 supported tags, such as `en-US`, `vi-VN`, or `zh-CN`. Default: the browser language, otherwise `en-US`. |
 | `theme` | `light` (default), `dark`, `auto` |
 | `mode` | `sheet` (default), `table`, `viewer` |
 | `viewer` | Present or absent. Enables chromeless read-only viewer mode (hides toolbar and formula bar; keeps selection, Copy, Find, Zoom, and sheet tabs). |
 | `readonly` | Present or absent. Blocks every edit made through the interface; scripts can still edit. |
 | `compact-toolbar` | Present or absent |
-| `hide-app-actions` | Present or absent. Hides host-level actions (Open, Save, Print, LAN Share, Theme) for embedded or desktop shells. |
+| `hide-app-actions` | Present or absent. Hides host-level actions (Open, Save, Print, Theme) for embedded or desktop shells. |
+| `is-share-lan` | Present or absent. Shows the LAN Share command on the Ribbon and in the File menu; hidden by default. Requires a running [collaboration server](#collaboration-server). |
 | `flat` | Present or absent. Removes outer border, border-radius, and shadow for full-bleed containers. |
 
 | Event | Raised when |
@@ -214,7 +215,8 @@ Formulas in a file show the results saved with it. For files written by a librar
 | `rs-save-warning` | Overwriting/exporting an `.xlsx` with unsupported features (`<controls>`, `<oleObjects>`, unshifted formulas). Call `preventDefault()` (and optional `respondWith(...)`) to handle in the host shell. |
 | `rs-paste-notice` | Pasting external workbook formulas from another workbook downgrades them to cached display values |
 | `rs-view-change` | `showGridlines` or `showFormulas` changes for the active sheet |
-| `rs-export` | The user exports a file from the toolbar |
+| `rs-export` | The user saves or exports a file from the toolbar. Without `preventDefault()`, the browser downloads the file. |
+| `rs-locale-change` | The interface language changes |
 | `rs-error` | An operation fails |
 
 With a content security policy, allow WebAssembly: `script-src 'self' 'wasm-unsafe-eval'`. Neither `unsafe-eval` nor inline styles are required for `<r-spreadsheet>`.
@@ -264,7 +266,7 @@ export function Sheet() {
 }
 ```
 
-The component accepts `readOnly`, `viewer`, `mode` (`'sheet' | 'table' | 'viewer'`), `compactToolbar`, `hideAppActions`, `flat`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`), `theme`, `collab`, and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onSaveWarning`, `onExport`, and `onError`. The ref handle also exposes `getUnsupportedContent()`. A complete project is available in [`examples/react-vite`](examples/react-vite).
+The component accepts `readOnly`, `viewer`, `mode` (`'sheet' | 'table' | 'viewer'`), `compactToolbar`, `hideAppActions`, `isShareLan` (shows LAN Share; off by default), `flat`, `locale` (32 supported tags), `theme`, `collab`, and `plugins`, and reports changes through `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onSaveWarning`, `onExport`, and `onError`. The ref handle also exposes `getUnsupportedContent()`. A complete project is available in [`examples/react-vite`](examples/react-vite).
 
 ### WinForms
 
@@ -282,7 +284,7 @@ byte[] bytes = await sheet.ExportXlsxBytesAsync();
 await sheet.PrintToPdfAsync("report.pdf");
 ```
 
-Call these methods on the UI thread, for example from the form's `Load` event. Set `ReadOnly` (or `DisplayMode = RSpreadsheetDisplayMode.Viewer`) to restrict edits, `Culture` (`"vi-VN"`, `"en-US"`, `"zh-CN"`) for localization, and handle `CellChanged`, `SelectionChanged`, `HyperlinkOpening`, and `ErrorOccurred` to follow the user.
+Call these methods on the UI thread, for example from the form's `Load` event. Set `ReadOnly` (or `DisplayMode = RSpreadsheetDisplayMode.Viewer`) to restrict edits, `Culture` (`"vi-VN"`, `"en-US"`, `"zh-CN"`) for localization, `IsShareLan = true` to show the LAN Share command (hidden by default), and handle `CellChanged`, `SelectionChanged`, `HyperlinkOpening`, and `ErrorOccurred` to follow the user.
 
 The package copies a `wwwroot` directory to the build output. Deploy it next to the executable, including when publishing as a single file. If the application already uses WebView2, call `SharedWebViewEnvironment.Configure(userDataFolder: ...)` before creating the first control to set the user data folder.
 
