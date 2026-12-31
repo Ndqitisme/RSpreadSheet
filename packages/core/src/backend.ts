@@ -1225,8 +1225,6 @@ export interface SheetBackend {
   listTables?(): readonly TableInfo[];
   /** The cells filled by the formula that fills this one; it stands in the first of them. */
   getFormulaArea?(sheet: number, row: number, col: number): CellRange | null;
-  /** `value` as a cell with this Excel number format shows it. */
-  formatNumber?(value: number, code: string): string;
   sortRange?(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase?: boolean): void;
   /** Removes rows that repeat an earlier one in `cols` and returns how many. */
   removeDuplicates?(sheet: number, range: CellRange, cols: readonly number[]): number;
@@ -1877,7 +1875,6 @@ export interface WasmWorkbookEngineInstance {
   evaluate(sheet: number, formula: string, maxRows: number): string;
   tables(): string;
   formula_area(sheet: number, row: number, col: number): Uint32Array;
-  format_number(value: number, code: string): string;
   sort_texts(sheet: number, range: FlatCells, cols: FlatCells): string[];
   sort_range(
     sheet: number,
@@ -4576,10 +4573,6 @@ export class WasmBackendAdapter implements SheetBackend {
 
   getFormulaArea(sheet: number, row: number, col: number): CellRange | null {
     return rangesFromFlat(this.engine?.formula_area(sheet, row, col) ?? [])[0] ?? null;
-  }
-
-  formatNumber(value: number, code: string): string {
-    return this.engine?.format_number(value, code) ?? '';
   }
 
   sortRange(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase = false): void {

@@ -461,7 +461,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
 
   const keyText = (field: PivotField, key: PivotKey): string =>
     typeof key === 'number'
-      ? backend.formatNumber!(key, fieldFormat(data, field, host.locale) || 'General')
+      ? backend.formatValues!(fieldFormat(data, field, host.locale) || 'General', [key])[0]!
       : typeof key === 'string'
         ? key
         : String(key).toUpperCase();
@@ -626,7 +626,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
       if (value === null) return '';
       if (typeof value === 'object') return value.error;
       if (typeof value !== 'number') return String(value);
-      return backend.formatNumber!(value, resultFormat(data, spec, host.locale, row, col) || 'General');
+      return backend.formatValues!(resultFormat(data, spec, host.locale, row, col) || 'General', [value])[0]!;
     };
     const table = document.createElement('table');
     for (const [r, cellsOfRow] of result.slice(0, PREVIEW_ROWS).entries()) {

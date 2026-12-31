@@ -88,12 +88,6 @@ impl WorkbookEngine {
         };
         area().map_or_else(Vec::new, |rect| flat_rect(rect).to_vec())
     }
-
-    /// `value` in an Excel number format, as a cell of this workbook would show it.
-    #[must_use]
-    pub fn format_number(&self, value: f64, code: &str) -> String {
-        format_excel_value(value, code, &self.culture, self.wb.date_system_1904).text
-    }
 }
 
 impl WorkbookEngine {

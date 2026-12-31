@@ -346,17 +346,14 @@ export class WorkbookEngine {
      */
     format_like(sheet: number, row: number, col: number, value: number): string;
     /**
-     * `value` in an Excel number format, as a cell of this workbook would show it.
+     * `values` in the number format `code`.
      */
-    format_number(value: number, code: string): string;
+    format_values(code: string, values: Float64Array | number[]): string[];
     /**
      * `[top, left, bottom, right]` of the cells filled by the formula that fills this one, which stands
      * in the first of them. Empty when no formula does.
      */
     formula_area(sheet: number, row: number, col: number): Uint32Array;
-     * `values` in the number format `code`.
-     */
-    format_values(code: string, values: Float64Array | number[]): string[];
     /**
      * Returns the formatted display string of cell `(sheet, row, col)` according to its Excel SSF
      * format and the active `NumberCulture` (`"vi-VN"` or `"en-US"`).
@@ -1026,9 +1023,8 @@ export interface InitOutput {
     readonly workbookengine_find: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_flash_fill: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_format_like: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-    readonly workbookengine_format_number: (a: number, b: number, c: number, d: number) => [number, number];
-    readonly workbookengine_formula_area: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_format_values: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_formula_area: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
