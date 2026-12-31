@@ -2,7 +2,11 @@
 
 Ultra-light read-only spreadsheet viewer bundle for single-`<script>` static pages, iframe previews, Vue 2.7, Vue 3, and ESM applications.
 
-> **Note:** `@rspreadsheet/viewer` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) with `node scripts/build-viewer.mjs` and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/viewer
+```
+
+For a page without a bundler, copy the files in `dist/` to your static files and add one `<script>` (see [Quick Start](#quick-start)).
 
 ## Measured Bundle Sizes
 

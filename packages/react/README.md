@@ -2,7 +2,9 @@
 
 SSR-safe React 18 and React 19 wrapper component (`<RSpreadsheet />`) and hooks for the `<r-spreadsheet>` Web Component.
 
-> **Note:** `@rspreadsheet/react` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/react
+```
 
 ## Peer Dependencies
 

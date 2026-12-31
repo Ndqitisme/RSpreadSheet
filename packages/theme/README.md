@@ -2,7 +2,9 @@
 
 Design tokens, Warm Stone Light/Dark WCAG 2.1 color palettes, ARGB `u32` conversion helpers, peer presence colors, self-hosted Lucide SVG icons, and the single-source-of-truth Rust-"R" brand emblem (`BRAND_LOGO_SVG`) for **RSpreadsheet**.
 
-> **Note:** `@rspreadsheet/theme` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/theme
+```
 
 ## Usage
 

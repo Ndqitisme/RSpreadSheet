@@ -2,7 +2,9 @@
 
 Zero-dependency TypeScript contracts, SemVer helpers, and error-isolated `PluginRegistry` for extending **RSpreadsheet**.
 
-> **Note:** `@rspreadsheet/plugin-sdk` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/plugin-sdk
+```
 
 ## Extension Points (`PluginKind`)
 

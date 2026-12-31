@@ -4,7 +4,9 @@ Local-first LAN WebSocket collaboration client, `RSWS v2` binary frame codec, an
 
 Implements the `@rspreadsheet/plugin-sdk` `SyncAdapterSession` and `SyncAdapterPlugin` interfaces for connecting to `rspreadsheet-server`.
 
-> **Note:** `@rspreadsheet/collab` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/collab
+```
 
 ## Usage
 

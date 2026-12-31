@@ -312,7 +312,10 @@ Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## Supporting the project
 
-RSpreadsheet is free, open-source software maintained independently. If it saves you time or supports your work, you can contribute to ongoing development via Wise or Remitly:
+RSpreadsheet is free, open-source software maintained independently. If it saves you time or supports your work, there are two ways to help improve it:
+
+- **Contribute to the source code:** fix a bug, add a feature, or improve the tests, documentation, and translations. Start with [CONTRIBUTING.md](CONTRIBUTING.md), then open a [pull request](https://github.com/Ndqitisme/RSpreadSheet/pulls) or report a problem in [Issues](https://github.com/Ndqitisme/RSpreadSheet/issues).
+- **Donate:** support ongoing development via Wise or Remitly, using the details below.
 
 **Donate via Wise / Remitly (Vietnam Bank Transfer)**
 

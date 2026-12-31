@@ -4,7 +4,11 @@ On-Premise & LAN CLI wrapper, zero-dependency Node.js lifecycle API, and Docker 
 
 ## Quick Start (CLI)
 
-> **Package availability:** `@rspreadsheet/server` is not published to npm yet. Build it from the monorepo root (or install a local tarball created with `pnpm pack`), and always invoke it with the scoped name `@rspreadsheet/server` — never unscoped `rspreadsheet-server`.
+```bash
+npm install @rspreadsheet/server
+```
+
+> **Package name:** always use the scoped name `@rspreadsheet/server` — never unscoped `rspreadsheet-server`.
 
 Build the native server binary once from the monorepo root (or set `RSPREADSHEET_SERVER_BIN`):
 

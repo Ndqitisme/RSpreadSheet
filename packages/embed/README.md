@@ -4,7 +4,11 @@ Self-contained single-`<script>` embeddable spreadsheet editor (`RSpreadsheetEdi
 
 For the Simplified Chinese intranet integration guide, see [`README.zh-CN.md`](./README.zh-CN.md).
 
-> **Note:** `@rspreadsheet/embed` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) with `pnpm run build:embed` (outputs both `packages/embed/dist/` and `artifacts/embed/rspreadsheet/`).
+```bash
+npm install @rspreadsheet/embed
+```
+
+To build the static files from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet), run `pnpm run build:embed` (outputs both `packages/embed/dist/` and `artifacts/embed/rspreadsheet/`).
 
 ## Measured Deployment Bundle Sizes
 

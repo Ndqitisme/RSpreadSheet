@@ -4,7 +4,9 @@ Core browser runtime and `<r-spreadsheet>` Web Component for **RSpreadsheet**.
 
 Provides the zero-copy `RSF1` binary viewport decoder, 4-viewport HTML5 Canvas renderer, viewport-bounded LRU `DrawingLayer` (embedded images, preset shapes, textboxes, connectors, and EMF/WMF placeholders), charts drawn from the cells and edited in a dialog, Excel-grade IME input controller, 506-function Formula Autocomplete & Point Mode, searchable Data Validation dropdowns with colored chips, Focus Crosshair, Flash Fill (`Ctrl+E`), Smart Data Cleanup, Column Stats, Randomize Range, Local Filter Views, two-way HTML/TSV clipboard with non-secure HTTP fallback, vector print preview and pagination, `vi-VN`/`en-US`/`zh-CN` localization, and backend adapters (`WasmBackendAdapter`, `RemoteHostBackendAdapter`, `StandaloneLightBackend`).
 
-> **Note:** `@rspreadsheet/core` is at version `0.1.0` and is not published to npm yet. Build from the [RSpreadsheet monorepo](https://github.com/Ndqitisme/RSpreadSheet) and pack locally with `pnpm pack`.
+```bash
+npm install @rspreadsheet/core
+```
 
 ## Usage
 
