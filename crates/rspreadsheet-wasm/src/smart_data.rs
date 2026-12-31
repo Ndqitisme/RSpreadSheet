@@ -1275,6 +1275,9 @@ fn sample_rows(rows: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Uncertain rows listed in the answer of Flash Fill; past these, only their number is given.
+const MAX_UNCERTAIN_ROWS: usize = 1_000;
+
 const NO_FLASH_FILL: &str = "{\"filled\":0,\"pattern\":\"\",\"appliedRange\":null}";
 
 /// What `Ctrl+E` is going to do.
@@ -1295,7 +1298,8 @@ impl WorkbookEngine {
     /// `{"filled": number, "pattern": string, "appliedRange": {"startRow": number, "startCol": number, "endRow": number, "endCol": number} | null}`,
     /// and after a fill also `"skipped"` (rows left as they were because they lack what the
     /// pattern needs), `"uncertain"` (filled rows for which the examples also allow another
-    /// value) and `"checkRow"` (the first of these, or `null`).
+    /// value), `"uncertainRows"` (the first thousand of these) and `"checkRow"` (the first one, or
+    /// `null`).
     pub fn flash_fill(
         &mut self,
         sheet: u32,
@@ -1833,6 +1837,7 @@ impl WorkbookEngine {
         let mut skipped = 0u32;
         let mut uncertain = 0u32;
         let mut check_row = None;
+        let mut uncertain_rows: Vec<u32> = Vec::new();
         for &r in &plan.targets {
             for &i in &used {
                 sources[i] = cell_text(store, r, source_cols[i]);
@@ -1844,6 +1849,9 @@ impl WorkbookEngine {
             if filled.uncertain {
                 uncertain += 1;
                 check_row.get_or_insert(r);
+                if uncertain_rows.len() < MAX_UNCERTAIN_ROWS {
+                    uncertain_rows.push(r);
+                }
             }
             let same_kind = match store.get_value_at(r, target_col) {
                 CellValue::Number(_) => examples_are_numeric,
@@ -1913,6 +1921,8 @@ impl WorkbookEngine {
         let _ = write!(range_obj.key("endRow"), "{last_filled}");
         let _ = write!(range_obj.key("endCol"), "{target_col}");
         range_obj.close();
+        let rows: Vec<String> = uncertain_rows.iter().map(u32::to_string).collect();
+        let _ = write!(json.key("uncertainRows"), "[{}]", rows.join(","));
         let _ = write!(json.key("skipped"), "{skipped}");
         let _ = write!(json.key("uncertain"), "{uncertain}");
         let _ = match check_row {

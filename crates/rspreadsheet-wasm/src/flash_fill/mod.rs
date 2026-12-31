@@ -14,6 +14,8 @@
 
 mod branches;
 mod candidates;
+mod linear;
+mod moment;
 mod program;
 mod search;
 mod text;
@@ -78,8 +80,10 @@ pub(crate) struct Learned {
     /// Part of the output is a guess in every row.
     guess: bool,
     cost: u32,
-    /// How the output of the only example is written.
-    form: Option<String>,
+    /// The examples take whole numbers, never a part of `45/7`.
+    whole_numbers: bool,
+    /// The ways in which the outputs of the examples are written.
+    forms: Vec<String>,
 }
 
 /// What a program gives for a row.
@@ -95,15 +99,19 @@ impl Learned {
         let row = cells(sources);
         let text = self.program.run(&row).filter(|text| !text.is_empty())?;
         let uncertain = self.guess
-            || self
-                .form
-                .as_ref()
-                .is_some_and(|form| *form != text::form(&text))
+            || !self.is_like_examples(&text)
+            || self.program.is_weak(&row)
+            || self.whole_numbers && self.program.cuts_number(&row)
             || self
                 .rivals
                 .iter()
                 .any(|rival| rival.run(&row).is_some_and(|other| other != text));
         Some(Filled { text, uncertain })
+    }
+
+    fn is_like_examples(&self, text: &str) -> bool {
+        let form = text::form(text);
+        self.forms.is_empty() || self.forms.iter().any(|seen| text::same_form(seen, &form))
     }
 
     pub(crate) fn run(&self, sources: &[String]) -> Option<String> {
@@ -161,7 +169,7 @@ pub(crate) fn learn_simple(
     let samples: Vec<Vec<Cell>> = samples.iter().map(|row| cells(row)).collect();
     let refs: Vec<&Example> = examples.iter().collect();
     let learned = search::learn_join(&refs, &samples, hints)?;
-    fills_any(&learned, &samples).then_some(learned)
+    fills_any(&learned, &samples).then(|| note_forms(learned, &examples, &samples))
 }
 
 /// Learns from the examples, with conditions if they need them. When `may_have_header` is set the
@@ -172,16 +180,45 @@ pub(crate) fn learn(
     hints: Hints<'_>,
     may_have_header: bool,
 ) -> Option<Learned> {
+    let examples = parse(examples);
+    let samples: Vec<Vec<Cell>> = samples.iter().map(|row| cells(row)).collect();
+    let learned = choose(&examples, &samples, hints, may_have_header)?;
+    Some(note_forms(learned, &examples, &samples))
+}
+
+/// Keeps the ways in which the outputs of the examples are written. A result unlike them stands
+/// out only when most results are like them, or when there is a single example to go by.
+fn note_forms(mut learned: Learned, examples: &[Example], samples: &[Vec<Cell>]) -> Learned {
+    learned.whole_numbers = !examples.iter().any(|e| learned.program.cuts_number(&e.row));
+    learned.forms = examples.iter().map(|e| text::form(&e.out)).collect();
+    let outs = samples.iter().filter_map(|row| learned.program.run(row));
+    let (mut like, mut unlike) = (0, 0);
+    for text in outs {
+        if learned.is_like_examples(&text) {
+            like += 1;
+        } else {
+            unlike += 1;
+        }
+    }
+    if examples.len() > 1 && unlike > 3 * like {
+        learned.forms.clear();
+    }
+    learned
+}
+
+fn choose(
+    examples: &[Example],
+    samples: &[Vec<Cell>],
+    hints: Hints<'_>,
+    may_have_header: bool,
+) -> Option<Learned> {
     /// A title is worth ignoring when the rest is explained this much more simply.
     const HEADER_COST: u32 = 20;
     const MAX_DEPTH: u8 = 2;
 
-    let examples = parse(examples);
-    let samples: Vec<Vec<Cell>> = samples.iter().map(|row| cells(row)).collect();
     let all: Vec<&Example> = examples.iter().collect();
-    let join = |of: &[&Example]| {
-        search::learn_join(of, &samples, hints).filter(|l| fills_any(l, &samples))
-    };
+    let join =
+        |of: &[&Example]| search::learn_join(of, samples, hints).filter(|l| fills_any(l, samples));
     let simple = join(&all);
     let contradicts = all.iter().enumerate().any(|(i, a)| {
         all[..i]
@@ -207,15 +244,22 @@ pub(crate) fn learn(
         && !search::learn_join(&all[..1], &[], hints).is_some_and(|l| l.is_pure());
     let rest = if title { join(&all[1..]) } else { None };
     if let Some(simple) = simple {
+        // `1` and `17` in a table of codes are a lookup, not a sum.
+        if simple.program.calculates() {
+            let by_value = branches::learn_match(&all, samples, hints)
+                .filter(|l| l.cost < simple.cost && fills_any(l, samples));
+            if by_value.is_some() {
+                return by_value;
+            }
+        }
         return match rest {
             Some(rest) if rest.cost + HEADER_COST < simple.cost => Some(rest),
             _ => Some(simple),
         };
     }
-    let keep = |l: &Learned| fills_any(l, &samples);
-    let by_value = |of: &[&Example]| branches::learn_match(of, &samples, hints).filter(keep);
-    let by_shape =
-        |of: &[&Example]| branches::learn_if(of, &samples, hints, MAX_DEPTH).filter(keep);
+    let keep = |l: &Learned| fills_any(l, samples);
+    let by_value = |of: &[&Example]| branches::learn_match(of, samples, hints).filter(keep);
+    let by_shape = |of: &[&Example]| branches::learn_if(of, samples, hints, MAX_DEPTH).filter(keep);
     let conditional = |of: &[&Example]| match (by_value(of), by_shape(of)) {
         (Some(a), Some(b)) => Some(if a.cost <= b.cost { a } else { b }),
         (a, b) => a.or(b),

@@ -302,3 +302,74 @@ fn one_example_leaves_unlike_results_uncertain() {
     assert_eq!(column(&e, 1, 1..3), ["Lê Bình", "Trần Thị Thu Hà"]);
     assert!(result.contains("\"uncertain\":0"), "{result}");
 }
+
+#[test]
+fn rows_that_need_another_look_are_listed() {
+    // One company and one person show that there is a condition, but not which one.
+    let mut e = sheet(&[
+        &["Công ty TNHH An Phát"],
+        &["Nguyễn Văn Bình"],
+        &["Công ty TNHH Hòa Bình"],
+        &["Trần Thị Cúc"],
+    ]);
+    type_in(&mut e, 0, 1, "An Phát");
+    type_in(&mut e, 1, 1, "Bình");
+    let result = e.flash_fill(0, 1, 1, 1, 1);
+    assert_eq!(column(&e, 1, 2..4), ["Hòa Bình", "Cúc"]);
+    assert!(result.contains("\"uncertainRows\":[2,3]"), "{result}");
+
+    let mut e = sheet(&[&["Nguyễn Văn An"], &["Lê Bình"], &["Trần Thu Hà"]]);
+    type_in(&mut e, 0, 1, "An");
+    let result = e.flash_fill(0, 0, 1, 0, 1);
+    assert!(result.contains("\"uncertainRows\":[]"), "{result}");
+}
+
+#[test]
+fn a_part_of_a_longer_number_is_uncertain() {
+    // `12` is all of the number in the examples; `45` out of `45/7` is not.
+    let mut e = sheet(&[
+        &["Nhà 12 Lê Lợi"],
+        &["Nhà 8 Trần Phú"],
+        &["Nhà 45/7 Nguyễn Huệ"],
+        &["Nhà 30 Hai Bà Trưng"],
+    ]);
+    type_in(&mut e, 0, 1, "Số 12");
+    type_in(&mut e, 1, 1, "Số 8");
+    let result = e.flash_fill(0, 1, 1, 1, 1);
+    let third = e.get_cell_display(0, 2, 1);
+    assert!(
+        third == "Số 45/7" || result.contains("\"uncertainRows\":[2"),
+        "{third}: {result}"
+    );
+    assert_eq!(e.get_cell_display(0, 3, 1), "Số 30");
+}
+
+#[test]
+fn a_calculation_needs_two_examples() {
+    let rows: &[&[&str]] = &[&["200000"], &["350000"], &["90000"]];
+    let mut e = sheet(rows);
+    type_in(&mut e, 0, 1, "220000");
+    e.flash_fill(0, 0, 1, 0, 1);
+    assert_ne!(e.get_cell_display(0, 2, 1), "99000");
+
+    let mut e = sheet(rows);
+    type_in(&mut e, 0, 1, "220000");
+    type_in(&mut e, 1, 1, "385000");
+    e.flash_fill(0, 1, 1, 1, 1);
+    assert_eq!(e.get_cell_display(0, 2, 1), "99000");
+}
+
+#[test]
+fn numbers_with_many_digits_do_not_stop_the_engine() {
+    let long = "999999999999999999999999999999";
+    let tiny = "0,00000000000000000000000000001";
+    let mut e = sheet(&[
+        &[&format!("'{long}")],
+        &[&format!("'{tiny}")],
+        &[&format!("'{long},5")],
+    ]);
+    type_in(&mut e, 0, 1, "'1000000000000000000000000000000");
+    type_in(&mut e, 1, 1, "'0");
+    e.flash_fill(0, 1, 1, 1, 1);
+    assert_eq!(e.get_cell_display(0, 0, 0), long);
+}

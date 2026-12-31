@@ -6,10 +6,10 @@ use super::text::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct Date {
-    year: Option<u32>,
-    month: Option<u32>,
-    day: Option<u32>,
-    time: Option<(u32, u32, u32)>,
+    pub(super) year: Option<u32>,
+    pub(super) month: Option<u32>,
+    pub(super) day: Option<u32>,
+    pub(super) time: Option<(u32, u32, u32)>,
     /// Where the date itself, without the time, is written.
     pub(super) span: Span,
 }
@@ -34,10 +34,15 @@ pub(super) enum DatePart {
     WeekdayVi,
     WeekdayViNumber,
     WeekdayViShort,
+    /// `3` for the third Monday of the month.
+    WeekOfMonth,
+    DayOfYear,
+    /// Week of the year by ISO 8601.
+    Week,
 }
 
 impl DatePart {
-    pub(super) const ALL: [Self; 17] = [
+    pub(super) const ALL: [Self; 20] = [
         Self::Day,
         Self::Month,
         Self::Year,
@@ -55,6 +60,9 @@ impl DatePart {
         Self::WeekdayVi,
         Self::WeekdayViNumber,
         Self::WeekdayViShort,
+        Self::WeekOfMonth,
+        Self::DayOfYear,
+        Self::Week,
     ];
 
     /// Parts that can be written with or without a leading zero.
@@ -136,6 +144,29 @@ impl Date {
                 0 => String::from("CN"),
                 n => format!("T{}", n + 1),
             },
+            DatePart::WeekOfMonth => self.day?.div_ceil(7).to_string(),
+            DatePart::DayOfYear => self.day_of_year()?.to_string(),
+            DatePart::Week => self.week()?.to_string(),
+        })
+    }
+
+    fn day_of_year(&self) -> Option<u32> {
+        let (y, m) = (self.year?, self.month?);
+        Some((1..m).map(|m| days_in_month(y, m)).sum::<u32>() + self.day?)
+    }
+
+    fn week(&self) -> Option<u32> {
+        // The week belongs to the year of its Thursday.
+        let monday_first = (self.weekday()? as u32 + 6) % 7;
+        let at = self.day_of_year()? + 3;
+        let length = |y: u32| 337 + days_in_month(y, 2);
+        let year = self.year?;
+        Some(if at < monday_first + 1 {
+            (at + length(year.checked_sub(1)?) - monday_first).div_ceil(7)
+        } else if at - monday_first > length(year) {
+            1
+        } else {
+            (at - monday_first).div_ceil(7)
         })
     }
 
@@ -148,7 +179,7 @@ impl Date {
     }
 }
 
-fn days_in_month(y: u32, m: u32) -> u32 {
+pub(super) fn days_in_month(y: u32, m: u32) -> u32 {
     match m {
         4 | 6 | 9 | 11 => 30,
         2 if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) => 29,
@@ -158,13 +189,13 @@ fn days_in_month(y: u32, m: u32) -> u32 {
 }
 
 #[derive(Clone, Copy)]
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Digits(&'a str, Span),
     Word(&'a str, Span),
     Gap(&'a str),
 }
 
-fn tokens(text: &str) -> Vec<Token<'_>> {
+pub(super) fn tokens(text: &str) -> Vec<Token<'_>> {
     let kind = |c: char| {
         if c.is_ascii_digit() {
             0u8
@@ -271,7 +302,7 @@ pub(super) fn find_date(text: &str, month_first: bool) -> Option<Date> {
     }
 }
 
-fn date_at(toks: &[Token<'_>], i: usize, month_first: bool) -> Option<Date> {
+pub(super) fn date_at(toks: &[Token<'_>], i: usize, month_first: bool) -> Option<Date> {
     use Token::{Digits, Gap, Word};
     let ordinal = |w: &str| matches!(w, "st" | "nd" | "rd" | "th");
     let year_month_day = |a: &str, b: &str, c: &str, span: Span| {
@@ -368,7 +399,7 @@ fn lone_month_and_year(toks: &[Token<'_>]) -> Option<Date> {
     })
 }
 
-fn time_at(toks: &[Token<'_>], i: usize) -> Option<(u32, u32, u32)> {
+pub(super) fn time_at(toks: &[Token<'_>], i: usize) -> Option<(u32, u32, u32)> {
     use Token::{Digits, Gap, Word};
     let half = |t: Option<&Token<'_>>, u: Option<&Token<'_>>| -> Option<bool> {
         let word = match (t, u) {
@@ -417,21 +448,21 @@ fn time_at(toks: &[Token<'_>], i: usize) -> Option<(u32, u32, u32)> {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Number {
-    negative: bool,
+    pub(super) negative: bool,
     /// Every digit without the decimal mark.
-    digits: i128,
-    decimals: u8,
-    int_len: u8,
-    grouped: bool,
-    leading_zero: bool,
+    pub(super) digits: i128,
+    pub(super) decimals: u8,
+    pub(super) int_len: u8,
+    pub(super) grouped: bool,
+    pub(super) leading_zero: bool,
     pub(super) span: Span,
 }
 
 /// How a rounded value is chosen when the example is a multiple of a step (5, 10, 0.5...).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Rounding {
-    Nearest,
     Down,
+    Nearest,
     Up,
 }
 
@@ -447,9 +478,21 @@ pub(super) struct NumberFormat {
     pub(super) min_int: u8,
     /// Multiple to round to: `mantissa * 10^exponent`.
     pub(super) step: Option<(u8, i8, Rounding)>,
+    /// Added after rounding, in units of the last decimal: the `9` of `160-169`.
+    pub(super) offset: i64,
 }
 
-fn pow10(n: u32) -> Option<i128> {
+impl NumberFormat {
+    /// Width of the step in units of the last decimal.
+    pub(super) fn width(&self) -> Option<i64> {
+        let (mantissa, exponent, _) = self.step?;
+        let places = i32::from(exponent) + i32::from(self.decimals?);
+        let unit = pow10(u32::try_from(places).ok()?)?;
+        i64::try_from(unit * i128::from(mantissa)).ok()
+    }
+}
+
+pub(super) fn pow10(n: u32) -> Option<i128> {
     (n <= 36).then(|| 10i128.pow(n))
 }
 
@@ -524,11 +567,13 @@ pub(super) fn find_numbers(text: &str, comma_decimal: bool) -> Vec<Number> {
 }
 
 fn divide(value: i128, by: i128, rounding: Rounding) -> i128 {
-    match rounding {
-        Rounding::Nearest => (2 * value + by) / (2 * by),
-        Rounding::Down => value / by,
-        Rounding::Up => (value + by - 1) / by,
-    }
+    let rest = value % by;
+    let up = match rounding {
+        Rounding::Nearest => rest >= by - rest,
+        Rounding::Down => false,
+        Rounding::Up => rest > 0,
+    };
+    value / by + i128::from(up)
 }
 
 impl Number {
@@ -552,14 +597,14 @@ impl Number {
                 let fine = places
                     .max(self.decimals)
                     .max(u8::try_from(-exponent.min(0)).ok()?);
-                let step = i128::from(mantissa)
-                    * pow10(u32::try_from(i32::from(fine) + i32::from(exponent)).ok()?)?;
+                let step = pow10(u32::try_from(i32::from(fine) + i32::from(exponent)).ok()?)?
+                    .checked_mul(i128::from(mantissa))?;
                 let whole = divide(self.scaled(fine)?, step, rounding).checked_mul(step)?;
                 let cut = pow10(u32::from(fine - places))?;
                 if whole % cut != 0 {
                     return None;
                 }
-                whole / cut
+                (whole / cut).checked_add(i128::from(format.offset))?
             }
         };
         let width = usize::from(places) + usize::from(format.min_int.max(1));
@@ -590,7 +635,13 @@ impl Number {
     }
 
     /// Formats that could have written `self`, the number seen in an example, from `source`.
-    pub(super) fn formats_from(&self, source: &Number, comma_decimal: bool) -> Vec<NumberFormat> {
+    /// With `steps`, multiples and ranges as well.
+    pub(super) fn formats_from(
+        &self,
+        source: &Number,
+        comma_decimal: bool,
+        steps: bool,
+    ) -> Vec<NumberFormat> {
         let mut out = Vec::new();
         if self.negative != source.negative && self.digits != 0 {
             return out;
@@ -604,6 +655,7 @@ impl Number {
             trim_zeros: false,
             min_int: if self.leading_zero { self.int_len } else { 0 },
             step: None,
+            offset: 0,
         };
         let same = |f: &NumberFormat| {
             source.scaled(f.decimals.unwrap_or(source.decimals)) == Some(self.digits)
@@ -628,8 +680,12 @@ impl Number {
             out.push(format);
             return out;
         }
-        for exponent in -2..=3i8 {
-            for mantissa in [1u8, 5] {
+        if !steps {
+            return out;
+        }
+        // Hundredths to millions, in steps of 1, 5, 2 and 25.
+        for exponent in -2..=6i8 {
+            for mantissa in [1u8, 5, 2, 25] {
                 for rounding in [Rounding::Nearest, Rounding::Down, Rounding::Up] {
                     let stepped = NumberFormat {
                         step: Some((mantissa, exponent, rounding)),
@@ -643,8 +699,33 @@ impl Number {
                     let hit = source
                         .write(&plain)
                         .and_then(|s| s.replace(['.', ',', '-'], "").parse::<i128>().ok());
-                    if hit == Some(self.digits) {
+                    let Some(hit) = hit else {
+                        continue;
+                    };
+                    let Some(offset) = self.digits.checked_sub(hit) else {
+                        continue;
+                    };
+                    if offset == 0 {
                         out.push(stepped);
+                        // `13.4` beside `17.65`: steps of 0.05 without zeros at the end.
+                        let places = exponent.unsigned_abs();
+                        if exponent < 0 && self.decimals <= places && self.digits % 10 != 0 {
+                            out.push(NumberFormat {
+                                decimals: Some(places),
+                                trim_zeros: true,
+                                ..stepped
+                            });
+                        }
+                        continue;
+                    }
+                    // The other end of a range: `160-169` or `160-170`.
+                    let width = stepped.width().map(i128::from);
+                    let is_end = width.is_some_and(|w| w > 1 && (offset == w || offset == w - 1));
+                    if is_end && rounding == Rounding::Down && !source.negative {
+                        out.push(NumberFormat {
+                            offset: offset as i64,
+                            ..stepped
+                        });
                     }
                 }
             }
@@ -691,6 +772,16 @@ mod tests {
         for text in ["31/02/2026", "13/13/2026", "1.2.3.4", "30/11", "SP001", ""] {
             assert_eq!(iso(text, false), None, "{text}");
         }
+        for (text, week) in [
+            ("30/11/2026", "49"),
+            ("01/01/2027", "53"),
+            ("31/12/2024", "1"),
+            ("04/01/2027", "1"),
+            ("03/01/2016", "53"),
+        ] {
+            let d = find_date(text, false).unwrap();
+            assert_eq!(d.part(DatePart::Week).unwrap(), week, "{text}");
+        }
         let d = find_date("30/11/2026 02:05 pm", false).unwrap();
         assert_eq!(d.part(DatePart::WeekdayLong).unwrap(), "Monday");
         assert_eq!(d.part(DatePart::WeekdayVi).unwrap(), "Thứ Hai");
@@ -708,6 +799,7 @@ mod tests {
             trim_zeros: false,
             min_int: 0,
             step: None,
+            offset: 0,
         };
         assert_eq!(n.write(&format).unwrap(), "1,234.6");
         let half = NumberFormat {

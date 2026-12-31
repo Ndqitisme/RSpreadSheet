@@ -5,9 +5,11 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use super::candidates::{collect, Edge};
+use super::linear::operand;
+use super::moment::Shift;
 use super::program::{Atom, Base, Kind, Part, Program};
-use super::text::{form, same_class, Cell, Shape, LOOKS, LOOK_FOLD};
-use super::value::{is_date_name, DatePart};
+use super::text::{same_class, Cell, Shape, LOOKS, LOOK_FOLD};
+use super::value::{is_date_name, DatePart, NumberFormat, Rounding};
 use super::{Example, Hints, Learned, MAX_OUTPUT_BYTES};
 
 /// Examples followed at once; the others only have to agree with the result.
@@ -193,6 +195,12 @@ fn cheapest_programs(
                 let touch = match tail {
                     _ if !same_class(before(0), Some(next)) => 0,
                     Tail::FixedWord => touch_cost(len),
+                    // `JSmith`: an initial and a name.
+                    Tail::Piece(1)
+                        if next.is_uppercase() && before(0).is_some_and(char::is_uppercase) =>
+                    {
+                        6
+                    }
                     Tail::Piece(before) => touch_cost(len.min(before)) / 2 + 2,
                     Tail::Gap => 0,
                 };
@@ -255,6 +263,15 @@ fn mixing_cost(atoms: &[&Atom], hints: Hints<'_>) -> u32 {
     for (i, atom) in atoms.iter().enumerate() {
         cost += 6 * u32::from(atoms[..i].contains(atom));
     }
+    let calculates = |a: &Atom| match &a.kind {
+        Kind::Linear { .. } => true,
+        Kind::Number { format, .. } => format.step.is_some(),
+        _ => false,
+    };
+    let is_date: fn(&Atom) -> bool = |a| matches!(a.kind, Kind::Date { .. });
+    if atoms.iter().any(|a| calculates(a)) && atoms.iter().any(|a| is_date(a)) {
+        cost += 20;
+    }
     // A phone number or a date is cut as what it is or as plain text, not both ways.
     let mixes = |is_kind: fn(&Atom) -> bool| {
         atoms
@@ -264,7 +281,10 @@ fn mixing_cost(atoms: &[&Atom], hints: Hints<'_>) -> u32 {
     };
     let is_phone = |a: &Atom| matches!(a.kind, Kind::Text(Base::Phone | Base::LocalPhone, _));
     cost += 20 * u32::from(mixes(is_phone));
-    cost += 8 * u32::from(mixes(|a| matches!(a.kind, Kind::Date { .. })));
+    cost += 8 * u32::from(mixes(is_date));
+    // Text beside a time that moves would keep yesterday's date.
+    let moves = |a: &Atom| matches!(a.kind, Kind::Date { shift: Some(_), .. });
+    cost += 16 * u32::from(mixes(moves) && atoms.iter().any(|a| !is_date(a)));
     // Between columns that hold the same text, the order on the sheet is the likely one.
     let position = |atom: &Atom| hints.positions.get(atom.col);
     cost + u32::from(atoms.windows(2).any(|w| position(w[0]) > position(w[1])))
@@ -345,7 +365,9 @@ fn finish(
     let dates: Vec<(DatePart, bool, u16)> = edges
         .iter()
         .filter_map(|e| match e.atom.kind {
-            Kind::Date { month_first, part } => Some((part, month_first, e.looks)),
+            Kind::Date {
+                month_first, part, ..
+            } => Some((part, month_first, e.looks)),
             _ => None,
         })
         .collect();
@@ -381,7 +403,19 @@ fn finish(
             .map_or(default, |(_, _, looks)| *looks == 2)
     };
     let is_hour = |part: DatePart| matches!(part, DatePart::Hour | DatePart::Hour12);
-    let hours = drops_zero(is_hour, false);
+    // `7:00:20` rounded is `7:00`, but a time beside a date is written in full.
+    let source_hours_drop_zero = || {
+        let short = |text: &str| {
+            let mut chars = text.trim_start().chars();
+            chars.next().is_some_and(|c| c.is_ascii_digit()) && chars.next() == Some(':')
+        };
+        let rows = || examples.iter().map(|e| &e.row).chain(samples);
+        let col = edges.first().map_or(0, |e| e.atom.col);
+        let has_half = |text: &str| text.trim_end().ends_with(char::is_alphabetic);
+        !order.iter().any(|part| is_day_or_month(*part))
+            && rows().any(|row| short(&row[col].text) && !has_half(&row[col].text))
+    };
+    let hours = drops_zero(is_hour, source_hours_drop_zero());
     let days = drops_zero(
         is_day_or_month,
         month_name_first || !year_first && source_drops_zero(),
@@ -392,7 +426,7 @@ fn finish(
     };
 
     let word_look = word_look(&edges, examples);
-    let parts = path
+    let mut parts: Vec<Part> = path
         .iter()
         .map(|part| match part {
             PathPart::Text(text) => Part::Text(text.clone()),
@@ -405,11 +439,202 @@ fn finish(
             }),
         })
         .collect();
+    extra += 25 * settle_steps(&mut parts, examples) + grid_cost(&parts);
     let program = Program::Join(parts);
     if finishes_a_number(&program, &examples[0].row) {
         return None;
     }
+    if proof(&program, examples) == Some(0) {
+        return None;
+    }
     has_evidence(&program, examples).then_some((program, extra))
+}
+
+/// Cost of ranges whose two ends are not cut from the same steps.
+fn grid_cost(parts: &[Part]) -> u32 {
+    let mut shifts: Vec<Shift> = Vec::new();
+    for part in parts {
+        if let Part::Atom(Atom {
+            kind: Kind::Date {
+                shift: Some(shift), ..
+            },
+            ..
+        }) = part
+        {
+            if !shifts.contains(shift) {
+                shifts.push(*shift);
+            }
+        }
+    }
+    let dearest = shifts.iter().map(|shift| u32::from(shift.cost)).max();
+    let mut cost = dearest.unwrap_or(0) * 2 / 3 + 4 * (shifts.len() as u32).saturating_sub(1);
+    let mut hours: Vec<Option<Shift>> = Vec::new();
+    let mut steps: Vec<NumberFormat> = Vec::new();
+    for part in parts {
+        match part {
+            Part::Atom(Atom {
+                kind:
+                    Kind::Date {
+                        part: DatePart::Hour | DatePart::Hour12,
+                        shift,
+                        ..
+                    },
+                ..
+            }) => hours.push(*shift),
+            Part::Atom(Atom {
+                kind: Kind::Number { format, .. },
+                ..
+            }) if format.step.is_some() => steps.push(*format),
+            _ => {}
+        }
+    }
+    // An hour alone is the start of that hour.
+    let grid = |shift: Option<Shift>| match shift {
+        Some(Shift {
+            step: Some(step), ..
+        }) => step,
+        _ => (60, 0, Rounding::Down),
+    };
+    if hours.iter().flatten().any(|s| s.step.is_some()) {
+        let apart = |w: &[Option<Shift>]| grid(w[0]) != grid(w[1]);
+        cost += 20 * u32::from(hours.windows(2).any(apart));
+    }
+    // A number lies between the ends of its range.
+    let is_range = steps.windows(2).any(|w| w[0].offset != w[1].offset);
+    let holds = |f: &NumberFormat| matches!(f.step, Some((_, _, Rounding::Down)));
+    cost += 25 * u32::from(is_range && !steps.iter().all(holds));
+    cost += 20 * u32::from(steps.windows(2).any(|w| w[0].step != w[1].step));
+    cost
+}
+
+/// Pieces that belong together, such as an hour with its minutes or the two ends of a range, have
+/// to be rounded and moved the same way. Gives the number of groups for which none of the ways
+/// found writes the examples.
+fn settle_steps(parts: &mut [Part], examples: &[&Example]) -> u32 {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut kinds: Vec<u8> = Vec::new();
+    let mut numbers: Vec<usize> = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        let Part::Atom(atom) = part else {
+            continue;
+        };
+        match &atom.kind {
+            Kind::Date { part, .. } => {
+                let kind = match part {
+                    DatePart::Hour | DatePart::Hour12 => 0,
+                    DatePart::Minute => 1,
+                    DatePart::AmPm => 2,
+                    DatePart::Day => 3,
+                    DatePart::Month | DatePart::MonthShort | DatePart::MonthLong => 4,
+                    DatePart::Year | DatePart::ShortYear => 5,
+                    other => 6 + *other as u8,
+                };
+                // The same part again starts the next moment.
+                if groups.is_empty() || kinds.contains(&kind) {
+                    groups.push(Vec::new());
+                    kinds.clear();
+                }
+                kinds.push(kind);
+                if let Some(group) = groups.last_mut() {
+                    group.push(at);
+                }
+            }
+            Kind::Number { format, .. } if format.step.is_some() => numbers.push(at),
+            _ => {}
+        }
+    }
+    groups.push(numbers);
+    let mut unsettled = 0;
+    for group in groups {
+        let atoms: Vec<Atom> = group
+            .iter()
+            .filter_map(|&at| match &parts[at] {
+                Part::Atom(atom) => Some(atom.clone()),
+                Part::Text(_) => None,
+            })
+            .collect();
+        let as_one = |lead: &Atom| -> Vec<Atom> {
+            let mut all = atoms.clone();
+            for atom in &mut all {
+                match (&mut atom.kind, &lead.kind) {
+                    (Kind::Date { shift, .. }, Kind::Date { shift: lead, .. }) => *shift = *lead,
+                    (Kind::Number { format, .. }, Kind::Number { format: lead, .. })
+                        if format.offset == 0
+                            || lead
+                                .width()
+                                .is_some_and(|w| (w - 1..=w).contains(&format.offset)) =>
+                    {
+                        format.step = lead.step;
+                    }
+                    _ => {}
+                }
+            }
+            all
+        };
+        if atoms.iter().all(|atom| as_one(atom)[0] == atoms[0]) {
+            continue;
+        }
+        let same = |new: &[Atom]| {
+            let agrees = |(a, b): (&Atom, &Atom)| {
+                a == b || examples.iter().all(|e| a.eval(&e.row) == b.eval(&e.row))
+            };
+            new.iter().zip(&atoms).all(agrees)
+        };
+        let is_moved = |a: &&Atom| !matches!(a.kind, Kind::Date { shift: None, .. });
+        match atoms
+            .iter()
+            .filter(is_moved)
+            .map(as_one)
+            .find(|new| same(new))
+        {
+            Some(new) => {
+                for (at, atom) in group.into_iter().zip(new) {
+                    parts[at] = Part::Atom(atom);
+                }
+            }
+            None => unsettled += 1,
+        }
+    }
+    unsettled
+}
+
+/// How sure the examples make a calculation: the digits that they show beyond those that any two
+/// numbers would agree on. `None` without a calculation.
+fn proof(program: &Program, examples: &[&Example]) -> Option<usize> {
+    let Program::Join(parts) = program else {
+        return None;
+    };
+    let of = |atom: &Atom| {
+        let Kind::Linear { comma_decimal, map } = &atom.kind else {
+            return None;
+        };
+        if map.is_scale() {
+            return Some(9);
+        }
+        let mut seen: Vec<String> = examples.iter().filter_map(|e| atom.eval(&e.row)).collect();
+        seen.compact_sort();
+        seen.dedup();
+        let mut digits: Vec<usize> = seen
+            .iter()
+            .map(|text| {
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                digits.trim_matches('0').len()
+            })
+            .collect();
+        digits.compact_sort();
+        digits.truncate(digits.len().saturating_sub(map.unknowns()));
+        let digits: usize = digits.iter().sum();
+        let is_exact = examples
+            .iter()
+            .all(|e| operand(&e.row[atom.col], *comma_decimal).is_some_and(|n| map.is_exact(n)));
+        // Rounded results agree by chance much more often.
+        Some(if is_exact || digits > 2 { digits } else { 0 })
+    };
+    let atoms = parts.iter().filter_map(|part| match part {
+        Part::Atom(atom) => of(atom),
+        Part::Text(_) => None,
+    });
+    atoms.min()
 }
 
 /// `169` from `163` is not `16` and a fixed `9`: it is a calculation that we do not know. Fixed
@@ -419,7 +644,13 @@ fn finishes_a_number(program: &Program, row: &[Cell]) -> bool {
         return false;
     };
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let calculated = |a: &Atom| match &a.kind {
+        Kind::Linear { .. } => true,
+        Kind::Number { format, .. } => format.step.is_some(),
+        _ => false,
+    };
     parts.windows(2).any(|pair| match pair {
+        [Part::Text(text), Part::Atom(atom)] => digit(text.chars().next_back()) && calculated(atom),
         [Part::Atom(atom), Part::Text(text)] => {
             let fixed = text.trim_end_matches(|c: char| !c.is_ascii_digit());
             let fixed = &fixed[..fixed
@@ -493,6 +724,36 @@ fn has_evidence(program: &Program, examples: &[&Example]) -> bool {
     letters >= 2
 }
 
+/// `12` out of `12 Lê Lợi` was a whole word. When the best program finds only a part of a word in
+/// other rows, as `45` in `45/7 Nguyễn Huệ`, the program that finds the word is the better one, if
+/// they give the same everywhere else.
+fn whole_words(
+    programs: &[(Program, u32)],
+    outputs: &[Vec<Option<String>>],
+    best: usize,
+    examples: &[&Example],
+    samples: &[Vec<Cell>],
+) -> Option<usize> {
+    const FARTHEST: u32 = 14;
+
+    let cuts = |i: usize, row: &[Cell]| programs[i].0.cuts_number(row);
+    if !samples.iter().any(|row| cuts(best, row)) || examples.iter().any(|e| cuts(best, &e.row)) {
+        return None;
+    }
+    (0..programs.len())
+        .filter(|&i| programs[i].1 <= programs[best].1 + FARTHEST)
+        .filter(|&i| {
+            samples.iter().enumerate().all(|(at, row)| {
+                if cuts(best, row) {
+                    outputs[i][at].is_some() && !cuts(i, row)
+                } else {
+                    outputs[i][at] == outputs[best][at]
+                }
+            })
+        })
+        .min_by_key(|&i| (programs[i].1, i))
+}
+
 /// Orders the programs, and keeps beside the best one those that would fill a row differently.
 fn rank(
     mut programs: Vec<(Program, u32)>,
@@ -522,7 +783,8 @@ fn rank(
         }
         outputs.push(out);
     }
-    let best = (0..programs.len()).min_by_key(|&i| (programs[i].1, i))?;
+    let cheapest = (0..programs.len()).min_by_key(|&i| (programs[i].1, i))?;
+    let best = whole_words(&programs, &outputs, cheapest, examples, samples).unwrap_or(cheapest);
     let cost = programs[best].1;
     let differs = |i: usize| {
         outputs[i]
@@ -530,13 +792,13 @@ fn rank(
             .zip(&outputs[best])
             .any(|(a, b)| a.is_some() && b.is_some() && a != b)
     };
-    let within = if examples.len() > 2 {
-        RIVAL_COST / 2
-    } else {
-        RIVAL_COST
+    let within = match examples.len() {
+        1 => 4,
+        2 => 6,
+        _ => 4,
     };
     let mut rivals: Vec<usize> = (0..programs.len())
-        .filter(|&i| i != best && programs[i].1 <= cost + within && differs(i))
+        .filter(|&i| i != best && (programs[i].1 <= cost + within || i == cheapest) && differs(i))
         .collect();
     rivals.compact_sort_by_key(|&i| (programs[i].1, i));
     let rivals = rivals
@@ -545,10 +807,12 @@ fn rank(
         .map(|i| programs[i].0.clone())
         .collect();
     Some(Learned {
-        guess: is_guess(&programs[best].0, examples),
+        guess: is_guess(&programs[best].0, examples)
+            || proof(&programs[best].0, examples).is_some_and(|digits| digits < 2),
         program: programs.swap_remove(best).0,
         rivals,
         cost,
-        form: (examples.len() == 1).then(|| form(&examples[0].out)),
+        forms: Vec::new(),
+        whole_numbers: false,
     })
 }

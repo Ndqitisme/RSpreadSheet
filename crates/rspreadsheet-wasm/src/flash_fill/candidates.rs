@@ -9,9 +9,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use super::linear;
+use super::moment::shifts_between;
 use super::program::{Atom, Base, Kind, Left, Right, Split, Take, Thing};
 use super::text::{class_runs, fold_key, key_chars, same_class, Cell, Class, LOOKS, LOOK_FOLD};
-use super::value::{find_numbers, DatePart, Rounding};
+use super::value::{find_numbers, Date, DatePart, Number, Rounding};
 use super::{Effort, Hints, MAX_OUTPUT_BYTES};
 
 /// All looks: the value of a piece without letters.
@@ -326,19 +328,29 @@ impl Collector<'_> {
                     if ending && join.trim().is_empty() {
                         continue;
                     }
-                    let kind = Kind::Initials {
-                        from,
-                        to,
-                        join,
-                        ending,
-                    };
                     let cost = 13
                         + 2 * u32::from((from, to) != (0, -1))
                         + u32::from(!join.is_empty())
                         + u32::from(ending);
-                    self.add(col, kind, cost);
+                    let kind = |firm| Kind::Initials {
+                        from,
+                        to,
+                        join,
+                        ending,
+                        firm,
+                    };
+                    self.add(col, kind(false), cost);
+                    if (from, to) == (0, -1) {
+                        self.add(col, kind(true), cost + 2);
+                    }
                 }
             }
+        }
+
+        self.text(col, &Base::Firm, Take::All, 15);
+        if cell.runs(Class::Alnum).len() > 1 {
+            self.add(col, Kind::Camel(false), 14);
+            self.add(col, Kind::Camel(true), 14);
         }
 
         self.collect_dates(col, cell, hints);
@@ -424,14 +436,71 @@ impl Collector<'_> {
                 let cost = match part {
                     DatePart::Day | DatePart::Month | DatePart::Year => 7,
                     DatePart::Quarter => 9,
+                    // Small numbers that are easily something else.
+                    DatePart::WeekOfMonth | DatePart::DayOfYear | DatePart::Week => 14,
                     _ => 8,
                 };
-                let kind = Kind::Date { month_first, part };
-                self.add(
-                    col,
-                    kind,
-                    cost + 3 * u32::from(month_first != hints.month_first),
-                );
+                let cost = cost + 3 * u32::from(month_first != hints.month_first);
+                let kind = Kind::Date {
+                    month_first,
+                    part,
+                    shift: None,
+                };
+                self.add(col, kind, cost);
+            }
+            let sources: Option<Vec<&Date>> = self
+                .rows
+                .iter()
+                .map(|row| row[col].date(month_first))
+                .collect();
+            let Some(sources) = sources else {
+                continue;
+            };
+            for shift in shifts_between(&sources, self.outs, hints.month_first) {
+                for part in DatePart::ALL {
+                    let kind = Kind::Date {
+                        month_first,
+                        part,
+                        shift: Some(shift),
+                    };
+                    let cost = 9
+                        + u32::from(shift.cost) / 3
+                        + 3 * u32::from(month_first != hints.month_first);
+                    self.add(col, kind, cost);
+                }
+            }
+        }
+    }
+
+    /// The first number of the cell, multiplied or added to.
+    fn collect_calculations(&mut self, col: usize, comma_decimal: bool, hints: Hints<'_>) {
+        let sources: Option<Vec<&Number>> = self
+            .rows
+            .iter()
+            .map(|row| linear::operand(&row[col], comma_decimal))
+            .collect();
+        let Some(sources) = sources else {
+            return;
+        };
+        for out_comma in [hints.comma_decimal, !hints.comma_decimal] {
+            let written: Vec<Vec<Number>> = self
+                .outs
+                .iter()
+                .map(|out| find_numbers(out, out_comma))
+                .collect();
+            let count = written.iter().map(Vec::len).min().unwrap_or(0).min(3);
+            for at in 0..count {
+                let pairs: Vec<(&Number, &Number)> = sources
+                    .iter()
+                    .copied()
+                    .zip(written.iter().map(|numbers| &numbers[at]))
+                    .collect();
+                for (map, cost) in linear::between(&pairs, out_comma) {
+                    let unusual = u32::from(comma_decimal != hints.comma_decimal)
+                        + u32::from(out_comma != hints.comma_decimal);
+                    let kind = Kind::Linear { comma_decimal, map };
+                    self.add(col, kind, cost + unusual);
+                }
             }
         }
     }
@@ -448,18 +517,25 @@ impl Collector<'_> {
                 }
             }
         }
+        // One example cannot tell a multiple from a coincidence.
+        let steps = self.outs.len() > 1;
         for comma_decimal in [hints.comma_decimal, !hints.comma_decimal] {
+            self.collect_calculations(col, comma_decimal, hints);
             let numbers = cell.numbers(comma_decimal);
             for index in ends(numbers.len()) {
                 let at = super::text::at_index(numbers.len(), index).unwrap_or(0);
                 for out_comma in [hints.comma_decimal, !hints.comma_decimal] {
                     for written in find_numbers(self.outs[0], out_comma) {
-                        for format in written.formats_from(&numbers[at], out_comma) {
+                        if steps && !self.effort.spend(100) {
+                            return;
+                        }
+                        for format in written.formats_from(&numbers[at], out_comma, steps) {
                             let cost = match format.step {
-                                // One example cannot tell a multiple from a coincidence.
-                                Some(_) if self.outs.len() < 2 => continue,
-                                Some((_, _, Rounding::Nearest)) => 26,
-                                Some(_) => 30,
+                                Some((mantissa, _, rounding)) => {
+                                    26 + 2 * u32::from(rounding != Rounding::Nearest)
+                                        + 2 * u32::from(format.offset != 0)
+                                        + 2 * u32::from(!matches!(mantissa, 1 | 5))
+                                }
                                 None => {
                                     14 + 2 * u32::from(format.decimals.is_some())
                                         + 4 * u32::from(format.min_int > 0)
