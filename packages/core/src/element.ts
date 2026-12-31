@@ -108,7 +108,6 @@ import {
   type PageBreakDrop,
   type SetupPatch,
 } from './page-breaks.js';
-import { mountExcelPrintPreviewDialog } from './print-dialog.js';
 import {
   EXCEL_STANDARD_SWATCHES,
   EXCEL_THEME_SWATCHES,
@@ -8637,49 +8636,52 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (this.currentViewMode === 'page-layout') this.syncPageLayoutView();
     };
 
-    mountExcelPrintPreviewDialog({
-      overlayLayerEl: this.overlayLayerEl,
-      messages: this.controller.messages,
-      locale: this.controller.locale,
-      workbookTitle: this.getAttribute('title') || 'RSpreadsheet',
-      selectionRange: this.currentSelectionRangeForPrint(),
-      getPrintSetup: () => (this.readOnly ? readOnlySessionSetup : this.controller.printSetup),
-      updatePrintSetup: (patch) => {
-        if (this.readOnly) {
-          readOnlySessionSetup = mergePrintPageSetup(readOnlySessionSetup, patch);
-          return readOnlySessionSetup;
-        }
-        const before = JSON.stringify(this.controller.printSetup);
-        let out = this.controller.printSetup;
-        this.edit(() => {
-          out = this.controller.updatePrintSetup(patch);
-        });
-        if (JSON.stringify(out) !== before) steps++;
-        refresh();
-        return out;
-      },
-      canKeepSetup: !this.readOnly,
-      onCancel: () => {
-        this.edit((b) => {
-          for (; steps > 0; steps--) b.undo(Date.now());
-        });
-        refresh();
-        this.closeFloatingMenus(true);
-      },
-      computePrintPlan: (override) =>
-        this.controller.computePrintPlan(
-          this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
-        ),
-      renderPrintPagesHtml: (startP, endP, title, override) =>
-        this.controller.renderPrintPagesHtml(
-          startP,
-          endP,
-          title,
-          this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
-        ),
-      onClose: (restoreFocus) => this.closeFloatingMenus(restoreFocus),
-      trapFocusOnTab: (container, ev) => this.trapFocusOnTab(container, ev),
-    });
+    const overlayLayerEl = this.overlayLayerEl;
+    withExtras(this.featureHost(), (extras) =>
+      extras.mountExcelPrintPreviewDialog({
+        overlayLayerEl,
+        messages: this.controller.messages,
+        locale: this.controller.locale,
+        workbookTitle: this.getAttribute('title') || 'RSpreadsheet',
+        selectionRange: this.currentSelectionRangeForPrint(),
+        getPrintSetup: () => (this.readOnly ? readOnlySessionSetup : this.controller.printSetup),
+        updatePrintSetup: (patch) => {
+          if (this.readOnly) {
+            readOnlySessionSetup = mergePrintPageSetup(readOnlySessionSetup, patch);
+            return readOnlySessionSetup;
+          }
+          const before = JSON.stringify(this.controller.printSetup);
+          let out = this.controller.printSetup;
+          this.edit(() => {
+            out = this.controller.updatePrintSetup(patch);
+          });
+          if (JSON.stringify(out) !== before) steps++;
+          refresh();
+          return out;
+        },
+        canKeepSetup: !this.readOnly,
+        onCancel: () => {
+          this.edit((b) => {
+            for (; steps > 0; steps--) b.undo(Date.now());
+          });
+          refresh();
+          this.closeFloatingMenus(true);
+        },
+        computePrintPlan: (override) =>
+          this.controller.computePrintPlan(
+            this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
+          ),
+        renderPrintPagesHtml: (startP, endP, title, override) =>
+          this.controller.renderPrintPagesHtml(
+            startP,
+            endP,
+            title,
+            this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
+          ),
+        onClose: (restoreFocus) => this.closeFloatingMenus(restoreFocus),
+        trapFocusOnTab: (container, ev) => this.trapFocusOnTab(container, ev),
+      }),
+    );
   }
 
   private showLanShareDialog(triggerBtn?: HTMLElement): void {

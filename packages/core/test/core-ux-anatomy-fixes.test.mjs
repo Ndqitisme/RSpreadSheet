@@ -18,6 +18,10 @@ import {
   resolvePaperDimensionsMm,
 } from '../dist/index.js';
 import { installMiniDom, MiniEvent } from './_mini-dom.mjs';
+import { loadExtras } from '../dist/lazy-extras.js';
+
+// The dialogs that load on demand are here from the start, so that they open at once.
+await loadExtras();
 
 let wasmPromise = null;
 async function createWasmBackend(localeId = 'vi-VN') {

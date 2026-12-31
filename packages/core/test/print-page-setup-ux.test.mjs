@@ -18,6 +18,10 @@ import {
 } from '../dist/index.js';
 import { EmptyPlaceholderBackend } from '../dist/empty-placeholder-backend.js';
 import { MiniEvent, installMiniDom } from './_mini-dom.mjs';
+import { loadExtras } from '../dist/lazy-extras.js';
+
+// The dialogs that load on demand are here from the start, so that they open at once.
+await loadExtras();
 
 function createRecordingCanvas(width = 800, height = 500) {
   const ops = [];

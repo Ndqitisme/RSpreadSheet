@@ -2,13 +2,13 @@
 
 import { formatRangeAddress } from '../clipboard.js';
 import type { DefinedName } from '../rules.js';
-import { editOrThrow, type Feature, type FeatureHost } from './feature.js';
+import { editOrThrow, type FeatureHost } from './feature.js';
 import { quoteSheet } from './links.js';
 
 const NEW = '';
 const WORKBOOK = '';
 
-function openNames(host: FeatureHost): void {
+export function openNames(host: FeatureHost): void {
   const { backend, sheet, selection } = host;
   const sheets = backend.listSheets();
   const names = backend.listDefinedNames!().filter((name) => !name.hidden);
@@ -117,14 +117,3 @@ function openNames(host: FeatureHost): void {
     },
   });
 }
-
-export const nameManager: Feature = {
-  id: 'names',
-  label: { vi: 'Quản lý tên…', en: 'Name Manager…', zh: '名称管理器…' },
-  icon: 'tag',
-  menu: 'insert',
-  shortcut: 'Ctrl+F3',
-  edits: true,
-  isSupported: (backend) => Boolean(backend.listDefinedNames && backend.setDefinedName),
-  run: openNames,
-};

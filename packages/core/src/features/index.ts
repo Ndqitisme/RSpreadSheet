@@ -1,22 +1,24 @@
 /** Every command listed in the menus, in menu order. Licensed under MIT OR Apache-2.0. */
 
 import type { SheetBackend } from '../backend.js';
-import { clearFormatRules, manageRules, newFormatRule } from './conditional-format.js';
 import { dataValidation } from './data-validation.js';
 import type { Feature, FeatureContext, FeatureMenu } from './feature.js';
 import { fillFeatures } from './fill.js';
 import { clearFilters, reapplyFilters } from './filter.js';
 import { flashFill } from './flash-fill.js';
 import { linkFeatures } from './links.js';
-import { nameManager } from './names.js';
 import { outlineFeatures } from './outline.js';
 import { noteFeatures } from './notes.js';
 import {
   chart,
+  clearFormatRules,
   columnStatsFeature,
   dataCleanupFeatures,
   filterViewsFeature,
   goalSeek,
+  manageRules,
+  nameManager,
+  newFormatRule,
   pivot,
   pivotEdit,
   quickChart,

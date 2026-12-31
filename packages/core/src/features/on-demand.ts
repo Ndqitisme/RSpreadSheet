@@ -6,6 +6,7 @@
 import type { SheetBackend } from '../backend.js';
 import { withExtras, type Extras } from '../lazy-extras.js';
 import type { Feature, FeatureHost, Localized } from './feature.js';
+import { selectedRanges } from './ranges.js';
 
 /** Names of the exports of `extras.ts` that run a command. */
 type Command = {
@@ -188,3 +189,51 @@ export const dataCleanupFeatures: readonly Feature[] = [
   removeBlankRows,
   randomizeRange,
 ];
+
+const hasFormatRules: Feature['isSupported'] = (backend) => Boolean(backend.setConditionalFormat);
+
+export const newFormatRule: Feature = {
+  id: 'conditional-format',
+  label: { vi: 'Định dạng có điều kiện…', en: 'Conditional Formatting…', zh: '条件格式…' },
+  icon: 'rule-format',
+  menu: 'format',
+  edits: true,
+  isSupported: hasFormatRules,
+  isEnabled: (host) => host.selections.length > 0,
+  run: onDemand('newRule'),
+};
+
+export const manageRules: Feature = {
+  id: 'conditional-format-rules',
+  label: { vi: 'Quản lý quy tắc định dạng…', en: 'Manage Formatting Rules…', zh: '管理格式规则…' },
+  icon: 'settings',
+  menu: 'format',
+  edits: true,
+  isSupported: hasFormatRules,
+  run: onDemand('openRuleManager'),
+};
+
+export const clearFormatRules: Feature = {
+  id: 'conditional-format-clear',
+  label: { vi: 'Xóa định dạng có điều kiện', en: 'Clear Conditional Formatting', zh: '清除条件格式' },
+  icon: 'delete',
+  menu: 'format',
+  edits: true,
+  isSupported: hasFormatRules,
+  isEnabled: (host) => host.selections.length > 0,
+  run: (host) => {
+    const ranges = selectedRanges(host);
+    host.edit((b) => b.clearConditionalFormats!(host.sheet, ranges));
+  },
+};
+
+export const nameManager: Feature = {
+  id: 'names',
+  label: { vi: 'Quản lý tên…', en: 'Name Manager…', zh: '名称管理器…' },
+  icon: 'tag',
+  menu: 'insert',
+  shortcut: 'Ctrl+F3',
+  edits: true,
+  isSupported: (backend) => Boolean(backend.listDefinedNames && backend.setDefinedName),
+  run: onDemand('openNames'),
+};

@@ -11,3 +11,6 @@ export { drawChart, printCharts } from './charts/index.js';
 export { insertChart, openChart } from './charts/dialog.js';
 export { openCleanupSuggestionsDialog, runTrimWhitespace, runConvertTextToNumbers, openChangeCaseDialog, runRemoveBlankRows, runRandomizeRange } from './features/data-cleanup.js';
 export { OutlineGutter, changeOutline } from './outline-gutter.js';
+export { newRule, openRuleManager } from './features/conditional-format.js';
+export { openNames } from './features/names.js';
+export { mountExcelPrintPreviewDialog } from './print-dialog.js';
