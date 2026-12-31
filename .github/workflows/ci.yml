@@ -369,10 +369,18 @@ jobs:
         shell: pwsh
         run: ./apps/desktop/installer/portable.ps1 -ReleaseBinDir "target/release" -OutputDir "artifacts/portable"
 
+      # Release builds have no debugging port of their own, and WebView2 ignores its environment
+      # variable in elevated processes such as this runner's. It does honor the machine policy.
       - name: Drive the portable executable
+        shell: pwsh
         env:
           RSPREADSHEET_EXE: ${{ github.workspace }}\artifacts\portable\RSpreadsheet.exe
-        run: node --test e2e/windows/desktop.test.mjs
+          WEBVIEW2_DEBUG_PORT: "9333"
+        run: |
+          $Policy = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          New-Item -Path $Policy -Force | Out-Null
+          Set-ItemProperty -Path $Policy -Name "RSpreadsheet.exe" -Value "--remote-debugging-port=$env:WEBVIEW2_DEBUG_PORT"
+          node --test e2e/windows/desktop.test.mjs
 
       - name: Upload Desktop Portable artifact
         uses: actions/upload-artifact@v4

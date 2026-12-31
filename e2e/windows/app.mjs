@@ -38,7 +38,7 @@ function dumpLogIfPresent(data, reason) {
 
 /** `data` stands in for `%LOCALAPPDATA%`, so the test never touches the user's own files. */
 export async function startApp(t, command, data, options = {}) {
-  const port = await freePort();
+  const port = Number(process.env.WEBVIEW2_DEBUG_PORT) || (await freePort());
   const isCi = Boolean(process.env.CI) && !/^(0|false)$/i.test(String(process.env.CI).trim());
   const psArgs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('hidden.ps1'), '-Command', command];
   if (isCi) {
