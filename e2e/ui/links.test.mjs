@@ -1,10 +1,7 @@
 /** Links and defined names, from their dialogs to following them. Licensed under MIT OR Apache-2.0. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { open } from './harness.mjs';
-
-const snap = (s, name) =>
-  process.env.SHOTS ? s.page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : undefined;
+import { open, snap } from './harness.mjs';
 
 /** Records the addresses the grid opens instead of opening them. */
 const watchOpened = (s) =>

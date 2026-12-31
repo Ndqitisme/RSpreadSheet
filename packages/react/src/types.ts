@@ -210,8 +210,10 @@ export interface RSpreadsheetProps {
   readonly compactToolbar?: boolean;
   /** Prevents interactive cell edits while preserving selection and copying. */
   readonly readOnly?: boolean;
-  /** Hides Group 7 app actions (Open, Save, Print, LAN Share, Theme) and suppresses core Ctrl+P dialog. */
+  /** Hides Group 7 app actions (Open, Save, Print, Theme) and suppresses core Ctrl+P dialog. */
   readonly hideAppActions?: boolean;
+  /** Shows the LAN Share button and its File menu entry. Default: `false`. */
+  readonly isShareLan?: boolean;
   /** Removes outer border, border-radius, and shadow for full-bleed embedded/desktop shells. */
   readonly flat?: boolean;
   /** Plugins registered into the element's `PluginRegistry` and cleaned up automatically. */
@@ -226,6 +228,7 @@ export interface RSpreadsheetProps {
   readonly onHyperlinkOpen?: (event: HyperlinkOpenEvent) => void;
   readonly onPrintRequest?: (event: PrintRequestEvent) => void;
   readonly onSaveWarning?: (event: SaveWarningEvent) => void;
+  /** Receives saved and exported files. Without it, the browser downloads them. */
   readonly onExport?: (event: ExportEvent) => void;
   readonly onCollabStateChange?: (state: SyncConnectionState) => void;
   readonly onPresenceChange?: (peers: readonly SyncPeerPresence[]) => void;

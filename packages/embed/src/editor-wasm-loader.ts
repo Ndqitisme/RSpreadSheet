@@ -38,7 +38,7 @@ const XLS_LOADER_JS_NAME =
     ? __RS_XLS_LOADER_JS__
     : 'rspreadsheet-xls-loader.js';
 
-export const MAX_EDITOR_INPUT_BYTES = 128 * 1024 * 1024;
+export const MAX_EDITOR_INPUT_BYTES = 512 * 1024 * 1024;
 
 export interface RawEditorLoadSession {
   step(maxItems: number): boolean;

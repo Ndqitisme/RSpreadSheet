@@ -390,7 +390,7 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
 
         addRow(
           'text-numbers',
-          t('Số lưu dạng văn bản', 'Text stored as numbers', '以文本格式存储的数字'),
+          t('Số lưu dạng văn bản', 'Numbers stored as text', '以文本格式存储的数字'),
           t(
             'Chuyển chuỗi số về đúng kiểu số để tính toán công thức.',
             'Convert numeric text strings into real numbers.',

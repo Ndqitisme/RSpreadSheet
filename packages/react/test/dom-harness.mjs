@@ -425,6 +425,10 @@ export class MockRSpreadsheetElement extends MockHTMLElement {
     return this.controller.plugins;
   }
 
+  commitActiveEdit() {
+    return true;
+  }
+
   syncDomChrome() {
     this.domChromeSyncCalls += 1;
     this.statusBarUpdates += 1;

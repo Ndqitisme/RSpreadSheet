@@ -23,6 +23,7 @@ import zlib from 'node:zlib';
 import { chromium } from 'playwright-core';
 
 import { startVdsMockServer } from '../../examples/vds-mock/server.mjs';
+import { startRSpreadsheetServer } from '../../packages/server/dist/index.js';
 import { unzip } from '../ui/zip.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1502,6 +1503,64 @@ for (const channel of resolveBrowserChannels()) {
         assert.equal(l3_10Editor.a1Xlsx, 'TAB-A-标题');
         assert.match(l3_10Editor.a1Xls, /旧版XLS汇总/, 'L3-10: Editor with bare relative baseUrl must load .xls');
       }
+    });
+
+    test('Scenario 8: LAN Share is hidden by default; with isShareLan it joins a room on the real server', async (t) => {
+      const { page, embedResponses } = await newTrackedPage(t);
+      await page.goto(`${mockServer.origin}/xlsx-file-edit-form.html`);
+      const init = (id, options) =>
+        page.evaluate(
+          ([mountId, extra]) => {
+            const mount = document.createElement('div');
+            mount.id = mountId;
+            mount.style.cssText = 'width:1200px;height:500px;';
+            document.body.prepend(mount);
+            window[mountId] = window.RSpreadsheetEditor.init(mount, { locale: 'en-US', ...extra });
+          },
+          [id, options],
+        );
+      const share = (id) => page.locator(`#${id} r-spreadsheet .rs-ribbon-share`);
+
+      await init('lanOff', {});
+      await page.locator('#lanOff r-spreadsheet .rs-ribbon-bar').waitFor();
+      assert.equal(await share('lanOff').count(), 0, 'LAN Share must stay hidden without isShareLan');
+      await page.evaluate(() => {
+        window.lanOff.destroy();
+        document.getElementById('lanOff').remove();
+      });
+
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-embed-lan-'));
+      let server = null;
+      t.after(async () => {
+        if (server) await server.stop();
+        fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+      });
+      server = await startRSpreadsheetServer({
+        bind: '127.0.0.1',
+        port: 0,
+        room: 'embed-lan',
+        pin: '482910',
+        dataDir,
+        allowedOrigins: [mockServer.origin],
+      });
+
+      await init('lanOn', { isShareLan: true });
+      await share('lanOn').click();
+      const dialog = page.locator('#lanOn r-spreadsheet [role="dialog"]');
+      const inputs = dialog.locator('input');
+      for (const [i, value] of [server.wsUrls.at(-1), 'embed-lan', '482910', 'Embed'].entries()) {
+        await inputs.nth(i).fill(value);
+      }
+      if (SCREENSHOT_DIR) await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${channel}-lan-share.png`), animations: 'disabled' });
+      await dialog.locator('.rs-btn-primary').click();
+      await page.waitForFunction(
+        () => document.querySelector('#lanOn r-spreadsheet').controller.syncState === 'connected',
+      );
+      assert.ok(
+        embedResponses.some((r) => /\/rspreadsheet-editor-extras\.[0-9a-f]{8}\.js$/.test(r.pathname)),
+        'the LAN client must come from the lazy extras file',
+      );
+      await page.evaluate(() => window.lanOn.destroy());
     });
   });
 }

@@ -184,8 +184,8 @@ function buildHomeEditingGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): 
 
 function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement[] {
   const msg = ctx.messages;
-  const text = (icon: IconName, label: string, onClick: () => void): HTMLButtonElement =>
-    h.edits(h.pillBtn({ icon, label, title: label, onClick }));
+  const text = (icon: IconName, label: string, onClick: () => void, cmdId?: string): HTMLButtonElement =>
+    h.edits(h.pillBtn({ icon, label, title: label, ...(cmdId ? { cmdId } : {}), onClick }));
   return [
     h.group([
       h.edits(h.tileBtn({ icon: 'table', caption: msg.tilePivot, ariaLabel: msg.tilePivot, onClick: () => ctx.onRunFeature('pivot') })),
@@ -216,7 +216,7 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
       h.edits(h.tileBtn({ icon: 'copy', caption: msg.tileDuplicateSheet, ariaLabel: msg.tileDuplicateSheet, onClick: () => ctx.onRunFeature('duplicate-sheet') })),
       h.textStack(
         text('fill-color', msg.tileTabColor, () => ctx.onRunFeature('sheet-color')),
-        text('eye-off', msg.btnHideSheet, () => ctx.onRunFeature('hide-sheet')),
+        text('eye-off', msg.btnHideSheet, () => ctx.onRunFeature('hide-sheet'), 'hide-sheet'),
       ),
     ], msg.groupSheet),
   ];
@@ -361,7 +361,7 @@ function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
       h.textGrid(
         h.edits(h.pillBtn({ icon: 'sort-asc', label: 'A → Z', title: msg.sortAsc, cmdId: 'sort-asc', onClick: () => ctx.onQuickSort(false) })),
         h.edits(h.pillBtn({ icon: 'sort-desc', label: 'Z → A', title: msg.sortDesc, cmdId: 'sort-desc', onClick: () => ctx.onQuickSort(true) })),
-        h.edits(h.pillBtn({ icon: 'x', label: msg.btnClearFilter, title: msg.clearFilter, onClick: () => ctx.onRunFeature('clear-filters') })),
+        h.edits(h.pillBtn({ icon: 'x', label: msg.btnClearFilter, title: msg.clearFilter, cmdId: 'clear-filters', onClick: () => ctx.onRunFeature('clear-filters') })),
         h.pillBtn({ icon: 'filter', label: msg.btnFilterViews, title: msg.btnFilterViews, onClick: () => ctx.onRunFeature('filter-views') }),
       ),
     ], msg.groupSortFilter),
@@ -387,7 +387,7 @@ function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
       ),
       h.textStack(
         h.edits(h.pillBtn({ icon: 'indent-increase', label: msg.btnGroup, title: `${msg.btnGroup} (Shift+Alt+→)`, onClick: () => ctx.onRunFeature('group') })),
-        h.edits(h.pillBtn({ icon: 'indent-decrease', label: msg.btnUngroup, title: `${msg.btnUngroup} (Shift+Alt+←)`, onClick: () => ctx.onRunFeature('ungroup') })),
+        h.edits(h.pillBtn({ icon: 'indent-decrease', label: msg.btnUngroup, title: `${msg.btnUngroup} (Shift+Alt+←)`, cmdId: 'ungroup', onClick: () => ctx.onRunFeature('ungroup') })),
       ),
     ], msg.groupCleanup),
   ];

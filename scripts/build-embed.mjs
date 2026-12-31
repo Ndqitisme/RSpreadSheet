@@ -76,6 +76,7 @@ export function readGitVersionInfo(cwd = REPO_ROOT) {
  * 2. Replaces unused dynamic fallback bare imports (`@rspreadsheet/wasm`, `@rspreadsheet/wasm-xls`,
  *    `@rspreadsheet/collab`, `node:fs/promises`, `node:zlib`) with zero-byte runtime stubs so
  *    esbuild produces 100% self-contained browser bundles with 0 B collab/xls startup weight.
+ *    The LAN client ships in the editor extras file (`bundleCollab`), which `setCollabLoader` points to.
  */
 const B91_ALPHABET = (() => {
   let out = '';
@@ -418,11 +419,11 @@ async function packThemeIconsModule(filePath) {
   return { contents: src, loader: 'js' };
 }
 
-function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = null } = {}) {
+function createBrowserIifePlugin({ stripStandaloneBackend = false, bundleCollab = false, esbuild = null } = {}) {
   const stubbedSpecifiers = new Set([
     '@rspreadsheet/wasm',
     '@rspreadsheet/wasm-xls',
-    '@rspreadsheet/collab',
+    ...(bundleCollab ? [] : ['@rspreadsheet/collab']),
     'node:fs/promises',
     'node:zlib',
   ]);
@@ -497,7 +498,7 @@ function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = nul
       build.onLoad({ filter: /.*/, namespace: 'rs-iife-stub' }, (args) => ({
         contents: `export default function(){throw new Error(${JSON.stringify(
           `${args.path} is not bundled in browser IIFE`,
-        )});}\nexport function loadWasmModule(){throw new Error("Use IIFE WASM loader");}\nexport function convertXlsToXlsx(){throw new Error("Use lazy .xls loader");}\nexport class LanCollabClient{constructor(){throw new Error("LAN collab is disabled in embed IIFE");}}\nexport function readFile(){throw new Error("node:fs/promises unavailable in browser");}\nexport function gunzipSync(){throw new Error("node:zlib unavailable in browser");}\n`,
+        )});}\nexport function loadWasmModule(){throw new Error("Use IIFE WASM loader");}\nexport function convertXlsToXlsx(){throw new Error("Use lazy .xls loader");}\nexport class LanCollabClient{constructor(){throw new Error("Use the LAN collab loader");}}\nexport function readFile(){throw new Error("node:fs/promises unavailable in browser");}\nexport function gunzipSync(){throw new Error("node:zlib unavailable in browser");}\n`,
         loader: 'js',
       }));
       build.onLoad({ filter: /rspreadsheet_(wasm|viewer)\.js$/ }, (args) => ({
@@ -715,11 +716,14 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
 
   const extrasBuilt = await esbuild.build({
     ...common,
-    entryPoints: [path.join(REPO_ROOT, 'packages', 'core', 'dist', 'extras.js')],
+    stdin: {
+      contents: `export * from './extras.js';\nexport { LanCollabClient } from '@rspreadsheet/collab';\n`,
+      resolveDir: path.join(REPO_ROOT, 'packages', 'core', 'dist'),
+    },
     write: false,
     format: 'esm',
     platform: 'browser',
-    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
+    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, bundleCollab: true, esbuild })],
   });
   const extrasBuf = Buffer.from(extrasBuilt.outputFiles[0].contents);
   const extrasName = `rspreadsheet-editor-extras.${shortHash(extrasBuf)}.js`;

@@ -449,7 +449,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   numberFormat: 'Định dạng dữ liệu',
   fmtGeneral: 'Chung',
   fmtNumber: 'Số (1.234,56)',
-  fmtPercent: 'Phần trăm (0,0%)',
+  fmtPercent: 'Phần trăm (0,00%)',
   fmtCurrency: 'Tiền tệ (1.234 ₫)',
   fmtDate: 'Ngày (dd/mm/yyyy)',
   fmtText: 'Văn bản thuần (@)',
@@ -871,8 +871,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   numberFormat: 'Number Format',
   fmtGeneral: 'General',
   fmtNumber: 'Number (1,234.56)',
-  fmtPercent: 'Percent (0.0%)',
-  fmtCurrency: 'Currency ($1,234)',
+  fmtPercent: 'Percent (0.00%)',
+  fmtCurrency: 'Currency ($1,234.56)',
   fmtDate: 'Date (mm/dd/yyyy)',
   fmtText: 'Plain Text (@)',
   fmtCheckbox: 'Checkbox',
@@ -1294,8 +1294,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   numberFormat: '数字格式',
   fmtGeneral: '常规',
   fmtNumber: '数值 (1,234.56)',
-  fmtPercent: '百分比 (0.0%)',
-  fmtCurrency: '货币 (¥1,234)',
+  fmtPercent: '百分比 (0.00%)',
+  fmtCurrency: '货币 (¥1,234.56)',
   fmtDate: '日期 (yyyy/m/d)',
   fmtText: '纯文本 (@)',
   fmtCheckbox: '复选框',
@@ -2596,14 +2596,6 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-btn.rs-rb-swatch {
-  width: 32px;
-  min-width: 32px;
-  height: 28px;
-  padding: 2px 4px;
-  flex: 0 0 auto;
-}
-
 .rs-select.rs-rb-font-family { width: 128px; flex: 1 1 auto; }
 .rs-select.rs-tb-font-family { width: 110px; }
 .rs-select.rs-rb-font-size,
@@ -2668,7 +2660,7 @@ export function buildSpreadsheetShadowCss(): string {
   flex-basis: 9px;
 }
 
-.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) :is(.rs-rb-matrix, .rs-rb-matrix-row) {
+.rs-toolbar:is([data-ribbon-density="medium"], [data-ribbon-density="compact"]) .rs-rb-matrix {
   gap: 2px;
 }
 
@@ -2865,8 +2857,8 @@ export function buildSpreadsheetShadowCss(): string {
   height: 32px;
 }
 
-/* The File menu still has it. */
-.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-share {
+/* The File menu still has it. Without a File menu, the button is the only way in. */
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-bar:has(.rs-qat-file-btn) .rs-ribbon-share {
   display: none;
 }
 
@@ -2977,8 +2969,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-btn[aria-pressed="true"],
-.rs-btn[aria-pressed="true"]:hover:not(:disabled),
-.rs-btn.rs-active {
+.rs-btn[aria-pressed="true"]:hover:not(:disabled) {
   background: var(--rs-toggle);
   border-color: var(--rs-line);
   color: var(--rs-text-primary);
@@ -4122,6 +4113,11 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 /* Context Menu & Toolbar Dropdowns (min-width 188px, 32px item height, 10px outer / 6px inner radius — docs/DESIGN.md §4.2) */
+/* Scrolling past the end of a popup must not scroll or bounce the page behind it. */
+:is(.rs-context-menu, .rs-menu-popup, .rs-autocomplete, .rs-locale-list, .rs-filter-top, .rs-filter-color-panel, .rs-filter-list, .rs-list-items, .rs-check-list, .rs-dialog-body) {
+  overscroll-behavior: contain;
+}
+
 .rs-context-menu,
 .rs-menu-popup {
   z-index: 70;

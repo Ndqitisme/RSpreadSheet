@@ -80,6 +80,7 @@ export interface RibbonRenderContext {
   readonly ribbonCollapsed: boolean;
   readonly hideAppActions: boolean;
   readonly hostActions: boolean;
+  readonly isShareLan: boolean;
   readonly activeTab: RibbonTabId;
   readonly themeMode: ThemeMode;
   readonly fillSwatchColor: string;

@@ -5,7 +5,7 @@ import { open } from './harness.mjs';
 
 test('Explicit locale overrides Chrome, browser language auto-detects, and unknown language falls back to en-US', async (t) => {
   // 1. Explicit locale wins over browser locale (Chrome = vi-VN, explicit = fr-FR)
-  const explicit = await open(t, { grid: { locale: 'fr-FR' }, context: { locale: 'vi-VN' } });
+  const explicit = await open(t, { grid: { locale: 'fr-FR', 'is-share-lan': '' }, context: { locale: 'vi-VN' } });
   await explicit.page.waitForFunction(() => {
     const el = document.querySelector('r-spreadsheet');
     return el?.shadowRoot?.querySelector('[data-cmd="change-locale"] .rs-ribbon-locale-label')?.textContent?.trim() === 'Français';
@@ -16,7 +16,7 @@ test('Explicit locale overrides Chrome, browser language auto-detects, and unkno
   assert.equal(explicitShare, 'Partager');
 
   // 2. No explicit locale -> detects Chrome locale (ja-JP)
-  const autoJa = await open(t, { grid: {}, context: { locale: 'ja-JP' } });
+  const autoJa = await open(t, { grid: { 'is-share-lan': '' }, context: { locale: 'ja-JP' } });
   await autoJa.page.waitForFunction(() => {
     const el = document.querySelector('r-spreadsheet');
     return el?.shadowRoot?.querySelector('.rs-ribbon-share')?.textContent?.trim() === '共有';
@@ -27,7 +27,7 @@ test('Explicit locale overrides Chrome, browser language auto-detects, and unkno
   assert.equal(jaLabel, '日本語');
 
   // 3. Unknown browser locale -> defaults to English (en-US)
-  const fallbackEn = await open(t, { grid: {}, context: { locale: 'eo-001' } });
+  const fallbackEn = await open(t, { grid: { 'is-share-lan': '' }, context: { locale: 'eo-001' } });
   const enInfo = await fallbackEn.page.evaluate(() => {
     const el = document.querySelector('r-spreadsheet');
     return {
@@ -42,7 +42,7 @@ test('Explicit locale overrides Chrome, browser language auto-detects, and unkno
 });
 
 test('Ribbon right cluster places [Globe + Language] left of [Share] and [Collapse ^] on the far right, with working 32-language search', async (t) => {
-  const s = await open(t, { grid: {}, context: { locale: 'vi-VN' } });
+  const s = await open(t, { grid: { 'is-share-lan': '' }, context: { locale: 'vi-VN' } });
   const layout = await s.page.evaluate(() => {
     const root = document.querySelector('r-spreadsheet').shadowRoot;
     const loc = root.querySelector('[data-cmd="change-locale"]').getBoundingClientRect();

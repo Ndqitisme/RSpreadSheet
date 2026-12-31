@@ -378,24 +378,7 @@ export class PluginRegistry {
     } | null = null;
 
     for (const plugin of [...this.decorators]) {
-      let look: CellLook | null | undefined;
-      try {
-        const rawLook: unknown = plugin.getLook(ctx);
-        if (isPromiseLike(rawLook)) {
-          swallowRejection(rawLook);
-          this.recordError(
-            plugin.id,
-            'HOOK_ERROR',
-            'cell-decorator:getLook',
-            new TypeError(`CellDecoratorPlugin "${plugin.id}" getLook() must be synchronous.`),
-          );
-          continue;
-        }
-        look = rawLook as CellLook | null | undefined;
-      } catch (err) {
-        this.recordError(plugin.id, 'HOOK_ERROR', 'cell-decorator:getLook', err);
-        continue;
-      }
+      const look = this.readLook(plugin, ctx);
       if (!look) {
         continue;
       }
@@ -424,6 +407,27 @@ export class PluginRegistry {
     return merged;
   }
 
+  /** What a decorator wants for one cell. A decorator that fails is recorded and left out. */
+  private readLook(plugin: CellDecoratorPlugin, ctx: CellLookContext): CellLook | null | undefined {
+    try {
+      const rawLook: unknown = plugin.getLook(ctx);
+      if (isPromiseLike(rawLook)) {
+        swallowRejection(rawLook);
+        this.recordError(
+          plugin.id,
+          'HOOK_ERROR',
+          'cell-decorator:getLook',
+          new TypeError(`CellDecoratorPlugin "${plugin.id}" getLook() must be synchronous.`),
+        );
+        return null;
+      }
+      return rawLook as CellLook | null | undefined;
+    } catch (err) {
+      this.recordError(plugin.id, 'HOOK_ERROR', 'cell-decorator:getLook', err);
+      return null;
+    }
+  }
+
   /**
    * Invokes `paintDecoration` for every decorator whose `getLook(ctx)` requested
    * `hasDecoration === true`. Each paint call is clipped and wrapped in
@@ -438,24 +442,7 @@ export class PluginRegistry {
       if (typeof plugin.paintDecoration !== 'function') {
         continue;
       }
-      let look: CellLook | null | undefined;
-      try {
-        const rawLook: unknown = plugin.getLook(ctx);
-        if (isPromiseLike(rawLook)) {
-          swallowRejection(rawLook);
-          this.recordError(
-            plugin.id,
-            'HOOK_ERROR',
-            'cell-decorator:getLook',
-            new TypeError(`CellDecoratorPlugin "${plugin.id}" getLook() must be synchronous.`),
-          );
-          continue;
-        }
-        look = rawLook as CellLook | null | undefined;
-      } catch (err) {
-        this.recordError(plugin.id, 'HOOK_ERROR', 'cell-decorator:getLook', err);
-        continue;
-      }
+      const look = this.readLook(plugin, ctx);
       if (!look || !look.hasDecoration) {
         continue;
       }

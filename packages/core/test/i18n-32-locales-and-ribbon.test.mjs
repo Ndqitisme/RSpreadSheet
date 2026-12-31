@@ -84,6 +84,7 @@ test('Ribbon right cluster places [Globe + Language] left of [Share] and [Collap
     });
 
     const el = dom.makeEl();
+    el.setAttribute('is-share-lan', '');
     // Do NOT set locale attribute -> must auto-detect vi-VN from Chrome/navigator
     el.connectedCallback();
     assert.equal(el.controller.locale, 'vi-VN');

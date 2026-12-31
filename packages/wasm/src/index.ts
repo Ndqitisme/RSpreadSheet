@@ -13,8 +13,8 @@ import type {
   WorkbookLoadSession as RawWorkbookLoadSession,
 } from './pkg/rspreadsheet_wasm.js';
 
-/** Maximum accepted raw `.xlsx` / `.csv` / CRDT delta buffer size (`128 MiB`). */
-export const MAX_WASM_INPUT_BYTES = 128 * 1024 * 1024;
+/** Maximum accepted raw `.xlsx` / `.csv` buffer size (`512 MiB`). */
+export const MAX_WASM_INPUT_BYTES = 512 * 1024 * 1024;
 
 /** Maximum accepted flat hydrated `RSWB\x01` bundle size (`768 MiB`). */
 export const MAX_RSWB_INPUT_BYTES = 768 * 1024 * 1024;
@@ -427,7 +427,7 @@ export class WorkbookEngine {
 
   /**
    * Loads an `.xlsx` (`PK\x03\x04`), hydrated `RSWB\x01`, or `.csv`/`.tsv` buffer into a new `WorkbookEngine`.
-   * Rejects legacy `.xls` (`OLE2`) with code `WASM_LEGACY_XLS` and payloads `> 128 MiB` with `WASM_INPUT_TOO_LARGE`.
+   * Rejects legacy `.xls` (`OLE2`) with code `WASM_LEGACY_XLS` and payloads `> 512 MiB` with `WASM_INPUT_TOO_LARGE`.
    */
   static load_bytes(bytes: Uint8Array, recalculate = false): WorkbookEngine {
     assertValidWasmBytes(bytes, 'load_bytes');

@@ -637,17 +637,6 @@ export class CanvasViewportRenderer {
     return this.drawingLayer.cachedBitmapCount;
   }
 
-  /** Estimated decoded RGBA pixel memory currently held by the sheet drawing cache. */
-  get drawingCacheBytes(): number {
-    return this.drawingLayer.cachedDecodedBytes;
-  }
-
-  /** Immediately releases all decoded sheet drawing bitmaps (`bitmap.close()`). */
-  clearDrawingCache(): void {
-    this.drawingLayer.clear();
-    this.sheetDrawingsCache = null;
-  }
-
   /** Whether the 10fps Marching Ants timer is currently running (useful for diagnostics & tests). */
   get isMarchingAntsTimerActive(): boolean {
     return this.antsTimer !== null;
@@ -680,14 +669,6 @@ export class CanvasViewportRenderer {
     this.sheetDrawingsCache = null;
     this.drawingLayer.clear();
     this.bindSheetChangeListener();
-    this.invalidateGridLayerCache();
-    this.invalidate();
-  }
-
-  setPluginRegistry(registry: PluginRegistry | null): void {
-    this.pluginRegistry = registry;
-    this.pluginVersion++;
-    this.bindPluginListeners();
     this.invalidateGridLayerCache();
     this.invalidate();
   }
@@ -2683,45 +2664,11 @@ export class CanvasViewportRenderer {
     paneId: number,
     dpr: number,
   ): void {
-    const headerW = metrics.rowHeaderWidthPx;
-    const headerH = metrics.colHeaderHeightPx;
-    const isScrollX = paneId === Rsf1PaneId.TopRight || paneId === Rsf1PaneId.BottomRight;
-    const isScrollY = paneId === Rsf1PaneId.BottomLeft || paneId === Rsf1PaneId.BottomRight;
-    const offX = isScrollX ? this.scrollX : 0;
-    const offY = isScrollY ? this.scrollY : 0;
-
     for (const ref of this.formulaRefHighlights) {
       if (ref.sheetIdx !== sheetIdx) continue;
-      const r = normalizeRange(ref.range);
-      const top = r.startRow < metrics.frozenRows;
-      const bottom = r.endRow >= metrics.frozenRows;
-      const left = r.startCol < metrics.frozenCols;
-      const right = r.endCol >= metrics.frozenCols;
-      const intersects =
-        paneId === Rsf1PaneId.TopLeft
-          ? top && left
-          : paneId === Rsf1PaneId.TopRight
-            ? top && right
-            : paneId === Rsf1PaneId.BottomLeft
-              ? bottom && left
-              : bottom && right;
-      if (!intersects) continue;
-
-      const x1 = headerW + this.backend.getColOffsetPx(sheetIdx, r.startCol) - offX;
-      const y1 = headerH + this.backend.getRowOffsetPx(sheetIdx, r.startRow) - offY;
-      const x2 =
-        headerW +
-        this.backend.getColOffsetPx(sheetIdx, r.endCol) +
-        this.backend.getColWidthPx(sheetIdx, r.endCol) -
-        offX;
-      const y2 =
-        headerH +
-        this.backend.getRowOffsetPx(sheetIdx, r.endRow) +
-        this.backend.getRowHeightPx(sheetIdx, r.endRow) -
-        offY;
-      const w = Math.max(0, x2 - x1);
-      const h = Math.max(0, y2 - y1);
-      if (w <= 0 || h <= 0) continue;
+      const box = this.paneRangeBox(sheetIdx, metrics, paneId, ref.range);
+      if (!box) continue;
+      const { x: x1, y: y1, w, h } = box;
 
       const color = getFormulaRefColor(ref.colorIndex, this.tokens.mode);
       ctx.save();
@@ -2847,15 +2794,14 @@ export class CanvasViewportRenderer {
     }
   }
 
-  private paintPaneDragMovePreview(
-    ctx: Canvas2DContextLike,
+  /** Where `range` lies on the canvas in one freeze pane; `null` when the pane does not show it. */
+  private paneRangeBox(
     sheetIdx: number,
     metrics: SheetLayoutMetrics,
     paneId: number,
-    preview: DragMovePreviewOverlay,
-    dpr: number,
-  ): void {
-    const r = normalizeRange(preview.range);
+    range: Parameters<typeof normalizeRange>[0],
+  ): { x: number; y: number; w: number; h: number } | null {
+    const r = normalizeRange(range);
     const top = r.startRow < metrics.frozenRows;
     const bottom = r.endRow >= metrics.frozenRows;
     const left = r.startCol < metrics.frozenCols;
@@ -2868,7 +2814,7 @@ export class CanvasViewportRenderer {
           : paneId === Rsf1PaneId.BottomLeft
             ? bottom && left
             : bottom && right;
-    if (!intersects) return;
+    if (!intersects) return null;
 
     const headerW = metrics.rowHeaderWidthPx;
     const headerH = metrics.colHeaderHeightPx;
@@ -2891,7 +2837,21 @@ export class CanvasViewportRenderer {
       offY;
     const w = Math.max(0, x2 - x1);
     const h = Math.max(0, y2 - y1);
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return null;
+    return { x: x1, y: y1, w, h };
+  }
+
+  private paintPaneDragMovePreview(
+    ctx: Canvas2DContextLike,
+    sheetIdx: number,
+    metrics: SheetLayoutMetrics,
+    paneId: number,
+    preview: DragMovePreviewOverlay,
+    dpr: number,
+  ): void {
+    const box = this.paneRangeBox(sheetIdx, metrics, paneId, preview.range);
+    if (!box) return;
+    const { x: x1, y: y1, w, h } = box;
 
     const isDark = this.tokens.mode === 'dark';
     ctx.save();
@@ -3990,7 +3950,7 @@ export class CanvasViewportRenderer {
       const family = normalizeDisplayFontFamily(font.family, cjk);
       return `${prefix}${family ? `"${family}", ` : ''}${cjk ? CJK_FONT_STACK : UI_FONT_STACK}`;
     };
-    // ReoGrid NOTICE.md 2026-10-18: left text indent moves the text box whole and shrinks wrap/align width!
+    // Left text indent moves the text box whole and shrinks wrap/align width!
     return {
       boxX: cell.xPx + basePadX + indent,
       boxW: Math.max(0, cell.wPx - basePadX * 2 - indent - filterRightPad),

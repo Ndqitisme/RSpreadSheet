@@ -48,6 +48,7 @@ Deploy the generated `artifacts/embed/rspreadsheet/` directory to your static we
 ## Key Capabilities
 
 - **Zero bundler required:** single `<script>` tag with Shadow DOM CSS isolation (`hide-app-actions` + `flat` enabled by default so host Bootstrap/jQuery styles never collide).
+- **LAN sharing on request:** the LAN Share command is hidden by default. Pass `isShareLan: true` to `RSpreadsheetEditor.init` to show it on the Ribbon and in the File menu; it requires a running `@rspreadsheet/server`.
 - **Full editing & preservation-aware `.xlsx` save:** 506 Excel & Google Sheets functions, structured table references, stale cached formula indicator, embedded drawings/images, plain-HTTP `Ctrl+C`/`Ctrl+V`, charts drawn from the cells and edited in place, round-trip preservation of untouched charts/pivots/VBA/sheet protection/external links, and pre-save warning hooks (`onSaveWarning`, `SaveCancelledError`, `RSpreadsheetEditor.isSaveCancelled(err)`) before dropping unsupported `<controls>` or `<oleObjects>`.
 - **Automatic WASM trap recovery:** resets linear memory cleanly across single or multiple editor instances without leaving stale handles.
 - **Content-hashed sidecars + `VERSION.json`:** safe cache busting across static CDN/intranet deployments.

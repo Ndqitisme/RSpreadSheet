@@ -236,6 +236,12 @@ function installMinimalEditorDom() {
     set backend(b) {
       this._backend = b;
     }
+    hasUncommittedEditChanges() {
+      return false;
+    }
+    commitActiveEdit() {
+      return true;
+    }
     async loadBytes(bytes, recalc = false) {
       await this._backend.loadBytes(bytes, recalc);
       this.dispatchEvent(new globalThis.CustomEvent('rs-cell-change', { detail: { kind: 'load', sheetIndex: 0 } }));
@@ -347,12 +353,14 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
         onChange: (ev) => changes1.push(ev),
         onSaveWarning: (ev) => ev.proceed(),
       });
-      const ed2 = init(h2, { locale: 'vi-VN', wasmUrl: gzWasm });
+      const ed2 = init(h2, { locale: 'vi-VN', wasmUrl: gzWasm, isShareLan: true });
       const ed3 = init(h3, { locale: 'en-US', wasmUrl: gzWasm });
 
       // Host-app actions hidden + flat styling applied
       assert.equal(ed1.getElement().hasAttribute('hide-app-actions'), true);
       assert.equal(ed1.getElement().hasAttribute('flat'), true);
+      assert.equal(ed1.getElement().hasAttribute('is-share-lan'), false);
+      assert.equal(ed2.getElement().hasAttribute('is-share-lan'), true);
       assert.equal(ed1.getElement().getAttribute('locale'), 'zh-CN');
 
       await ed1.load(new Blob([sample1]));

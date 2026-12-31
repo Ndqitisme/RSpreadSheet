@@ -637,11 +637,6 @@ export class DrawingLayer {
     return this.inFlightIds.size;
   }
 
-  /** Number of pending image decodes waiting for a concurrency slot. */
-  get queuedDecodeCount(): number {
-    return this.visibleQueue.length + this.prefetchQueue.length;
-  }
-
   /** Returns `true` if `mediaId` currently has a decoded bitmap in the LRU cache. */
   hasDecodedMedia(mediaId: number): boolean {
     return this.cache.has(mediaId);

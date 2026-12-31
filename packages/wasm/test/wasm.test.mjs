@@ -54,7 +54,7 @@ test('1. Pre-init guard, error recovery on invalid WASM bytes, and concurrent si
 
   assert.equal(WorkbookEngine.supported_function_count(), 506);
   assert.equal(SUPPORTED_EXCEL_FUNCTION_COUNT, 506);
-  assert.equal(MAX_WASM_INPUT_BYTES, 128 * 1024 * 1024);
+  assert.equal(MAX_WASM_INPUT_BYTES, 512 * 1024 * 1024);
 });
 
 test('2. Vietnamese vi-VN NumberCulture, leading zeros, and 506 Excel 365 formulas in real WASM', async () => {
@@ -400,7 +400,7 @@ test('6. Adversarial WASM inputs: empty buffer, non-Uint8Array, cycles, cross-sh
   }
 });
 
-test('7. Regression L1..L5: CRDT formula + row insert/delete convergence, delete_rows/cols + undo, spill undo, and 128 MiB pre-FFI memory guard', async () => {
+test('7. Regression L1..L5: CRDT formula + row insert/delete convergence, delete_rows/cols + undo, spill undo, and 512 MiB pre-FFI memory guard', async () => {
   await initWasm();
 
   // --- L1 (1): Concurrent Peer1 formula + Peer2 insert_rows(0, 2, 2) converges 100% to =SUM(A2:A7) => 197 ---
@@ -498,7 +498,7 @@ test('7. Regression L1..L5: CRDT formula + row insert/delete convergence, delete
     assert.equal(eng.get_cell_display(0, 11, 1), '20');
     assert.equal(eng.get_cell_display(0, 12, 1), '30');
 
-    // --- L4: > 128 MiB payload rejected in JS BEFORE WASM FFI allocation (0 byte memory.grow!) ---
+    // --- L4: > 512 MiB payload rejected in JS BEFORE WASM FFI allocation (0 byte memory.grow!) ---
     const memBefore = getWasmMemory().buffer.byteLength;
     const oversized = new Uint8Array(MAX_WASM_INPUT_BYTES + 1);
     assert.throws(
@@ -516,7 +516,7 @@ test('7. Regression L1..L5: CRDT formula + row insert/delete convergence, delete
     assert.equal(
       getWasmMemory().buffer.byteLength,
       memBefore,
-      'WASM linear memory must not grow when oversized >128 MiB buffers are rejected pre-FFI',
+      'WASM linear memory must not grow when oversized >512 MiB buffers are rejected pre-FFI',
     );
 
     // --- L5: sheet_name always returns string ('' when out of bounds) ---

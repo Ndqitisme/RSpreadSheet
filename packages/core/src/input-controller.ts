@@ -6,7 +6,7 @@
  *   Windows Unikey/EVKey (Telex/VNI) and macOS/Windows CJK IME candidate windows stay pinned to the cell.
  * - Complete `compositionstart` / `compositionupdate` / `compositionend` + `beforeinput` + `input`
  *   state machine guaranteeing 0 dropped Vietnamese diacritics (`ệ`, `ộ`, `ữ`, `ẳ`) and 0 character duplication.
- * - ReoGrid `ArrowOrigin` (NOTICE.md 2026-10-30): plain Arrow after whole-row or whole-column selection
+ * - ReoGrid `ArrowOrigin`: plain Arrow after whole-row or whole-column selection
  *   steps 1 cell from the focused cell (`activeCell`) instead of jumping to `endCol = 16383` / `endRow = 1048575`,
  *   while `Shift+Arrow` continues extending from the moving selection end.
  * - `F4` reference lock cycling (`A1` -> `$A$1` -> `A$1` -> `$A1` -> `A1`) for cells & ranges.
@@ -570,7 +570,7 @@ export interface InputControllerCallbacks {
   ): void;
   /** A page break or an edge of the printed area was dropped in the page break preview. */
   onPageBreakDrop?(drop: PageBreakDrop): void;
-  /** Optional RefEdit interceptor (`P0-9`): when returning `true`, grid drag/click populates an open dialog's range input. */
+  /** Optional RefEdit interceptor: when returning `true`, grid drag/click populates an open dialog's range input. */
   onRefEditPointerRange?(range: CellRange, phase: 'start' | 'move' | 'end'): boolean;
   onSheetSwitched?(sheetIndex: number): void;
   onDataMutated?(): void;
@@ -873,11 +873,6 @@ export class SpreadsheetInputController {
     if (ro) this.stopFormatPainter();
   }
 
-  setRenderer(renderer: CanvasViewportRenderer | null): void {
-    this.renderer = renderer;
-    this.repositionTextareaMirror();
-  }
-
   setBackend(backend: SheetBackend, syncSelection = true): void {
     this.backend = backend;
     if (syncSelection) {
@@ -1037,7 +1032,7 @@ export class SpreadsheetInputController {
    * Selection Management (`ClearSelection`, Whole Row/Col, Multi-Range, NameBox)
    * -------------------------------------------------------------------------- */
 
-  /** Clears selection completely (ReoGrid `NOTICE.md` 2026-10-20: next arrow selects top-left visible cell). */
+  /** Clears selection completely (next arrow selects top-left visible cell). */
   clearSelection(): void {
     if (this.editing) {
       this.cancelEdit();
@@ -1119,7 +1114,7 @@ export class SpreadsheetInputController {
 
   /**
    * Selects entire row(s) (`startRow..endRow`, columns `0..colCount-1`), preserving
-   * `activeCell` (`ArrowOrigin`) at `(startRow, focusedCol)` per ReoGrid `NOTICE.md` (2026-10-30).
+   * `activeCell` (`ArrowOrigin`) at `(startRow, focusedCol)` like ReoGrid.
    * From a click on the header (`fromHeader`) it is the first one in view, where typing goes in Excel.
    */
   selectWholeRows(startRow: number, endRow = startRow, appendMultiRange = false, fromHeader = false): void {
@@ -1153,7 +1148,7 @@ export class SpreadsheetInputController {
 
   /**
    * Selects entire column(s) (`startCol..endCol`, rows `0..rowCount-1`), preserving
-   * `activeCell` (`ArrowOrigin`) at `(focusedRow, startCol)` per ReoGrid `NOTICE.md` (2026-10-30).
+   * `activeCell` (`ArrowOrigin`) at `(focusedRow, startCol)` like ReoGrid.
    * From a click on the header (`fromHeader`) it is the first one in view, where typing goes in Excel.
    */
   selectWholeCols(startCol: number, endCol = startCol, appendMultiRange = false, fromHeader = false): void {
@@ -1386,7 +1381,7 @@ export class SpreadsheetInputController {
 
   /**
    * Commits the current `<textarea>` value into the worksheet.
-   * Respects ReoGrid `NOTICE.md` (B64 review 2026-10-18): opening an edit with `F2`/double-click
+   * Like ReoGrid, opening an edit with `F2`/double-click
    * and committing with the opening text untouched writes nothing!
    *
    * An entry that breaks a validation rule keeps the editor open while the user is asked; `then`
@@ -1768,7 +1763,7 @@ export class SpreadsheetInputController {
 
   /**
    * Repositions the DOM `<textarea>` mirror directly over the active cell's exact CSS coordinates
-   * (NEVER `-9999px`!), following theme colors live (ReoGrid `NOTICE.md` 2026-10-19).
+   * (NEVER `-9999px`!), following theme colors live.
    */
   repositionTextareaMirror(): void {
     const st = this.textarea.style;
@@ -2088,7 +2083,7 @@ export class SpreadsheetInputController {
 
     if (this.handleDrawingKey(ev)) return true;
 
-    // 3. Recovery from `ClearSelection()` (ReoGrid NOTICE.md 2026-10-20)
+    // 3. Recovery from `ClearSelection()`
     if (
       !this.activeCell &&
       (key.startsWith('Arrow') ||
@@ -3585,7 +3580,7 @@ export class SpreadsheetInputController {
       return;
     }
 
-    // RefEdit mode (`P0-9`): clicking/dragging grid cells while an open dialog's range input is active
+    // RefEdit mode: clicking/dragging grid cells while an open dialog's range input is active
     // writes `$A$1:$B$5` directly into that input without altering the sheet's primary selection!
     if ((button ?? 0) === 0 && this.callbacks.onRefEditPointerRange) {
       const sheetIdxForRef = this.backend.getActiveSheetIndex();

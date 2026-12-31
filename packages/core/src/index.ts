@@ -382,7 +382,7 @@ export {
   type WorkbookTemplateId,
   type WorkbookTemplateSpec,
 } from './templates.js';
-export { setExtrasLoader, type Extras } from './lazy-extras.js';
+export { setCollabLoader, setExtrasLoader, type CollabModule, type Extras } from './lazy-extras.js';
 export {
   DEFAULT_FALLBACK_LOCALE,
   SUPPORTED_LOCALES,

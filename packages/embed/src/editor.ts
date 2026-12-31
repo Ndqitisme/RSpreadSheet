@@ -177,10 +177,10 @@ function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId,
           : 'This file is password-protected or encrypted. Remove password protection and reopen.';
     case 'FILE_TOO_LARGE':
       return isZh
-        ? '文件过大，超出最大限制 128 MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/行后重新打开。'
+        ? '文件过大，超出最大限制 512 MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/行后重新打开。'
         : isVi
-          ? 'Tệp quá lớn, vượt giới hạn tối đa 128 MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại.'
-          : 'File is too large, exceeding the 128 MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.';
+          ? 'Tệp quá lớn, vượt giới hạn tối đa 512 MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại.'
+          : 'File is too large, exceeding the 512 MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.';
     case 'BUDGET_EXCEEDED':
       return isZh
         ? '文件解压后的数据超出安全上限，请拆分工作簿或删除未使用的工作表/空行后重新打开。'
@@ -424,14 +424,7 @@ export function init(
 
   const hasUncommittedEditDraft = (): boolean => {
     if (destroyed) return false;
-    const hostRef = el as unknown as {
-      hasUncommittedEditChanges?: () => boolean;
-      inputController?: { isEditing?: boolean };
-    };
-    if (typeof hostRef.hasUncommittedEditChanges === 'function') {
-      return Boolean(hostRef.hasUncommittedEditChanges());
-    }
-    return Boolean(hostRef.inputController?.isEditing);
+    return el.hasUncommittedEditChanges();
   };
 
   const isDirtyNow = (): boolean =>
@@ -472,6 +465,7 @@ export function init(
   el.setAttribute('theme', theme);
   el.setAttribute('mode', 'sheet');
   el.setAttribute('hide-app-actions', '');
+  if (options.isShareLan === true) el.setAttribute('is-share-lan', '');
   el.setAttribute('flat', '');
   // Explicit inline resets prevent inherited Bootstrap 3 / legacy page body styles from bleeding into Shadow DOM.
   el.style.display = 'block';
@@ -663,7 +657,7 @@ export function init(
         throw new CodedEditorError('EMPTY_FILE', 'Empty workbook file.');
       }
       if (bytes.byteLength > MAX_EDITOR_INPUT_BYTES) {
-        throw new CodedEditorError('FILE_TOO_LARGE', 'File exceeds 128 MiB limit.');
+        throw new CodedEditorError('FILE_TOO_LARGE', 'File exceeds 512 MiB limit.');
       }
       if (hasEncryptedOle2Marker(bytes)) {
         throw new CodedEditorError('ENCRYPTED_FILE', 'Workbook is password-protected.');
@@ -802,22 +796,8 @@ export function init(
   };
 
   const commitActiveEditOrThrow = (): void => {
-    const hostRef = el as unknown as {
-      commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
-      inputController?: { isEditing?: boolean; commitEdit?: () => void };
-    };
-    if (typeof hostRef.commitActiveEdit === 'function') {
-      if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
-        throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
-      }
-      return;
-    }
-    const ic = hostRef.inputController;
-    if (ic?.isEditing) {
-      ic.commitEdit?.();
-      if (ic.isEditing) {
-        throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
-      }
+    if (!el.commitActiveEdit({ keepEditing: true })) {
+      throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
     }
   };
 

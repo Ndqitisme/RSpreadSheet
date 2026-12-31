@@ -33,7 +33,7 @@ Lazy sibling chunks incur **0 KB** on normal `.xlsx` startup and are fetched onl
 - **Zero-config `.xls` auto-detection**: sniffs OLE2 magic bytes (`D0 CF 11 E0 A1 B1 1A E1`) by content (not file extension) and lazily loads the `.xls` converter.
 - **Uncached formula support**: detects formulas lacking cached `<v>` results (`has_uncached_formulas()`) and lazily evaluates them via the full engine when needed.
 - **Non-secure HTTP clipboard**: `Ctrl+C` and right-click Copy export both `text/html` and `text/plain` (preserving rows, columns, Vietnamese, and CJK text) across plain HTTP LAN hosts and iframes, surfacing a localized error toast if blocked.
-- **Localized UI**: `vi-VN` (default), `en-US`, and `zh-CN` (Simplified Chinese, including `[$-804]` and `yyyy"年"m"月"d"日"` date formatting).
+- **Localized UI**: 32 languages, following the browser language by default with `en-US` as the fallback (Simplified Chinese includes `[$-804]` and `yyyy"年"m"月"d"日"` date formatting).
 - **Resilient error handling & WASM trap recovery**: reports structured `ViewerError` codes (`EMPTY_FILE`, `CORRUPT_ZIP`, `ENCRYPTED_FILE`, `UNSUPPORTED_FORMAT`, `BUDGET_EXCEEDED`, `WASM_LOAD_FAILED`, `WASM_TRAPPED`, `FETCH_FAILED`, `XLS_CONVERSION_FAILED`, `COPY_FAILED`, `INVALID_SOURCE`) and resets `WebAssembly.Memory` automatically after any runtime trap so subsequent files load cleanly.
 - **CSP note**: requires WebAssembly support (`script-src 'self' 'wasm-unsafe-eval'` if the host sets a Content Security Policy).
 
@@ -141,14 +141,14 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 
 - `container`: CSS selector string or `HTMLElement`.
 - `source`: `ArrayBuffer | Uint8Array | ArrayBufferView | Blob | File | string` (URL).
-- `options` (`ViewerOptions`): `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `showHiddenSheets` (default `false`; `true` lists hidden sheets in the tab bar with a dimmed name), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `chartsUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
+- `options` (`ViewerOptions`): `locale` (one of the 32 supported tags, such as `en-US`, `vi-VN`, or `zh-CN` (default: the browser language, otherwise `en-US`)), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `showHiddenSheets` (default `false`; `true` lists hidden sheets in the tab bar with a dimmed name), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `chartsUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
 
 ### `ViewerInstance` Methods
 
 | Method | Description |
 |---|---|
 | `load(source)` | Loads a workbook from `ArrayBuffer`, `Uint8Array`, `Blob`, `File`, or URL string; resolves to `ViewerReadyPayload` |
-| `setLocale(locale)` | Switches UI and number/date display locale (`'vi-VN'`, `'en-US'`, `'zh-CN'`) |
+| `setLocale(locale)` | Switches UI and number/date display locale (32 supported tags) |
 | `setTheme(theme)` | Switches between `'light'` and `'dark'` |
 | `setZoom(zoom)` | Sets zoom level (`0.25..4.0`) |
 | `selectSheet(index)` | Activates worksheet by 0-based workbook index |

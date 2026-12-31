@@ -335,12 +335,12 @@ export function createObservedBackendProxy(
     }
   };
 
-  const deleteSheetWrapped = (sheet: number): boolean => {
+  const reportDeletion = (run: () => boolean): boolean => {
     const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
     deleteSheetDepth += 1;
     let deleted = false;
     try {
-      deleted = unwrapped.deleteSheet(sheet);
+      deleted = run();
     } finally {
       deleteSheetDepth -= 1;
     }
@@ -355,25 +355,13 @@ export function createObservedBackendProxy(
     return deleted;
   };
 
-  const removeSheetWrapped = (sheet: number): boolean => {
-    const seqBefore = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-    deleteSheetDepth += 1;
-    let deleted = false;
-    try {
-      deleted = unwrapped.removeSheet ? unwrapped.removeSheet(sheet) : unwrapped.deleteSheet(sheet);
-    } finally {
-      deleteSheetDepth -= 1;
-    }
-    const seqAfter = observer.getNativeSheetEventSeq?.('delete') ?? 0;
-    if (deleted && deleteSheetDepth === 0 && seqAfter === seqBefore) {
-      observer.onSheetChange({
-        kind: 'delete',
-        activeSheetIndex: unwrapped.getActiveSheetIndex(),
-        sheets: unwrapped.listSheets(),
-      });
-    }
-    return deleted;
-  };
+  const deleteSheetWrapped = (sheet: number): boolean =>
+    reportDeletion(() => unwrapped.deleteSheet(sheet));
+
+  const removeSheetWrapped = (sheet: number): boolean =>
+    reportDeletion(() =>
+      unwrapped.removeSheet ? unwrapped.removeSheet(sheet) : unwrapped.deleteSheet(sheet),
+    );
 
   const setPeerPresencesWrapped = (peers: readonly SyncPeerPresence[]): void => {
     unwrapped.setPeerPresences(peers);

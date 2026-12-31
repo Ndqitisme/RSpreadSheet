@@ -288,7 +288,7 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
 
   right.appendChild(makeLocaleSwitcherNode(ctx));
 
-  if (!ctx.hideAppActions || ctx.hostActions) {
+  if (ctx.isShareLan) {
     const share = h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan', 'rs-ribbon-share'));
     const label = document.createElement('span');
     label.textContent = msg.shareShort;
@@ -374,11 +374,19 @@ function appendCompactAppGroup(
   h: RibbonDomHelpers,
   addSep: () => void,
 ): void {
-  if (ctx.hideAppActions) return;
+  if (ctx.hideAppActions && !ctx.isShareLan) return;
   const msg = ctx.messages;
   addSep();
   const gApp = document.createElement('div');
   gApp.className = 'rs-tb-group';
+  ctx.toolbarEl.appendChild(gApp);
+  const share = ctx.isShareLan
+    ? [h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan'))]
+    : [];
+  if (ctx.hideAppActions) {
+    gApp.append(...share);
+    return;
+  }
   gApp.dataset['group'] = 'app-actions';
   const isDark = ctx.themeMode === 'dark';
   const themeBtn = h.iconBtn(isDark ? 'sun' : 'moon', msg.toggleTheme, () => ctx.onToggleTheme(), 'toggle-theme');
@@ -388,10 +396,9 @@ function appendCompactAppGroup(
     h.iconBtn('download', msg.exportXlsx, (btn) => ctx.onHostOrFallbackAction('save-as', btn)),
     h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn)),
     makeLocaleSwitcherNode(ctx),
-    h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn))),
+    ...share,
     themeBtn,
   );
-  ctx.toolbarEl.appendChild(gApp);
 }
 
 function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelpers): void {

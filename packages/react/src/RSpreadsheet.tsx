@@ -111,6 +111,14 @@ function canonicalizeForKey(value: unknown, seen = new WeakSet<object>()): unkno
   return sorted;
 }
 
+function commitActiveEditOrThrow(el: RSpreadsheetElement): void {
+  if (!el.commitActiveEdit({ keepEditing: true })) {
+    throw new Error(
+      'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
+    );
+  }
+}
+
 function serializeCollabPrimitiveKey(collab: LanCollabOptions | SyncAdapterPlugin | undefined): string {
   if (!collab) return 'none';
   if (isSyncAdapterPlugin(collab)) {
@@ -204,6 +212,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       compactToolbar,
       readOnly,
       hideAppActions,
+      isShareLan,
       flat,
       plugins,
       collab,
@@ -279,6 +288,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       compactToolbar: boolean | undefined;
       readOnly: boolean | undefined;
       hideAppActions: boolean | undefined;
+      isShareLan: boolean | undefined;
       flat: boolean | undefined;
     } | null>(null);
     // Tracks latest collab prop object for use inside the key-stabilized collab effect.
@@ -312,24 +322,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           if (!el) {
             throw new Error('RSpreadsheet element is not mounted.');
           }
-          const hostRef = el as unknown as {
-            commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
-            inputController?: { isEditing?: boolean; commitEdit?: () => void };
-          };
-          if (typeof hostRef.commitActiveEdit === 'function') {
-            if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
-              throw new Error(
-                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-              );
-            }
-          } else if (hostRef.inputController?.isEditing) {
-            hostRef.inputController.commitEdit?.();
-            if (hostRef.inputController.isEditing) {
-              throw new Error(
-                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-              );
-            }
-          }
+          commitActiveEditOrThrow(el);
           return el.saveXlsx();
         },
 
@@ -338,24 +331,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           if (!el) {
             throw new Error('RSpreadsheet element is not mounted.');
           }
-          const hostRef = el as unknown as {
-            commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
-            inputController?: { isEditing?: boolean; commitEdit?: () => void };
-          };
-          if (typeof hostRef.commitActiveEdit === 'function') {
-            if (hostRef.commitActiveEdit({ keepEditing: true }) === false) {
-              throw new Error(
-                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-              );
-            }
-          } else if (hostRef.inputController?.isEditing) {
-            hostRef.inputController.commitEdit?.();
-            if (hostRef.inputController.isEditing) {
-              throw new Error(
-                'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-              );
-            }
-          }
+          commitActiveEditOrThrow(el);
           return el.saveCsv(sheetIdx, delimiter, utf8Bom);
         },
 
@@ -532,7 +508,10 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         ).detail;
         if (!detail || !(detail.bytes instanceof Uint8Array)) return;
         const format = detail.format === 'csv' ? 'csv' : 'xlsx';
-        callbacksRef.current.onExport?.({
+        const { onExport } = callbacksRef.current;
+        if (!onExport) return;
+        ev.preventDefault();
+        onExport({
           format,
           bytes: detail.bytes,
           saveAs: detail.saveAs,
@@ -665,6 +644,9 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
       if (prev === null || prev.hideAppActions !== hideAppActions) {
         syncBooleanAttribute(el, 'hide-app-actions', hideAppActions);
       }
+      if (prev === null || prev.isShareLan !== isShareLan) {
+        syncBooleanAttribute(el, 'is-share-lan', isShareLan);
+      }
       if (prev === null || prev.flat !== flat) {
         syncBooleanAttribute(el, 'flat', flat);
       }
@@ -676,9 +658,10 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         compactToolbar,
         readOnly,
         hideAppActions,
+        isShareLan,
         flat,
       };
-    }, [theme, mode, viewer, locale, compactToolbar, readOnly, hideAppActions, flat]);
+    }, [theme, mode, viewer, locale, compactToolbar, readOnly, hideAppActions, isShareLan, flat]);
 
     useEffect(() => {
       return () => {
@@ -930,10 +913,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
 
         if (cancelled) {
           if (ownsSession && session) {
-            const disposable = session as SyncAdapterSession & { dispose?: () => Promise<void> | void };
-            void Promise.resolve(
-              disposable.dispose ? disposable.dispose() : session.disconnect(),
-            ).catch(() => {});
+            void Promise.resolve(session.dispose ? session.dispose() : session.disconnect()).catch(() => {});
           }
           return;
         }
@@ -944,12 +924,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
           await PENDING_SESSION_DISCONNECTS.get(session);
           if (cancelled) {
             if (ownsSession) {
-              const disposable = session as SyncAdapterSession & {
-                dispose?: () => Promise<void> | void;
-              };
-              void Promise.resolve(
-                disposable.dispose ? disposable.dispose() : session.disconnect(),
-              ).catch(() => {});
+              void Promise.resolve(session.dispose ? session.dispose() : session.disconnect()).catch(() => {});
             }
             return;
           }
@@ -1022,13 +997,10 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
         if (activeSession) {
           const sessionToDisconnect = activeSession;
           activeSession = null;
-          const disposable = sessionToDisconnect as SyncAdapterSession & {
-            dispose?: () => Promise<void> | void;
-          };
           if (ownsSession || initiatedConnect) {
             const disconnectTask = Promise.resolve(
-              ownsSession && disposable.dispose
-                ? disposable.dispose()
+              ownsSession && sessionToDisconnect.dispose
+                ? sessionToDisconnect.dispose()
                 : sessionToDisconnect.disconnect(),
             )
               .catch(() => {})
@@ -1075,6 +1047,7 @@ export const RSpreadsheet = forwardRef<RSpreadsheetHandle, RSpreadsheetProps>(
     if (compactToolbar) hostProps['compact-toolbar'] = '';
     if (readOnly) hostProps['readonly'] = '';
     if (hideAppActions) hostProps['hide-app-actions'] = '';
+    if (isShareLan) hostProps['is-share-lan'] = '';
     if (flat) hostProps['flat'] = '';
 
     return createElement('r-spreadsheet', hostProps);

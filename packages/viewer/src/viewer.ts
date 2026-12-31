@@ -3,8 +3,8 @@
  *
  * - Chromeless full-grid layout (without toolbar or formula bar).
  * - Sheet tabs (filtering out hidden sheets), zoom controls, Ctrl+F find bar,
- *   Ctrl+C + right-click Copy over HTTP LAN/iframe, full `vi-VN`/`en-US`/`zh-CN`
- *   localization, automatic `.xls` OLE2 detection, uncached-formula
+ *   Ctrl+C + right-click Copy over HTTP LAN/iframe, localization in
+ *   32 locales, automatic `.xls` OLE2 detection, uncached-formula
  *   lazy recalculation, WASM trap recovery, and structured error banners.
  * Licensed under MIT OR Apache-2.0.
  */
@@ -275,7 +275,6 @@ export function mount(
   const menuCopyLabel = doc.createElement('span');
   const menuCopyKbd = doc.createElement('span');
   menuCopyKbd.className = 'rsv-menu-kbd';
-  menuCopyKbd.textContent = 'Ctrl+C';
   menuCopyBtn.append(menuCopyLabel, menuCopyKbd);
 
   const menuFindBtn = doc.createElement('button');
@@ -401,6 +400,7 @@ export function mount(
     findNextBtn.title = s.nextMatch;
     findCloseBtn.title = s.close;
     menuCopyLabel.textContent = s.copy;
+    menuCopyKbd.textContent = s.copyShortcut;
     menuFindLabel.textContent = s.find;
     findToggleBtn.textContent = s.find;
     findToggleBtn.title = `${s.find} (Ctrl+F)`;
@@ -620,7 +620,7 @@ export function mount(
   function renderTabs(): void {
     tabsEl.replaceChildren();
     for (const sh of sheets) {
-      // Criterion #12: Hidden sheets MUST stay hidden unless the host asks for them!
+      // Hidden sheets stay hidden unless the host asks for them.
       if (sh.hidden && !options.showHiddenSheets) continue;
       const btn = document.createElement('button');
       btn.type = 'button';

@@ -37,15 +37,16 @@ const xlsxBytes = await backend.saveXlsx();
 ## Element Attributes & Events
 
 - **Attributes:**
-  - `locale`: `vi-VN` (default), `en-US`, `zh-CN`
+  - `locale`: one of the 32 supported tags, such as `en-US`, `vi-VN`, or `zh-CN` (default: the browser language, otherwise `en-US`)
   - `theme`: `light` (default), `dark`, `auto`
   - `mode`: `sheet` (default), `table`, `viewer`
   - `viewer`: present or absent (chromeless read-only viewer mode hiding toolbar and formula bar while keeping selection, Copy, Find, Zoom, and sheet tabs)
   - `readonly`: present or absent (blocks interactive edits; keeps selection, Copy, Filter Views, and Column Stats)
   - `compact-toolbar`: present or absent
-  - `hide-app-actions`: present or absent (hides Open, Save, Print, LAN Share, and Theme toolbar actions for host shells)
+  - `hide-app-actions`: present or absent (hides Open, Save, Print, and Theme toolbar actions for host shells)
+  - `is-share-lan`: present or absent (shows the LAN Share command on the Ribbon and in the File menu; hidden by default)
   - `flat`: present or absent (removes outer border, border-radius, and shadow for full-bleed embeds)
-- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-print-request`, `rs-save-warning`, `rs-paste-notice`, `rs-view-change`, `rs-export`, `rs-error`.
+- **Events:** `rs-cell-change`, `rs-selection-change`, `rs-sheet-change`, `rs-hyperlink-open`, `rs-print-request`, `rs-save-warning`, `rs-paste-notice`, `rs-view-change`, `rs-export`, `rs-locale-change`, `rs-error`.
 - **Imperative helpers:** `getUnsupportedContent()`, `clearUnsupportedContent()`, `resizeViewport()`, `openPrintPreview()`, `setAnimationsPaused(paused)`.
 
 ## Subpath Exports

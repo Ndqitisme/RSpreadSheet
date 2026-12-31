@@ -18,6 +18,17 @@ export async function loadExtras(): Promise<Extras> {
   return (loaded ??= await load());
 }
 
+export type CollabModule = Pick<typeof import('@rspreadsheet/collab'), 'LanCollabClient'>;
+
+let importCollab: () => Promise<CollabModule> = () => import('@rspreadsheet/collab');
+
+/** For a page without a bundler: says where the file with the LAN collaboration client is. */
+export function setCollabLoader(loader: () => Promise<CollabModule>): void {
+  importCollab = loader;
+}
+
+export const loadCollab = (): Promise<CollabModule> => importCollab();
+
 export const loadedExtras = (): Extras | undefined => loaded;
 
 /**

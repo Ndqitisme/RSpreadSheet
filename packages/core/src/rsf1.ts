@@ -512,11 +512,8 @@ export class Rsf1FrameView {
     }
   }
 
-  /**
-   * Reads only the 16-byte geometry `(xPx, yPx, wPx, hPx)` of `CellDrawCmd[index]` without
-   * unpacking style flags or decoding UTF-8 text (zero-allocation fast path for Pass C gridlines).
-   */
-  readCellGeomInto(index: number, target: Rsf1CellGeom): Rsf1CellGeom {
+  /** Reads the geometry of `CellDrawCmd[index]` and returns where the command starts. */
+  private readGeomInto(index: number, target: Rsf1CellGeom): number {
     if (!Number.isInteger(index) || index < 0 || index >= this.header.cellCount) {
       throw new Rsf1DecodeError(
         'OUT_OF_BOUNDS',
@@ -547,6 +544,15 @@ export class Rsf1FrameView {
     target.yPx = yPx;
     target.wPx = wPx;
     target.hPx = hPx;
+    return base;
+  }
+
+  /**
+   * Reads only the 16-byte geometry `(xPx, yPx, wPx, hPx)` of `CellDrawCmd[index]` without
+   * unpacking style flags or decoding UTF-8 text (zero-allocation fast path for Pass C gridlines).
+   */
+  readCellGeomInto(index: number, target: Rsf1CellGeom): Rsf1CellGeom {
+    this.readGeomInto(index, target);
     return target;
   }
 
@@ -556,42 +562,13 @@ export class Rsf1FrameView {
    * can lazily call `decodeString(target.strOffset, target.strByteLen)` only when `strByteLen > 0`.
    */
   readCellStyleInto(index: number, target: Rsf1CellCmd): Rsf1CellCmd {
-    if (!Number.isInteger(index) || index < 0 || index >= this.header.cellCount) {
-      throw new Rsf1DecodeError(
-        'OUT_OF_BOUNDS',
-        `Cell index ${index} out of range [0, ${this.header.cellCount}).`,
-      );
-    }
-    const base = this.cellsOffset + index * RSF1_CELL_STRIDE;
-    const xPx = this.view.getFloat32(base, true);
-    const yPx = this.view.getFloat32(base + 4, true);
-    const wPx = this.view.getFloat32(base + 8, true);
-    const hPx = this.view.getFloat32(base + 12, true);
-
-    if (
-      !Number.isFinite(xPx) ||
-      !Number.isFinite(yPx) ||
-      !Number.isFinite(wPx) ||
-      !Number.isFinite(hPx) ||
-      wPx < 0 ||
-      hPx < 0
-    ) {
-      throw new Rsf1DecodeError(
-        'INVALID_GEOMETRY',
-        `Invalid geometry in CellDrawCmd[${index}]: (${xPx}, ${yPx}, ${wPx}, ${hPx}).`,
-      );
-    }
-
+    const base = this.readGeomInto(index, target);
     const bgArgb = this.view.getUint32(base + 16, true);
     const fgArgb = this.view.getUint32(base + 20, true);
     const strOffset = this.view.getUint32(base + 24, true);
     const strByteLen = this.view.getUint16(base + 28, true);
     const styleFlags = this.view.getUint16(base + 30, true);
 
-    target.xPx = xPx;
-    target.yPx = yPx;
-    target.wPx = wPx;
-    target.hPx = hPx;
     target.bgArgb = bgArgb;
     target.fgArgb = fgArgb;
     target.strOffset = strOffset;

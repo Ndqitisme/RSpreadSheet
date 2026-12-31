@@ -37,8 +37,6 @@ import {
 } from './lib/build-common.mjs';
 import { trimDebugTarget } from './trim-target.mjs';
 
-export { findWasmOpt };
-
 const VIEWER_PKG_DIR = path.join(REPO_ROOT, 'packages', 'viewer');
 const VIEWER_SRC_PKG_DIR = path.join(VIEWER_PKG_DIR, 'src', 'pkg');
 const VIEWER_DIST_DIR = path.join(VIEWER_PKG_DIR, 'dist');

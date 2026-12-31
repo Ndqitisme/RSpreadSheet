@@ -363,6 +363,31 @@ test('PR #112 HIGH #1: WasmBackendAdapter.dispose() mid-init and mid-loadBytes f
   assert.equal(engineFreeCount, createdEngines, 'every created WorkbookEngine must be freed when disposed mid-loadBytes');
 });
 
+test('LAN Share is shown only with is-share-lan, in the Ribbon and the compact toolbar, whatever hide-app-actions says', () => {
+  const dom = installMiniDom();
+  try {
+    const el = dom.makeEl();
+    el.connectedCallback();
+    const toolbar = el.shadowRoot.querySelector('.rs-toolbar');
+    const shareButtons = () => toolbar.querySelectorAll('[data-cmd="share-lan"]').length;
+    for (const compact of [false, true]) {
+      if (compact) el.setAttribute('compact-toolbar', '');
+      for (const hideAppActions of [false, true]) {
+        el.hideAppActions = hideAppActions;
+        const label = `compact=${compact} hideAppActions=${hideAppActions}`;
+        assert.equal(shareButtons(), 0, `off by default: ${label}`);
+        el.isShareLan = true;
+        assert.equal(shareButtons(), 1, `on: ${label}`);
+        el.isShareLan = false;
+        assert.equal(shareButtons(), 0, `off again: ${label}`);
+      }
+    }
+    el.disconnectedCallback();
+  } finally {
+    dom.restore();
+  }
+});
+
 test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture cleanup, 6 role=tab categories, host-actions bridge & compact-toolbar toggle', () => {
   const dom = installMiniDom();
   try {
@@ -392,7 +417,7 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
     assert.ok(toolbar.querySelector('[data-cmd="save-file"]'));
     assert.ok(toolbar.querySelector('[data-cmd="save-as"]'));
     assert.ok(toolbar.querySelector('[data-cmd="print"]'));
-    assert.ok(toolbar.querySelector('[data-cmd="share-lan"]'), 'LAN Share stands at the right end of the bar');
+    assert.equal(toolbar.querySelector('[data-cmd="share-lan"]'), null, 'LAN Share stays off until is-share-lan is set');
     assert.equal(toolbar.querySelector('[data-cmd="toggle-theme"]'), null);
 
     // Cancelable `rs-host-action` dispatches cleanly for Save, Save As, Print, and LAN Share
@@ -408,6 +433,9 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
       toolbar.querySelector('[data-cmd="file-menu"]').click();
       return el.shadowRoot.querySelectorAll('.rs-menu-item').find((b) => b.innerHTML.includes(label));
     };
+    assert.equal(lanItem('Chia sẻ mạng LAN'), undefined, 'File menu has no LAN entry until is-share-lan is set');
+    el.isShareLan = true;
+    assert.ok(toolbar.querySelector('[data-cmd="share-lan"]'), 'LAN Share stands at the right end of the bar');
     lanItem('Chia sẻ mạng LAN').click();
     toolbar.querySelector('[data-cmd="share-lan"]').click();
     assert.deepEqual(receivedActions, ['save-file', 'save-as', 'print', 'share-lan', 'share-lan']);

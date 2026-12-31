@@ -23,16 +23,12 @@ async function createFixtureRepo(chromeSrc, featureSrc) {
   return root;
 }
 
-test('1. Real repository scan verifies vi-VN / en-US / zh-CN symmetry and reports unused keys', () => {
+test('1. Real repository scan verifies vi-VN / en-US / zh-CN symmetry', () => {
   const report = lintI18n({ rootDir: REPO_ROOT });
   assert.equal(report.stats.tablesChecked, 2);
   assert.ok(report.stats.keysChecked >= 170);
   assert.ok(report.stats.inlineBlocksChecked >= 50);
   assert.equal(report.errors.length, 0, JSON.stringify(report.errors, null, 2));
-  assert.ok(
-    report.warnings.some((w) => w.rule === 'I18N-UNUSED-KEY' && w.message.includes('borderOuter')),
-    'Expected linter to surface unused ChromeMessages key borderOuter',
-  );
 });
 
 test('2. Detects missing keys, extra keys, and unused keys on synthetic fixtures', async () => {

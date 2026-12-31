@@ -137,6 +137,7 @@ initSpreadsheet: async function (index, arrayBuffer) {
     editor = RSpreadsheetEditor.init(container, {
       locale: 'zh-CN',
       theme: 'light'
+      // 可选：isShareLan: true 显示“局域网共享”命令（默认隐藏，需运行 @rspreadsheet/server）
       // 可选：默认使用内置警告弹窗；若要改用自定义异步弹窗（如 layer.confirm），
       // 注意：确认、取消、右上角关闭等所有退出分支都必须调用 resolve，否则 saveBlob() 会一直挂起！
       // onSaveWarning: function (ev) {

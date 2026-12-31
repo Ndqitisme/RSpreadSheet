@@ -50,6 +50,7 @@ import {
   type SupportedLocaleCode,
   type SupportedLocaleId,
 } from './clipboard.js';
+import { escapeHtml } from './html-escape.js';
 import {
   getLoadedLocalePack,
   isLocalePackLoaded,
@@ -68,6 +69,7 @@ import {
   type UnsupportedContentReport,
 } from './backend.js';
 import { createDefaultSheetBackend } from './default-backend.js';
+import { downloadFile, type ExportFormat } from './download.js';
 import { deleteVisibleRows } from './filtered-rows.js';
 import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
@@ -164,7 +166,7 @@ import {
   tabPositions,
   turnIcon,
 } from './motion.js';
-import { loadExtras, withExtras } from './lazy-extras.js';
+import { loadCollab, loadExtras, withExtras } from './lazy-extras.js';
 import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
@@ -859,7 +861,7 @@ export class RSpreadsheetController {
   ): Promise<SyncAdapterSession | null> {
     let session = this.plugins.createSyncSession(protocolId, config);
     if (!session && protocolId === 'rsws-lan') {
-      const { LanCollabClient } = await import('@rspreadsheet/collab');
+      const { LanCollabClient } = await loadCollab();
       session = new LanCollabClient(config, { handshakeTimeoutMs: 4_000 });
     }
     if (!session) return null;
@@ -1040,6 +1042,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       'viewer',
       'hide-app-actions',
       'host-actions',
+      'is-share-lan',
       'flat',
     ];
   }
@@ -1158,6 +1161,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private customHostFileMenuItems: readonly HostFileMenuItem[] = [];
   private lastRenderedHideAppActions = false;
   private lastRenderedHostActions = false;
+  private lastRenderedIsShareLan = false;
   private lastRenderedCompactToolbar = false;
   private lastRenderedToolbarLocale = '';
   private readonly toolbarCmdButtons = new Map<string, HTMLButtonElement>();
@@ -1438,6 +1442,21 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
   }
 
+  /** Ribbon commands that have nothing to act on are disabled, as they are in the menus. */
+  private syncFeatureButtons(): void {
+    const host = this.featureHost();
+    for (const id of ['clear-filters', 'ungroup', 'hide-sheet']) {
+      const btn = this.toolbarCmdButtons.get(id);
+      const feature = featureById(id);
+      if (btn && feature) btn.disabled = !this.canRunFeature(feature, host);
+    }
+  }
+
+  private canRunFeature(feature: Feature, host: FeatureHost): boolean {
+    if (this.readOnly && feature.edits) return false;
+    return feature.isSupported?.(this.backend) !== false && feature.isEnabled?.(host) !== false;
+  }
+
   private syncReadOnly(): void {
     this.controller.readOnly = this.hasAttribute('readonly') || this.isViewerMode;
     // The page layout view covers the grid: a key there would change a cell the user cannot see.
@@ -1446,6 +1465,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.formulaInputEl) this.formulaInputEl.readOnly = cellsLocked;
     for (const control of this.editControls) control.disabled = this.readOnly;
     this.syncAxisButtons();
+    this.syncFeatureButtons();
     if (this.readOnly) {
       this.closeFloatingMenus(false);
       if (this.activeTabRename) {
@@ -1690,10 +1710,6 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return this.ariaLiveEl;
   }
 
-  get ariaActiveCellElement(): HTMLDivElement | null {
-    return this.ariaCellEl;
-  }
-
   /** Whether `<r-spreadsheet>` is in chromeless viewer-only mode (no toolbar/formula bar, read-only, copy/find/zoom/tabs enabled). */
   get viewer(): boolean {
     return this.isViewerMode;
@@ -1710,7 +1726,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
   }
 
-  /** Whether Group 7 host-level app actions (Open, Save, Print, LAN Share, Theme) & internal Ctrl+P modal are hidden. */
+  /** Whether Group 7 host-level app actions (Open, Save, Print, Theme) & internal Ctrl+P modal are hidden. */
   get hideAppActions(): boolean {
     return this.hasAttribute('hide-app-actions');
   }
@@ -1730,7 +1746,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     else this.removeAttribute('flat');
   }
 
-  /** Whether host-delegated File / Save / Print / LAN actions remain visible in Tier 2 and emit `rs-host-action`. */
+  /** Whether host-delegated File / Save / Print actions remain visible in Tier 2 and emit `rs-host-action`. */
   get hostActions(): boolean {
     return this.hasAttribute('host-actions');
   }
@@ -1738,6 +1754,16 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   set hostActions(value: boolean) {
     if (value) this.setAttribute('host-actions', '');
     else this.removeAttribute('host-actions');
+  }
+
+  /** Whether the LAN Share button and its File menu entry are shown. Off by default, independent of `hide-app-actions`. */
+  get isShareLan(): boolean {
+    return this.hasAttribute('is-share-lan');
+  }
+
+  set isShareLan(value: boolean) {
+    if (value) this.setAttribute('is-share-lan', '');
+    else this.removeAttribute('is-share-lan');
   }
 
   /** Currently selected Ribbon category tab (`home` | `insert` | `page-layout` | `formulas` | `data` | `view`). */
@@ -1928,6 +1954,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         }
         break;
       }
+      case 'is-share-lan': {
+        if (this.toolbarEl && this.isShareLan !== this.lastRenderedIsShareLan) {
+          this.rebuildToolbarDom();
+        }
+        break;
+      }
       case 'flat': {
         if (this.rootEl) {
           this.rootEl.dataset['flat'] = this.hasAttribute('flat') ? 'true' : 'false';
@@ -1943,8 +1975,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   /** Delay before showing the loading progress card so fast files (<= 300 ms) never flash. */
   static LOADING_OVERLAY_DELAY_MS = 300;
-  /** Maximum raw input buffer size (`128 MiB`), matching WASM & Desktop SharedBuffer caps. */
-  static readonly MAX_IMPORT_FILE_BYTES = 128 * 1024 * 1024;
+  /** Maximum raw input buffer size (`512 MiB`), matching WASM & Desktop SharedBuffer caps. */
+  static readonly MAX_IMPORT_FILE_BYTES = 512 * 1024 * 1024;
 
   /**
    * Starts a delayed (`> 300 ms`) non-blocking loading indicator (used internally by `loadBytes`
@@ -2834,53 +2866,39 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       errorBannerDiscardBtn.disabled = busy;
     };
 
-    const errorBannerRetryBtn = document.createElement('button');
-    errorBannerRetryBtn.type = 'button';
-    errorBannerRetryBtn.className = 'rs-btn';
-    errorBannerRetryBtn.textContent = this.controller.messages.syncRetryRejected;
-    errorBannerRetryBtn.addEventListener('click', () => {
-      if (rejectedActionBusy) return;
-      setRejectedActionsBusy(true);
-      void this.controller
-        .requeueRejectedCollabChanges()
-        .then(() => {
-          if (this.controller.unsyncedRejectedCount === 0) {
-            this.dismissErrorBanner();
-          } else {
-            this.syncRejectedBannerActions();
-          }
-        })
-        .catch((err) => {
-          this.reportUiError('collab', err, 'syncFailed');
-        })
-        .finally(() => {
-          setRejectedActionsBusy(false);
-        });
-    });
-
-    const errorBannerDiscardBtn = document.createElement('button');
-    errorBannerDiscardBtn.type = 'button';
-    errorBannerDiscardBtn.className = 'rs-btn';
-    errorBannerDiscardBtn.textContent = this.controller.messages.syncDiscardRejected;
-    errorBannerDiscardBtn.addEventListener('click', () => {
-      if (rejectedActionBusy) return;
-      setRejectedActionsBusy(true);
-      void this.controller
-        .discardRejectedCollabChanges()
-        .then(() => {
-          if (this.controller.unsyncedRejectedCount === 0) {
-            this.dismissErrorBanner();
-          } else {
-            this.syncRejectedBannerActions();
-          }
-        })
-        .catch((err) => {
-          this.reportUiError('collab', err, 'syncFailed');
-        })
-        .finally(() => {
-          setRejectedActionsBusy(false);
-        });
-    });
+    const createRejectedActionBtn = (label: string, act: () => Promise<unknown>) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rs-btn';
+      btn.textContent = label;
+      btn.addEventListener('click', () => {
+        if (rejectedActionBusy) return;
+        setRejectedActionsBusy(true);
+        void act()
+          .then(() => {
+            if (this.controller.unsyncedRejectedCount === 0) {
+              this.dismissErrorBanner();
+            } else {
+              this.syncRejectedBannerActions();
+            }
+          })
+          .catch((err) => {
+            this.reportUiError('collab', err, 'syncFailed');
+          })
+          .finally(() => {
+            setRejectedActionsBusy(false);
+          });
+      });
+      return btn;
+    };
+    const errorBannerRetryBtn = createRejectedActionBtn(
+      this.controller.messages.syncRetryRejected,
+      () => this.controller.requeueRejectedCollabChanges(),
+    );
+    const errorBannerDiscardBtn = createRejectedActionBtn(
+      this.controller.messages.syncDiscardRejected,
+      () => this.controller.discardRejectedCollabChanges(),
+    );
 
     errorBannerActions.append(errorBannerRetryBtn, errorBannerDiscardBtn);
 
@@ -3316,9 +3334,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           }
           const feature = featureById(id);
           const host = this.featureHost();
-          if (!feature || (this.readOnly && feature.edits)) return;
-          if (feature.isSupported?.(this.backend) === false || feature.isEnabled?.(host) === false) return;
-          feature.run(host);
+          if (feature && this.canRunFeature(feature, host)) feature.run(host);
         },
         onFilled: (fill) => this.showFillOptions(fill),
         onFormatPainterChange: () => this.syncToolbarActiveStates(),
@@ -3752,10 +3768,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           : typeof details?.maxBytes === 'number'
             ? details.maxBytes
             : RSpreadsheetElement.MAX_IMPORT_FILE_BYTES;
+      const maxMib = Math.round(maxBytes / (1024 * 1024)).toString();
       const actualMib = Number.isFinite(actualBytes)
         ? (actualBytes / (1024 * 1024)).toFixed(1)
-        : '>128';
-      const maxMib = Math.round(maxBytes / (1024 * 1024)).toString();
+        : `>${maxMib}`;
       return this.controller.messages.fileTooLargeError
         .replace('{0}', actualMib)
         .replace('{1}', maxMib);
@@ -3775,7 +3791,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
             ? details.maxBytes
             : (() => {
                 const m = /\((\d+)\s*(?:bytes?|MiB)\)/i.exec(rawText);
-                if (!m) return 1536 * 1024 * 1024;
+                if (!m) return 8192 * 1024 * 1024;
                 const val = Number(m[1]);
                 return /MiB/i.test(m[0]) ? val * 1024 * 1024 : val;
               })();
@@ -4505,6 +4521,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.toolbarEl &&
       (this.hideAppActions !== this.lastRenderedHideAppActions ||
         this.hostActions !== this.lastRenderedHostActions ||
+        this.isShareLan !== this.lastRenderedIsShareLan ||
         this.hasAttribute('compact-toolbar') !== this.lastRenderedCompactToolbar ||
         this.controller.locale !== this.lastRenderedToolbarLocale)
     ) {
@@ -4711,7 +4728,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           shortcut: 'Ctrl+P',
           run: () => this.handleHostOrFallbackAction('print', anchorBtn),
         },
-        {
+      ];
+      if (this.isShareLan) {
+        hostEntries.push({
           icon: 'share-lan',
           label: !active
             ? msg.shareLan
@@ -4719,8 +4738,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
               ? msg.lanSharingPeers.replace('{0}', String(peers))
               : msg.lanSharingActive,
           run: () => this.handleHostOrFallbackAction('share-lan', anchorBtn),
-        },
-      ];
+        });
+      }
       if (this.customHostFileMenuItems.length > 0) {
         hostEntries.push('separator');
         for (const extra of this.customHostFileMenuItems) {
@@ -4738,51 +4757,50 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return;
     }
 
-    this.openMenu(
-      [
-        {
-          icon: 'folder-open',
-          label: msg.importFile,
-          disabled: this.readOnly,
-          run: () => this.fileInputEl?.click(),
+    const entries: MenuEntry[] = [
+      {
+        icon: 'folder-open',
+        label: msg.importFile,
+        disabled: this.readOnly,
+        run: () => this.fileInputEl?.click(),
+      },
+      'separator',
+      {
+        icon: 'save',
+        label: msg.exportXlsx,
+        run: () => void this.exportWorkbookBytes('xlsx'),
+      },
+      {
+        icon: 'download',
+        label: msg.exportCsv,
+        run: () => void this.exportWorkbookBytes('csv'),
+      },
+      'separator',
+      {
+        icon: 'print',
+        label: stripTrailingShortcut(msg.printPdf),
+        shortcut: 'Ctrl+P',
+        run: () => {
+          this.requestPrintFromUi(anchorBtn);
         },
-        'separator',
-        {
-          icon: 'save',
-          label: msg.exportXlsx,
-          run: () => void this.exportWorkbookBytes('xlsx'),
-        },
-        {
-          icon: 'download',
-          label: msg.exportCsv,
-          run: () => void this.exportWorkbookBytes('csv'),
-        },
-        'separator',
-        {
-          icon: 'print',
-          label: stripTrailingShortcut(msg.printPdf),
-          shortcut: 'Ctrl+P',
-          run: () => {
-            this.requestPrintFromUi(anchorBtn);
-          },
-        },
-        {
-          icon: 'share-lan',
-          label: msg.shareLan,
-          disabled: this.readOnly,
-          run: () => this.showLanShareDialog(anchorBtn),
-        },
-      ],
-      anchorBtn,
-    );
+      },
+    ];
+    if (this.isShareLan) {
+      entries.push({
+        icon: 'share-lan',
+        label: msg.shareLan,
+        disabled: this.readOnly,
+        run: () => this.showLanShareDialog(anchorBtn),
+      });
+    }
+    this.openMenu(entries, anchorBtn);
   }
 
   private runFeatureCommand(featureId: string): void {
     const feature = featureById(featureId);
     if (!feature) throw new Error(`Unknown feature: ${featureId}`);
     const host = this.featureHost();
-    if ((this.readOnly && feature.edits) || feature.isSupported?.(this.backend) === false) return;
-    if (feature.isEnabled?.(host) === false) return;
+    if (!this.canRunFeature(feature, host)) return;
     feature.run(host);
     this.syncToolbarActiveStates();
   }
@@ -4979,6 +4997,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
     this.lastRenderedHideAppActions = this.hideAppActions;
     this.lastRenderedHostActions = this.hostActions;
+    this.lastRenderedIsShareLan = this.isShareLan;
     this.lastRenderedCompactToolbar = compact;
     this.lastRenderedToolbarLocale = this.controller.locale;
 
@@ -5022,6 +5041,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       ribbonCollapsed: this.ribbonCollapsedState,
       hideAppActions: this.hideAppActions,
       hostActions: this.hostActions,
+      isShareLan: this.isShareLan,
       activeTab: this.ribbonActiveTab,
       themeMode: this.controller.effectiveThemeMode,
       fillSwatchColor: this.fillSwatchColor,
@@ -5165,6 +5185,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (!this.toolbarEl) return;
     const ac = this.inputController?.currentActiveCell;
     if (!ac) return;
+    this.syncFeatureButtons();
     const sheetIdx = this.backend.getActiveSheetIndex();
     const snap = this.backend.getCellSnapshot(sheetIdx, ac.row, ac.col);
     const viewFlags = this.backend.getSheetViewFlags?.(sheetIdx);
@@ -6135,9 +6156,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', idx === this.acSelectedIndex ? 'true' : 'false');
       row.innerHTML =
-        `<div class="rs-ac-head"><span class="rs-ac-name">${escapeText(this.isVietnamese ? entry.syntax.replaceAll(',', ';') : entry.syntax)}</span>` +
-        `<span class="rs-ac-cat">${escapeText(entry.category)}</span></div>` +
-        `<div class="rs-ac-desc">${escapeText(entry.summary)}</div>`;
+        `<div class="rs-ac-head"><span class="rs-ac-name">${escapeHtml(this.isVietnamese ? entry.syntax.replaceAll(',', ';') : entry.syntax)}</span>` +
+        `<span class="rs-ac-cat">${escapeHtml(entry.category)}</span></div>` +
+        `<div class="rs-ac-desc">${escapeHtml(entry.summary)}</div>`;
       row.addEventListener('mousedown', (e) => {
         e.preventDefault();
         this.acceptAutocompleteEntry(entry);
@@ -6952,7 +6973,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rs-menu-item';
-      btn.innerHTML = `<span class="rs-menu-item-left">${renderIconSvg(icon, { size: 16 })}<span>${escapeText(label)}</span></span>`;
+      btn.innerHTML = `<span class="rs-menu-item-left">${renderIconSvg(icon, { size: 16 })}<span>${escapeHtml(label)}</span></span>`;
       if (current) {
         const state = document.createElement('span');
         state.className = 'rs-menu-shortcut rs-filter-current';
@@ -7024,7 +7045,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
       const leftSpan = document.createElement('span');
       leftSpan.className = 'rs-menu-item-left';
-      leftSpan.innerHTML = `${renderIconSvg('fill-color', { size: 16 })}<span>${escapeText(msg.filterByColor)}</span>`;
+      leftSpan.innerHTML = `${renderIconSvg('fill-color', { size: 16 })}<span>${escapeHtml(msg.filterByColor)}</span>`;
 
       const rightSpan = document.createElement('span');
       rightSpan.className = 'rs-filter-color-right';
@@ -7112,7 +7133,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const selected = isColorActive(true, null);
           noFillBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
           noFillBtn.innerHTML =
-            `<span class="rs-menu-item-left"><span class="rs-filter-color-none-icon" aria-hidden="true"></span><span>${escapeText(msg.filterNoFill)}</span></span>` +
+            `<span class="rs-menu-item-left"><span class="rs-filter-color-none-icon" aria-hidden="true"></span><span>${escapeHtml(msg.filterNoFill)}</span></span>` +
             (selected ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : '');
           noFillBtn.addEventListener('click', () => applyColor(true, null));
           sec.appendChild(noFillBtn);
@@ -7171,7 +7192,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const selected = isColorActive(false, null);
           autoFontBtn.setAttribute('aria-pressed', selected ? 'true' : 'false');
           autoFontBtn.innerHTML =
-            `<span class="rs-menu-item-left"><span class="rs-filter-color-dot" aria-hidden="true">A</span><span>${escapeText(msg.filterAutoFont)}</span></span>` +
+            `<span class="rs-menu-item-left"><span class="rs-filter-color-dot" aria-hidden="true">A</span><span>${escapeHtml(msg.filterAutoFont)}</span></span>` +
             (selected ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : '');
           autoFontBtn.addEventListener('click', () => applyColor(false, null));
           sec.appendChild(autoFontBtn);
@@ -7601,8 +7622,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           ? `<span class="rs-menu-check">${item.checked ? renderIconSvg('check', { size: 14, strokeWidth: 2 }) : ''}</span>`
           : '';
       btn.innerHTML =
-        `<span class="rs-menu-item-left">${safeRenderIcon(item.icon, 16)}<span>${escapeText(item.label)}</span></span>` +
-        `<span class="rs-menu-item-left">${item.shortcut ? `<span class="rs-menu-shortcut">${escapeText(item.shortcut)}</span>` : ''}${checkMark}</span>`;
+        `<span class="rs-menu-item-left">${safeRenderIcon(item.icon, 16)}<span>${escapeHtml(item.label)}</span></span>` +
+        `<span class="rs-menu-item-left">${item.shortcut ? `<span class="rs-menu-shortcut">${escapeHtml(item.shortcut)}</span>` : ''}${checkMark}</span>`;
       btn.addEventListener('mousedown', (e) => {
         if (this.inputController?.canPointModeAcceptReference()) {
           e.preventDefault();
@@ -9360,7 +9381,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     ]);
   }
 
-  private async exportWorkbookBytes(format: 'xlsx' | 'csv'): Promise<void> {
+  /** Emits a cancelable `rs-export`; unless the host handles it, the browser downloads the file. */
+  private emitExport(format: ExportFormat, bytes: Uint8Array, extra: Record<string, unknown> = {}): void {
+    const suggestedFileName = `workbook.${format}`;
+    const event = new CustomEvent('rs-export', {
+      detail: { format, bytes, suggestedFileName, ...extra },
+      bubbles: true,
+      cancelable: true,
+    });
+    if (this.dispatchEvent(event)) downloadFile(this.ownerDocument, bytes, format, suggestedFileName);
+  }
+
+  private async exportWorkbookBytes(format: ExportFormat): Promise<void> {
     if (!this.commitActiveEdit()) return;
     try {
       if (format === 'xlsx') {
@@ -9371,18 +9403,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           if (decision === 'cancel') return;
           saveAs = decision === 'save-as';
         }
-        const bytes = await this.saveXlsx();
-        this.dispatchEvent(
-          new CustomEvent('rs-export', {
-            detail: { format: 'xlsx', bytes, saveAs, unsupportedContent: report },
-            bubbles: true,
-          }),
-        );
+        this.emitExport('xlsx', await this.saveXlsx(), { saveAs, unsupportedContent: report });
       } else {
-        const bytes = await this.saveCsv();
-        this.dispatchEvent(
-          new CustomEvent('rs-export', { detail: { format: 'csv', bytes }, bubbles: true }),
-        );
+        this.emitExport('csv', await this.saveCsv());
       }
     } catch (err) {
       this.reportUiError('data', err, 'exportError');
@@ -9630,13 +9653,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (ac.row > 0 && isSummableNum(ac.row - 1, ac.col)) {
       let top = ac.row - 1;
       while (top > 0 && isSummableNum(top - 1, ac.col)) top -= 1;
-      const colL = indexToCol(ac.col);
+      const colL = colIndexToLetters(ac.col);
       rangeRef = `${colL}${top + 1}:${colL}${ac.row}`;
     } else if (ac.col > 0 && isSummableNum(ac.row, ac.col - 1)) {
       let left = ac.col - 1;
       while (left > 0 && isSummableNum(ac.row, left - 1)) left -= 1;
       const rowNum = ac.row + 1;
-      rangeRef = `${indexToCol(left)}${rowNum}:${indexToCol(ac.col - 1)}${rowNum}`;
+      rangeRef = `${colIndexToLetters(left)}${rowNum}:${colIndexToLetters(ac.col - 1)}${rowNum}`;
     }
 
     const draft = `=SUM(${rangeRef})`;
@@ -9675,7 +9698,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.edit((b) =>
         b.batch(() => {
           for (let c = pr.startCol; c <= pr.endCol; c++) {
-            const colL = indexToCol(c);
+            const colL = colIndexToLetters(c);
             b.setCellInput(
               sheetIdx,
               sumRow,
@@ -9700,7 +9723,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     while (sumCol < EXCEL_MAX_COLS && !isBlank(pr.startRow, sumCol)) sumCol += 1;
     if (sumCol >= EXCEL_MAX_COLS || dataEndCol < pr.startCol) return;
     const rowNum = pr.startRow + 1;
-    const formula = `=SUM(${indexToCol(pr.startCol)}${rowNum}:${indexToCol(dataEndCol)}${rowNum})`;
+    const formula = `=SUM(${colIndexToLetters(pr.startCol)}${rowNum}:${colIndexToLetters(dataEndCol)}${rowNum})`;
     this.edit((b) => b.setCellInput(sheetIdx, pr.startRow, sumCol, formula, now));
     ic.selectCell(pr.startRow, sumCol, false);
     this.syncDomChrome();
@@ -10063,25 +10086,6 @@ function setChildren(el: HTMLElement, ...nodes: (Node | string)[]): void {
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && a.every((byte, i) => byte === b[i]);
-}
-
-function indexToCol(col: number): string {
-  let n = col + 1;
-  let out = '';
-  while (n > 0) {
-    const rem = (n - 1) % 26;
-    out = String.fromCharCode(65 + rem) + out;
-    n = Math.trunc((n - 1) / 26);
-  }
-  return out;
-}
-
-function escapeText(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 /**

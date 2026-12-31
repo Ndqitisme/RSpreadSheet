@@ -93,6 +93,8 @@ export interface EditorOptions {
   readonly locale?: EditorLocale;
   /** Light, Dark, or Auto theme (default: `'light'`). */
   readonly theme?: EditorTheme;
+  /** Shows the LAN Share button, which connects to an `rspreadsheet-server` room. Default: `false`. */
+  readonly isShareLan?: boolean;
   /** Optional base URL override for sibling `.wasm.gz` and lazy `.xls` loader scripts. */
   readonly baseUrl?: string;
   /** Optional explicit URL or binary for `rspreadsheet_wasm_bg.wasm(.gz)`. */

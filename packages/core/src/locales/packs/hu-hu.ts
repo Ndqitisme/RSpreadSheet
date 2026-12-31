@@ -27,7 +27,7 @@ export const LOCALE_PACK: LocalePack = Object.freeze({
     numberFormat: 'Számformátum',
     fmtGeneral: 'Általános',
     fmtNumber: 'Szám (1 234,56)',
-    fmtPercent: 'Százalék (0,0%)',
+    fmtPercent: 'Százalék (0,00%)',
     fmtCurrency: 'Pénznem (1 234 Ft)',
     fmtDate: 'Dátum (éééé.hh.nn)',
     fmtText: 'Egyszerű szöveg (@)',

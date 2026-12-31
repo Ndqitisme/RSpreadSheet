@@ -7,7 +7,14 @@
  */
 
 import * as wasmPkg from '../../wasm/dist/pkg/rspreadsheet_wasm.js';
-import { setExtrasLoader, setLocaleLoader, type Extras, type LocalePack } from '@rspreadsheet/core';
+import {
+  setCollabLoader,
+  setExtrasLoader,
+  setLocaleLoader,
+  type CollabModule,
+  type Extras,
+  type LocalePack,
+} from '@rspreadsheet/core';
 import { captureCurrentScriptBaseUrl, dynamicImportRuntime } from '@rspreadsheet/viewer/wasm-utils';
 import {
   initEditorWasm,
@@ -26,7 +33,10 @@ registerEditorPkgLoader(() => Promise.resolve(wasmPkg));
 
 declare const __RS_EXTRAS_JS__: string;
 declare const __RS_LOCALE_FILES__: Readonly<Record<string, string>>;
-setExtrasLoader(() => dynamicImportRuntime([resolveEditorAssetBaseUrl(), __RS_EXTRAS_JS__]) as Promise<Extras>);
+const importExtrasFile = (): Promise<unknown> =>
+  dynamicImportRuntime([resolveEditorAssetBaseUrl(), __RS_EXTRAS_JS__]);
+setExtrasLoader(() => importExtrasFile() as Promise<Extras>);
+setCollabLoader(() => importExtrasFile() as Promise<CollabModule>);
 setLocaleLoader(async (code) => {
   const relFile = __RS_LOCALE_FILES__[code];
   if (!relFile) return null;

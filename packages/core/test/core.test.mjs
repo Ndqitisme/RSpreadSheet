@@ -7419,16 +7419,16 @@ test('Bug 5: loading progress overlay only appears after >300ms and oversized er
 
     // 3. Localized oversized & decompression-limit error messages across vi-VN, en-US, zh-CN (0 raw English).
     const locales = [
-      { locale: 'vi-VN', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit|File is too large/i },
-      { locale: 'en-US', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit/i },
-      { locale: 'zh-CN', sizeToken: '361.5 MiB', limitToken: '128 MiB', decompToken: '1536 MiB', forbid: /ZIP decompression limit|File is too large/i },
+      { locale: 'vi-VN', sizeToken: '640.5 MiB', limitToken: '512 MiB', decompToken: '8192 MiB', forbid: /ZIP decompression limit|File is too large/i },
+      { locale: 'en-US', sizeToken: '640.5 MiB', limitToken: '512 MiB', decompToken: '8192 MiB', forbid: /ZIP decompression limit/i },
+      { locale: 'zh-CN', sizeToken: '640.5 MiB', limitToken: '512 MiB', decompToken: '8192 MiB', forbid: /ZIP decompression limit|File is too large/i },
     ];
     for (const cfg of locales) {
       el.setAttribute('locale', cfg.locale);
       const sizeErr = Object.assign(new Error('[WASM_INPUT_TOO_LARGE] raw english'), {
         code: 'WASM_INPUT_TOO_LARGE',
-        actualBytes: Math.round(361.5 * 1024 * 1024),
-        maxBytes: 128 * 1024 * 1024,
+        actualBytes: Math.round(640.5 * 1024 * 1024),
+        maxBytes: 512 * 1024 * 1024,
       });
       el.backend.loadBytes = async () => {
         throw sizeErr;
@@ -7450,7 +7450,7 @@ test('Bug 5: loading progress overlay only appears after >300ms and oversized er
 
       const decompErr = Object.assign(
         new Error('[WASM_DECOMPRESSION_LIMIT] ZIP decompression limit (1610612736 bytes) exceeded'),
-        { code: 'WASM_DECOMPRESSION_LIMIT', maxBytes: 1536 * 1024 * 1024 },
+        { code: 'WASM_DECOMPRESSION_LIMIT', maxBytes: 8192 * 1024 * 1024 },
       );
       const text2 = el['formatUiErrorMessage'](decompErr, el.controller.messages.importError);
       assert.ok(text2.includes(cfg.decompToken), `${cfg.locale} decomp error: ${text2}`);
@@ -8758,13 +8758,6 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
   reg('button', 'btn-recovery-discard');
   reg('nav', 'rs-desktop-actions');
   reg('button', 'btn-new-tab');
-  for (const id of ['btn-open-file', 'btn-save-file', 'btn-save-as', 'btn-print-pdf']) {
-    const b = reg('button', id);
-    b.appendChild(makeNode('span'));
-  }
-  reg('button', 'btn-share-lan');
-  reg('span', 'lan-btn-label');
-  reg('span', 'lan-live-dot');
   reg('button', 'btn-toggle-theme');
   reg('svg', 'icon-theme-sun');
   reg('svg', 'icon-theme-moon');
@@ -9601,6 +9594,7 @@ test('readOnly view toggles keep local preview without mutating persisted .xlsx 
     let viewChangeCount = 0;
     const el = dom.mountElement((host) => {
       host.setAttribute('readonly', '');
+      host.setAttribute('is-share-lan', '');
       host.addEventListener('rs-view-change', () => {
         viewChangeCount += 1;
       });
@@ -9611,7 +9605,7 @@ test('readOnly view toggles keep local preview without mutating persisted .xlsx 
     const shareLanBtn = el.shadowRoot
       .querySelectorAll('button')
       .find((b) => b.className === 'rs-menu-item' && b.textContent.includes(el.controller.messages.shareLan));
-    assert.ok(shareLanBtn, 'share-lan button must exist when app actions are visible');
+    assert.ok(shareLanBtn, 'share-lan entry must exist when is-share-lan is set');
     assert.equal(shareLanBtn.disabled, true, 'share-lan button must be disabled in readOnly mode');
 
     // 2. Ctrl+` in readOnly mode toggles local view override without mutating persisted sheet flags or firing rs-view-change

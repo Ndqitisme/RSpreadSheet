@@ -42,8 +42,8 @@ export function Sheet() {
 ## API
 
 - **`<RSpreadsheet />`** — Props:
-  - `data`, `backend`, `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark' | 'auto'`)
-  - `mode` (`'sheet' | 'table' | 'viewer'`), `viewer` (chromeless read-only viewer mode), `readOnly`, `compactToolbar`, `hideAppActions`, `flat`
+  - `data`, `backend`, `locale` (one of the 32 supported tags, such as `en-US`, `vi-VN`, or `zh-CN` (default: the browser language, otherwise `en-US`)), `theme` (`'light' | 'dark' | 'auto'`)
+  - `mode` (`'sheet' | 'table' | 'viewer'`), `viewer` (chromeless read-only viewer mode), `readOnly`, `compactToolbar`, `hideAppActions`, `isShareLan` (shows the LAN Share command; default `false`), `flat`
   - `plugins`, `collab`, `className`, `style`
   - Event handlers: `onCellChange`, `onSelectionChange`, `onSheetChange`, `onHyperlinkOpen`, `onPrintRequest`, `onSaveWarning`, `onExport`, `onCollabStateChange`, `onPresenceChange`, `onError`, `onReady`
 - **`useRSpreadsheet()`** — Returns `{ ref, api }` with imperative methods `loadBytes`, `saveXlsx`, `saveCsv`, `getUnsupportedContent`, `setCellInput`, `undo`, `redo`, `openPrintPreview`, `setTheme`, `setAnimationsPaused`, `getElement`, `getRegistry`.

@@ -27,7 +27,7 @@ export const LOCALE_PACK: LocalePack = Object.freeze({
     numberFormat: '표시 형식',
     fmtGeneral: '일반',
     fmtNumber: '숫자 (1,234.56)',
-    fmtPercent: '백분율 (0.0%)',
+    fmtPercent: '백분율 (0.00%)',
     fmtCurrency: '통화 (₩1,234)',
     fmtDate: '날짜 (yyyy-mm-dd)',
     fmtText: '텍스트 (@)',

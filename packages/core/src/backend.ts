@@ -953,6 +953,9 @@ export function normalizeUnsupportedContentReport(raw: unknown): UnsupportedCont
   };
 }
 
+/** Work between two frames while a file loads: just under two frames at 60 Hz, so little of the second one is spent waiting. */
+const LOAD_SLICE_MS = 30;
+
 function yieldToUiFrame(): Promise<void> {
   if (
     typeof requestAnimationFrame === 'function' &&
@@ -2455,6 +2458,12 @@ function reviveJournalArg(arg: unknown): unknown {
   return arg;
 }
 
+/** Whole minutes from UTC within `UTC-12:00..UTC+14:00`; `0` for a value that is not a number, never `-0`. */
+function clampTimezoneOffsetMinutes(minutes: number): number {
+  const whole = Math.trunc(minutes);
+  return Number.isFinite(whole) ? Math.max(-720, Math.min(840, whole)) || 0 : 0;
+}
+
 export class WasmBackendAdapter implements SheetBackend {
   readonly kind = 'wasm' as const;
 
@@ -2638,10 +2647,7 @@ export class WasmBackendAdapter implements SheetBackend {
 
   private resolveEffectiveTimezoneOffsetMinutes(): number {
     if (this.inRoom) return this.roomTimezoneOffsetMinutes;
-    const raw = Math.trunc(this.timezoneOffsetProvider());
-    if (!Number.isFinite(raw)) return 0;
-    const clamped = Math.max(-720, Math.min(840, raw));
-    return clamped === 0 ? 0 : clamped;
+    return clampTimezoneOffsetMinutes(this.timezoneOffsetProvider());
   }
 
   private syncEngineTimezone(
@@ -3033,8 +3039,7 @@ export class WasmBackendAdapter implements SheetBackend {
         lastPhase = curPhase;
         sliceItems = curPhase === 'sharedStrings' ? 4000 : 1200;
       } else if (dt > 0) {
-        // Adapt slice budget to ~18 ms so UI animations & interactions stay fluid at 60 FPS.
-        const scaled = Math.round((sliceItems * 18) / Math.max(dt, 1));
+        const scaled = Math.round((sliceItems * LOAD_SLICE_MS) / Math.max(dt, 1));
         sliceItems = Math.max(150, Math.min(8000, scaled));
       }
       options?.onProgress?.({
@@ -3139,7 +3144,7 @@ export class WasmBackendAdapter implements SheetBackend {
             const chunkLen = Math.min(CHUNK_BYTES, len - off);
             session.push_chunk!(new Uint8Array(sharedBuffer, off, chunkLen));
             const processed = off + chunkLen;
-            if (processed < len && now() - sliceStart >= 12) {
+            if (processed < len && now() - sliceStart >= LOAD_SLICE_MS) {
               options?.onProgress?.({
                 progress: (processed / Math.max(1, len)) * 0.2,
                 processedBytes: processed,
@@ -3745,9 +3750,7 @@ export class WasmBackendAdapter implements SheetBackend {
     roomTimezoneOffsetMinutes = 0,
   ): void {
     const engine = this.requireEngine();
-    const rawTz = Math.trunc(roomTimezoneOffsetMinutes);
-    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
-    this.roomTimezoneOffsetMinutes = clampedTz === 0 ? 0 : clampedTz;
+    this.roomTimezoneOffsetMinutes = clampTimezoneOffsetMinutes(roomTimezoneOffsetMinutes);
     this.inRoom = true;
     if (workbook) {
       const { WorkbookEngine } = this.binding!;
@@ -3767,9 +3770,7 @@ export class WasmBackendAdapter implements SheetBackend {
   }
 
   setRoomTimezoneOffsetMinutes(offsetMinutes: number, nowMs = Date.now()): void {
-    const rawTz = Math.trunc(offsetMinutes);
-    const clampedTz = Number.isFinite(rawTz) ? Math.max(-720, Math.min(840, rawTz)) : 0;
-    const nextTz = clampedTz === 0 ? 0 : clampedTz;
+    const nextTz = clampTimezoneOffsetMinutes(offsetMinutes);
     if (this.inRoom && this.roomTimezoneOffsetMinutes === nextTz) {
       return;
     }
@@ -6830,7 +6831,7 @@ export class StandaloneLightBackend implements SheetBackend {
       return round15Significant(a * b);
     }
 
-    // Unary + / - (ReoGrid NOTICE.md 2026-12-02: chained unary `+` supported)
+    // Unary + / -, including a chained unary `+`
     if (trimmed.startsWith('+') || trimmed.startsWith('-')) {
       const inner = this.evaluateFormulaExpr(sIdx, row, col, trimmed.slice(1), evalCell);
       if (isErrorVal(inner)) return inner;
@@ -7152,7 +7153,7 @@ export class StandaloneLightBackend implements SheetBackend {
               return (tblRow[colIdxNum - 1] ?? 0) as CustomFunctionValue;
             }
           }
-          return { error: '#N/A' } as unknown as CustomFunctionValue;
+          return { error: '#N/A' };
         }
         let bestRow: readonly CustomFunctionValue[] | null = null;
         for (const tblRow of table) {
@@ -7164,7 +7165,7 @@ export class StandaloneLightBackend implements SheetBackend {
             break;
           }
         }
-        if (!bestRow) return { error: '#N/A' } as unknown as CustomFunctionValue;
+        if (!bestRow) return { error: '#N/A' };
         return (bestRow[colIdxNum - 1] ?? 0) as CustomFunctionValue;
       }
       case 'INDEX': {
@@ -9674,13 +9675,14 @@ export class StandaloneLightBackend implements SheetBackend {
     return { maxRow, maxCol };
   }
 
-  fillDown(sheetIdx: number, range: CellRange): number {
+  /** The cells to fill: a whole column or row ends at the last cell in use. */
+  private fillBounds(sheetIdx: number, range: CellRange): CellRange {
     const raw = normalizeRange(range);
     const sheet = this.getSheet(sheetIdx);
     const isWholeCol = raw.endRow >= sheet.rowCount - 1;
     const isWholeRow = raw.endCol >= sheet.colCount - 1;
     const bounds = isWholeCol || isWholeRow ? this.populatedBounds(sheet) : null;
-    const norm: CellRange = bounds
+    return bounds
       ? {
           startRow: raw.startRow,
           startCol: raw.startCol,
@@ -9688,6 +9690,10 @@ export class StandaloneLightBackend implements SheetBackend {
           endCol: isWholeRow ? Math.max(raw.startCol, bounds.maxCol) : raw.endCol,
         }
       : raw;
+  }
+
+  fillDown(sheetIdx: number, range: CellRange): number {
+    const norm = this.fillBounds(sheetIdx, range);
     const target: CellRange =
       norm.startRow === norm.endRow ? { ...norm, startRow: Math.max(0, norm.startRow - 1) } : norm;
     if (target.endRow <= target.startRow) return 0;
@@ -9696,19 +9702,7 @@ export class StandaloneLightBackend implements SheetBackend {
   }
 
   fillRight(sheetIdx: number, range: CellRange): number {
-    const raw = normalizeRange(range);
-    const sheet = this.getSheet(sheetIdx);
-    const isWholeCol = raw.endRow >= sheet.rowCount - 1;
-    const isWholeRow = raw.endCol >= sheet.colCount - 1;
-    const bounds = isWholeCol || isWholeRow ? this.populatedBounds(sheet) : null;
-    const norm: CellRange = bounds
-      ? {
-          startRow: raw.startRow,
-          startCol: raw.startCol,
-          endRow: isWholeCol ? Math.max(raw.startRow, bounds.maxRow) : raw.endRow,
-          endCol: isWholeRow ? Math.max(raw.startCol, bounds.maxCol) : raw.endCol,
-        }
-      : raw;
+    const norm = this.fillBounds(sheetIdx, range);
     const target: CellRange =
       norm.startCol === norm.endCol ? { ...norm, startCol: Math.max(0, norm.startCol - 1) } : norm;
     if (target.endCol <= target.startCol) return 0;

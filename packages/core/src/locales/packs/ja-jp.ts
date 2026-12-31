@@ -27,7 +27,7 @@ export const LOCALE_PACK: LocalePack = Object.freeze({
     numberFormat: '表示形式',
     fmtGeneral: '標準',
     fmtNumber: '数値 (1,234.56)',
-    fmtPercent: 'パーセンテージ (0.0%)',
+    fmtPercent: 'パーセンテージ (0.00%)',
     fmtCurrency: '通貨 (¥1,234)',
     fmtDate: '日付 (yyyy/m/d)',
     fmtText: '文字列 (@)',

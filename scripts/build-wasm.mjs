@@ -25,6 +25,7 @@ import {
   buildChildEnv,
   expandPlatformPathVariants,
   findWasmOpt,
+  patchWasmGlueForTrapReset,
   resolveHostDirs,
   runChecked,
 } from './lib/build-common.mjs';
@@ -182,39 +183,7 @@ function buildWasmPackage({ crateDir, outDir, outName, forbidXlsDeps, runWasmOpt
   // FinalizationRegistry callbacks never free stale pointers into a newly instantiated WebAssembly.Instance.
   const glueFile = path.join(absOutDir, `${outName}.js`);
   if (fs.existsSync(glueFile)) {
-    let glueText = fs.readFileSync(glueFile, 'utf8');
-    if (!glueText.includes('__rs_make_finalizer')) {
-      const helper =
-        `let __rs_wasm_gen = 0;\n` +
-        `function __rs_make_finalizer(freeFn) {\n` +
-        `    if (typeof FinalizationRegistry === 'undefined') return { register: () => {}, unregister: () => {} };\n` +
-        `    const reg = new FinalizationRegistry((held) => {\n` +
-        `        if (held && held.gen === __rs_wasm_gen && wasm) {\n` +
-        `            try { freeFn(held.ptr, 1); } catch {}\n` +
-        `        }\n` +
-        `    });\n` +
-        `    return {\n` +
-        `        register(target, ptr, token) { reg.register(target, { ptr, gen: __rs_wasm_gen }, token); },\n` +
-        `        unregister(token) { reg.unregister(token); },\n` +
-        `    };\n` +
-        `}\n`;
-      glueText = helper + glueText.replace(
-        /new FinalizationRegistry\(ptr => wasm\.(__wbg_\w+_free)\(ptr, 1\)\)/g,
-        '__rs_make_finalizer((ptr, a) => wasm.$1(ptr, a))',
-      );
-    }
-    if (!glueText.includes('__rspreadsheet_reset')) {
-      const resetMatch = glueText.match(/cached\w+Memory0\s*=\s*null;/g) || [];
-      const resets = [...new Set(resetMatch)].join('\n    ');
-      const hook = `\nexport function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;\n    wasm = undefined;\n    wasmInstance = undefined;\n    wasmModule = undefined;\n    __wbg_init_promise = undefined;\n    ${resets}\n}\n`;
-      glueText += hook;
-    } else if (!glueText.includes('__rs_wasm_gen += 1')) {
-      glueText = glueText.replace(
-        'export function __rspreadsheet_reset() {',
-        'export function __rspreadsheet_reset() {\n    __rs_wasm_gen += 1;',
-      );
-    }
-    fs.writeFileSync(glueFile, glueText);
+    fs.writeFileSync(glueFile, patchWasmGlueForTrapReset(fs.readFileSync(glueFile, 'utf8')));
   }
   if (runWasmOpt) {
     const wasmOpt = findWasmOpt();

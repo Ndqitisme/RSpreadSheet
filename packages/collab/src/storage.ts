@@ -526,36 +526,7 @@ export class IndexedDbOpStore implements OfflineOpStore {
     }
     const db = await this.openDb();
 
-    return runTransaction(db, [STORE_PENDING_DELTAS], 'readwrite', (tx) => {
-      const store = tx.objectStore(STORE_PENDING_DELTAS);
-      const index = store.index(INDEX_BY_ROOM);
-      const req = index.getAllKeys(key);
-      return new Promise<number>((resolve, reject) => {
-        req.onsuccess = () => {
-          let removed = 0;
-          try {
-            for (const k of req.result) {
-              const seq = Number(k);
-              if (seq <= maxSeqInclusive) {
-                store.delete(k);
-                removed += 1;
-              }
-            }
-            resolve(removed);
-          } catch (err) {
-            reject(err);
-          }
-        };
-        req.onerror = () =>
-          reject(
-            new OfflineStoreError(
-              'INDEXEDDB_ERROR',
-              req.error?.message ?? 'IndexedDB getAllKeys failed.',
-              req.error,
-            ),
-          );
-      });
-    });
+    return deleteWhere(db, STORE_PENDING_DELTAS, key, (seq) => seq <= maxSeqInclusive);
   }
 
   async removePendingDeltas(roomId: string, seqs: readonly number[]): Promise<number> {
@@ -566,36 +537,7 @@ export class IndexedDbOpStore implements OfflineOpStore {
     const toRemove = new Set(seqs);
     const db = await this.openDb();
 
-    return runTransaction(db, [STORE_PENDING_DELTAS], 'readwrite', (tx) => {
-      const store = tx.objectStore(STORE_PENDING_DELTAS);
-      const index = store.index(INDEX_BY_ROOM);
-      const req = index.getAllKeys(key);
-      return new Promise<number>((resolve, reject) => {
-        req.onsuccess = () => {
-          let removed = 0;
-          try {
-            for (const k of req.result) {
-              const seq = Number(k);
-              if (toRemove.has(seq)) {
-                store.delete(k);
-                removed += 1;
-              }
-            }
-            resolve(removed);
-          } catch (err) {
-            reject(err);
-          }
-        };
-        req.onerror = () =>
-          reject(
-            new OfflineStoreError(
-              'INDEXEDDB_ERROR',
-              req.error?.message ?? 'IndexedDB getAllKeys failed.',
-              req.error,
-            ),
-          );
-      });
-    });
+    return deleteWhere(db, STORE_PENDING_DELTAS, key, (seq) => toRemove.has(seq));
   }
 
   async getPendingCount(roomId: string): Promise<number> {
@@ -716,36 +658,7 @@ export class IndexedDbOpStore implements OfflineOpStore {
     const toRemove = seqs === undefined ? null : new Set(seqs);
     const db = await this.openDb();
 
-    return runTransaction(db, [STORE_REJECTED_DELTAS], 'readwrite', (tx) => {
-      const store = tx.objectStore(STORE_REJECTED_DELTAS);
-      const index = store.index(INDEX_BY_ROOM);
-      const req = index.getAllKeys(key);
-      return new Promise<number>((resolve, reject) => {
-        req.onsuccess = () => {
-          let removed = 0;
-          try {
-            for (const k of req.result) {
-              const seq = Number(k);
-              if (toRemove === null || toRemove.has(seq)) {
-                store.delete(k);
-                removed += 1;
-              }
-            }
-            resolve(removed);
-          } catch (err) {
-            reject(err);
-          }
-        };
-        req.onerror = () =>
-          reject(
-            new OfflineStoreError(
-              'INDEXEDDB_ERROR',
-              req.error?.message ?? 'IndexedDB getAllKeys failed.',
-              req.error,
-            ),
-          );
-      });
-    });
+    return deleteWhere(db, STORE_REJECTED_DELTAS, key, (seq) => toRemove === null || toRemove.has(seq));
   }
 
   async requeueRejectedDeltas(
@@ -1121,6 +1034,45 @@ function wrapRequest<T>(request: IDBRequest<T>): Promise<T> {
           request.error,
         ),
       );
+  });
+}
+
+/** Deletes the edits of a room whose sequence number matches, and returns how many there were. */
+function deleteWhere(
+  db: IDBDatabase,
+  storeName: string,
+  roomId: string,
+  matches: (seq: number) => boolean,
+): Promise<number> {
+  return runTransaction(db, [storeName], 'readwrite', (tx) => {
+    const store = tx.objectStore(storeName);
+    const index = store.index(INDEX_BY_ROOM);
+    const req = index.getAllKeys(roomId);
+    return new Promise<number>((resolve, reject) => {
+      req.onsuccess = () => {
+        let removed = 0;
+        try {
+          for (const k of req.result) {
+            const seq = Number(k);
+            if (matches(seq)) {
+              store.delete(k);
+              removed += 1;
+            }
+          }
+          resolve(removed);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      req.onerror = () =>
+        reject(
+          new OfflineStoreError(
+            'INDEXEDDB_ERROR',
+            req.error?.message ?? 'IndexedDB getAllKeys failed.',
+            req.error,
+          ),
+        );
+    });
   });
 }
 

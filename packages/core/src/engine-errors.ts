@@ -221,9 +221,9 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
     const m = /\((\d+)\s*bytes?\).*\((\d+)\s*bytes?\)/i.exec(enPart);
     if (!m) {
       return pick(lang, {
-        vi: 'Tệp vượt giới hạn bộ nhớ an toàn (128 MiB).',
-        en: 'Input size exceeds safe WASM memory limit (128 MiB).',
-        zh: '文件过大，超出安全内存上限（128 MiB）。请拆分工作簿后重试。',
+        vi: 'Tệp vượt giới hạn bộ nhớ an toàn (512 MiB).',
+        en: 'Input size exceeds safe WASM memory limit (512 MiB).',
+        zh: '文件过大，超出安全内存上限（512 MiB）。请拆分工作簿后重试。',
       });
     }
     const actualMib = (Number(m[1]) / (1024 * 1024)).toFixed(1);
@@ -235,7 +235,7 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
     });
   },
   WASM_DECOMPRESSION_LIMIT(lang, enPart) {
-    const maxMib = /\((\d+)\s*MiB\)/i.exec(enPart)?.[1] ?? '1536';
+    const maxMib = /\((\d+)\s*MiB\)/i.exec(enPart)?.[1] ?? '8192';
     return pick(lang, {
       vi: `Dữ liệu giải nén vượt giới hạn an toàn (${maxMib} MiB). Tách bảng tính hoặc xóa các trang tính/dòng trống, sau đó mở lại.`,
       en: `Unpacked spreadsheet data exceeds the safe memory limit (${maxMib} MiB). Split the workbook or remove unused sheets/rows and try again.`,

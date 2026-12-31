@@ -1,10 +1,7 @@
 /** Goal Seek and pivot tables, used through their dialogs. Licensed under MIT OR Apache-2.0. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { open } from './harness.mjs';
-
-const snap = (s, name) =>
-  process.env.SHOTS ? s.page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : undefined;
+import { open, snap } from './harness.mjs';
 
 async function command(s, menu, item) {
   await s.host.getByRole('button', { name: menu, exact: true }).click();

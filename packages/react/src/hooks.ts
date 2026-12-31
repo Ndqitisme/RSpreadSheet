@@ -80,32 +80,12 @@ export function useRSpreadsheet(): UseRSpreadsheetResult {
         if (!target) {
           throw new Error('RSpreadsheet is not mounted yet.');
         }
-        const hostEl = target.getElement() as
-          | (ReturnType<RSpreadsheetHandle['getElement']> & {
-              commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
-            })
-          | null;
-        if (hostEl?.commitActiveEdit?.({ keepEditing: true }) === false) {
-          throw new Error(
-            'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-          );
-        }
         return target.saveXlsx();
       },
       async saveCsv(sheetIdx?: number, delimiter?: number, utf8Bom?: boolean): Promise<Uint8Array> {
         const target = ref.current;
         if (!target) {
           throw new Error('RSpreadsheet is not mounted yet.');
-        }
-        const hostEl = target.getElement() as
-          | (ReturnType<RSpreadsheetHandle['getElement']> & {
-              commitActiveEdit?: (options?: { keepEditing?: boolean }) => boolean;
-            })
-          | null;
-        if (hostEl?.commitActiveEdit?.({ keepEditing: true }) === false) {
-          throw new Error(
-            'Cannot save while the active cell edit contains an invalid formula or fails data validation.',
-          );
         }
         return target.saveCsv(sheetIdx, delimiter, utf8Bom);
       },
@@ -163,15 +143,31 @@ function resolveHandleAndHub(input: HandleRefInput): {
   return { handle: input, hub: null };
 }
 
-/**
- * Subscribes reactively to active cell, selection ranges, and sheet metadata
- * for the `<RSpreadsheet ref={ref} />` instance. Accepts `ref`, `api` from
- * `useRSpreadsheet()`, or a direct `RSpreadsheetHandle`. SSR-safe.
- */
-export function useSheetSelection(ref: HandleRefInput): SheetSelectionState {
-  const [selection, setSelection] = useState<SheetSelectionState>(() => {
+type HandleStore = NonNullable<ReturnType<typeof getHandleStore>>;
+
+interface HandleStateSource<T extends object> {
+  readonly empty: T;
+  read(store: HandleStore): T;
+  subscribe(store: HandleStore, listener: (next: T) => void): () => void;
+}
+
+const SELECTION_SOURCE: HandleStateSource<SheetSelectionState> = {
+  empty: EMPTY_SELECTION_STATE,
+  read: (store) => store.getSelection(),
+  subscribe: (store, listener) => store.subscribeSelection(listener),
+};
+
+const COLLAB_STATUS_SOURCE: HandleStateSource<SheetCollabStatus> = {
+  empty: EMPTY_COLLAB_STATUS,
+  read: (store) => store.getCollabStatus(),
+  subscribe: (store, listener) => store.subscribeCollabStatus(listener),
+};
+
+/** Keeps the state that `source` reads from the handle behind `ref`, whenever that is mounted. */
+function useHandleState<T extends object>(ref: HandleRefInput, source: HandleStateSource<T>): T {
+  const [state, setState] = useState<T>(() => {
     const store = getHandleStore(resolveHandleAndHub(ref).handle);
-    return store ? store.getSelection() : EMPTY_SELECTION_STATE;
+    return store ? source.read(store) : source.empty;
   });
 
   const boundHandleRef = useRef<RSpreadsheetHandle | null>(null);
@@ -185,14 +181,12 @@ export function useSheetSelection(ref: HandleRefInput): SheetSelectionState {
 
     const store = getHandleStore(handle);
     if (!store) {
-      setSelection(EMPTY_SELECTION_STATE);
+      setState(source.empty);
       return;
     }
 
-    setSelection(store.getSelection());
-    unsubStoreRef.current = store.subscribeSelection((next) => {
-      setSelection(next);
-    });
+    setState(source.read(store));
+    unsubStoreRef.current = source.subscribe(store, (next) => setState(next));
   };
 
   // Sync handle changes on every commit (supports conditional mount with plain `React.useRef`).
@@ -216,7 +210,16 @@ export function useSheetSelection(ref: HandleRefInput): SheetSelectionState {
     };
   }, [ref]);
 
-  return selection;
+  return state;
+}
+
+/**
+ * Subscribes reactively to active cell, selection ranges, and sheet metadata
+ * for the `<RSpreadsheet ref={ref} />` instance. Accepts `ref`, `api` from
+ * `useRSpreadsheet()`, or a direct `RSpreadsheetHandle`. SSR-safe.
+ */
+export function useSheetSelection(ref: HandleRefInput): SheetSelectionState {
+  return useHandleState(ref, SELECTION_SOURCE);
 }
 
 /**
@@ -225,52 +228,5 @@ export function useSheetSelection(ref: HandleRefInput): SheetSelectionState {
  * `api` from `useRSpreadsheet()`, or a direct `RSpreadsheetHandle`. SSR-safe.
  */
 export function useSheetCollabStatus(ref: HandleRefInput): SheetCollabStatus {
-  const [status, setStatus] = useState<SheetCollabStatus>(() => {
-    const store = getHandleStore(resolveHandleAndHub(ref).handle);
-    return store ? store.getCollabStatus() : EMPTY_COLLAB_STATUS;
-  });
-
-  const boundHandleRef = useRef<RSpreadsheetHandle | null>(null);
-  const unsubStoreRef = useRef<(() => void) | null>(null);
-
-  const bindHandle = (handle: RSpreadsheetHandle | null): void => {
-    if (boundHandleRef.current === handle) return;
-    boundHandleRef.current = handle;
-    unsubStoreRef.current?.();
-    unsubStoreRef.current = null;
-
-    const store = getHandleStore(handle);
-    if (!store) {
-      setStatus(EMPTY_COLLAB_STATUS);
-      return;
-    }
-
-    setStatus(store.getCollabStatus());
-    unsubStoreRef.current = store.subscribeCollabStatus((next) => {
-      setStatus(next);
-    });
-  };
-
-  // Sync handle changes on every commit (supports conditional mount with plain `React.useRef`).
-  useEffect(() => {
-    bindHandle(resolveHandleAndHub(ref).handle);
-  });
-
-  // Subscribe to `useRSpreadsheet()` mount hub and clean up on unmount or ref identity change.
-  useEffect(() => {
-    const resolved = resolveHandleAndHub(ref);
-    bindHandle(resolved.handle);
-    const unsubMount = resolved.hub?.subscribe((nextHandle) => {
-      bindHandle(nextHandle);
-    });
-
-    return () => {
-      unsubMount?.();
-      unsubStoreRef.current?.();
-      unsubStoreRef.current = null;
-      boundHandleRef.current = null;
-    };
-  }, [ref]);
-
-  return status;
+  return useHandleState(ref, COLLAB_STATUS_SOURCE);
 }

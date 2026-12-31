@@ -1,7 +1,7 @@
 /** Charts made, changed and moved on a sheet. Licensed under MIT OR Apache-2.0. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { open } from './harness.mjs';
+import { open, snap } from './harness.mjs';
 
 const ROWS = [
   ['Tháng', 'Doanh thu', 'Chi phí'],
@@ -9,9 +9,6 @@ const ROWS = [
   ['T2', '93', '95'],
   ['T3', '66', '100'],
 ];
-
-const snap = (s, name) =>
-  process.env.SHOTS ? s.page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : undefined;
 
 async function openWithData(t, options) {
   const s = await open(t, options);

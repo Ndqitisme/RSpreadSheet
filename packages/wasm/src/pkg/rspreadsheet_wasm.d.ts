@@ -100,11 +100,6 @@ export class WorkbookEngine {
      */
     clear_filters(sheet: number, now_ms: number): void;
     /**
-     * Resets cell formatting in `range` back to the workbook's default `Normal` style (`xf[0]`),
-     * preserving cell values, formulas, comments, and hyperlinks.
-     */
-    clear_formats(sheet: number, range: Uint32Array | number[], now_ms: number): void;
-    /**
      * Clears values and formulas in `range`, keeping formatting.
      */
     clear_range(sheet: number, range: Uint32Array | number[], now_ms: number): void;
@@ -454,7 +449,7 @@ export class WorkbookEngine {
     /**
      * Loads an `.xlsx` (OPC ZIP `PK\x03\x04`), flat hydrated `RSWB\x01`, or `.csv`/`.tsv` byte buffer into a new `WorkbookEngine`.
      *
-     * - Rejects payloads exceeding `128 MiB` (`[WASM_INPUT_TOO_LARGE]`) to prevent WASM OOM.
+     * - Rejects payloads exceeding `512 MiB` (`[WASM_INPUT_TOO_LARGE]`) to prevent WASM OOM.
      * - Rejects legacy `.xls` (`OLE2` `D0 CF 11 E0 A1 B1 1A E1`) with `[WASM_LEGACY_XLS]` so
      *   `WasmBackendAdapter` routes legacy files to `@rspreadsheet/wasm-xls`.
      */
@@ -938,6 +933,7 @@ export class WorkbookLoadSession {
     push_chunk(chunk: Uint8Array | number[]): void;
     /**
      * Validates headers and initializes an incremental load session for `bytes`.
+     * Takes over the copy the JavaScript glue made, so the file is in memory once.
      */
     static start(bytes: Uint8Array | number[], recalculate: boolean): WorkbookLoadSession;
     /**
@@ -975,7 +971,6 @@ export interface InitOutput {
     readonly workbookengine_check_insert: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
-    readonly workbookengine_clear_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_range: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_unsupported_content: (a: number) => void;
     readonly workbookengine_col_at: (a: number, b: number, c: number) => number;

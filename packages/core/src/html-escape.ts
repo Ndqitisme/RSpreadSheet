@@ -1,5 +1,5 @@
 /**
- * Shared HTML entity escaper for `@rspreadsheet/core` (clipboard serializer and vector print HTML).
+ * Shared HTML entity escaper for `@rspreadsheet/core` (clipboard, vector print HTML, and menus).
  * Licensed under MIT OR Apache-2.0.
  */
 

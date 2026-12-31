@@ -1076,11 +1076,6 @@ class BinaryReader {
     return val;
   }
 
-  peekU8(): number {
-    this.ensure(1, 'u8');
-    return this.view.getUint8(this.offset);
-  }
-
   readU16(): number {
     this.ensure(2, 'u16');
     const val = this.view.getUint16(this.offset, true);

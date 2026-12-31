@@ -27,7 +27,7 @@ export const LOCALE_PACK: LocalePack = Object.freeze({
     numberFormat: 'Format Angka',
     fmtGeneral: 'Umum',
     fmtNumber: 'Angka (1.234,56)',
-    fmtPercent: 'Persen (0,0%)',
+    fmtPercent: 'Persen (0,00%)',
     fmtCurrency: 'Mata Uang (Rp1.234)',
     fmtDate: 'Tanggal (dd/mm/yyyy)',
     fmtText: 'Teks Biasa (@)',

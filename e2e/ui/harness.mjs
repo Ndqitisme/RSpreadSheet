@@ -79,6 +79,10 @@ function recordDrawing() {
   }
 }
 
+/** Saves a screenshot when `SHOTS` names a folder. */
+export const snap = (s, name) =>
+  process.env.SHOTS ? s.page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }) : undefined;
+
 /** Opens a page with one grid. The test fails on any uncaught error or console error. */
 export async function open(t, { url = origin, path = '/', grid = {}, context = {}, allow = /$^/ } = {}) {
   const ctx = await browser.newContext({

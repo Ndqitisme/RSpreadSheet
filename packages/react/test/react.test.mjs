@@ -1591,6 +1591,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
       createElement(RSpreadsheet, {
         ref: handleRef,
         hideAppActions: true,
+        isShareLan: true,
         flat: true,
         onPrintRequest: (ev) => {
           printEvents.push(ev);
@@ -1601,6 +1602,7 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
 
     const el = handleRef.current.getElement();
     assert.equal(el.hasAttribute('hide-app-actions'), true, 'hideAppActions prop must set hide-app-actions attribute');
+    assert.equal(el.hasAttribute('is-share-lan'), true, 'isShareLan prop must set is-share-lan attribute');
     assert.equal(el.hasAttribute('flat'), true, 'flat prop must set flat attribute');
 
     // Forward cancelable rs-print-request to onPrintRequest
@@ -1628,10 +1630,12 @@ describe('Client-side <RSpreadsheet /> & hooks', () => {
       createElement(RSpreadsheet, {
         ref: handleRef,
         hideAppActions: false,
+        isShareLan: false,
         flat: false,
       }),
     );
     assert.equal(el.hasAttribute('hide-app-actions'), false);
+    assert.equal(el.hasAttribute('is-share-lan'), false);
     assert.equal(el.hasAttribute('flat'), false);
 
     await tree.unmount();
