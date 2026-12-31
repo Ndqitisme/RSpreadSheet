@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/embed",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Single-<script> embeddable spreadsheet editor (RSpreadsheetEditor) and deployment bundle builder for legacy web applications.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

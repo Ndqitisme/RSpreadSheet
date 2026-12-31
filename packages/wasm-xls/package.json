@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/wasm-xls",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lazy-loaded WebAssembly (.xls BIFF8/BIFF5 to .xlsx and per-sheet TSV) decoder chunk for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

@@ -8,7 +8,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 ![RSpreadsheet running in the browser](docs/images/screenshot.png)
 
 > [!NOTE]
-> RSpreadsheet is at version 0.1.0. The public API may change before 1.0. See [Differences from Excel](#differences-from-excel) before replacing Excel in an existing workflow.
+> RSpreadsheet is at version 0.1. The public API may change before 1.0. See [Differences from Excel](#differences-from-excel) before replacing Excel in an existing workflow.
 
 ## Table of contents
 

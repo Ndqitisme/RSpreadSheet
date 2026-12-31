@@ -33,7 +33,7 @@ pnpm --filter rspreadsheet-example-react-vite run bundle
 
 ### Dùng độc lập ngoài monorepo
 
-> **Lưu ý:** Các gói `@rspreadsheet/*` hiện **chưa được phát hành lên npm**. Để dùng ở dự án ngoài monorepo, hãy build tại thư mục gốc theo các bước trên, tạo gói `.tgz` bằng `pnpm pack` trong từng thư mục `packages/*`, rồi thay các mục `"workspace:*"` trong `package.json` bằng đường dẫn tới các tệp `.tgz` cục bộ đó (khi gói được phát hành lên npm sẽ dùng phiên bản `"^0.1.0"`). Sau đó chạy:
+Chép thư mục này ra ngoài, thay các mục `"workspace:*"` trong `package.json` bằng `"^0.1.1"`, sau đó chạy:
 
 ```bash
 npm install
