@@ -5,6 +5,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
+import { resolveViewerLocale } from './i18n.js';
 import type {
   SheetChangePayload,
   ViewerError,
@@ -63,16 +64,16 @@ const SHARED_PROPS = {
     default: null as ViewerSource | null,
   },
   locale: {
-    type: String as ViewerVuePropType<ViewerLocale>,
-    default: 'vi-VN' as ViewerLocale,
+    type: String as ViewerVuePropType<ViewerLocale | undefined>,
+    default: undefined as ViewerLocale | undefined,
   },
   theme: {
-    type: String as ViewerVuePropType<ViewerTheme>,
-    default: 'light' as ViewerTheme,
+    type: String as ViewerVuePropType<ViewerTheme | undefined>,
+    default: undefined as ViewerTheme | undefined,
   },
   zoom: {
-    type: Number as ViewerVuePropType<number>,
-    default: 1,
+    type: Number as ViewerVuePropType<number | undefined>,
+    default: undefined as number | undefined,
   },
   wasmUrl: {
     type: [String, Object] as ViewerVuePropType<ViewerOptions['wasmUrl']>,
@@ -91,9 +92,9 @@ function mountViewerOnVueInstance(vm: VueComponentContext, mountFn: ViewerMountF
   if (!host) return;
   const mergedOptions: ViewerOptions = {
     ...(vm.options ?? {}),
-    locale: vm.locale ?? vm.options?.locale ?? 'vi-VN',
-    theme: (vm.theme ?? vm.options?.theme ?? 'light') as ViewerTheme,
-    zoom: typeof vm.zoom === 'number' ? vm.zoom : (vm.options?.zoom ?? 1),
+    locale: vm.locale ?? vm.options?.locale,
+    theme: vm.theme ?? vm.options?.theme,
+    zoom: vm.zoom ?? vm.options?.zoom,
     wasmUrl: vm.wasmUrl ?? vm.options?.wasmUrl,
     onReady: (payload: ViewerReadyPayload) => {
       vm.options?.onReady?.(payload);
@@ -127,14 +128,14 @@ const SHARED_WATCH = {
       void this._rsvLoad(next);
     }
   },
-  locale(this: VueComponentContext, next: ViewerLocale) {
-    this._rsvInstance?.setLocale(next);
+  locale(this: VueComponentContext, next: ViewerLocale | undefined) {
+    this._rsvInstance?.setLocale(resolveViewerLocale(next ?? this.options?.locale));
   },
-  theme(this: VueComponentContext, next: ViewerTheme) {
-    this._rsvInstance?.setTheme(next);
+  theme(this: VueComponentContext, next: ViewerTheme | undefined) {
+    this._rsvInstance?.setTheme(next ?? this.options?.theme ?? 'light');
   },
-  zoom(this: VueComponentContext, next: number) {
-    if (typeof next === 'number') this._rsvInstance?.setZoom(next);
+  zoom(this: VueComponentContext, next: number | undefined) {
+    this._rsvInstance?.setZoom(next ?? this.options?.zoom ?? 1);
   },
 };
 

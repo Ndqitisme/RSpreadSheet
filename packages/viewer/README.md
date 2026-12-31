@@ -160,7 +160,7 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 
 ### Vue Component Props, Events & Methods
 
-- **Props**: `src`, `locale` (default `'vi-VN'`), `theme` (default `'light'`), `zoom` (default `1`), `wasmUrl`, `options` (any other `ViewerOptions`, read when the component is mounted, for example `:options="{ showHiddenSheets: true }"`).
+- **Props**: `src`, `locale` (default: the browser language, otherwise `en-US`), `theme` (default `'light'`), `zoom` (default `1`), `wasmUrl`, `options` (any other `ViewerOptions`, and the values of the props that are not set, read when the component is mounted, for example `:options="{ showHiddenSheets: true }"`).
 - **Events**: `ready` and `rendered` (`ViewerReadyPayload`), `error` (`ViewerError`), `sheet-change` / `sheetChange` (`SheetChangePayload`).
 - **Template ref methods**: `getViewer()`, `selectSheet(index)`, `openFind()`, `copySelection()`.
 

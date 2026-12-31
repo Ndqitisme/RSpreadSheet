@@ -49,7 +49,10 @@ export class ViewerCharts {
     // Later than this frame, which still reads the memory of the engine.
     void this.draw
       .then((draw) => (generation === this.generation ? this.paint(draw, sheetIndex, id, w, h, fit, dark) : null))
-      .catch(() => null)
+      .catch((err) => {
+        console.warn('[rspreadsheet] A chart could not be drawn:', err);
+        return null;
+      })
       .then((picture) => {
         if (generation !== this.generation) return;
         this.pending.delete(key);

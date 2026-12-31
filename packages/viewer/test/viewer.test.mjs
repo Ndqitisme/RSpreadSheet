@@ -877,6 +877,14 @@ describe('Vue 2.7 & Vue 3 component wrappers', () => {
     assert.ok(emitted.some(([ev]) => ev === 'ready'));
     assert.ok(calls.some((c) => c[0] === 'destroy'));
 
+    vm.options = { locale: 'zh-CN', theme: 'dark', zoom: 2 };
+    vm.locale = vm.theme = vm.zoom = undefined;
+    comp3.mounted.call(vm);
+    assert.deepEqual([capturedOpts.locale, capturedOpts.theme, capturedOpts.zoom], ['zh-CN', 'dark', 2]);
+    calls.length = 0;
+    for (const name of ['locale', 'theme', 'zoom']) comp3.watch[name].call(vm);
+    assert.deepEqual(calls, [['locale', 'zh-CN'], ['theme', 'dark'], ['zoom', 2]]);
+
     const registered = [];
     comp3.install({ component: (name) => registered.push(name) });
     assert.deepEqual(registered, ['RSpreadsheetViewer', 'r-spreadsheet-viewer']);
