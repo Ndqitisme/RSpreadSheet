@@ -3373,8 +3373,10 @@ export function buildSpreadsheetShadowCss(): string {
   width: 100%;
   min-height: 28px;
   max-height: 76px;
-  padding: 4px 10px;
-  border: 0;
+  padding: 0 10px;
+  /* Unlike padding, a border hides the line above and the line below. */
+  border: solid transparent;
+  border-width: 4px 0;
   border-radius: 0 var(--rs-radius-sm) var(--rs-radius-sm) 0;
   background: transparent;
   color: var(--rs-text-primary);
@@ -3412,8 +3414,8 @@ export function buildSpreadsheetShadowCss(): string {
   left: 0;
   top: calc(100% + 4px);
   z-index: 60;
-  width: min(380px, 92vw);
-  max-height: 240px;
+  width: min(380px, calc(100cqw - 16px));
+  max-height: 244px;
   overflow-y: auto;
   padding: 4px;
   isolation: isolate;
@@ -3424,8 +3426,7 @@ export function buildSpreadsheetShadowCss(): string {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 6px 8px;
+  padding: 4px 8px;
   border-radius: var(--rs-radius-sm);
   cursor: pointer;
 }
@@ -3465,9 +3466,16 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-ac-cat {
+  flex: 0 0 auto;
   font-size: 11px;
-  font-weight: 600;
   color: var(--rs-text-muted);
+}
+
+:is(.rs-ac-name, .rs-ac-desc) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rs-ac-desc {
@@ -3481,8 +3489,10 @@ export function buildSpreadsheetShadowCss(): string {
   left: 0;
   top: calc(100% + 4px);
   z-index: 59;
-  max-width: min(480px, 92vw);
-  padding: 6px 10px;
+  width: max-content;
+  max-width: min(560px, calc(100cqw - 16px));
+  overflow-y: auto;
+  padding: 8px 0;
   cursor: grab;
   user-select: none;
 }
@@ -3491,33 +3501,120 @@ export function buildSpreadsheetShadowCss(): string {
   cursor: grabbing;
 }
 
+.rs-param-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+}
+
 .rs-param-sig {
   font-family: var(--rs-font-mono);
   font-size: 12px;
-  line-height: 18px;
+  line-height: 20px;
   color: var(--rs-text-primary);
-  word-break: break-word;
+}
+
+/* A line of the syntax ends after a separator. */
+.rs-param-part {
+  display: inline-block;
+  white-space: pre;
 }
 
 .rs-param-active {
-  padding: 1px 4px;
+  padding: 0 4px;
   border-radius: 4px;
   background: var(--rs-accent-soft);
   color: var(--rs-accent-text);
   font-weight: 700;
 }
 
+.rs-param-fold {
+  flex: 0 0 auto;
+  display: inline-flex;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--rs-radius-sm);
+  background: transparent;
+  color: var(--rs-text-muted);
+  cursor: pointer;
+}
+
+.rs-param-fold[hidden] {
+  display: none;
+}
+
+.rs-param-fold:hover {
+  background: var(--rs-bg-hover);
+}
+
+.rs-param-hint[data-folded] .rs-param-fold svg {
+  transform: rotate(180deg);
+}
+
 .rs-param-desc {
-  margin-top: 2px;
-  font-size: 11px;
-  line-height: 16px;
+  padding: 0 12px;
+  font-size: 12px;
+  line-height: 18px;
   color: var(--rs-text-secondary);
+}
+
+.rs-param-list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin: 6px 0 0;
+  padding-top: 4px;
+  border-top: 1px solid var(--rs-border);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.rs-param-list:empty {
+  display: none;
+}
+
+.rs-param-row {
+  margin: 0;
+  padding: 3px 12px;
+  color: var(--rs-text-secondary);
+}
+
+dt.rs-param-row {
+  padding-right: 4px;
+  font-family: var(--rs-font-mono);
+  color: var(--rs-text-primary);
+}
+
+.rs-param-row[data-active] {
+  background: var(--rs-accent-soft);
+  color: var(--rs-text-primary);
+}
+
+dt.rs-param-row[data-active] {
+  color: var(--rs-accent-text);
+  font-weight: 700;
+}
+
+.rs-param-hint[data-folded] :is(.rs-param-desc, .rs-param-row:not([data-active])) {
+  display: none;
+}
+
+.rs-param-optional {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--rs-text-muted);
+}
+
+.rs-param-optional::before {
+  content: "· ";
 }
 
 .rs-formula-refs-bar {
   position: absolute;
   right: 16px;
-  top: 4px;
+  top: 50%;
+  transform: translateY(-50%);
   z-index: 58;
   display: flex;
   flex-wrap: nowrap;
@@ -3530,6 +3627,9 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 1px 4px;
   background: color-mix(in srgb, var(--rs-bg-surface) 92%, transparent);
   border-radius: var(--rs-radius-sm);
+}
+.rs-formula-refs-bar[data-crowded] {
+  visibility: hidden;
 }
 .rs-formula-refs-bar::-webkit-scrollbar {
   display: none;

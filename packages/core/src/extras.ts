@@ -14,3 +14,4 @@ export { OutlineGutter, changeOutline } from './outline-gutter.js';
 export { newRule, openRuleManager } from './features/conditional-format.js';
 export { openNames } from './features/names.js';
 export { mountExcelPrintPreviewDialog } from './print-dialog.js';
+export { describeFormulaParam } from './formula-params.js';

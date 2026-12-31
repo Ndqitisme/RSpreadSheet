@@ -1890,13 +1890,12 @@ export class SpreadsheetInputController {
         area.scrollHeight ?? 0,
       );
       const maxAvailableH = Math.max(boxH, Math.floor(gridVhCss - clampedY - 4));
-      if (desiredH > maxAvailableH) {
-        st['height'] = `${maxAvailableH}px`;
-        st['overflow'] = 'auto';
-      } else {
-        st['height'] = `${Math.ceil(desiredH)}px`;
-        st['overflow'] = 'hidden';
-      }
+      // Without room below, the box grows upwards.
+      const top = Math.max(minY, clampedY - Math.max(0, desiredH - maxAvailableH));
+      const roomH = clampedY + maxAvailableH - top;
+      st['top'] = `${Math.round(top)}px`;
+      st['height'] = `${Math.ceil(Math.min(desiredH, roomH))}px`;
+      st['overflow'] = desiredH > roomH ? 'auto' : 'hidden';
     } else {
       // Idle invisible mirror at exact cell coordinates: ready for instant Vietnamese/CJK IME first keystroke!
       st['opacity'] = '0';

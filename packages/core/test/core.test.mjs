@@ -6410,8 +6410,8 @@ test('Phase 3 Frontend Fixes: inline autocomplete Tab/Arrow, cross-sheet Point M
     const acItems = acBox.querySelectorAll('.rs-ac-item');
     assert.ok(acItems.length >= 2);
     assert.equal(acItems[0].getAttribute('aria-selected'), 'true');
-    const secondFn = acItems[1].textContent.split('(')[0];
-    assert.ok(/^[A-Z0-9_.]+$/.test(secondFn), `expected function name in autocomplete item: ${acItems[1].textContent}`);
+    const secondFn = queryFormulaAutocomplete('REG', 'vi-VN')[1].name;
+    assert.ok(acItems[1].textContent.startsWith(secondFn), `expected ${secondFn} in autocomplete item: ${acItems[1].textContent}`);
 
     assert.equal(el.inputController.handleKeyDown({ key: 'ArrowDown', preventDefault() {} }), true);
     assert.equal(acItems[1].getAttribute('aria-selected'), 'true', 'ArrowDown must advance inline autocomplete selection');
@@ -6440,7 +6440,8 @@ test('Phase 3 Frontend Fixes: inline autocomplete Tab/Arrow, cross-sheet Point M
     assert.equal(refsBar.hidden, false);
     const paramHint = el.shadowRoot.querySelector('.rs-param-hint');
     assert.equal(paramHint.hidden, false);
-    assert.ok(paramHint.style.top.startsWith('calc(100% + '), `param hint must offset below refs bar, got: ${paramHint.style.top}`);
+    assert.equal(paramHint.style.top, '', 'the style sheet places the hint, below the formula bar');
+    assert.match(css, /\.rs-param-hint\s*\{[^}]*top:\s*calc\(100% \+ 4px\)/s);
 
     // Close ')' and commit with Enter -> writes formula onto Sheet 0 and switches back to Sheet 0!
     el.cellMirrorElement.value = "=SUM('Kho hàng'!A1)";

@@ -1185,6 +1185,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private lastStatusAggAt = 0;
   private acUserNavigated = false;
   private lastParamHintKey = '';
+  /** Whether the user folded the list of arguments; until then it is folded where there is little room. */
+  private paramHintFoldChosen: boolean | null = null;
   private lastFormulaRefsBarKey = '';
   private lastFormulaHighlightsKey = '';
   private findMatches: readonly CellCoord[] = [];
@@ -6261,9 +6263,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', idx === this.acSelectedIndex ? 'true' : 'false');
       row.innerHTML =
-        `<div class="rs-ac-head"><span class="rs-ac-name">${escapeHtml(this.isVietnamese ? entry.syntax.replaceAll(',', ';') : entry.syntax)}</span>` +
+        `<div class="rs-ac-head"><span class="rs-ac-name">${escapeHtml(entry.name)}</span>` +
         `<span class="rs-ac-cat">${escapeHtml(entry.category)}</span></div>` +
         `<div class="rs-ac-desc">${escapeHtml(entry.summary)}</div>`;
+      row.title = entry.summary;
       row.addEventListener('mousedown', (e) => {
         e.preventDefault();
         this.acceptAutocompleteEntry(entry);
@@ -6307,6 +6310,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (up === 'TRUE' || up === 'FALSE') return true;
     const names = this.backend.listDefinedNames?.() ?? [];
     return names.some((d) => d.name.toUpperCase() === up);
+  }
+
+  /** The reference chips share the line of the formula bar with the formula, and give way to it. */
+  private syncRefsBarRoom(): void {
+    const input = this.formulaInputEl;
+    const bar = this.formulaRefsBarEl;
+    const context = document.createElement('canvas').getContext?.('2d');
+    if (!input || !bar || bar.hidden || !context || typeof getComputedStyle === 'undefined') return;
+    const style = getComputedStyle(input);
+    context.font = style.font;
+    const text = context.measureText(input.value.split('\n', 1)[0]!).width + Number.parseFloat(style.paddingLeft);
+    bar.toggleAttribute('data-crowded', text + 12 > input.clientWidth - bar.offsetWidth);
   }
 
   /**
@@ -6374,11 +6389,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         extraDy = 0,
       ): void => {
         if (!box || box.hidden) return;
+        const below = rootBottomRel - 8 - (mirrorBottomRel + 4);
+        const above = mirrorTopRel - 4 - (rootTopRel + 4);
+        if (box === this.paramHintEl) {
+          box.toggleAttribute?.('data-folded', this.paramHintFolded);
+          if ((box.offsetHeight || fallbackH) > Math.max(below, above)) box.toggleAttribute?.('data-folded', true);
+        }
+        box.style.maxHeight = '';
+        const wantedH = box.offsetHeight || fallbackH;
+        const flipAbove = wantedH > below && above > below;
+        const boxH = Math.min(wantedH, Math.max(below, above));
+        if (boxH < wantedH) box.style.maxHeight = `${Math.floor(boxH)}px`;
         const boxW = box.offsetWidth || fallbackW;
-        const boxH = box.offsetHeight || fallbackH;
-        const flipAbove =
-          mirrorBottomRel + 4 + boxH > rootBottomRel - 8 &&
-          mirrorTopRel - boxH - 4 >= rootTopRel + 4;
         const baseTop = flipAbove ? mirrorTopRel - boxH - 4 : mirrorBottomRel + 4;
         const clampedLeft = Math.max(
           rootLeftRel + 8,
@@ -6399,30 +6421,32 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       return;
     }
 
-    const refsEl = this.formulaRefsBarEl;
-    let topCss = '';
-    if (refsEl && !refsEl.hidden) {
-      const wrapRect = this.formulaInputEl?.parentElement?.getBoundingClientRect?.();
-      const refsRect = refsEl.getBoundingClientRect?.();
-      const offsetPx =
-        wrapRect && refsRect && refsRect.height > 0 && wrapRect.bottom > 0
-          ? Math.ceil(refsRect.bottom - wrapRect.bottom) + 6
-          : (refsEl.offsetHeight || 28) + 14;
-      topCss = `calc(100% + ${Math.max(12, offsetPx)}px)`;
+    this.paramHintEl?.toggleAttribute?.('data-folded', this.paramHintFolded);
+    const wrapLeft = this.formulaInputEl?.parentElement?.getBoundingClientRect?.().left ?? 0;
+    const rootRight = this.rootEl?.getBoundingClientRect?.().right ?? 0;
+    for (const box of [this.autocompleteEl, this.paramHintEl]) {
+      if (!box || box.hidden) continue;
+      const drag = box === this.paramHintEl ? this.paramHintDragOffset : null;
+      const left = Math.min(0, rootRight - 8 - wrapLeft - (box.offsetWidth || 0)) + (drag?.dx ?? 0);
+      box.style.maxHeight = '';
+      box.style.left = rootRight > 0 ? `${Math.round(left)}px` : '';
+      const gap = this.gapPastEditedCell(box) + (drag?.dy ?? 0);
+      box.style.top = gap ? `calc(100% + ${Math.round(4 + gap)}px)` : '';
     }
-    if (this.paramHintEl) {
-      if (this.paramHintDragOffset) {
-        this.paramHintEl.style.left = `${Math.round(this.paramHintDragOffset.dx)}px`;
-        this.paramHintEl.style.top = `calc(100% + ${Math.round(6 + this.paramHintDragOffset.dy)}px)`;
-      } else {
-        if (this.paramHintEl.style.left !== '') this.paramHintEl.style.left = '';
-        if (this.paramHintEl.style.top !== topCss) this.paramHintEl.style.top = topCss;
-      }
-    }
-    if (this.autocompleteEl) {
-      if (this.autocompleteEl.style.left !== '') this.autocompleteEl.style.left = '';
-      if (this.autocompleteEl.style.top !== topCss) this.autocompleteEl.style.top = topCss;
-    }
+  }
+
+  /** How far a box under the formula bar has to move down to show the cell being typed, which it may cover. */
+  private gapPastEditedCell(box: HTMLElement): number {
+    const ic = this.inputController;
+    const here = ic?.isEditing && ic.currentEditSheetIndex === this.backend.getActiveSheetIndex();
+    const cell = here ? this.mirrorEl?.getBoundingClientRect?.() : undefined;
+    const root = this.rootEl?.getBoundingClientRect?.();
+    if (!cell || !root || cell.height === 0) return 0;
+    box.style.top = '';
+    const at = box.getBoundingClientRect();
+    const gap = cell.bottom - at.top + 4;
+    const covers = at.top < cell.bottom && at.bottom > cell.top && at.left < cell.right && at.right > cell.left;
+    return covers && at.bottom + gap <= root.bottom - 8 ? gap : 0;
   }
 
   /** Handles `ArrowUp`/`ArrowDown`/`Tab` in inline cell editor when formula autocomplete is open. */
@@ -6595,28 +6619,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.lastParamHintKey = hintKey;
         hintChanged = true;
         if (hint) {
-          const sigEl = document.createElement('div');
-          sigEl.className = 'rs-param-sig';
-          const paramSep = this.isVietnamese ? '; ' : ', ';
-          sigEl.append(`${hint.name}(`);
-          hint.params.forEach((param, idx) => {
-            if (idx > 0) sigEl.append(paramSep);
-            if (idx === hint.activeParamIndex) {
-              const active = document.createElement('strong');
-              active.className = 'rs-param-active';
-              active.textContent = param;
-              sigEl.append(active);
-            } else {
-              sigEl.append(param);
-            }
-          });
-          sigEl.append(')');
-
-          const descEl = document.createElement('div');
-          descEl.className = 'rs-param-desc';
-          descEl.textContent = hint.summary;
-
-          setChildren(this.paramHintEl, sigEl, descEl);
+          this.renderParamHint(hint);
           this.paramHintEl.hidden = false;
         } else {
           this.paramHintEl.hidden = true;
@@ -6625,8 +6628,99 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
     }
 
+    this.syncRefsBarRoom();
     if (refsBarChanged || hintChanged) {
       this.positionFormulaPopups();
+    }
+  }
+
+  private get paramHintFolded(): boolean {
+    return this.paramHintFoldChosen ?? this.hasPhoneRoom(this.rootEl?.getBoundingClientRect?.().width || 1280);
+  }
+
+  /** The syntax with the argument being typed, then a line for each argument that says what to enter. */
+  private renderParamHint(hint: FormulaParameterHint): void {
+    const box = this.paramHintEl;
+    if (!box) return;
+    const host = this.featureHost();
+    const piece = (tag: string, className: string, text = ''): HTMLElement => {
+      const el = document.createElement(tag);
+      el.className = className;
+      el.textContent = text;
+      return el;
+    };
+
+    const sigEl = piece('div', 'rs-param-sig');
+    const separator = this.isVietnamese ? '; ' : ', ';
+    sigEl.append(`${hint.name}(`);
+    hint.params.forEach((param, idx) => {
+      const part = piece('span', 'rs-param-part');
+      part.append(
+        idx === hint.activeParamIndex ? piece('span', 'rs-param-active', param) : param,
+        idx === hint.repeatsAfter ? `${separator}…` : '',
+        idx === hint.params.length - 1 ? ')' : separator,
+      );
+      sigEl.append(part);
+    });
+    if (hint.params.length === 0) sigEl.append(')');
+
+    const extras = loadedExtras();
+    const listEl = piece('dl', 'rs-param-list');
+    hint.params.forEach((param, idx) => {
+      const name = param.replace(/[[\]]/g, '');
+      const text = hint.descriptions?.[name] ?? extras?.describeFormulaParam(hint.name, param, this.controller.locale);
+      if (!text) return;
+      const nameEl = piece('dt', 'rs-param-row', name);
+      const textEl = piece('dd', 'rs-param-row', text);
+      if (param !== name) {
+        textEl.append(' ', piece('span', 'rs-param-optional', host.say({ vi: 'Tùy chọn', en: 'Optional', zh: '可选' })));
+      }
+      if (idx === hint.activeParamIndex) {
+        nameEl.setAttribute('data-active', 'true');
+        textEl.setAttribute('data-active', 'true');
+      }
+      listEl.append(nameEl, textEl);
+    });
+
+    const foldBtn = piece('button', 'rs-param-fold') as HTMLButtonElement;
+    foldBtn.type = 'button';
+    foldBtn.innerHTML = renderIconSvg('chevron-up', { size: 14 });
+    const syncFold = (): void => {
+      foldBtn.setAttribute('aria-expanded', String(!this.paramHintFolded));
+      foldBtn.title = this.paramHintFolded
+        ? host.say({ vi: 'Hiển thị tất cả đối số', en: 'Show All Arguments', zh: '显示全部参数' })
+        : host.say({ vi: 'Thu gọn đối số', en: 'Collapse Arguments', zh: '折叠参数' });
+      foldBtn.setAttribute('aria-label', foldBtn.title);
+    };
+    syncFold();
+    foldBtn.addEventListener('pointerdown', (e) => {
+      // Neither drags the hint nor takes the focus from the formula.
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    foldBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    foldBtn.addEventListener('click', () => {
+      this.paramHintFoldChosen = !this.paramHintFolded;
+      syncFold();
+      this.positionFormulaPopups();
+    });
+    foldBtn.hidden = hint.params.length < 2;
+
+    const headEl = piece('div', 'rs-param-head');
+    headEl.append(sigEl, foldBtn);
+    setChildren(box, headEl, piece('div', 'rs-param-desc', hint.summary), listEl);
+
+    if (!extras && !hint.descriptions) {
+      const key = this.lastParamHintKey;
+      void loadExtras().then(
+        () => {
+          if (key !== this.lastParamHintKey) return;
+          this.renderParamHint(hint);
+          this.positionFormulaPopups();
+        },
+        // Offline, the hint keeps the syntax and the summary.
+        () => undefined,
+      );
     }
   }
 

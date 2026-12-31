@@ -817,21 +817,56 @@ export interface FormulaParameterHint {
   readonly category: string;
   readonly summary: string;
   readonly syntax: string;
+  /** Argument names, optional ones in brackets. */
   readonly params: readonly string[];
+  /** Index into `params` after which further arguments repeat, or `-1`. */
+  readonly repeatsAfter: number;
   /** Zero-based index into `params` currently being typed, or `-1` for zero-arg functions. */
   readonly activeParamIndex: number;
+  /** What to enter, by argument name. Only functions of plugins bring their own. */
+  readonly descriptions?: Readonly<Record<string, string>>;
 }
 
-function splitSyntaxParams(syntax: string): readonly string[] {
+interface SyntaxParams {
+  readonly params: readonly string[];
+  readonly repeatsAfter: number;
+}
+
+function splitSyntaxParams(syntax: string): SyntaxParams {
   const open = syntax.indexOf('(');
   const close = syntax.lastIndexOf(')');
-  if (open < 0 || close <= open + 1) return [];
-  const inner = syntax.slice(open + 1, close).trim();
-  if (!inner) return [];
-  return inner
-    .split(',')
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
+  const params: string[] = [];
+  let repeatsAfter = -1;
+  let optional = false;
+  for (const part of open < 0 ? [] : syntax.slice(open + 1, close).split(',')) {
+    optional ||= part.includes('[');
+    const name = part.replace(/[[\]\s]/g, '');
+    if (name === '...') repeatsAfter = params.length - 1;
+    else if (name) params.push(optional ? `[${name}]` : name);
+    if (part.includes(']')) optional = false;
+  }
+  return { params, repeatsAfter };
+}
+
+/**
+ * The argument at `argIndex`. `SUMIFS(sum_range, criteria_range1, criteria1, ...)` repeats its last two, which
+ * then stand in `params` as `criteria_range2` and `criteria2`.
+ */
+function atArgument({ params, repeatsAfter }: SyntaxParams, argIndex: number): Pick<FormulaParameterHint, 'params' | 'activeParamIndex'> {
+  if (argIndex <= repeatsAfter || repeatsAfter < 0) {
+    return { params, activeParamIndex: Math.min(argIndex, params.length - 1) };
+  }
+  const numberOf = (i: number): string | undefined => /\d+/.exec(params[i] ?? '')?.[0];
+  let first = repeatsAfter;
+  while (first > 0 && numberOf(first) !== undefined && numberOf(first - 1) === numberOf(first)) first--;
+  const size = repeatsAfter - first + 1;
+  const round = Math.floor((argIndex - first) / size);
+  return {
+    params: params.map((name, i) =>
+      i < first || i > repeatsAfter ? name : name.replace(/\d+/, (n) => String(Number(n) + round)),
+    ),
+    activeParamIndex: first + ((argIndex - first) % size),
+  };
 }
 
 /**
@@ -851,6 +886,7 @@ export function getFormulaParameterHint(
   let category = '';
   let summary = '';
   let syntax = '';
+  let descriptions: Record<string, string> | undefined;
 
   if (pluginRegistry) {
     const matches = pluginRegistry.listFunctionAutocomplete(name, localeId);
@@ -860,6 +896,7 @@ export function getFormulaParameterHint(
       category = exact.category;
       summary = exact.summary;
       syntax = exact.syntax;
+      descriptions = Object.fromEntries(exact.parameters.map((p) => [p.name, p.description]));
     }
   }
 
@@ -872,23 +909,14 @@ export function getFormulaParameterHint(
     syntax = builtin.syntax;
   }
 
-  const params = splitSyntaxParams(syntax);
-  let activeParamIndex = -1;
-  if (params.length > 0) {
-    if (activeCall.argIndex < params.length) {
-      activeParamIndex = activeCall.argIndex;
-    } else {
-      const last = params[params.length - 1]!;
-      activeParamIndex = last.includes('...') ? params.length - 1 : params.length - 1;
-    }
-  }
-
+  const split = splitSyntaxParams(syntax);
   return {
     name,
     category,
     summary,
     syntax,
-    params,
-    activeParamIndex,
+    repeatsAfter: split.repeatsAfter,
+    ...atArgument(split, activeCall.argIndex),
+    ...(descriptions && { descriptions }),
   };
 }
