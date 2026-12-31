@@ -137,7 +137,7 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 
 - `container`: CSS selector string or `HTMLElement`.
 - `source`: `ArrayBuffer | Uint8Array | ArrayBufferView | Blob | File | string` (URL).
-- `options` (`ViewerOptions`): `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `chartsUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
+- `options` (`ViewerOptions`): `locale` (`'vi-VN' | 'en-US' | 'zh-CN'`, default `'vi-VN'`), `theme` (`'light' | 'dark'`), `zoom` (`0.25..4.0`), `showHiddenSheets` (default `false`; `true` lists hidden sheets in the tab bar with a dimmed name), `wasmUrl`, `baseUrl`, `xlsLoaderUrl`, `fullLoaderUrl`, `chartsUrl`, `xlsConverter`, `recalculateXlsx`, `fetch`, `onReady`, `onError`, `onSheetChange`.
 
 ### `ViewerInstance` Methods
 
@@ -156,7 +156,7 @@ For CDN Vue 3 without a bundler, load `vue.global.js`, `rspreadsheet-viewer.iife
 
 ### Vue Component Props, Events & Methods
 
-- **Props**: `src`, `locale` (default `'vi-VN'`), `theme` (default `'light'`), `zoom` (default `1`), `wasmUrl`, `options`.
+- **Props**: `src`, `locale` (default `'vi-VN'`), `theme` (default `'light'`), `zoom` (default `1`), `wasmUrl`, `options` (any other `ViewerOptions`, read when the component is mounted, for example `:options="{ showHiddenSheets: true }"`).
 - **Events**: `ready` and `rendered` (`ViewerReadyPayload`), `error` (`ViewerError`), `sheet-change` / `sheetChange` (`SheetChangePayload`).
 - **Template ref methods**: `getViewer()`, `selectSheet(index)`, `openFind()`, `copySelection()`.
 

@@ -71,9 +71,11 @@ const VIEWER_CSS = `
 .rsv-tabs{display:flex;align-items:stretch;gap:2px;overflow-x:auto;overflow-y:hidden;height:100%;flex:1 1 auto;scrollbar-width:none}
 .rsv-tabs::-webkit-scrollbar{display:none}
 .rsv-tab{position:relative;display:inline-flex;align-items:center;padding:0 12px;border:none;border-bottom:2px solid transparent;background:transparent;color:#454E58;font:500 12px/1 inherit;cursor:pointer;white-space:nowrap;border-radius:4px 4px 0 0;transition:background .12s,color .12s}
+.rsv-tab[data-hidden="true"]{color:#66707A}
 .rsv-tab:hover{background:#E8F0F5;color:#1A2026}
 .rsv-tab[data-active="true"]{background:#FFFFFF;color:#005D8C;border-bottom-color:#107EB7;font-weight:600}
 .rsv-root[data-theme="dark"] .rsv-tab{color:#B4BCC3}
+.rsv-root[data-theme="dark"] .rsv-tab[data-hidden="true"]{color:#8A939B}
 .rsv-root[data-theme="dark"] .rsv-tab:hover{background:#283038;color:#EEF0F3}
 .rsv-root[data-theme="dark"] .rsv-tab[data-active="true"]{background:#1A1F23;color:#7EC8F2;border-bottom-color:#44A2D9}
 .rsv-controls{display:flex;align-items:center;gap:4px;flex:0 0 auto}
@@ -618,13 +620,14 @@ export function mount(
   function renderTabs(): void {
     tabsEl.replaceChildren();
     for (const sh of sheets) {
-      // Criterion #12: Hidden sheets MUST stay hidden!
-      if (sh.hidden) continue;
+      // Criterion #12: Hidden sheets MUST stay hidden unless the host asks for them!
+      if (sh.hidden && !options.showHiddenSheets) continue;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rsv-tab';
       btn.textContent = sh.name;
       btn.dataset['active'] = String(sh.index === activeSheet);
+      btn.dataset['hidden'] = String(sh.hidden);
       if (sh.tabColor && sh.index !== activeSheet) {
         btn.style.borderBottomColor = sh.tabColor;
       }

@@ -143,6 +143,8 @@ export interface ViewerOptions {
   readonly theme?: ViewerTheme;
   /** Initial zoom factor in `0.25..4.0` (default: `1`). */
   readonly zoom?: number;
+  /** Lists hidden sheets in the tab bar with a dimmed name (default: `false`, as in Excel). */
+  readonly showHiddenSheets?: boolean;
   /** Optional explicit URL or binary for `rspreadsheet_viewer_bg.wasm(.gz)`. */
   readonly wasmUrl?: WasmBinaryInput;
   /** Optional base URL override for sibling `.wasm.gz` and lazy loader scripts. */

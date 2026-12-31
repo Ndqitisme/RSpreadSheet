@@ -639,6 +639,36 @@ describe('mount() / preview(), lazy loaders, trap recovery & HTTP clipboard', ()
     }
   });
 
+  test('showHiddenSheets lists hidden sheets, marks them, and still opens the visible one', async () => {
+    const dom = installMinimalMockDom();
+    try {
+      resetViewerWasmRuntime();
+      const host = dom.createHost();
+      const viewer = await preview(host, makeSyntheticXlsx({ uncachedFormula: false }), {
+        wasmUrl: new Uint8Array(fs.readFileSync(path.join(DIST_DIR, 'rspreadsheet_viewer_bg.wasm.gz'))),
+        showHiddenSheets: true,
+      });
+      const tabs = () =>
+        host.children[0].children[1].children[0].children.map((t) => [
+          t.textContent,
+          t.dataset['hidden'],
+          t.dataset['active'],
+        ]);
+      assert.deepEqual(tabs(), [
+        ['Đơn hàng', 'false', 'true'],
+        ['SecretSheet', 'true', 'false'],
+      ]);
+
+      viewer.selectSheet(1);
+      assert.equal(viewer.getActiveSheetIndex(), 1);
+      assert.equal(tabs()[1][2], 'true');
+
+      viewer.destroy();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
   test('detects WebAssembly.RuntimeError trap and recovers on next load()', async () => {
     assert.equal(isWasmTrapError(new WebAssembly.RuntimeError('unreachable')), true);
     assert.equal(isWasmTrapError(new Error('normal error')), false);

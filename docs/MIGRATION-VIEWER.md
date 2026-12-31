@@ -333,7 +333,7 @@ Key pattern used in `examples/iframe-vue2-preview/`:
 - Renders DrawingML shapes, textboxes, and connectors.
 - Draws column, bar, line, area, pie, doughnut, scatter, and combined charts from the cells. `rspreadsheet-charts.js` is loaded only when a file has a chart.
 - Renders crisp labeled placeholder frames for EMF, WMF, and the kinds of charts that are not drawn (radar, bubble, stock, surface) instead of leaving silent blank gaps.
-- Hidden worksheets (`state="hidden"` / `veryHidden`) stay hidden in the tab bar, matching Excel.
+- Hidden worksheets (`state="hidden"` / `veryHidden`) stay hidden in the tab bar, matching Excel. Pass `showHiddenSheets: true` to list them with a dimmed name; the workbook still opens on its active visible sheet.
 
 ### Content Security Policy (CSP) & Browser Requirements
 - **Browser requirement:** Any modern browser with WebAssembly (Chrome/Edge 80+, Firefox 78+, Safari 14+; `DecompressionStream('gzip')` is used automatically in Chrome/Edge 80+, Firefox 113+, Safari 16.4+, with transparent fallback to raw `.wasm`).
@@ -373,7 +373,7 @@ If your application already bundles the full `<r-spreadsheet>` Web Component or 
 | Supported sources | URL / `ArrayBuffer` / `Blob` | URL / `ArrayBuffer` / `Uint8Array` / `Blob` / `File` |
 | Ready callback / event | `.then(...)` / `@rendered` | `onReady` / `viewer.on('ready', ...)` / Vue `@rendered` & `@ready` |
 | Error callback / event | `.catch(...)` / `@error` | `onError` / `viewer.on('error', ...)` / Vue `@error` (structured `code` + localized `message`) |
-| Hidden sheets | Often shown | **Kept hidden** |
+| Hidden sheets | Often shown | **Kept hidden**; listed with `showHiddenSheets: true` |
 | Legacy `.xls` | Extra configuration / partial | **Automatic magic-byte detection**, lazy-loaded on demand |
 | HTTP LAN `Ctrl+C` & context-menu Copy | Broken on non-secure HTTP | **Works on HTTP**, inside iframes & Shadow DOM, HTML + TSV |
 | Cleanup | `destroy()` | `viewer.destroy()` (releases DOM, Canvas, `ImageBitmap`s, and WASM memory) |
