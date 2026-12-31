@@ -427,6 +427,9 @@ importers:
         specifier: '>=2.7.0'
         version: 3.5.48(typescript@5.9.3)
     devDependencies:
+      '@rspreadsheet/theme':
+        specifier: workspace:*
+        version: link:../theme
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
