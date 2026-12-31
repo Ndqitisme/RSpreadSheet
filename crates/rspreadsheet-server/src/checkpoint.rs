@@ -1402,21 +1402,22 @@ fn write_frackey_bytes(buf: &mut Vec<u8>, fk: &FracKey) -> Result<(), StorageErr
     Ok(())
 }
 
-struct SliceCursor<'a> {
+/// Reads the little-endian fields of a stored record. Every read is `None` past the end.
+pub(crate) struct SliceCursor<'a> {
     bytes: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> SliceCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    fn read_exact(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn read_exact(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.pos.checked_add(n)?;
         if end > self.bytes.len() {
             return None;
@@ -1426,28 +1427,28 @@ impl<'a> SliceCursor<'a> {
         Some(out)
     }
 
-    fn read_u8(&mut self) -> Option<u8> {
+    pub(crate) fn read_u8(&mut self) -> Option<u8> {
         self.read_exact(1).map(|s| s[0])
     }
 
-    fn read_u16_le(&mut self) -> Option<u16> {
+    pub(crate) fn read_u16_le(&mut self) -> Option<u16> {
         let b = self.read_exact(2)?;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn read_u32_le(&mut self) -> Option<u32> {
+    pub(crate) fn read_u32_le(&mut self) -> Option<u32> {
         let b = self.read_exact(4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u64_le(&mut self) -> Option<u64> {
+    pub(crate) fn read_u64_le(&mut self) -> Option<u64> {
         let b = self.read_exact(8)?;
         Some(u64::from_le_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
 
-    fn read_frackey(&mut self) -> Option<FracKey> {
+    pub(crate) fn read_frackey(&mut self) -> Option<FracKey> {
         let len = self.read_u16_le()? as usize;
         if len == 0 {
             return None;

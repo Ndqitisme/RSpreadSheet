@@ -234,28 +234,30 @@ pub fn compute_print_plan(
         ((setup.scale_percent.clamp(10, 400)) as f32) / 100.0
     };
 
+    let empty_plan = |print_area: Option<VisualRect>| PrintPlan {
+        sheet_id,
+        sheet_name: sheet.name.clone(),
+        total_pages: 0,
+        scale: base_scale,
+        paper_width_mm,
+        paper_height_mm,
+        printable_width_px,
+        printable_height_px,
+        print_area,
+        explicit_print_area,
+        row_bands: Vec::new(),
+        col_bands: Vec::new(),
+        band_pairs: Vec::new(),
+        row_breaks: Vec::new(),
+        col_breaks: Vec::new(),
+        manual_row_breaks: Vec::new(),
+        manual_col_breaks: Vec::new(),
+        active_merges: Vec::new(),
+        setup: setup.clone(),
+    };
+
     if sheet.rows.is_empty() || sheet.cols.is_empty() {
-        return PrintPlan {
-            sheet_id,
-            sheet_name: sheet.name.clone(),
-            total_pages: 0,
-            scale: base_scale,
-            paper_width_mm,
-            paper_height_mm,
-            printable_width_px,
-            printable_height_px,
-            print_area: None,
-            explicit_print_area,
-            row_bands: Vec::new(),
-            col_bands: Vec::new(),
-            band_pairs: Vec::new(),
-            row_breaks: Vec::new(),
-            col_breaks: Vec::new(),
-            manual_row_breaks: Vec::new(),
-            manual_col_breaks: Vec::new(),
-            active_merges: Vec::new(),
-            setup,
-        };
+        return empty_plan(None);
     }
 
     let resolved_area = opts
@@ -264,27 +266,7 @@ pub fn compute_print_plan(
         .or_else(|| resolve_default_used_print_area(sheet, opts.spatial));
 
     let Some(area) = resolved_area else {
-        return PrintPlan {
-            sheet_id,
-            sheet_name: sheet.name.clone(),
-            total_pages: 0,
-            scale: base_scale,
-            paper_width_mm,
-            paper_height_mm,
-            printable_width_px,
-            printable_height_px,
-            print_area: None,
-            explicit_print_area,
-            row_bands: Vec::new(),
-            col_bands: Vec::new(),
-            band_pairs: Vec::new(),
-            row_breaks: Vec::new(),
-            col_breaks: Vec::new(),
-            manual_row_breaks: Vec::new(),
-            manual_col_breaks: Vec::new(),
-            active_merges: Vec::new(),
-            setup,
-        };
+        return empty_plan(None);
     };
 
     let is_r_hidden = |r: u32| -> bool {
@@ -313,27 +295,7 @@ pub fn compute_print_plan(
         is_r_hidden,
         |r| row_size_px(sheet, r),
     ) else {
-        return PrintPlan {
-            sheet_id,
-            sheet_name: sheet.name.clone(),
-            total_pages: 0,
-            scale: base_scale,
-            paper_width_mm,
-            paper_height_mm,
-            printable_width_px,
-            printable_height_px,
-            print_area: Some(area),
-            explicit_print_area,
-            row_bands: Vec::new(),
-            col_bands: Vec::new(),
-            band_pairs: Vec::new(),
-            row_breaks: Vec::new(),
-            col_breaks: Vec::new(),
-            manual_row_breaks: Vec::new(),
-            manual_col_breaks: Vec::new(),
-            active_merges: Vec::new(),
-            setup,
-        };
+        return empty_plan(Some(area));
     };
 
     let Some(col_plan) = AxisTitleMode::build(
@@ -344,27 +306,7 @@ pub fn compute_print_plan(
         is_c_hidden,
         |c| col_size_px(sheet, c),
     ) else {
-        return PrintPlan {
-            sheet_id,
-            sheet_name: sheet.name.clone(),
-            total_pages: 0,
-            scale: base_scale,
-            paper_width_mm,
-            paper_height_mm,
-            printable_width_px,
-            printable_height_px,
-            print_area: Some(area),
-            explicit_print_area,
-            row_bands: Vec::new(),
-            col_bands: Vec::new(),
-            band_pairs: Vec::new(),
-            row_breaks: Vec::new(),
-            col_breaks: Vec::new(),
-            manual_row_breaks: Vec::new(),
-            manual_col_breaks: Vec::new(),
-            active_merges: Vec::new(),
-            setup,
-        };
+        return empty_plan(Some(area));
     };
 
     let heading_w = if setup.print_headings {

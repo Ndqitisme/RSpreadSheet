@@ -1,6 +1,5 @@
 //! `[MS-XLSX]` OpenXML formula prefix normalizer (`_xlfn.`, `_xlws.`, `_xlpm.`) and stripper.
 //!
-//! Synchronized 100% 1-to-1 with `rspreadsheet-calc::xlfn::openxml_function_prefix`:
 //! - On `.xlsx` import, `_xlfn.`, `_xlws.`, and `_xlpm.` prefixes are cleanly removed outside
 //!   string literals (`"..."`), quoted sheet names (`'...'`), and structured table references (`[...]`)
 //!   so users always see clean formulas like `=FILTER(A2:B10, LET(x, B2:B10, x > 5))`.
@@ -12,134 +11,13 @@
 
 use std::collections::HashSet;
 
-use rspreadsheet_model::formula_refs::skip_structured_ref_brackets;
+use rspreadsheet_model::formula_refs::{skip_quoted, skip_structured_ref_brackets};
 use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
 use rspreadsheet_model::xlfn::openxml_function_prefix;
-
-#[inline]
-fn is_ident_start(ch: char) -> bool {
-    ch.is_alphabetic() || ch == '_' || ch == '\\'
-}
-
-#[inline]
-fn is_ident_continue(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')
-}
-
-/// Scans an identifier starting at `start` (where `src[start..]` begins with `is_ident_start`),
-/// stopping before any `.` that starts an Excel 365 `TRIMRANGE` operator (`.:` or `.:.`).
-fn scan_formula_ident(src: &str, start: usize) -> usize {
-    let bytes = src.as_bytes();
-    let Some(first) = src[start..].chars().next() else {
-        return start;
-    };
-    let mut i = start + first.len_utf8();
-    while i < bytes.len() {
-        let Some(c2) = src[i..].chars().next() else {
-            break;
-        };
-        if c2 == '.' && bytes.get(i + 1) == Some(&b':') {
-            break;
-        }
-        if is_ident_continue(c2) {
-            i += c2.len_utf8();
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-/// Strips leading `'='` and removes `_xlfn.`, `_xlws.`, and `_xlpm.` identifier prefixes outside
-/// string literals (`"..."`), single-quoted sheet names (`'...'`), and structured references (`[...]`).
-pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
-    let src = raw_xml_formula.strip_prefix('=').unwrap_or(raw_xml_formula);
-    // Every prefix starts with `_x`, and most formulas have none.
-    if !src.as_bytes().windows(2).any(|w| w == b"_x" || w == b"_X") {
-        return src.to_string();
-    }
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0usize;
-    let bytes = src.as_bytes();
-
-    while i < bytes.len() {
-        let Some(ch) = src[i..].chars().next() else {
-            break;
-        };
-        if ch == '"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        if ch == '\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-        if ch == '[' {
-            let end = skip_structured_ref_brackets(src, i);
-            out.push_str(&src[i..end]);
-            i = end;
-            continue;
-        }
-
-        if is_ident_start(ch) {
-            let start = i;
-            i = scan_formula_ident(src, start);
-            let ident = &src[start..i];
-            out.push_str(strip_ident_prefixes(ident));
-            continue;
-        }
-
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn strip_ident_prefixes(mut ident: &str) -> &str {
-    loop {
-        if let Some(rest) =
-            strip_ascii_prefix_ignore_case(ident, "_xleta.").filter(|r| !r.is_empty())
-        {
-            ident = rest;
-        } else if let Some(rest) = strip_ascii_prefix_ignore_case(ident, "_xlfn.")
-            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlws."))
-            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlpm."))
-            .filter(|r| !r.is_empty())
-        {
-            ident = rest;
-        } else {
-            break;
-        }
-    }
-    ident
-}
+pub use rspreadsheet_model::xlfn::strip_openxml_formula_prefixes;
+use rspreadsheet_model::xlfn::{
+    is_ident_continue, is_ident_start, opaque_part_end, scan_formula_ident, strip_ident_prefixes,
+};
 
 /// Built-in functions that Excel 365 serializes with the `_xleta.` eta-reduced lambda prefix when
 /// passed bare (without `LAMBDA(...)`) as a callable argument to `GROUPBY`, `PIVOTBY`, `BYROW`,
@@ -334,44 +212,7 @@ fn rewrite_expr_with_scope(src: &str, scope_params: &HashSet<String>) -> String 
             break;
         };
 
-        if ch == '"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-
-        if ch == '\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
-
-        if ch == '[' {
-            let end = skip_structured_ref_brackets(src, i);
+        if let Some(end) = opaque_part_end(src, i) {
             out.push_str(&src[i..end]);
             i = end;
             continue;
@@ -545,32 +386,10 @@ fn find_matching_call_parens(src: &str, after_ident: usize) -> Option<(usize, us
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'"' {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_quoted(bytes, i, b'"');
             }
             b'\'' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'\'' {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_quoted(bytes, i, b'\'');
             }
             b'[' => {
                 // Skip structured table reference `[A)B]` so embedded `(` or `)` never corrupts call depth!
@@ -606,32 +425,10 @@ pub(crate) fn split_top_level_args(inner: &str) -> Vec<&str> {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'"' {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_quoted(bytes, i, b'"');
             }
             b'\'' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        i += 1;
-                        if i < bytes.len() && bytes[i] == b'\'' {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_quoted(bytes, i, b'\'');
             }
             b'[' => {
                 i = skip_structured_ref_brackets(inner, i);

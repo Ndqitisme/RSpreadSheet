@@ -563,18 +563,9 @@ fn fn_linest_or_logest(
     if args.is_empty() || args.len() > 4 {
         return EvalValue::error(CellError::Value);
     }
-    let const_term = match optional_bool_arg(session, args.get(2), true) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
-    let stats = match optional_bool_arg(session, args.get(3), false) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mut data = match collect_regression_data(session, &args[0], args.get(1)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let const_term = or_error!(optional_bool_arg(session, args.get(2), true));
+    let stats = or_error!(optional_bool_arg(session, args.get(3), false));
+    let mut data = or_error!(collect_regression_data(session, &args[0], args.get(1)));
     if is_logest {
         if data.y.iter().any(|&v| v <= 0.0) {
             return EvalValue::error(CellError::Num);
@@ -600,14 +591,8 @@ fn fn_trend_or_growth(
     if args.is_empty() || args.len() > 4 {
         return EvalValue::error(CellError::Value);
     }
-    let const_term = match optional_bool_arg(session, args.get(3), true) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mut data = match collect_regression_data(session, &args[0], args.get(1)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let const_term = or_error!(optional_bool_arg(session, args.get(3), true));
+    let mut data = or_error!(collect_regression_data(session, &args[0], args.get(1)));
     if is_growth {
         if data.y.iter().any(|&v| v <= 0.0) {
             return EvalValue::error(CellError::Num);
@@ -626,10 +611,7 @@ fn fn_trend_or_growth(
     };
     let slopes: Vec<f64> = reg.coeffs[..p].iter().rev().copied().collect();
 
-    let points = match collect_prediction_points(session, args.get(2), data) {
-        Ok(pts) => pts,
-        Err(e) => return EvalValue::error(e),
-    };
+    let points = or_error!(collect_prediction_points(session, args.get(2), data));
     let total = points.observations.len();
     if total == 0 || points.cols == 0 || total > MAX_ARRAY_CELLS {
         return EvalValue::error(CellError::Num);

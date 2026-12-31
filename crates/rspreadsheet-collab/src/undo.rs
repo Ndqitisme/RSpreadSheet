@@ -387,19 +387,9 @@ impl PeerUndoManager {
         }
     }
 
-    pub fn with_max_history(mut self, max_history: usize) -> Self {
-        self.max_history = max_history.max(1);
-        self
-    }
-
     #[inline]
     pub const fn peer_id(&self) -> u32 {
         self.peer_id
-    }
-
-    #[inline]
-    pub const fn in_transaction(&self) -> bool {
-        self.tx_depth > 0
     }
 
     #[inline]
@@ -415,11 +405,6 @@ impl PeerUndoManager {
     #[inline]
     pub fn undo_depth(&self) -> usize {
         self.undo_stack.len() + usize::from(!self.active_tx.is_empty())
-    }
-
-    #[inline]
-    pub fn redo_depth(&self) -> usize {
-        self.redo_stack.len()
     }
 
     /// Resets all undo/redo stacks (used on `bootstrap_from_workbook` or `import_compacted_snapshot`).
@@ -504,42 +489,21 @@ impl PeerUndoManager {
         new_hlc: Hlc,
         new_pos: &FracKey,
     ) {
-        if let Some(rec) = self
-            .active_tx
-            .records
-            .iter_mut()
-            .find(|r| r.transition.target() == target)
-        {
-            if rec.applied_hlc == Some(prev_hlc) {
-                rec.applied_hlc = Some(new_hlc);
-                match &mut rec.transition {
-                    UndoTransition::RowPos { next, .. } | UndoTransition::ColPos { next, .. } => {
-                        *next = new_pos.clone();
-                    }
-                    _ => {}
-                }
-            }
+        let latest = std::iter::once(&mut self.active_tx)
+            .chain(self.undo_stack.iter_mut().rev())
+            .find_map(|tx| {
+                tx.records
+                    .iter_mut()
+                    .find(|r| r.transition.target() == target)
+            });
+        let Some(rec) = latest.filter(|rec| rec.applied_hlc == Some(prev_hlc)) else {
             return;
-        }
-
-        for tx in self.undo_stack.iter_mut().rev() {
-            if let Some(rec) = tx
-                .records
-                .iter_mut()
-                .find(|r| r.transition.target() == target)
-            {
-                if rec.applied_hlc == Some(prev_hlc) {
-                    rec.applied_hlc = Some(new_hlc);
-                    match &mut rec.transition {
-                        UndoTransition::RowPos { next, .. }
-                        | UndoTransition::ColPos { next, .. } => {
-                            *next = new_pos.clone();
-                        }
-                        _ => {}
-                    }
-                }
-                return;
-            }
+        };
+        rec.applied_hlc = Some(new_hlc);
+        if let UndoTransition::RowPos { next, .. } | UndoTransition::ColPos { next, .. } =
+            &mut rec.transition
+        {
+            *next = new_pos.clone();
         }
     }
 

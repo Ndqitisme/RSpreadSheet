@@ -341,12 +341,12 @@ fn round1_breaker_regressions_post_lan_undo_no_split_brain_per_step_granularity_
 
 #[test]
 fn round1_rswb_768mib_ceiling_accepts_large_expected_rswb_and_rejects_oversized_xlsx_header() {
-    let over_128_mib = rspreadsheet_wasm::MAX_WASM_INPUT_BYTES + 1024;
-    // Non-RSWB header claiming >128 MiB is rejected immediately on the first chunk (`PK\x03\x04` = .xlsx)!
-    let mut bad_zip = WorkbookLoadSession::begin_chunked_native(over_128_mib, false).unwrap();
+    let over_limit = rspreadsheet_wasm::MAX_WASM_INPUT_BYTES + 1024;
+    // Non-RSWB header claiming >512 MiB is rejected immediately on the first chunk (`PK\x03\x04` = .xlsx)!
+    let mut bad_zip = WorkbookLoadSession::begin_chunked_native(over_limit, false).unwrap();
     let err = bad_zip
         .push_chunk_native(b"PK\x03\x04fake-oversized-zip")
-        .expect_err("non-RSWB chunked session > 128 MiB must be rejected on chunk 1");
+        .expect_err("non-RSWB chunked session > 512 MiB must be rejected on chunk 1");
     assert_eq!(err.code(), "WASM_INPUT_TOO_LARGE");
 
     // >768 MiB is rejected up front even before chunks arrive

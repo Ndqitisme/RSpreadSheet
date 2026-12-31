@@ -870,8 +870,6 @@ impl<Id> Hash for AxisSpanWitness<Id> {
 }
 
 impl<Id: StableAxisId> AxisSpanWitness<Id> {
-    /// Legacy window constant preserved for API compatibility.
-    pub const CAP: usize = 2048;
     /// Spans up to this many entries always get a copy of their own.
     const SHORT: u32 = 64;
 
@@ -1566,7 +1564,7 @@ impl Drop for ExprAst {
     }
 }
 
-enum CloneTask<'a> {
+enum RebuildTask<'a> {
     Visit(&'a ExprAst),
     BuildUnary(UnaryOp),
     BuildBinary(BinaryOp),
@@ -1574,86 +1572,138 @@ enum CloneTask<'a> {
     BuildCalleeCall(usize),
 }
 
-impl Clone for ExprAst {
-    fn clone(&self) -> Self {
-        let mut tasks = walk_from(CloneTask::Visit(self));
-        let mut vals: Vec<ExprAst> = Vec::new();
+/// Copies `root` bottom-up without recursion, with each node that has no children replaced by
+/// `map_leaf` of it.
+pub(crate) fn rebuild_ast(root: &ExprAst, map_leaf: &mut dyn FnMut(&ExprAst) -> ExprAst) -> ExprAst {
+    let mut tasks = walk_from(RebuildTask::Visit(root));
+    let mut vals: Vec<ExprAst> = Vec::new();
 
-        while let Some(task) = tasks.pop() {
-            match task {
-                CloneTask::Visit(node) => match node {
-                    Self::Literal(v) => vals.push(Self::Literal(v.clone())),
-                    Self::TextLiteral(s) => vals.push(Self::TextLiteral(s.clone())),
-                    Self::OmittedArg => vals.push(Self::OmittedArg),
-                    Self::ArrayLiteral(rows) => vals.push(Self::ArrayLiteral(rows.clone())),
-                    Self::CellRef(cr) => vals.push(Self::CellRef(cr.clone())),
-                    Self::RangeRef(rr) => vals.push(Self::RangeRef(rr.clone())),
-                    Self::NameRef(s) => vals.push(Self::NameRef(s.clone())),
-                    Self::ExternalName { sheet, name } => vals.push(Self::ExternalName {
-                        sheet: sheet.clone(),
-                        name: name.clone(),
-                    }),
-                    Self::StructuredRef(sr) => vals.push(Self::StructuredRef(sr.clone())),
-                    Self::UnaryOp { op, expr } => {
-                        tasks.push(CloneTask::BuildUnary(*op));
-                        tasks.push(CloneTask::Visit(expr));
-                    }
-                    Self::BinaryOp { op, lhs, rhs } => {
-                        tasks.push(CloneTask::BuildBinary(*op));
-                        tasks.push(CloneTask::Visit(rhs));
-                        tasks.push(CloneTask::Visit(lhs));
-                    }
-                    Self::FuncCall { func, args } => match func {
-                        BuiltinOrLambda::Named(name) => {
-                            tasks.push(CloneTask::BuildNamedCall(name, args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(CloneTask::Visit(arg));
-                            }
+    while let Some(task) = tasks.pop() {
+        match task {
+            RebuildTask::Visit(node) => match node {
+                ExprAst::UnaryOp { op, expr } => {
+                    tasks.push(RebuildTask::BuildUnary(*op));
+                    tasks.push(RebuildTask::Visit(expr));
+                }
+                ExprAst::BinaryOp { op, lhs, rhs } => {
+                    tasks.push(RebuildTask::BuildBinary(*op));
+                    tasks.push(RebuildTask::Visit(rhs));
+                    tasks.push(RebuildTask::Visit(lhs));
+                }
+                ExprAst::FuncCall { func, args } => match func {
+                    BuiltinOrLambda::Named(name) => {
+                        tasks.push(RebuildTask::BuildNamedCall(name, args.len()));
+                        for arg in args.iter().rev() {
+                            tasks.push(RebuildTask::Visit(arg));
                         }
-                        BuiltinOrLambda::Callee(callee) => {
-                            tasks.push(CloneTask::BuildCalleeCall(args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(CloneTask::Visit(arg));
-                            }
-                            tasks.push(CloneTask::Visit(callee));
+                    }
+                    BuiltinOrLambda::Callee(callee) => {
+                        tasks.push(RebuildTask::BuildCalleeCall(args.len()));
+                        for arg in args.iter().rev() {
+                            tasks.push(RebuildTask::Visit(arg));
                         }
-                    },
+                        tasks.push(RebuildTask::Visit(callee));
+                    }
                 },
-                CloneTask::BuildUnary(op) => {
-                    let expr = vals.pop().expect("clone unary operand");
-                    vals.push(Self::UnaryOp {
-                        op,
-                        expr: Box::new(expr),
-                    });
-                }
-                CloneTask::BuildBinary(op) => {
-                    let rhs = vals.pop().expect("clone binary rhs");
-                    let lhs = vals.pop().expect("clone binary lhs");
-                    vals.push(Self::BinaryOp {
-                        op,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    });
-                }
-                CloneTask::BuildNamedCall(name, arity) => {
-                    let args = vals.split_off(vals.len() - arity);
-                    vals.push(Self::FuncCall {
-                        func: BuiltinOrLambda::Named(name.into()),
-                        args,
-                    });
-                }
-                CloneTask::BuildCalleeCall(arity) => {
-                    let args = vals.split_off(vals.len() - arity);
-                    let callee = vals.pop().expect("clone callee");
-                    vals.push(Self::FuncCall {
-                        func: BuiltinOrLambda::Callee(Box::new(callee)),
-                        args,
-                    });
-                }
+                leaf => vals.push(map_leaf(leaf)),
+            },
+            RebuildTask::BuildUnary(op) => {
+                let expr = vals.pop().expect("rebuilt unary operand");
+                vals.push(ExprAst::UnaryOp {
+                    op,
+                    expr: Box::new(expr),
+                });
+            }
+            RebuildTask::BuildBinary(op) => {
+                let rhs = vals.pop().expect("rebuilt binary rhs");
+                let lhs = vals.pop().expect("rebuilt binary lhs");
+                vals.push(ExprAst::BinaryOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                });
+            }
+            RebuildTask::BuildNamedCall(name, arity) => {
+                let args = vals.split_off(vals.len() - arity);
+                vals.push(ExprAst::FuncCall {
+                    func: BuiltinOrLambda::Named(name.into()),
+                    args,
+                });
+            }
+            RebuildTask::BuildCalleeCall(arity) => {
+                let args = vals.split_off(vals.len() - arity);
+                let callee = vals.pop().expect("rebuilt callee");
+                vals.push(ExprAst::FuncCall {
+                    func: BuiltinOrLambda::Callee(Box::new(callee)),
+                    args,
+                });
             }
         }
+    }
 
-        vals.pop().expect("cloned root ExprAst")
+    vals.pop().expect("rebuilt root ExprAst")
+}
+
+impl ExprAst {
+    /// Adds the children of this node to the worklist of a walk; a node without children adds nothing.
+    pub fn push_children<'a>(&'a self, stack: &mut Vec<&'a Self>) {
+        match self {
+            Self::UnaryOp { expr, .. } => stack.push(expr),
+            Self::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Self::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(callee) = func {
+                    stack.push(callee);
+                }
+                stack.extend(args);
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::push_children`] for a walk that changes the tree.
+    pub fn push_children_mut<'a>(&'a mut self, stack: &mut Vec<&'a mut Self>) {
+        match self {
+            Self::UnaryOp { expr, .. } => stack.push(expr),
+            Self::BinaryOp { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            Self::FuncCall { func, args } => {
+                if let BuiltinOrLambda::Callee(callee) = func {
+                    stack.push(callee);
+                }
+                stack.extend(args);
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy of a node without children, the default `map_leaf` of [`rebuild_ast`].
+    pub(crate) fn clone_leaf(&self) -> Self {
+        match self {
+            Self::Literal(v) => Self::Literal(v.clone()),
+            Self::TextLiteral(s) => Self::TextLiteral(s.clone()),
+            Self::OmittedArg => Self::OmittedArg,
+            Self::ArrayLiteral(rows) => Self::ArrayLiteral(rows.clone()),
+            Self::CellRef(cr) => Self::CellRef(cr.clone()),
+            Self::RangeRef(rr) => Self::RangeRef(rr.clone()),
+            Self::NameRef(s) => Self::NameRef(s.clone()),
+            Self::ExternalName { sheet, name } => Self::ExternalName {
+                sheet: sheet.clone(),
+                name: name.clone(),
+            },
+            Self::StructuredRef(sr) => Self::StructuredRef(sr.clone()),
+            Self::UnaryOp { .. } | Self::BinaryOp { .. } | Self::FuncCall { .. } => self.clone(),
+        }
+    }
+}
+
+impl Clone for ExprAst {
+    fn clone(&self) -> Self {
+        rebuild_ast(self, &mut Self::clone_leaf)
     }
 }
 
@@ -1806,20 +1856,7 @@ impl ExprAst {
         while let Some(node) = stack.pop() {
             match node {
                 Self::StructuredRef(_) => return true,
-                Self::UnaryOp { expr, .. } => stack.push(expr),
-                Self::BinaryOp { lhs, rhs, .. } => {
-                    stack.push(rhs);
-                    stack.push(lhs);
-                }
-                Self::FuncCall { func, args } => {
-                    if let BuiltinOrLambda::Callee(c) = func {
-                        stack.push(c);
-                    }
-                    for arg in args {
-                        stack.push(arg);
-                    }
-                }
-                _ => {}
+                _ => node.push_children(&mut stack),
             }
         }
         false
@@ -1834,27 +1871,7 @@ impl ExprAst {
                 Self::CellRef(cr) if matches!(cr.sheet, BoundSheet::External(_)) => return true,
                 Self::RangeRef(rr) if matches!(rr.sheet, BoundSheet::External(_)) => return true,
                 Self::ExternalName { .. } => return true,
-                Self::Literal(_)
-                | Self::TextLiteral(_)
-                | Self::OmittedArg
-                | Self::ArrayLiteral(_)
-                | Self::CellRef(_)
-                | Self::RangeRef(_)
-                | Self::NameRef(_)
-                | Self::StructuredRef(_) => {}
-                Self::UnaryOp { expr, .. } => stack.push(expr),
-                Self::BinaryOp { lhs, rhs, .. } => {
-                    stack.push(rhs);
-                    stack.push(lhs);
-                }
-                Self::FuncCall { func, args } => {
-                    if let BuiltinOrLambda::Callee(c) = func {
-                        stack.push(c);
-                    }
-                    for arg in args {
-                        stack.push(arg);
-                    }
-                }
+                _ => node.push_children(&mut stack),
             }
         }
         false
@@ -1927,52 +1944,19 @@ impl ExprAst {
     pub fn invalid_external_workbook_index(&self, max_links: u32) -> Option<u32> {
         let mut stack = walk_from(self);
         while let Some(node) = stack.pop() {
-            match node {
-                Self::CellRef(cr) => {
-                    if let BoundSheet::External(ref raw) = cr.sheet {
-                        match parse_external_workbook_index(raw) {
-                            Some(idx) if idx >= 1 && idx <= max_links => {}
-                            Some(idx) => return Some(idx),
-                            None => return Some(0),
-                        }
-                    }
+            let sheet = match node {
+                Self::CellRef(cr) => &cr.sheet,
+                Self::RangeRef(rr) => &rr.sheet,
+                Self::ExternalName { sheet, .. } => sheet,
+                _ => {
+                    node.push_children(&mut stack);
+                    continue;
                 }
-                Self::RangeRef(rr) => {
-                    if let BoundSheet::External(ref raw) = rr.sheet {
-                        match parse_external_workbook_index(raw) {
-                            Some(idx) if idx >= 1 && idx <= max_links => {}
-                            Some(idx) => return Some(idx),
-                            None => return Some(0),
-                        }
-                    }
-                }
-                Self::ExternalName {
-                    sheet: BoundSheet::External(raw),
-                    ..
-                } => match parse_external_workbook_index(raw) {
-                    Some(idx) if idx >= 1 && idx <= max_links => {}
-                    Some(idx) => return Some(idx),
-                    None => return Some(0),
-                },
-                Self::Literal(_)
-                | Self::TextLiteral(_)
-                | Self::OmittedArg
-                | Self::ArrayLiteral(_)
-                | Self::NameRef(_)
-                | Self::ExternalName { .. }
-                | Self::StructuredRef(_) => {}
-                Self::UnaryOp { expr, .. } => stack.push(expr),
-                Self::BinaryOp { lhs, rhs, .. } => {
-                    stack.push(rhs);
-                    stack.push(lhs);
-                }
-                Self::FuncCall { func, args } => {
-                    if let BuiltinOrLambda::Callee(c) = func {
-                        stack.push(c);
-                    }
-                    for arg in args {
-                        stack.push(arg);
-                    }
+            };
+            if let BoundSheet::External(raw) = sheet {
+                let index = parse_external_workbook_index(raw).unwrap_or(0);
+                if !(1..=max_links).contains(&index) {
+                    return Some(index);
                 }
             }
         }

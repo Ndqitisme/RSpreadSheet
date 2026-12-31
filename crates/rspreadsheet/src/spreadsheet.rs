@@ -5,6 +5,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use rspreadsheet_calc::typed_input::{
+    ClassifiedCellInput, classify_user_input, is_explicit_text_style,
+};
 use rspreadsheet_calc::{
     CalcGraph, CustomFunction, FormulaDialect, RecalcReport, SheetReferenceResolver,
     typed_formula_format,
@@ -16,7 +19,7 @@ use rspreadsheet_locale::{
 use rspreadsheet_model::{
     AxisMetric, BorderEdge, CellBorders, CellCoord, CellStyle, CellValue, ColId, DefinedName,
     EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MergedRegion, RowId, SheetId, SheetStore,
-    StringInterner, StyleId, VisualRect, Workbook, format_a1, quote_sheet_name,
+    StringInterner, StyleId, VisualRect, Workbook, format_a1, format_rect_a1, quote_sheet_name,
 };
 use rspreadsheet_xlsx::{
     DeferredFormula, ExternalLinkCache, FormulaExport, FormulaExportSource, SpreadsheetFileFormat,
@@ -28,7 +31,6 @@ use rspreadsheet_xlsx::{
 
 use crate::address::{parse_cell_address, parse_range_address};
 use crate::error::SpreadsheetError;
-use crate::input::{ClassifiedInput, classify_user_input, is_explicit_text_style};
 use crate::types::{
     BorderArea, CellData, CellErrorLocation, OpenOptions, SaveWarnings, SheetSummary, StylePatch,
     WorkbookSummary,
@@ -101,7 +103,7 @@ impl FormulaExportSource for ExportAdapter<'_> {
                 return None;
             }
             let spill_ref = if let Some(rect) = vrec.array_ref {
-                Some(format_visual_rect_a1(rect))
+                Some(format_rect_a1(rect))
             } else if vrec.is_cse_array {
                 self.wb.sheet(coord.sheet).and_then(|sheet| {
                     let vr = sheet.rows.index_of(coord.row)?;
@@ -125,7 +127,7 @@ impl FormulaExportSource for ExportAdapter<'_> {
             }
             if exp.spill_ref.is_none() {
                 if let Some(rect) = meta.loaded_array_ref {
-                    exp.spill_ref = Some(format_visual_rect_a1(rect));
+                    exp.spill_ref = Some(format_rect_a1(rect));
                 } else if !exp.is_dynamic_array && meta.is_cse_array {
                     if let Some(sheet) = self.wb.sheet(coord.sheet) {
                         if let (Some(vr), Some(vc)) = (
@@ -143,16 +145,6 @@ impl FormulaExportSource for ExportAdapter<'_> {
             is_dynamic_array: exp.is_dynamic_array,
             spill_ref: exp.spill_ref,
         })
-    }
-}
-
-fn format_visual_rect_a1(rect: VisualRect) -> String {
-    let start = format_a1(rect.top_row, rect.left_col, false, false);
-    if rect.is_single_cell() {
-        start
-    } else {
-        let end = format_a1(rect.bottom_row, rect.right_col, false, false);
-        format!("{start}:{end}")
     }
 }
 
@@ -972,16 +964,17 @@ impl Spreadsheet {
             &self.locale.culture(),
             self.wb.date_system_1904,
             is_text_cell,
+            false,
         );
 
         match classified {
-            ClassifiedInput::Empty => {
+            ClassifiedCellInput::Empty => {
                 self.clear_cell_formula_binding(coord);
                 if let Some(store) = self.wb.sheet_mut(sid) {
                     store.set_value(rid, cid, CellValue::Empty);
                 }
             }
-            ClassifiedInput::Formula(raw_formula) => {
+            ClassifiedCellInput::Formula(raw_formula) => {
                 self.install_formula_at(coord, &raw_formula)?;
                 let format = is_general_num_fmt
                     .then(|| self.calc.formula_id_at((sid, rid, cid)))
@@ -1000,7 +993,7 @@ impl Spreadsheet {
                     }
                 }
             }
-            ClassifiedInput::Number { value, auto_format } => {
+            ClassifiedCellInput::Number { value, auto_format } => {
                 self.clear_cell_formula_binding(coord);
                 let mut target_style = None;
                 if let Some((fmt_id, fmt_code)) = auto_format {
@@ -1019,19 +1012,19 @@ impl Spreadsheet {
                     }
                 }
             }
-            ClassifiedInput::Bool(b) => {
+            ClassifiedCellInput::Bool(b) => {
                 self.clear_cell_formula_binding(coord);
                 if let Some(store) = self.wb.sheet_mut(sid) {
                     store.set_value(rid, cid, CellValue::Bool(b));
                 }
             }
-            ClassifiedInput::Error(err) => {
+            ClassifiedCellInput::Error(err) => {
                 self.clear_cell_formula_binding(coord);
                 if let Some(store) = self.wb.sheet_mut(sid) {
                     store.set_value(rid, cid, CellValue::Error(err));
                 }
             }
-            ClassifiedInput::Text {
+            ClassifiedCellInput::Text {
                 text,
                 force_text_format,
             } => {
@@ -1751,7 +1744,7 @@ impl Spreadsheet {
             });
 
             let used_bounds = sheet.used_visual_bounds();
-            let used_range = used_bounds.map(format_visual_rect_a1);
+            let used_range = used_bounds.map(format_rect_a1);
 
             total_populated += populated;
             total_formulas += formulas;

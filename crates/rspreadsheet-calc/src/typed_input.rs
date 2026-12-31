@@ -1,15 +1,19 @@
-//! Locale-aware user cell input classification matching RSpreadsheet's Web/WASM engine.
+//! Classification of the text a user types into a cell, shared by the native and WASM engines.
 
 use rspreadsheet_locale::{
-    NumberCulture, has_significant_leading_zero, parse_date_input, round_15_significant,
+    NumberCulture, has_significant_leading_zero, parse_date_input, parse_seconds, round_15_significant,
     try_read_strict,
 };
 use rspreadsheet_model::{CellError, CellStyle};
 
-pub(crate) type AutoFormat = (u16, Option<&'static str>);
+use crate::typed_format::typed_date_format;
 
+/// Number format that typed input brings with it (`5%`, `25/12/2026`): built-in id and custom code.
+pub type AutoFormat = (u16, Option<&'static str>);
+
+/// Meaning of one typed cell entry.
 #[derive(Clone, Debug)]
-pub(crate) enum ClassifiedInput {
+pub enum ClassifiedCellInput {
     Empty,
     Formula(String),
     Number {
@@ -24,8 +28,9 @@ pub(crate) enum ClassifiedInput {
     },
 }
 
+/// `true` when a typed number holds more digits than an `f64` keeps, so it must stay text.
 #[inline]
-fn exceeds_15_significant_digits(s: &str) -> bool {
+pub fn exceeds_15_significant_digits(s: &str) -> bool {
     let trimmed = s.trim();
     let bytes = trimmed.as_bytes();
     let unsigned = match bytes.first() {
@@ -53,7 +58,8 @@ fn exceeds_15_significant_digits(s: &str) -> bool {
     false
 }
 
-fn try_parse_culture_number(
+/// Parses a typed number or percentage with the separators of `culture`.
+pub fn try_parse_culture_number(
     input: &str,
     culture: &NumberCulture,
 ) -> Option<(f64, Option<AutoFormat>)> {
@@ -96,7 +102,8 @@ fn try_parse_culture_number(
     Some((value, auto_format))
 }
 
-fn try_parse_date(
+/// Parses a typed date: day first (`25/12/2026`) in Vietnamese, month first in English, ISO in both.
+pub fn try_parse_date(
     input: &str,
     culture: &NumberCulture,
     date1904: bool,
@@ -112,11 +119,13 @@ fn try_parse_date(
     if serial < 0.0 {
         return None;
     }
-    let format = rspreadsheet_calc::typed_date_format(culture, serial.fract() != 0.0);
+    let format = typed_date_format(culture, serial.fract() != 0.0);
     Some((serial, Some(format)))
 }
 
-fn try_parse_time(input: &str) -> Option<(f64, Option<AutoFormat>)> {
+/// Parses a typed time-of-day (`09:30`, `17:45:30`, `8:30 AM`, `2:15:00 PM`) into an Excel
+/// fractional day serial in `[0.0, 1.0)` plus its matching built-in Excel time number format.
+pub fn try_parse_time(input: &str) -> Option<(f64, Option<AutoFormat>)> {
     let trimmed = input.trim();
     if !trimmed.contains(':')
         || trimmed.contains('/')
@@ -148,6 +157,7 @@ fn try_parse_time(input: &str) -> Option<(f64, Option<AutoFormat>)> {
         return None;
     }
 
+    // Require 2-digit minutes on bare `H:MM` so ratios like `16:9` or `4:3` stay plain text.
     let valid_m_len = if am_pm.is_none() && s_opt.is_none() {
         m_str.len() == 2
     } else {
@@ -189,63 +199,30 @@ fn try_parse_time(input: &str) -> Option<(f64, Option<AutoFormat>)> {
     };
 
     let has_seconds = s_opt.is_some();
-    let seconds_f64 = match s_opt {
-        None => 0.0,
-        Some(sec_part) => {
-            if sec_part.is_empty() {
-                return None;
-            }
-            let (whole_s, frac_s) = match sec_part.split_once('.') {
-                Some((w, f)) => {
-                    if w.is_empty()
-                        || w.len() > 2
-                        || f.is_empty()
-                        || !w.bytes().all(|b| b.is_ascii_digit())
-                        || !f.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        return None;
-                    }
-                    (w, Some(f))
-                }
-                None => {
-                    if sec_part.len() > 2 || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
-                    (sec_part, None)
-                }
-            };
-            let sec_int: u32 = whole_s.parse().ok()?;
-            if sec_int >= 60 {
-                return None;
-            }
-            let frac = match frac_s {
-                None => 0.0,
-                Some(f) => format!("0.{f}").parse::<f64>().ok()?,
-            };
-            f64::from(sec_int) + frac
-        }
-    };
+    let seconds_f64 = s_opt.map_or(Some(0.0), parse_seconds)?;
 
     let raw = (f64::from(hour) * 3600.0 + f64::from(minute) * 60.0 + seconds_f64) / 86_400.0;
     let rounded = round_15_significant(raw);
     let serial = if !rounded.is_finite() || rounded < 0.0 {
         return None;
     } else if rounded >= 1.0 {
+        // Keep sub-midnight fractional seconds strictly inside `[0.0, 1.0)` even if 15-digit
+        // rounding would otherwise reach `1.0` (which `date_edit_text` would format as 01/01/1900).
         0.999_999_999_999_999
     } else {
         rounded
     };
     let fmt_id = match (am_pm.is_some(), has_seconds) {
-        (true, false) => 18,
-        (true, true) => 19,
-        (false, false) => 20,
-        (false, true) => 21,
+        (true, false) => 18,  // h:mm AM/PM
+        (true, true) => 19,   // h:mm:ss AM/PM
+        (false, false) => 20, // h:mm
+        (false, true) => 21,  // h:mm:ss
     };
     Some((serial, Some((fmt_id, None))))
 }
 
-#[inline]
-pub(crate) fn is_explicit_text_style(style: &CellStyle) -> bool {
+/// `true` when the cell carries the Text number format (`@`).
+pub fn is_explicit_text_style(style: &CellStyle) -> bool {
     style.num_fmt_id == 49
         || style
             .num_fmt_code
@@ -253,29 +230,38 @@ pub(crate) fn is_explicit_text_style(style: &CellStyle) -> bool {
             .is_some_and(|code| code.trim() == "@")
 }
 
-pub(crate) fn classify_user_input(
+/// Classifies what a user typed into a cell. `allow_invalid_formula_as_text` keeps a lone `=` as text.
+pub fn classify_user_input(
     input: &str,
     culture: &NumberCulture,
     date1904: bool,
     cell_is_text_formatted: bool,
-) -> ClassifiedInput {
+    allow_invalid_formula_as_text: bool,
+) -> ClassifiedCellInput {
     if input.is_empty() {
-        return ClassifiedInput::Empty;
+        return ClassifiedCellInput::Empty;
     }
 
+    // Leading apostrophe forces literal text (`'0518431563`, `'=SUM(A1)`).
     if let Some(literal) = input.strip_prefix('\'') {
-        return ClassifiedInput::Text {
+        return ClassifiedCellInput::Text {
             text: literal.to_string(),
             force_text_format: true,
         };
     }
 
     if input.starts_with('=') {
-        return ClassifiedInput::Formula(input.to_string());
+        if allow_invalid_formula_as_text && input.trim() == "=" {
+            return ClassifiedCellInput::Text {
+                text: input.to_string(),
+                force_text_format: false,
+            };
+        }
+        return ClassifiedCellInput::Formula(input.to_string());
     }
 
     if cell_is_text_formatted || has_significant_leading_zero(input) {
-        return ClassifiedInput::Text {
+        return ClassifiedCellInput::Text {
             text: input.to_string(),
             force_text_format: false,
         };
@@ -283,14 +269,14 @@ pub(crate) fn classify_user_input(
 
     let trimmed = input.trim();
     if trimmed.eq_ignore_ascii_case("TRUE") {
-        return ClassifiedInput::Bool(true);
+        return ClassifiedCellInput::Bool(true);
     }
     if trimmed.eq_ignore_ascii_case("FALSE") {
-        return ClassifiedInput::Bool(false);
+        return ClassifiedCellInput::Bool(false);
     }
     if trimmed.starts_with('#') {
         if let Some(err) = CellError::parse(trimmed) {
-            return ClassifiedInput::Error(err);
+            return ClassifiedCellInput::Error(err);
         }
     }
 
@@ -298,10 +284,10 @@ pub(crate) fn classify_user_input(
         .or_else(|| try_parse_date(trimmed, culture, date1904))
         .or_else(|| try_parse_time(trimmed))
     {
-        return ClassifiedInput::Number { value, auto_format };
+        return ClassifiedCellInput::Number { value, auto_format };
     }
 
-    ClassifiedInput::Text {
+    ClassifiedCellInput::Text {
         text: input.to_string(),
         force_text_format: false,
     }

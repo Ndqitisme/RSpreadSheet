@@ -155,16 +155,10 @@ fn fn_delta(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(1..=2).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let n1 = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let n1 = or_error!(arg_num_no_bool(session, &args[0]));
     let n2 = match args.get(1) {
         None | Some(EvalValue::Omitted) => 0.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(x) => x,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     if n1 == n2 {
         EvalValue::number(1.0)
@@ -177,16 +171,10 @@ fn fn_gestep(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(1..=2).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let number = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let number = or_error!(arg_num_no_bool(session, &args[0]));
     let step = match args.get(1) {
         None | Some(EvalValue::Omitted) => 0.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(x) => x,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     if number >= step {
         EvalValue::number(1.0)
@@ -199,10 +187,7 @@ fn fn_erf(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(1..=2).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let lower = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let lower = or_error!(arg_num_no_bool(session, &args[0]));
     match args.get(1) {
         None | Some(EvalValue::Omitted) => finite_or_num(special_math::erf(lower)),
         Some(v) => match arg_num_no_bool(session, v) {

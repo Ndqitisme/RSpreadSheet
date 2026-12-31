@@ -21,8 +21,8 @@ pub use hydrated::{
 };
 pub use opc::{
     DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES, DEFAULT_MAX_UNCOMPRESSED_BYTES,
-    LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_ZIP_ENTRIES, OpcArchive, OpcError, OpcWriter,
-    ZipCompression, sanitize_opc_path,
+    LAZY_MEDIA_DEFLATE_THRESHOLD, MAX_INPUT_FILE_BYTES, MAX_ZIP_ENTRIES, OpcArchive, OpcError,
+    OpcWriter, ZipCompression, sanitize_opc_path,
 };
 pub use xlsx::{
     ExternalCachedBook, ExternalCachedSheet, ExternalLinkCache, UnsupportedContentReport,
@@ -95,7 +95,7 @@ pub struct LoadOptions {
     pub max_uncompressed_bytes: usize,
     /// Optional separate cumulative ceiling for streamed XML entries (`xl/worksheets/*.xml` and
     /// `xl/sharedStrings.xml`).
-    /// - `None` (default): uses [`DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES`] (`1.5 GiB`) when
+    /// - `None` (default): uses [`DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES`] (`8 GiB`) when
     ///   `max_uncompressed_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES`, or falls back to
     ///   `max_uncompressed_bytes` when the caller explicitly configured a custom ceiling.
     /// - `Some(bytes)`: enforces `bytes` as the streamed XML ceiling (e.g. `256 MiB` on server).
@@ -130,7 +130,7 @@ impl LoadOptions {
                 if self.max_uncompressed_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES {
                     (
                         DEFAULT_MAX_UNCOMPRESSED_BYTES,
-                        DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES as u64,
+                        DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES,
                         None,
                     )
                 } else {
@@ -333,6 +333,19 @@ impl std::error::Error for IoError {
             Self::Zip(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<quick_xml::Error> for IoError {
+    fn from(err: quick_xml::Error) -> Self {
+        Self::Xml(err.to_string())
+    }
+}
+
+/// `quick_xml::Writer` reports its errors as `std::io::Error`, and nothing else here does.
+impl From<std::io::Error> for IoError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Xml(err.to_string())
     }
 }
 

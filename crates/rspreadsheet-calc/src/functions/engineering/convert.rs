@@ -371,18 +371,9 @@ pub(super) fn fn_convert(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let value = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let from_str = match arg_text(session, &args[1]) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let to_str = match arg_text(session, &args[2]) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let value = or_error!(arg_num_no_bool(session, &args[0]));
+    let from_str = or_error!(arg_text(session, &args[1]));
+    let to_str = or_error!(arg_text(session, &args[2]));
 
     let (Some(from_u), Some(to_u)) = (resolve_unit(&from_str), resolve_unit(&to_str)) else {
         return EvalValue::error(CellError::NA);

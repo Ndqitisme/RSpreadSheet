@@ -279,35 +279,17 @@ fn fn_beta_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if !(4..=6).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let beta_p = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num_no_bool(session, &args[0]));
+    let alpha = or_error!(arg_num_no_bool(session, &args[1]));
+    let beta_p = or_error!(arg_num_no_bool(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     let lower = match args.get(4) {
         None | Some(EvalValue::Omitted) => 0.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     let upper = match args.get(5) {
         None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     if alpha <= 0.0 || beta_p <= 0.0 || upper <= lower || x < lower || x > upper {
         return EvalValue::error(CellError::Num);
@@ -338,31 +320,16 @@ fn fn_beta_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(3..=5).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let beta_p = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num_no_bool(session, &args[0]));
+    let alpha = or_error!(arg_num_no_bool(session, &args[1]));
+    let beta_p = or_error!(arg_num_no_bool(session, &args[2]));
     let lower = match args.get(3) {
         None | Some(EvalValue::Omitted) => 0.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     let upper = match args.get(4) {
         None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match arg_num_no_bool(session, v) {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num_no_bool(session, v)),
     };
     if alpha <= 0.0 || beta_p <= 0.0 || p <= 0.0 || p >= 1.0 || upper <= lower {
         return EvalValue::error(CellError::Num);
@@ -382,22 +349,10 @@ fn fn_binom_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let number_s = match arg_num(session, &args[0]) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let trials = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let p = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let number_s = or_error!(arg_num(session, &args[0])).floor();
+    let trials = or_error!(arg_num(session, &args[1])).trunc();
+    let p = or_error!(arg_num(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if trials < 0.0
         || trials >= MAX_BINOM_TRIALS
         || number_s < 0.0
@@ -418,24 +373,12 @@ fn fn_binom_dist_range(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if !(3..=4).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let trials = match arg_num(session, &args[0]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let p = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let number_s = match arg_num(session, &args[2]) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let trials = or_error!(arg_num(session, &args[0])).trunc();
+    let p = or_error!(arg_num(session, &args[1]));
+    let number_s = or_error!(arg_num(session, &args[2])).floor();
     let number_s2 = match args.get(3) {
         None | Some(EvalValue::Omitted) => number_s,
-        Some(v) => match arg_num(session, v) {
-            Ok(f) => f.floor(),
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num(session, v)).floor(),
     };
     if trials < 0.0
         || trials >= MAX_BINOM_TRIALS
@@ -465,18 +408,9 @@ fn fn_binom_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let trials = match arg_num(session, &args[0]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let p = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let trials = or_error!(arg_num(session, &args[0])).trunc();
+    let p = or_error!(arg_num(session, &args[1]));
+    let alpha = or_error!(arg_num(session, &args[2]));
     if trials < 0.0
         || trials >= MAX_BINOM_TRIALS
         || !(p > 0.0 && p < 1.0)
@@ -501,22 +435,10 @@ fn fn_negbinom_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVa
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let number_f = match arg_num(session, &args[0]) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let number_s = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let p = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let number_f = or_error!(arg_num(session, &args[0])).floor();
+    let number_s = or_error!(arg_num(session, &args[1])).trunc();
+    let p = or_error!(arg_num(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if number_f < 0.0 || number_s < 1.0 || !(p > 0.0 && p < 1.0) || number_f > (u64::MAX as f64) {
         return EvalValue::error(CellError::Num);
     }
@@ -548,18 +470,9 @@ fn fn_chisq_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[2]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
+    let cumulative = or_error!(arg_bool(session, &args[2]));
     if x < 0.0 || !(1.0..=MAX_CHISQ_DF).contains(&df) {
         return EvalValue::error(CellError::Num);
     }
@@ -575,14 +488,8 @@ fn fn_chisq_dist_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVa
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if x < 0.0 || !(1.0..=MAX_CHISQ_DF).contains(&df) {
         return EvalValue::error(CellError::Num);
     }
@@ -593,14 +500,8 @@ fn fn_chisq_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if !(0.0..=1.0).contains(&p) || !(1.0..=MAX_CHISQ_DF).contains(&df) {
         return EvalValue::error(CellError::Num);
     }
@@ -611,14 +512,8 @@ fn fn_chisq_inv_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if !(0.0..=1.0).contains(&p) || !(1.0..=MAX_CHISQ_DF).contains(&df) {
         return EvalValue::error(CellError::Num);
     }
@@ -629,14 +524,8 @@ fn fn_chisq_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     if args.len() != 2 || args[0].is_omitted() || args[1].is_omitted() {
         return EvalValue::error(CellError::Value);
     }
-    let (r1, c1, actual) = match collect_single_range_nums(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let (r2, c2, expected) = match collect_single_range_nums(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (r1, c1, actual) = or_error!(collect_single_range_nums(session, &args[0]));
+    let (r2, c2, expected) = or_error!(collect_single_range_nums(session, &args[1]));
     let shape_ok =
         (r1 == r2 && c1 == c2) || (r1 == 1 && c2 == 1 && c1 == r2) || (r2 == 1 && c1 == 1 && c2 == r1);
     if !shape_ok || r1 * c1 <= 1 {
@@ -673,18 +562,9 @@ fn fn_confidence_norm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eval
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let alpha = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sd = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let size = match arg_num(session, &args[2]) {
-        Ok(v) => v.floor(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let alpha = or_error!(arg_num(session, &args[0]));
+    let sd = or_error!(arg_num(session, &args[1]));
+    let size = or_error!(arg_num(session, &args[2])).floor();
     if !(alpha > 0.0 && alpha < 1.0) || sd <= 0.0 || size < 1.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -698,18 +578,9 @@ fn fn_confidence_t(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let alpha = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sd = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let size = match arg_num(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let alpha = or_error!(arg_num(session, &args[0]));
+    let sd = or_error!(arg_num(session, &args[1]));
+    let size = or_error!(arg_num(session, &args[2])).trunc();
     if !(alpha > 0.0 && alpha < 1.0) || sd <= 0.0 || size <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -724,18 +595,9 @@ fn fn_expon_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let lambda = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[2]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let lambda = or_error!(arg_num(session, &args[1]));
+    let cumulative = or_error!(arg_bool(session, &args[2]));
     if x < 0.0 || lambda <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -751,22 +613,10 @@ fn fn_weibull_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let beta = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let alpha = or_error!(arg_num(session, &args[1]));
+    let beta = or_error!(arg_num(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if x < 0.0 || alpha <= 0.0 || beta <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -815,22 +665,10 @@ fn fn_f_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df1 = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let df2 = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num_no_bool(session, &args[0]));
+    let df1 = or_error!(arg_num_no_bool(session, &args[1])).trunc();
+    let df2 = or_error!(arg_num_no_bool(session, &args[2])).trunc();
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if x < 0.0 || df1 < 1.0 || df2 < 1.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -846,18 +684,9 @@ fn fn_f_dist_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df1 = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let df2 = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num_no_bool(session, &args[0]));
+    let df1 = or_error!(arg_num_no_bool(session, &args[1])).trunc();
+    let df2 = or_error!(arg_num_no_bool(session, &args[2])).trunc();
     let valid_df = 1.0..F_DF_LIMIT;
     if x < 0.0 || !valid_df.contains(&df1) || !valid_df.contains(&df2) {
         return EvalValue::error(CellError::Num);
@@ -869,18 +698,9 @@ fn fn_f_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df1 = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let df2 = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num_no_bool(session, &args[0]));
+    let df1 = or_error!(arg_num_no_bool(session, &args[1])).trunc();
+    let df2 = or_error!(arg_num_no_bool(session, &args[2])).trunc();
     if !(0.0..=1.0).contains(&p) || df1 < 1.0 || df2 < 1.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -891,18 +711,9 @@ fn fn_f_inv_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df1 = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let df2 = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num_no_bool(session, &args[0]));
+    let df1 = or_error!(arg_num_no_bool(session, &args[1])).trunc();
+    let df2 = or_error!(arg_num_no_bool(session, &args[2])).trunc();
     let valid_df = 1.0..F_DF_LIMIT;
     if !(p > 0.0 && p <= 1.0) || !valid_df.contains(&df1) || !valid_df.contains(&df2) {
         return EvalValue::error(CellError::Num);
@@ -972,22 +783,10 @@ fn fn_gamma_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let beta_scale = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let alpha = or_error!(arg_num(session, &args[1]));
+    let beta_scale = or_error!(arg_num(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if x < 0.0 || alpha <= 0.0 || beta_scale <= 0.0 || (!cumulative && x == 0.0 && alpha <= 1.0) {
         return EvalValue::error(CellError::Num);
     }
@@ -1004,18 +803,9 @@ fn fn_gamma_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let alpha = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let beta_scale = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let alpha = or_error!(arg_num(session, &args[1]));
+    let beta_scale = or_error!(arg_num(session, &args[2]));
     if !(0.0..=1.0).contains(&p) || alpha <= 0.0 || beta_scale <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1048,18 +838,9 @@ fn fn_standardize(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mean = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sd = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let mean = or_error!(arg_num(session, &args[1]));
+    let sd = or_error!(arg_num(session, &args[2]));
     if sd <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1081,22 +862,10 @@ fn fn_lognorm_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mean = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sd = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[3]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let mean = or_error!(arg_num(session, &args[1]));
+    let sd = or_error!(arg_num(session, &args[2]));
+    let cumulative = or_error!(arg_bool(session, &args[3]));
     if x <= 0.0 || sd <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1126,18 +895,9 @@ fn fn_lognorm_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let mean = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let sd = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let mean = or_error!(arg_num(session, &args[1]));
+    let sd = or_error!(arg_num(session, &args[2]));
     if !(p > 0.0 && p < 1.0) || sd <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1151,26 +911,11 @@ fn fn_hypgeom_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 5 {
         return EvalValue::error(CellError::Value);
     }
-    let sample_s = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let number_sample = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let population_s = match arg_num_no_bool(session, &args[2]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let number_pop = match arg_num_no_bool(session, &args[3]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[4]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let sample_s = or_error!(arg_num_no_bool(session, &args[0])).trunc();
+    let number_sample = or_error!(arg_num_no_bool(session, &args[1])).trunc();
+    let population_s = or_error!(arg_num_no_bool(session, &args[2])).trunc();
+    let number_pop = or_error!(arg_num_no_bool(session, &args[3])).trunc();
+    let cumulative = or_error!(arg_bool(session, &args[4]));
     const MAX_HYPGEOM_POP: f64 = 1e9;
     if sample_s < 0.0
         || number_pop > MAX_HYPGEOM_POP
@@ -1209,18 +954,9 @@ fn fn_poisson_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let lambda = match arg_num(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[2]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let lambda = or_error!(arg_num(session, &args[1]));
+    let cumulative = or_error!(arg_bool(session, &args[2]));
     if x < 0.0 || lambda < 0.0 || x > (u64::MAX as f64) {
         return EvalValue::error(CellError::Num);
     }
@@ -1243,18 +979,9 @@ fn fn_t_dist(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
-    let cumulative = match arg_bool(session, &args[2]) {
-        Ok(b) => b,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
+    let cumulative = or_error!(arg_bool(session, &args[2]));
     if df < 1.0 {
         return EvalValue::error(if !cumulative {
             CellError::Div0
@@ -1274,14 +1001,8 @@ fn fn_t_dist_2t(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if x < 0.0 || df < 1.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1292,14 +1013,8 @@ fn fn_t_dist_rt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if df < 1.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -1310,17 +1025,11 @@ fn fn_tdist_compat(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let x = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(arg_num(session, &args[0]));
     if x < 0.0 {
         return EvalValue::error(CellError::Num);
     }
-    let tails = match arg_num(session, &args[2]) {
-        Ok(v) => v.trunc() as i64,
-        Err(e) => return EvalValue::error(e),
-    };
+    let tails = or_error!(arg_num(session, &args[2])).trunc() as i64;
     match tails {
         1 => fn_t_dist_rt(session, &args[..2]),
         2 => fn_t_dist_2t(session, &args[..2]),
@@ -1332,14 +1041,8 @@ fn fn_t_inv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if p == 0.0 && df == 1.0 {
         return EvalValue::error(CellError::Div0);
     }
@@ -1364,14 +1067,8 @@ fn fn_t_inv_2t(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let p = match arg_num(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let df = match arg_num(session, &args[1]) {
-        Ok(v) => v.trunc(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let p = or_error!(arg_num(session, &args[0]));
+    let df = or_error!(arg_num(session, &args[1])).trunc();
     if df == 1.0 && p == 0.0 {
         return EvalValue::error(CellError::Div0);
     }
@@ -1393,14 +1090,8 @@ fn fn_t_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 4 {
         return EvalValue::error(CellError::Value);
     }
-    let (_, _, v1_opts) = match collect_single_range_nums(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let (_, _, v2_opts) = match collect_single_range_nums(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (_, _, v1_opts) = or_error!(collect_single_range_nums(session, &args[0]));
+    let (_, _, v2_opts) = or_error!(collect_single_range_nums(session, &args[1]));
     let tails = match arg_num(session, &args[2]) {
         Ok(v) if v.trunc() == 1.0 => 1,
         Ok(v) if v.trunc() == 2.0 => 2,
@@ -1496,18 +1187,12 @@ fn fn_z_test(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(2..=3).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let (_, _, vals) = match collect_single_range_nums(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (_, _, vals) = or_error!(collect_single_range_nums(session, &args[0]));
     let nums: Vec<f64> = vals.into_iter().flatten().collect();
     if nums.is_empty() {
         return EvalValue::error(CellError::NA);
     }
-    let x_val = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x_val = or_error!(arg_num_no_bool(session, &args[1]));
     let sigma_opt = match args.get(2) {
         None | Some(EvalValue::Omitted) => None,
         Some(v) => match arg_num_no_bool(session, v) {
@@ -1542,14 +1227,8 @@ fn fn_prob(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if !(3..=4).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let (_, _, x_opts) = match collect_single_range_nums(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let (_, _, p_opts) = match collect_single_range_nums(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (_, _, x_opts) = or_error!(collect_single_range_nums(session, &args[0]));
+    let (_, _, p_opts) = or_error!(collect_single_range_nums(session, &args[1]));
     let xs: Vec<f64> = x_opts.into_iter().flatten().collect();
     let ps: Vec<f64> = p_opts.into_iter().flatten().collect();
     if xs.len() != ps.len() {
@@ -1568,16 +1247,10 @@ fn fn_prob(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if (prob_sum - 1.0).abs() > 1e-12 {
         return EvalValue::error(CellError::Num);
     }
-    let lower = match arg_num(session, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let lower = or_error!(arg_num(session, &args[2]));
     let upper = match args.get(3) {
         None | Some(EvalValue::Omitted) => lower,
-        Some(v) => match arg_num(session, v) {
-            Ok(u) => u,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(arg_num(session, v)),
     };
     if lower > upper {
         return EvalValue::number(0.0);
@@ -1595,10 +1268,7 @@ fn fn_percentrank(session: &mut EvalSession<'_>, args: &[EvalValue], exclusive: 
     if !(2..=3).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let (_, _, vals) = match collect_single_range_nums(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (_, _, vals) = or_error!(collect_single_range_nums(session, &args[0]));
     let mut sorted: Vec<f64> = vals.into_iter().flatten().collect();
     if sorted.is_empty() {
         return EvalValue::error(CellError::Num);
@@ -1650,10 +1320,7 @@ fn fn_skew(session: &mut EvalSession<'_>, args: &[EvalValue], population: bool) 
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let nums = match collect_numeric_sample(session, args, false) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let nums = or_error!(collect_numeric_sample(session, args, false));
     let n = nums.len();
     if n < 3 {
         return EvalValue::error(CellError::Div0);
@@ -1684,10 +1351,7 @@ fn fn_kurt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let nums = match collect_numeric_sample(session, args, false) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let nums = or_error!(collect_numeric_sample(session, args, false));
     let n = nums.len();
     if n < 4 {
         return EvalValue::error(CellError::Div0);
@@ -1718,10 +1382,7 @@ fn fn_var_or_stdev_a(
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let nums = match collect_numeric_sample(session, args, true) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let nums = or_error!(collect_numeric_sample(session, args, true));
     let min_n = if is_sample { 2 } else { 1 };
     if nums.len() < min_n {
         return EvalValue::error(CellError::Div0);

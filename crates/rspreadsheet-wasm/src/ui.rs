@@ -6,13 +6,13 @@
 //! shape matches the TypeScript types in `packages/core/src/backend.ts`; ranges are passed as flat
 //! `[top, left, bottom, right]` arrays.
 
-mod clip;
+pub(crate) mod clip;
 mod clip_rules;
 pub(crate) mod outline;
 mod series;
 pub(crate) mod structure;
 
-pub(crate) use clip::{for_each_reference, Clip};
+pub(crate) use clip::Clip;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1836,134 +1836,9 @@ impl WorkbookEngine {
         viewport_w: f64,
         viewport_h: f64,
     ) -> Vec<f64> {
-        let Some(sp) = self.spatials.get(sheet as usize) else {
-            return Vec::new();
-        };
-        let sx = if scroll_x.is_finite() && scroll_x > 0.0 {
-            scroll_x
-        } else {
-            0.0
-        };
-        let sy = if scroll_y.is_finite() && scroll_y > 0.0 {
-            scroll_y
-        } else {
-            0.0
-        };
-        let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
-            viewport_w
-        } else {
-            0.0
-        };
-        let vh = if viewport_h.is_finite() && viewport_h > 0.0 {
-            viewport_h
-        } else {
-            0.0
-        };
-
-        let mut out = Vec::with_capacity(4 + 3 * 64);
-        out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]);
-
-        // 1. Frozen columns (sequential prefix accumulation, 0 Fenwick queries).
-        let frozen_cols = sp.frozen_cols();
-        let col_count = sp.col_count();
-        let mut frozen_c = 0usize;
-        let mut frozen_w_u64 = 0u64;
-        for c in 0..frozen_cols {
-            if sp.is_col_hidden(c) {
-                continue;
-            }
-            let sz = sp.col_width_px(c);
-            if sz == 0 {
-                continue;
-            }
-            out.push(f64::from(c));
-            out.push(frozen_w_u64 as f64);
-            out.push(f64::from(sz));
-            frozen_w_u64 += u64::from(sz);
-            frozen_c += 1;
-        }
-
-        // 2. Visible scrollable columns (1 `prefix_sum` + sequential walk).
-        let frozen_w = frozen_w_u64 as f64;
-        let mut scroll_c = 0usize;
-        if vw > frozen_w && col_count > frozen_cols {
-            let first_col = sp.col_at_x(frozen_w + sx).0.max(frozen_cols);
-            let last_col = sp
-                .col_at_x(frozen_w + sx + (vw - frozen_w) + 120.0)
-                .0
-                .min(col_count - 1);
-            if first_col <= last_col {
-                let mut cur_off = sp.col_offset_px(first_col);
-                for c in first_col..=last_col {
-                    if sp.is_col_hidden(c) {
-                        continue;
-                    }
-                    let sz = sp.col_width_px(c);
-                    if sz == 0 {
-                        continue;
-                    }
-                    out.push(f64::from(c));
-                    out.push(cur_off as f64);
-                    out.push(f64::from(sz));
-                    cur_off += u64::from(sz);
-                    scroll_c += 1;
-                }
-            }
-        }
-
-        // 3. Frozen rows (sequential prefix accumulation, 0 Fenwick queries).
-        let frozen_rows = sp.frozen_rows();
-        let row_count = sp.row_count();
-        let mut frozen_r = 0usize;
-        let mut frozen_h_u64 = 0u64;
-        for r in 0..frozen_rows {
-            if sp.is_row_hidden(r) {
-                continue;
-            }
-            let sz = sp.row_height_px(r);
-            if sz == 0 {
-                continue;
-            }
-            out.push(f64::from(r));
-            out.push(frozen_h_u64 as f64);
-            out.push(f64::from(sz));
-            frozen_h_u64 += u64::from(sz);
-            frozen_r += 1;
-        }
-
-        // 4. Visible scrollable rows (1 `prefix_sum` + sequential walk).
-        let frozen_h = frozen_h_u64 as f64;
-        let mut scroll_r = 0usize;
-        if vh > frozen_h && row_count > frozen_rows {
-            let first_row = sp.row_at_y(frozen_h + sy).0.max(frozen_rows);
-            let last_row = sp
-                .row_at_y(frozen_h + sy + (vh - frozen_h) + 30.0)
-                .0
-                .min(row_count - 1);
-            if first_row <= last_row {
-                let mut cur_off = sp.row_offset_px(first_row);
-                for r in first_row..=last_row {
-                    if sp.is_row_hidden(r) {
-                        continue;
-                    }
-                    let sz = sp.row_height_px(r);
-                    if sz == 0 {
-                        continue;
-                    }
-                    out.push(f64::from(r));
-                    out.push(cur_off as f64);
-                    out.push(f64::from(sz));
-                    cur_off += u64::from(sz);
-                    scroll_r += 1;
-                }
-            }
-        }
-
-        out[0] = frozen_c as f64;
-        out[1] = scroll_c as f64;
-        out[2] = frozen_r as f64;
-        out[3] = scroll_r as f64;
-        out
+        self.spatials.get(sheet as usize).map_or_else(Vec::new, |sp| {
+            sp.visible_axis_layout(scroll_x, scroll_y, viewport_w, viewport_h)
+        })
     }
 
     /// Shows a new row height while the user is still dragging, without recording an edit.
@@ -2244,18 +2119,6 @@ impl WorkbookEngine {
     /// Clears values and formulas in `range`, keeping formatting.
     pub fn clear_range(&mut self, sheet: u16, range: &[u32], now_ms: f64) -> Result<(), JsValue> {
         self.clear_range_native(sheet, range, now_ms)
-            .map_err(js_err)
-    }
-
-    /// Resets cell formatting in `range` back to the workbook's default `Normal` style (`xf[0]`),
-    /// preserving cell values, formulas, comments, and hyperlinks.
-    pub fn clear_formats(
-        &mut self,
-        sheet: u16,
-        range: &[u32],
-        now_ms: f64,
-    ) -> Result<(), JsValue> {
-        self.clear_formats_native(sheet, range, now_ms)
             .map_err(js_err)
     }
 

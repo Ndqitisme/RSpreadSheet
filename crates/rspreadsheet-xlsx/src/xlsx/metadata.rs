@@ -78,10 +78,7 @@ pub fn parse_metadata_xml(bytes: &[u8]) -> Result<ParsedMetadataInfo, IoError> {
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -218,15 +215,16 @@ pub fn build_or_merge_xldapr_metadata(
 
     let mut buf = Vec::new();
     let mut depth = 0usize;
-    let mut wrote_types = !need_add_type;
-    let mut wrote_future = !need_add_future;
-    let mut wrote_cell_meta = false;
+    let mut missing = MissingSections {
+        types: need_add_type,
+        future: need_add_future,
+        cell_meta: true,
+        type_idx: target_type_idx,
+    };
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
 
         match &ev {
             Event::Start(e) => {
@@ -245,57 +243,24 @@ pub fn build_or_merge_xldapr_metadata(
                     if !has_xda {
                         root.push_attribute(("xmlns:xda", XDA_NAMESPACE));
                     }
-                    writer
-                        .write_event(Event::Start(root))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(root))?;
                 } else if elem_depth == 1 && local == "metadataTypes" && need_add_type {
                     let updated = rewrite_count_attr(e, info.metadata_type_count + 1)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated))?;
                 } else if elem_depth == 1
                     && matches!(local, "metadataStrings" | "mdxMetadata" | "futureMetadata")
                 {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_types(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else if elem_depth == 1 && local == "cellMetadata" {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
+                    missing.write_future(&mut writer)?;
                     let updated = rewrite_count_attr(e, new_cm_idx)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated))?;
                 } else if elem_depth == 1 && matches!(local, "valueMetadata" | "extLst") {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_cell_meta {
-                        write_cell_metadata_section(&mut writer, target_type_idx)?;
-                        wrote_cell_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Empty(e) => {
@@ -313,82 +278,32 @@ pub fn build_or_merge_xldapr_metadata(
                     if !has_xda {
                         root.push_attribute(("xmlns:xda", XDA_NAMESPACE));
                     }
-                    writer
-                        .write_event(Event::Start(root.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_cell_meta {
-                        write_cell_metadata_section(&mut writer, target_type_idx)?;
-                        wrote_cell_meta = true;
-                    }
-                    writer
-                        .write_event(Event::End(root.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(root.borrow()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(Event::End(root.to_end()))?;
                 } else if elem_depth == 1 && local == "metadataTypes" && need_add_type {
                     let updated = rewrite_count_attr(e, 1)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated.borrow()))?;
                     write_xldapr_metadata_type(&mut writer)?;
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_types = true;
+                    writer.write_event(Event::End(updated.to_end()))?;
+                    missing.types = false;
                 } else if elem_depth == 1
                     && matches!(local, "metadataStrings" | "mdxMetadata" | "futureMetadata")
                 {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_types(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else if elem_depth == 1 && local == "cellMetadata" {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
+                    missing.write_future(&mut writer)?;
                     let updated = rewrite_count_attr(e, new_cm_idx)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated.borrow()))?;
                     write_xldapr_cell_bk(&mut writer, target_type_idx)?;
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_cell_meta = true;
+                    writer.write_event(Event::End(updated.to_end()))?;
+                    missing.cell_meta = false;
                 } else if elem_depth == 1 && matches!(local, "valueMetadata" | "extLst") {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_cell_meta {
-                        write_cell_metadata_section(&mut writer, target_type_idx)?;
-                        wrote_cell_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::End(e) => {
@@ -397,58 +312,67 @@ pub fn build_or_merge_xldapr_metadata(
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
 
-                if elem_depth == 1 && local == "metadataTypes" && !wrote_types {
+                if elem_depth == 1 && local == "metadataTypes" && missing.types {
                     write_xldapr_metadata_type(&mut writer)?;
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_types = true;
-                } else if elem_depth == 1 && local == "cellMetadata" && !wrote_cell_meta {
+                    writer.write_event(ev.borrow())?;
+                    missing.types = false;
+                } else if elem_depth == 1 && local == "cellMetadata" && missing.cell_meta {
                     write_xldapr_cell_bk(&mut writer, target_type_idx)?;
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_cell_meta = true;
+                    writer.write_event(ev.borrow())?;
+                    missing.cell_meta = false;
                 } else if elem_depth == 0 && local == "metadata" {
-                    if !wrote_types {
-                        write_metadata_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xldapr_future_metadata(&mut writer)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_cell_meta {
-                        write_cell_metadata_section(&mut writer, target_type_idx)?;
-                        wrote_cell_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }
 
-    let _ = (wrote_types, wrote_future, wrote_cell_meta);
     Ok((writer.into_inner(), new_cm_idx))
+}
+
+/// Sections of `metadata.xml` that the file lacks, written where the schema wants them.
+struct MissingSections {
+    types: bool,
+    future: bool,
+    cell_meta: bool,
+    type_idx: u32,
+}
+
+impl MissingSections {
+    fn write_types(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        if std::mem::take(&mut self.types) {
+            write_metadata_types_section(writer)?;
+        }
+        Ok(())
+    }
+
+    fn write_future(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        self.write_types(writer)?;
+        if std::mem::take(&mut self.future) {
+            write_xldapr_future_metadata(writer)?;
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        self.write_future(writer)?;
+        if std::mem::take(&mut self.cell_meta) {
+            write_cell_metadata_section(writer, self.type_idx)?;
+        }
+        Ok(())
+    }
 }
 
 fn generate_fresh_xldapr_metadata_xml() -> Result<Vec<u8>, IoError> {
     let mut writer = Writer::new(Vec::with_capacity(640));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("metadata");
     root.push_attribute((
@@ -456,17 +380,13 @@ fn generate_fresh_xldapr_metadata_xml() -> Result<Vec<u8>, IoError> {
         "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
     ));
     root.push_attribute(("xmlns:xda", XDA_NAMESPACE));
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     write_metadata_types_section(&mut writer)?;
     write_xldapr_future_metadata(&mut writer)?;
     write_cell_metadata_section(&mut writer, 1)?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("metadata")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("metadata")))?;
 
     Ok(writer.into_inner())
 }
@@ -474,13 +394,9 @@ fn generate_fresh_xldapr_metadata_xml() -> Result<Vec<u8>, IoError> {
 fn write_metadata_types_section(writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
     let mut mt = BytesStart::new("metadataTypes");
     mt.push_attribute(("count", "1"));
-    writer
-        .write_event(Event::Start(mt))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(mt))?;
     write_xldapr_metadata_type(writer)?;
-    writer
-        .write_event(Event::End(BytesEnd::new("metadataTypes")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("metadataTypes")))?;
     Ok(())
 }
 
@@ -509,40 +425,22 @@ fn write_xldapr_metadata_type(writer: &mut Writer<Vec<u8>>) -> Result<(), IoErro
 fn write_xldapr_future_metadata(writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
     let mut fm = BytesStart::new("futureMetadata");
     fm.extend_attributes([("name", XLDAPR_METADATA_NAME), ("count", "1")]);
-    writer
-        .write_event(Event::Start(fm))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(fm))?;
+    writer.write_event(Event::Start(BytesStart::new("bk")))?;
+    writer.write_event(Event::Start(BytesStart::new("extLst")))?;
 
     let mut ext = BytesStart::new("ext");
     ext.push_attribute(("uri", XLDAPR_EXT_URI));
-    writer
-        .write_event(Event::Start(ext))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(ext))?;
 
     let mut xda = BytesStart::new("xda:dynamicArrayProperties");
     xda.extend_attributes([("fDynamic", "1"), ("fCollapsed", "0")]);
-    writer
-        .write_event(Event::Empty(xda))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(xda))?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("ext")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("futureMetadata")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("ext")))?;
+    writer.write_event(Event::End(BytesEnd::new("extLst")))?;
+    writer.write_event(Event::End(BytesEnd::new("bk")))?;
+    writer.write_event(Event::End(BytesEnd::new("futureMetadata")))?;
     Ok(())
 }
 
@@ -552,13 +450,9 @@ fn write_cell_metadata_section(
 ) -> Result<(), IoError> {
     let mut cm = BytesStart::new("cellMetadata");
     cm.push_attribute(("count", "1"));
-    writer
-        .write_event(Event::Start(cm))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cm))?;
     write_xldapr_cell_bk(writer, type_1based_idx)?;
-    writer
-        .write_event(Event::End(BytesEnd::new("cellMetadata")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("cellMetadata")))?;
     Ok(())
 }
 
@@ -566,18 +460,12 @@ fn write_xldapr_cell_bk(
     writer: &mut Writer<Vec<u8>>,
     type_1based_idx: u32,
 ) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("bk")))?;
     let mut rc = BytesStart::new("rc");
     let t_str = type_1based_idx.to_string();
     rc.extend_attributes([("t", t_str.as_str()), ("v", "0")]);
-    writer
-        .write_event(Event::Empty(rc))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(rc))?;
+    writer.write_event(Event::End(BytesEnd::new("bk")))?;
     Ok(())
 }
 
@@ -623,10 +511,7 @@ pub fn parse_rels_xml(bytes: &[u8]) -> Result<Vec<OpcRelationship>, IoError> {
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.local_name().as_ref() == "Relationship" {
                     if let Some(rel) = extract_rel_attrs(&e)? {
@@ -672,18 +557,14 @@ fn extract_rel_attrs(e: &BytesStart<'_>) -> Result<Option<OpcRelationship>, IoEr
 /// Serializes a list of [`OpcRelationship`]s into canonical OPC `.rels` XML.
 pub fn write_rels_xml(rels: &[OpcRelationship]) -> Result<Vec<u8>, IoError> {
     let mut writer = Writer::new(Vec::with_capacity(512 + rels.len() * 160));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("Relationships");
     root.push_attribute((
         "xmlns",
         "http://schemas.openxmlformats.org/package/2006/relationships",
     ));
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     for r in rels {
         let mut elem = BytesStart::new("Relationship");
@@ -696,14 +577,10 @@ pub fn write_rels_xml(rels: &[OpcRelationship]) -> Result<Vec<u8>, IoError> {
         if let Some(ref mode) = r.target_mode {
             elem.push_attribute(("TargetMode", mode.as_str()));
         }
-        writer
-            .write_event(Event::Empty(elem))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(elem))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("Relationships")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("Relationships")))?;
     Ok(writer.into_inner())
 }
 
@@ -872,9 +749,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
         let s = st.0.to_string();
         root.push_attribute(("xf0StyleId", s.as_str()));
     }
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     if let Some(ref xf0) = sidecar.xf0_style {
         write_xf0_style_element(&mut writer, xf0)?;
@@ -899,9 +774,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
                     ("relTarget", rel_target.as_str()),
                     ("zipPath", zip_path.as_str()),
                 ]);
-                writer
-                    .write_event(Event::Empty(e))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Empty(e))?;
             }
             PreservedWorkbookTab::NonWorksheet {
                 name,
@@ -919,9 +792,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
                 if let Some(ref st) = state {
                     e.push_attribute(("state", st.as_str()));
                 }
-                writer
-                    .write_event(Event::Empty(e))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Empty(e))?;
             }
         }
     }
@@ -947,33 +818,23 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
         if cm.was_empty_on_import {
             e.push_attribute(("empty", "1"));
         }
-        writer
-            .write_event(Event::Empty(e))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Empty(e))?;
     }
 
     for (sheet_id, raw_xml) in &sidecar.sheet_protections {
         let mut pe = BytesStart::new("sheetProt");
         let s_id = sheet_id.0.to_string();
         pe.push_attribute(("modelId", s_id.as_str()));
-        writer
-            .write_event(Event::Start(pe))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Start(pe))?;
         let clean_raw = crate::xlsx::xml_util::strip_illegal_xml10_chars(raw_xml);
-        writer
-            .write_event(Event::Text(BytesText::new(&clean_raw)))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("sheetProt")))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Text(BytesText::new(&clean_raw)))?;
+        writer.write_event(Event::End(BytesEnd::new("sheetProt")))?;
     }
 
     for rid in &sidecar.external_ref_rids {
         let mut ee = BytesStart::new("extRef");
         ee.push_attribute(("rId", rid.as_str()));
-        writer
-            .write_event(Event::Empty(ee))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Empty(ee))?;
     }
 
     for tbl in &sidecar.tables {
@@ -1011,9 +872,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             );
             te.push_attribute(("afRef", af_s.as_str()));
         }
-        writer
-            .write_event(Event::Empty(te))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Empty(te))?;
     }
 
     if sidecar.unsupported.has_unsupported() {
@@ -1029,9 +888,7 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
             ("oleObjects", ole_s.as_str()),
             ("unshiftedFormulas", unshifted_s.as_str()),
         ]);
-        writer
-            .write_event(Event::Start(ue))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::Start(ue))?;
         for (tag, list) in [
             ("protSheet", &u.protected_sheets),
             ("extSheet", &u.external_formula_sheets),
@@ -1043,19 +900,13 @@ pub(crate) fn encode_roundtrip_sidecar(sidecar: &RoundtripSidecar) -> Result<Vec
                 let mut se = BytesStart::new(tag);
                 let clean_sn = crate::xlsx::xml_util::strip_illegal_xml10_chars(sheet_name);
                 se.push_attribute(("name", clean_sn.as_ref()));
-                writer
-                    .write_event(Event::Empty(se))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Empty(se))?;
             }
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("unsupported")))
-            .map_err(|err| IoError::Xml(err.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("unsupported")))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("roundtripMeta")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("roundtripMeta")))?;
     Ok(writer.into_inner())
 }
 
@@ -1067,10 +918,7 @@ pub(crate) fn decode_roundtrip_sidecar(bytes: &[u8]) -> Result<RoundtripSidecar,
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "sheetProt" => {
                 let model_id =
                     attr_local(&e, "modelId")?.and_then(|s| s.trim().parse::<u16>().ok());
@@ -1394,9 +1242,7 @@ fn write_xf0_style_element(
         e.push_attribute(("pl", if prot.locked { "1" } else { "0" }));
         e.push_attribute(("ph", if prot.hidden { "1" } else { "0" }));
     }
-    writer
-        .write_event(Event::Empty(e))
-        .map_err(|err| IoError::Xml(err.to_string()))?;
+    writer.write_event(Event::Empty(e))?;
     Ok(())
 }
 

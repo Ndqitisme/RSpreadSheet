@@ -59,10 +59,7 @@ fn parse_comments_xml(bytes: &[u8]) -> Result<SheetComments, IoError> {
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "comments" | "authors" | "commentList" => {}
                 "author" => authors.push(read_element_text(&mut reader, &e)?),
@@ -77,13 +74,13 @@ fn parse_comments_xml(bytes: &[u8]) -> Result<SheetComments, IoError> {
                     current = at.map(|at| (at, author));
                 }
                 "text" => {
-                    let item = parse_string_item(&mut reader, &palette, "text")?;
+                    let text = parse_string_item(&mut reader, &palette, "text")?;
                     if let Some((at, author)) = current.take() {
                         comments.insert(
                             at,
                             CellComment {
                                 author,
-                                text: item.plain,
+                                text,
                                 resolved: false,
                             },
                         );

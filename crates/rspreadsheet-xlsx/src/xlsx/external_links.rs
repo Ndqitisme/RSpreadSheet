@@ -536,28 +536,28 @@ fn parse_single_external_link_xml(
     loop {
         buf.clear();
         match reader.read_event_into(&mut buf).ok()? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "sheetName" => {
+                if let Ok(Some(val)) = attr_local(&e, "val") {
+                    book.sheet_names.push(val);
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "definedName" => {
+                let name = attr_local(&e, "name").ok().flatten().unwrap_or_default();
+                let refers_to = attr_local(&e, "refersTo")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let sheet_id = attr_local(&e, "sheetId")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<usize>().ok());
+                if !name.is_empty() && !refers_to.is_empty() {
+                    pending_defs.push((name, refers_to, sheet_id));
+                }
+            }
             Event::Start(e) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    "sheetName" => {
-                        if let Ok(Some(val)) = attr_local(&e, "val") {
-                            book.sheet_names.push(val);
-                        }
-                    }
-                    "definedName" => {
-                        let name = attr_local(&e, "name").ok().flatten().unwrap_or_default();
-                        let refers_to = attr_local(&e, "refersTo")
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        let sheet_id = attr_local(&e, "sheetId")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| s.trim().parse::<usize>().ok());
-                        if !name.is_empty() && !refers_to.is_empty() {
-                            pending_defs.push((name, refers_to, sheet_id));
-                        }
-                    }
                     "sheetData" => {
                         active_sheet_idx = attr_local(&e, "sheetId")
                             .ok()
@@ -599,25 +599,6 @@ fn parse_single_external_link_xml(
             Event::Empty(e) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    "sheetName" => {
-                        if let Ok(Some(val)) = attr_local(&e, "val") {
-                            book.sheet_names.push(val);
-                        }
-                    }
-                    "definedName" => {
-                        let name = attr_local(&e, "name").ok().flatten().unwrap_or_default();
-                        let refers_to = attr_local(&e, "refersTo")
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        let sheet_id = attr_local(&e, "sheetId")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| s.trim().parse::<usize>().ok());
-                        if !name.is_empty() && !refers_to.is_empty() {
-                            pending_defs.push((name, refers_to, sheet_id));
-                        }
-                    }
                     "cell" | "c" if active_sheet_idx.is_some() => {
                         if let (Some(s_idx), Some((vr, vc, _, _))) = (
                             active_sheet_idx,

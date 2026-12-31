@@ -391,10 +391,7 @@ pub fn parse_styles_xml(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "numFmts" => parse_num_fmts_section(&mut reader, &mut num_fmts)?,
                 "fonts" => parse_fonts_section(&mut reader, &palette, &mut fonts)?,
@@ -441,10 +438,7 @@ fn scan_custom_indexed_colors(bytes: &[u8]) -> Result<Vec<u32>, IoError> {
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.local_name().as_ref() == "indexedColors" {
                     in_indexed = true;
@@ -474,10 +468,7 @@ fn parse_num_fmts_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "numFmt" => {
                 if let (Some(id_s), Some(code)) =
                     (attr_local(&e, "numFmtId")?, attr_local(&e, "formatCode")?)
@@ -513,10 +504,7 @@ fn parse_fonts_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "font" => {
                 fonts.push(parse_single_font(reader, palette, "font")?);
             }
@@ -540,10 +528,7 @@ fn parse_single_font<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 apply_font_prop_tag(&e, palette, &mut f)?;
                 skip_element(reader, &e)?;
@@ -629,10 +614,7 @@ fn parse_fills_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "fill" => {
                 fills.push(parse_single_fill(reader, palette)?);
             }
@@ -658,10 +640,7 @@ fn parse_single_fill(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "patternFill" => {
                     pattern_type = attr_local(&e, "patternType")?;
@@ -721,10 +700,7 @@ fn parse_single_dxf_fill(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "patternFill" => {
                     pattern_type = attr_local(&e, "patternType")?;
@@ -778,10 +754,7 @@ fn parse_borders_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "border" => {
                 borders.push(parse_single_border(reader, palette)?);
             }
@@ -805,10 +778,7 @@ fn parse_single_border(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "left" | "start" => cb.left = parse_border_edge(reader, &e, palette)?,
                 "right" | "end" => cb.right = parse_border_edge(reader, &e, palette)?,
@@ -857,10 +827,7 @@ fn parse_border_edge(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "color" => {
                 color_argb = palette.resolve_color_tag(&e)?;
                 skip_element(reader, &e)?;
@@ -923,19 +890,13 @@ fn parse_cell_style_xfs_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "xf" => {
                 let mut prot = CellProtection::default();
                 let mut inner = Vec::new();
                 loop {
                     inner.clear();
-                    match reader
-                        .read_event_into(&mut inner)
-                        .map_err(|err| IoError::Xml(err.to_string()))?
-                    {
+                    match reader.read_event_into(&mut inner)? {
                         Event::Start(p) if p.local_name().as_ref() == "protection" => {
                             prot = parse_protection_attrs(&p)?;
                             skip_element(reader, &p)?;
@@ -978,10 +939,7 @@ fn parse_cell_xfs_section(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "xf" => {
                 let is_xf_zero = xf_to_style_id.is_empty();
                 let xf_id = attr_local(&e, "xfId")?
@@ -1007,10 +965,7 @@ fn parse_cell_xfs_section(
                 let mut inner_buf = Vec::new();
                 loop {
                     inner_buf.clear();
-                    match reader
-                        .read_event_into(&mut inner_buf)
-                        .map_err(|err| IoError::Xml(err.to_string()))?
-                    {
+                    match reader.read_event_into(&mut inner_buf)? {
                         Event::Start(a) if a.local_name().as_ref() == "alignment" => {
                             apply_alignment_attrs(&a, &mut cs)?;
                             skip_element(reader, &a)?;
@@ -1222,10 +1177,7 @@ fn parse_dxfs_section(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "dxf" => {
                 dxfs.push(parse_single_dxf(reader, palette)?);
             }
@@ -1248,10 +1200,7 @@ fn parse_single_dxf(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "font" => {
                     let f = parse_single_font(reader, palette, "font")?;
@@ -1530,27 +1479,21 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
     }
 
     let mut writer = Writer::new(Vec::with_capacity(2048));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("styleSheet");
     root.push_attribute((
         "xmlns",
         "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
     ));
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     // 1. `<numFmts>`
     if !custom_num_fmts.is_empty() {
         let mut nf_root = BytesStart::new("numFmts");
         let cnt = custom_num_fmts.len().to_string();
         nf_root.push_attribute(("count", cnt.as_str()));
-        writer
-            .write_event(Event::Start(nf_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(nf_root))?;
         for (id, code) in &custom_num_fmts {
             let mut nf = BytesStart::new("numFmt");
             let id_s = id.to_string();
@@ -1559,122 +1502,82 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
                 ("numFmtId", id_s.as_str()),
                 ("formatCode", clean_code.as_ref()),
             ]);
-            writer
-                .write_event(Event::Empty(nf))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(nf))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("numFmts")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("numFmts")))?;
     }
 
     // 2. `<fonts>`
     let mut fonts_root = BytesStart::new("fonts");
     let f_cnt = fonts.len().to_string();
     fonts_root.push_attribute(("count", f_cnt.as_str()));
-    writer
-        .write_event(Event::Start(fonts_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(fonts_root))?;
     for f in &fonts {
-        writer
-            .write_event(Event::Start(BytesStart::new("font")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("font")))?;
         if f.bold {
-            writer
-                .write_event(Event::Empty(BytesStart::new("b")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("b")))?;
         }
         if f.italic {
-            writer
-                .write_event(Event::Empty(BytesStart::new("i")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("i")))?;
         }
         if f.strike {
-            writer
-                .write_event(Event::Empty(BytesStart::new("strike")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("strike")))?;
         }
         write_underline_tag(&mut writer, f.underline)?;
 
         let mut sz = BytesStart::new("sz");
         let sz_val = format!("{}", (f.size_hundredths as f64) / 100.0);
         sz.push_attribute(("val", sz_val.as_str()));
-        writer
-            .write_event(Event::Empty(sz))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(sz))?;
 
         if let Some(argb) = f.fg_argb {
             let mut col = BytesStart::new("color");
             let hex = format!("{argb:08X}");
             col.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(col))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(col))?;
         }
 
         let mut nm = BytesStart::new("name");
         let clean_fam = crate::xlsx::xml_util::strip_illegal_xml10_chars(&f.family);
         nm.push_attribute(("val", clean_fam.as_ref()));
-        writer
-            .write_event(Event::Empty(nm))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(nm))?;
 
-        writer
-            .write_event(Event::End(BytesEnd::new("font")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("font")))?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("fonts")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("fonts")))?;
 
     // 3. `<fills>` (0 = none, 1 = gray125, 2.. = solid fills)
     let mut fills_root = BytesStart::new("fills");
     let fill_cnt = (2 + solid_fills.len()).to_string();
     fills_root.push_attribute(("count", fill_cnt.as_str()));
-    writer
-        .write_event(Event::Start(fills_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(fills_root))?;
 
     for builtin_pat in ["none", "gray125"] {
-        writer
-            .write_event(Event::Start(BytesStart::new("fill")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("fill")))?;
         let mut pf = BytesStart::new("patternFill");
         pf.push_attribute(("patternType", builtin_pat));
-        writer
-            .write_event(Event::Empty(pf))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("fill")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(pf))?;
+        writer.write_event(Event::End(BytesEnd::new("fill")))?;
     }
     for &argb in &solid_fills {
         write_solid_fill(&mut writer, argb)?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("fills")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("fills")))?;
 
     // 4. `<borders>`
     let mut borders_root = BytesStart::new("borders");
     let b_cnt = borders.len().to_string();
     borders_root.push_attribute(("count", b_cnt.as_str()));
-    writer
-        .write_event(Event::Start(borders_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(borders_root))?;
     for b in &borders {
         write_border_element(&mut writer, b)?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("borders")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("borders")))?;
 
     // 5. `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0">...</xf></cellStyleXfs>`
     let mut csx = BytesStart::new("cellStyleXfs");
     csx.push_attribute(("count", "1"));
-    writer
-        .write_event(Event::Start(csx))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(csx))?;
     let mut base_xf = BytesStart::new("xf");
     base_xf.extend_attributes([
         ("numFmtId", "0"),
@@ -1683,9 +1586,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         ("borderId", "0"),
     ]);
     if let Some(prot) = base_xf0_style.protection {
-        writer
-            .write_event(Event::Start(base_xf))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(base_xf))?;
         let mut pr = BytesStart::new("protection");
         if !prot.locked {
             pr.push_attribute(("locked", "0"));
@@ -1695,28 +1596,18 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         if prot.hidden {
             pr.push_attribute(("hidden", "1"));
         }
-        writer
-            .write_event(Event::Empty(pr))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("xf")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(pr))?;
+        writer.write_event(Event::End(BytesEnd::new("xf")))?;
     } else {
-        writer
-            .write_event(Event::Empty(base_xf))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(base_xf))?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("cellStyleXfs")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("cellStyleXfs")))?;
 
     // 6. `<cellXfs>`
     let mut cx_root = BytesStart::new("cellXfs");
     let xf_cnt = xfs.len().to_string();
     cx_root.push_attribute(("count", xf_cnt.as_str()));
-    writer
-        .write_event(Event::Start(cx_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cx_root))?;
 
         for xf in &xfs {
         let mut elem = BytesStart::new("xf");
@@ -1758,9 +1649,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
         }
 
         if has_custom_align || effective_prot.is_some() {
-            writer
-                .write_event(Event::Start(elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(elem))?;
             if has_custom_align {
                 let mut al = BytesStart::new("alignment");
                 if xf.h_align != HorizontalAlign::General {
@@ -1774,9 +1663,7 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
                     let ind_s = xf.indent.to_string();
                     al.push_attribute(("indent", ind_s.as_str()));
                 }
-                writer
-                    .write_event(Event::Empty(al))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(al))?;
             }
             if let Some(prot) = effective_prot {
                 let mut pr = BytesStart::new("protection");
@@ -1788,61 +1675,39 @@ pub(crate) fn write_styles_xml_with_export_dxfs(
                 if prot.hidden {
                     pr.push_attribute(("hidden", "1"));
                 }
-                writer
-                    .write_event(Event::Empty(pr))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(pr))?;
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("xf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("xf")))?;
         } else {
-            writer
-                .write_event(Event::Empty(elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(elem))?;
         }
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("cellXfs")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("cellXfs")))?;
 
     // 7. `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>`
     let mut cs_root = BytesStart::new("cellStyles");
     cs_root.push_attribute(("count", "1"));
-    writer
-        .write_event(Event::Start(cs_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cs_root))?;
     let mut cs_norm = BytesStart::new("cellStyle");
     cs_norm.extend_attributes([("name", "Normal"), ("xfId", "0"), ("builtinId", "0")]);
-    writer
-        .write_event(Event::Empty(cs_norm))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("cellStyles")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(cs_norm))?;
+    writer.write_event(Event::End(BytesEnd::new("cellStyles")))?;
 
     // 8. `<dxfs>`
     let mut dxfs_root = BytesStart::new("dxfs");
     let dxf_cnt = dxfs.len().to_string();
     dxfs_root.push_attribute(("count", dxf_cnt.as_str()));
     if dxfs.is_empty() {
-        writer
-            .write_event(Event::Empty(dxfs_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(dxfs_root))?;
     } else {
-        writer
-            .write_event(Event::Start(dxfs_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(dxfs_root))?;
         for d in dxfs {
             write_export_dxf_element(&mut writer, d)?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("dxfs")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("dxfs")))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("styleSheet")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("styleSheet")))?;
 
     Ok((writer.into_inner(), style_to_xf))
 }
@@ -1885,57 +1750,39 @@ pub(crate) fn write_underline_tag<W: std::io::Write>(
                 _ => "single",
             };
             elem.push_attribute(("val", val));
-            writer
-                .write_event(Event::Empty(elem))
-                .map_err(|e| IoError::Xml(e.to_string()))
-        }
+            writer.write_event(Event::Empty(elem))
+            .map_err(|e| IoError::Xml(e.to_string()))
     }
+}
 }
 
 fn write_solid_fill(writer: &mut Writer<Vec<u8>>, argb: u32) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("fill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+writer
+    .write_event(Event::Start(BytesStart::new("fill")))?;
     let mut pf = BytesStart::new("patternFill");
     pf.push_attribute(("patternType", "solid"));
-    writer
-        .write_event(Event::Start(pf))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(pf))?;
     let mut fg = BytesStart::new("fgColor");
     let hex = format!("{argb:08X}");
     fg.push_attribute(("rgb", hex.as_str()));
-    writer
-        .write_event(Event::Empty(fg))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(fg))?;
     let mut bg = BytesStart::new("bgColor");
     bg.push_attribute(("indexed", "64"));
-    writer
-        .write_event(Event::Empty(bg))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("patternFill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("fill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(bg))?;
+    writer.write_event(Event::End(BytesEnd::new("patternFill")))?;
+    writer.write_event(Event::End(BytesEnd::new("fill")))?;
     Ok(())
 }
 
 fn write_border_element(writer: &mut Writer<Vec<u8>>, b: &CellBorders) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("border")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("border")))?;
     // OpenXML strict schema sequence: left, right, top, bottom, diagonal!
     write_single_border_edge(writer, "left", b.left)?;
     write_single_border_edge(writer, "right", b.right)?;
     write_single_border_edge(writer, "top", b.top)?;
     write_single_border_edge(writer, "bottom", b.bottom)?;
-    writer
-        .write_event(Event::Empty(BytesStart::new("diagonal")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("border")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(BytesStart::new("diagonal")))?;
+    writer.write_event(Event::End(BytesEnd::new("border")))?;
     Ok(())
 }
 
@@ -1952,52 +1799,34 @@ fn write_single_border_edge(
     let mut elem = BytesStart::new(side);
     elem.push_attribute(("style", format_border_style(edge.style)));
     if let Some(argb) = edge.color_argb {
-        writer
-            .write_event(Event::Start(elem))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(elem))?;
         let mut col = BytesStart::new("color");
         let hex = format!("{argb:08X}");
         col.push_attribute(("rgb", hex.as_str()));
-        writer
-            .write_event(Event::Empty(col))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new(side)))
-            .map_err(|e| IoError::Xml(e.to_string()))
-    } else {
-        writer
-            .write_event(Event::Start(elem))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(col))?;
+        writer.write_event(Event::End(BytesEnd::new(side)))
+        .map_err(|e| IoError::Xml(e.to_string()))
+} else {
+    writer
+        .write_event(Event::Start(elem))?;
         let mut col = BytesStart::new("color");
         col.push_attribute(("auto", "1"));
-        writer
-            .write_event(Event::Empty(col))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new(side)))
-            .map_err(|e| IoError::Xml(e.to_string()))
-    }
+        writer.write_event(Event::Empty(col))?;
+        writer.write_event(Event::End(BytesEnd::new(side)))
+        .map_err(|e| IoError::Xml(e.to_string()))
+}
 }
 
 fn write_dxf_fill(writer: &mut Writer<Vec<u8>>, argb: u32) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("fill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("patternFill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+writer
+    .write_event(Event::Start(BytesStart::new("fill")))?;
+    writer.write_event(Event::Start(BytesStart::new("patternFill")))?;
     let mut bg = BytesStart::new("bgColor");
     let hex = format!("{argb:08X}");
     bg.push_attribute(("rgb", hex.as_str()));
-    writer
-        .write_event(Event::Empty(bg))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("patternFill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("fill")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(bg))?;
+    writer.write_event(Event::End(BytesEnd::new("patternFill")))?;
+    writer.write_event(Event::End(BytesEnd::new("fill")))?;
     Ok(())
 }
 
@@ -2008,141 +1837,81 @@ fn write_export_dxf_element(
     match entry {
         ExportDxf::ConditionalFormat(d) => write_dxf_element(writer, d),
         ExportDxf::ColorFilterSolid(argb) => {
-            writer
-                .write_event(Event::Start(BytesStart::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(BytesStart::new("dxf")))?;
+            writer.write_event(Event::Start(BytesStart::new("fill")))?;
             let mut pf = BytesStart::new("patternFill");
             pf.push_attribute(("patternType", "solid"));
-            writer
-                .write_event(Event::Start(pf))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(pf))?;
             let mut fg = BytesStart::new("fgColor");
             let hex = format!("{:08X}", 0xFF00_0000 | (argb & 0x00FF_FFFF));
             fg.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(fg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(fg))?;
             let mut bg = BytesStart::new("bgColor");
             bg.push_attribute(("rgb", "FFFFFFFF"));
-            writer
-                .write_event(Event::Empty(bg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("patternFill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(bg))?;
+            writer.write_event(Event::End(BytesEnd::new("patternFill")))?;
+            writer.write_event(Event::End(BytesEnd::new("fill")))?;
+            writer.write_event(Event::End(BytesEnd::new("dxf")))?;
             Ok(())
         }
         ExportDxf::ColorFilterNoFill => {
-            writer
-                .write_event(Event::Start(BytesStart::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(BytesStart::new("dxf")))?;
+            writer.write_event(Event::Start(BytesStart::new("fill")))?;
             let mut pf = BytesStart::new("patternFill");
             pf.push_attribute(("patternType", "none"));
-            writer
-                .write_event(Event::Start(pf))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(pf))?;
             let mut fg = BytesStart::new("fgColor");
             fg.push_attribute(("indexed", "64"));
-            writer
-                .write_event(Event::Empty(fg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(fg))?;
             let mut bg = BytesStart::new("bgColor");
             bg.push_attribute(("indexed", "65"));
-            writer
-                .write_event(Event::Empty(bg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("patternFill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(bg))?;
+            writer.write_event(Event::End(BytesEnd::new("patternFill")))?;
+            writer.write_event(Event::End(BytesEnd::new("fill")))?;
+            writer.write_event(Event::End(BytesEnd::new("dxf")))?;
             Ok(())
         }
         ExportDxf::ColorFilterAutoFont => {
-            writer
-                .write_event(Event::Start(BytesStart::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(BytesStart::new("dxf")))?;
+            writer.write_event(Event::Start(BytesStart::new("fill")))?;
             let mut pf = BytesStart::new("patternFill");
             pf.push_attribute(("patternType", "solid"));
-            writer
-                .write_event(Event::Start(pf))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(pf))?;
             let mut fg = BytesStart::new("fgColor");
             fg.push_attribute(("auto", "1"));
-            writer
-                .write_event(Event::Empty(fg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(fg))?;
             let mut bg = BytesStart::new("bgColor");
             bg.push_attribute(("indexed", "65"));
-            writer
-                .write_event(Event::Empty(bg))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("patternFill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("fill")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(bg))?;
+            writer.write_event(Event::End(BytesEnd::new("patternFill")))?;
+            writer.write_event(Event::End(BytesEnd::new("fill")))?;
+            writer.write_event(Event::End(BytesEnd::new("dxf")))?;
             Ok(())
         }
         ExportDxf::EmptyPlaceholder => {
-            writer
-                .write_event(Event::Empty(BytesStart::new("dxf")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("dxf")))?;
             Ok(())
         }
     }
 }
 
 fn write_dxf_element(writer: &mut Writer<Vec<u8>>, d: &DxfStyle) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("dxf")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("dxf")))?;
     if d.bold.is_some()
         || d.italic.is_some()
         || d.underline.is_some()
         || d.strike.is_some()
         || d.fg_argb.is_some()
     {
-        writer
-            .write_event(Event::Start(BytesStart::new("font")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("font")))?;
         if d.bold == Some(true) {
-            writer
-                .write_event(Event::Empty(BytesStart::new("b")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("b")))?;
         }
         if d.italic == Some(true) {
-            writer
-                .write_event(Event::Empty(BytesStart::new("i")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("i")))?;
         }
         if d.strike == Some(true) {
-            writer
-                .write_event(Event::Empty(BytesStart::new("strike")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("strike")))?;
         }
         if let Some(u) = d.underline {
             write_underline_tag(writer, u)?;
@@ -2151,20 +1920,14 @@ fn write_dxf_element(writer: &mut Writer<Vec<u8>>, d: &DxfStyle) -> Result<(), I
             let mut col = BytesStart::new("color");
             let hex = format!("{argb:08X}");
             col.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(col))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(col))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("font")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("font")))?;
     }
     if let Some(ref code) = d.num_fmt_code {
         let mut nf = BytesStart::new("numFmt");
         nf.extend_attributes([("numFmtId", "164"), ("formatCode", code.as_str())]);
-        writer
-            .write_event(Event::Empty(nf))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(nf))?;
     }
     if let Some(bg) = d.bg_argb {
         write_dxf_fill(writer, bg)?;
@@ -2172,9 +1935,7 @@ fn write_dxf_element(writer: &mut Writer<Vec<u8>>, d: &DxfStyle) -> Result<(), I
     if let Some(ref b) = d.borders {
         write_border_element(writer, b)?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("dxf")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("dxf")))?;
     Ok(())
 }
 

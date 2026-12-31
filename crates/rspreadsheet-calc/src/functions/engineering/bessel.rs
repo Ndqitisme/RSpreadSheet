@@ -482,26 +482,17 @@ pub(crate) fn bessel_y(n: i32, x: f64) -> f64 {
 }
 
 pub(super) fn fn_besseli(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (x, n) = match parse_bessel_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (x, n) = or_error!(parse_bessel_args(session, args));
     finite_or_num(bessel_i(n, x))
 }
 
 pub(super) fn fn_besselj(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (x, n) = match parse_bessel_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (x, n) = or_error!(parse_bessel_args(session, args));
     finite_or_num(bessel_j(n, x))
 }
 
 pub(super) fn fn_besselk(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (x, n) = match parse_bessel_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (x, n) = or_error!(parse_bessel_args(session, args));
     if x <= 0.0 {
         return EvalValue::error(CellError::Num);
     }
@@ -509,10 +500,7 @@ pub(super) fn fn_besselk(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
 }
 
 pub(super) fn fn_bessely(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
-    let (x, n) = match parse_bessel_args(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (x, n) = or_error!(parse_bessel_args(session, args));
     if x <= 0.0 {
         return EvalValue::error(CellError::Num);
     }

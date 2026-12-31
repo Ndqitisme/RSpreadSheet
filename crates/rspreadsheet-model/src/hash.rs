@@ -8,7 +8,27 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-const FX_SEED_MUL: u64 = 0x517c_c1b7_2722_0a95;
+pub(crate) const FX_SEED_MUL: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Calls `f` with `bytes` as 64-bit words, the last one filled up with zeros.
+#[inline]
+pub(crate) fn for_each_word(bytes: &[u8], mut f: impl FnMut(u64)) {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in chunks.by_ref() {
+        let arr = [
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ];
+        f(u64::from_ne_bytes(arr));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        f(tail);
+    }
+}
 
 /// Multiply-rotate 64-bit [`Hasher`] tuned for integer and coordinate keys.
 #[derive(Clone, Copy, Default, Debug)]
@@ -33,21 +53,7 @@ impl Hasher for CoordHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in chunks.by_ref() {
-            let arr = [
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ];
-            self.mix(u64::from_ne_bytes(arr));
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= (b as u64) << (i * 8);
-            }
-            self.mix(tail);
-        }
+        for_each_word(bytes, |word| self.mix(word));
     }
 
     #[inline]

@@ -149,10 +149,7 @@ fn fn_mdeterm(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let (n, mut mat) = match extract_square_matrix(session, &args[0]) {
-        Ok(m) => m,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (n, mut mat) = or_error!(extract_square_matrix(session, &args[0]));
     if n == 1 {
         return EvalValue::Scalar(EvalScalar::from_f64(mat[0]));
     }
@@ -176,10 +173,7 @@ fn fn_minverse(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let (n, mut mat) = match extract_square_matrix(session, &args[0]) {
-        Ok(m) => m,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (n, mut mat) = or_error!(extract_square_matrix(session, &args[0]));
     if n == 1 {
         if mat[0] == 0.0 {
             return EvalValue::error(CellError::Num);
@@ -227,14 +221,8 @@ fn fn_sum_xy_pair(
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let ax = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let ay = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let ax = or_error!(session.to_array(&args[0]));
+    let ay = or_error!(session.to_array(&args[1]));
     if ax.values.len() != ay.values.len() {
         return EvalValue::error(CellError::NA);
     }
@@ -434,22 +422,10 @@ fn fn_seriessum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let x = match strict_numeric_no_bool(&session.to_scalar(&args[0]), date1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let n = match strict_numeric_no_bool(&session.to_scalar(&args[1]), date1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let m = match strict_numeric_no_bool(&session.to_scalar(&args[2]), date1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let coeffs = match session.to_array(&args[3]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let x = or_error!(strict_numeric_no_bool(&session.to_scalar(&args[0]), date1904));
+    let n = or_error!(strict_numeric_no_bool(&session.to_scalar(&args[1]), date1904));
+    let m = or_error!(strict_numeric_no_bool(&session.to_scalar(&args[2]), date1904));
+    let coeffs = or_error!(session.to_array(&args[3]));
 
     let mut sum = 0.0f64;
     for (idx, sc) in coeffs.values.iter().enumerate() {

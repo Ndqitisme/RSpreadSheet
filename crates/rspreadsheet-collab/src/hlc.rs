@@ -193,13 +193,6 @@ impl HlcClock {
         }
     }
 
-    /// Configures a custom maximum allowed future clock drift in milliseconds.
-    #[inline]
-    pub const fn with_max_drift_ms(mut self, max_drift_ms: u64) -> Self {
-        self.max_drift_ms = max_drift_ms;
-        self
-    }
-
     /// Updates the maximum allowed future clock drift in milliseconds.
     #[inline]
     pub fn set_max_drift_ms(&mut self, max_drift_ms: u64) {
@@ -232,22 +225,6 @@ impl HlcClock {
     #[inline]
     pub fn try_tick(&mut self, now_ms: u64) -> Result<Hlc, CollabError> {
         self.current.try_tick(now_ms)
-    }
-
-    /// Validates that `remote_hlc` does not exceed `now_ms + self.max_drift_ms` without mutating state.
-    #[inline]
-    pub fn check_drift(&self, remote_hlc: Hlc, now_ms: u64) -> Result<(), CollabError> {
-        let remote_wall = remote_hlc.wall_ms();
-        let max_allowed = now_ms.saturating_add(self.max_drift_ms);
-        if remote_wall > max_allowed {
-            Err(CollabError::ClockDriftExceeded {
-                remote_wall_ms: remote_wall,
-                now_ms,
-                max_drift_ms: self.max_drift_ms,
-            })
-        } else {
-            Ok(())
-        }
     }
 
     /// Observes a remote [`Hlc`] at `now_ms`, enforcing `self.max_drift_ms`.

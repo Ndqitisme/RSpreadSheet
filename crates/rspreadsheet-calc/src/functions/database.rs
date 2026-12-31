@@ -9,7 +9,7 @@ use rspreadsheet_model::{
 };
 
 use crate::ast::{BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst};
-use crate::criteria::{CompiledCriteria, WildcardMatcher};
+use crate::criteria::{CompiledCriteria, WildcardMatcher, unescape_tilde};
 use crate::eval::{DynamicDep, EvalSession};
 use crate::value::{
     Array2D, EvalScalar, EvalValue, SheetTarget, fold_unicode_lowercase,
@@ -120,7 +120,7 @@ impl DbCellPredicate {
                         prefix_matcher: Some(WildcardMatcher::compile(&prefix_pat, false)),
                     })
                 } else {
-                    let unescaped = unescape_tilde_db(s);
+                    let unescaped = unescape_tilde(s);
                     Some(Self::TextPrefix {
                         folded_prefix: fold_unicode_lowercase(&unescaped),
                         prefix_matcher: None,
@@ -147,23 +147,6 @@ impl DbCellPredicate {
             Self::PerRecord(_) => false,
         }
     }
-}
-
-fn unescape_tilde_db(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '~' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            } else {
-                out.push('~');
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn check_reference_cycles(session: &EvalSession<'_>, arg: &EvalValue) -> Result<(), CellError> {
@@ -442,23 +425,14 @@ fn eval_database_fn(session: &mut EvalSession<'_>, args: &[EvalValue], op: DbOp)
         return EvalValue::error(e);
     }
 
-    let db = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let db = or_error!(session.to_array(&args[0]));
     if db.rows < 2 || db.cols == 0 {
         return EvalValue::error(CellError::Value);
     }
 
-    let field_col = match resolve_db_field_col(session, &db, &args[1], op) {
-        Ok(c) => c,
-        Err(e) => return EvalValue::error(e),
-    };
+    let field_col = or_error!(resolve_db_field_col(session, &db, &args[1], op));
 
-    let crit = match session.to_array(&args[2]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let crit = or_error!(session.to_array(&args[2]));
     if crit.rows < 2 || crit.cols == 0 {
         return EvalValue::error(CellError::Value);
     }

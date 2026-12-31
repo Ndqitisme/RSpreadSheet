@@ -855,7 +855,7 @@ fn hex_decode(hex_str: &str) -> Option<Vec<u8>> {
 }
 
 #[inline]
-const fn hex_nibble(b: u8) -> Option<u8> {
+pub(crate) const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

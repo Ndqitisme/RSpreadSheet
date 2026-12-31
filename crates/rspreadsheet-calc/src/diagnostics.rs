@@ -728,20 +728,14 @@ fn find_missing_sheet_name(wb: &Workbook, ast: &ExprAst) -> Option<String> {
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
+            // Left to right, so that the first missing sheet is the one reported.
             ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for a in args.iter().rev() {
-                    stack.push(a);
+                stack.extend(args.iter().rev());
+                if let BuiltinOrLambda::Callee(callee) = func {
+                    stack.push(callee);
                 }
             }
-            _ => {}
+            _ => node.push_children(&mut stack),
         }
     }
     None

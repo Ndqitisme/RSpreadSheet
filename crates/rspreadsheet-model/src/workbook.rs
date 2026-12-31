@@ -113,6 +113,22 @@ pub fn excel_names_eq_ignore_case(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_lowercase))
 }
 
+/// The longest start of `s` with at most `max_units` UTF-16 code units, which Excel counts lengths in.
+#[must_use]
+pub fn truncate_utf16(s: &str, max_units: usize) -> String {
+    let mut used = 0usize;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let w = ch.len_utf16();
+        if used + w > max_units {
+            break;
+        }
+        used += w;
+        out.push(ch);
+    }
+    out
+}
+
 /// Validates a worksheet name against Excel's rules (`1..=31` UTF-16 code units, no `: \ / ? * [ ]`,
 /// no control characters `\0..=\x1f` / `\x7f..=\x9f`, and cannot begin or end with `'`).
 pub fn validate_sheet_name(name: &str) -> Result<(), WorkbookError> {
@@ -304,6 +320,50 @@ impl Workbook {
         self.sheets.iter_mut().find(|s| s.id == id)
     }
 
+    /// `raw_name` from a file as a name this workbook can use: valid, and not taken by another sheet.
+    #[must_use]
+    pub fn unique_sheet_name(&self, raw_name: &str) -> String {
+        if validate_sheet_name(raw_name).is_ok() && self.sheet_by_name(raw_name).is_none() {
+            return raw_name.to_string();
+        }
+
+        let mut cleaned: String = raw_name
+            .chars()
+            .map(|ch| {
+                if ch.is_control() || matches!(ch, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
+                    '_'
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        cleaned = cleaned.trim_matches('\'').to_string();
+        if cleaned.is_empty() {
+            cleaned = "Sheet".to_string();
+        }
+        // Truncate to at most 31 UTF-16 code units.
+        cleaned = truncate_utf16(&cleaned, MAX_SHEET_NAME_CHARS);
+        cleaned = cleaned.trim_matches('\'').to_string();
+        if cleaned.is_empty() {
+            cleaned = "Sheet".to_string();
+        }
+
+        if validate_sheet_name(&cleaned).is_ok() && self.sheet_by_name(&cleaned).is_none() {
+            return cleaned;
+        }
+
+        for suffix_num in 2..=65535u32 {
+            let suffix = format!("_{suffix_num}");
+            let max_base = MAX_SHEET_NAME_CHARS.saturating_sub(suffix.len());
+            let base = truncate_utf16(&cleaned, max_base);
+            let candidate = format!("{}{suffix}", base.trim_matches('\''));
+            if validate_sheet_name(&candidate).is_ok() && self.sheet_by_name(&candidate).is_none() {
+                return candidate;
+            }
+        }
+        format!("Sheet{}", self.sheets.len() + 1)
+    }
+
     /// Finds a worksheet by name using Unicode case-insensitive comparison (`'Kho hàng'` == `'KHO HÀNG'`).
     pub fn sheet_by_name(&self, name: &str) -> Option<&SheetStore> {
         let target = crate::ids::unquote_sheet_name(name);
@@ -311,15 +371,6 @@ impl Workbook {
         self.sheets
             .iter()
             .find(|s| excel_names_eq_ignore_case(&s.name, probe))
-    }
-
-    /// Mutably finds a worksheet by name using Unicode case-insensitive comparison.
-    pub fn sheet_by_name_mut(&mut self, name: &str) -> Option<&mut SheetStore> {
-        let target = crate::ids::unquote_sheet_name(name);
-        let probe = target.as_deref().unwrap_or(name).to_string();
-        self.sheets
-            .iter_mut()
-            .find(|s| excel_names_eq_ignore_case(&s.name, &probe))
     }
 
     /// Finds a worksheet's [`SheetId`] by name (case-insensitive, accepts quoted `'Kho hàng'` or unquoted `Kho hàng`).

@@ -22,8 +22,6 @@ pub enum PaneId {
 }
 
 impl PaneId {
-    /// Alias matching `Rsf1PaneId.BottomRight` (`3`) in `@rspreadsheet/core`.
-    pub const BOTTOM_RIGHT: Self = Self::Main;
     /// Global viewport-level overlay target (`0xFF`).
     pub const GLOBAL_RAW: u8 = 0xFF;
 
@@ -41,16 +39,6 @@ impl PaneId {
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
-    }
-
-    #[inline]
-    pub const fn scrolls_x(self) -> bool {
-        matches!(self, Self::TopRight | Self::Main)
-    }
-
-    #[inline]
-    pub const fn scrolls_y(self) -> bool {
-        matches!(self, Self::BottomLeft | Self::Main)
     }
 }
 
@@ -420,6 +408,39 @@ impl FenwickAxis {
             Some((first, last))
         }
     }
+
+    /// Appends `(index, offset_px, size_px)` of the frozen and the scrolled-to entries, `overscan`
+    /// pixels past the viewport included, and returns how many of each there are.
+    fn push_visible_headers(
+        &self,
+        frozen: u32,
+        scroll: f64,
+        viewport: f64,
+        overscan: f64,
+        out: &mut Vec<f64>,
+    ) -> (f64, f64) {
+        let mut push = |entries: std::ops::Range<u32>, mut offset: u64| {
+            let mut count = 0.0;
+            for idx in entries {
+                let size = self.effective_size(idx);
+                if size > 0 {
+                    out.extend([f64::from(idx), offset as f64, f64::from(size)]);
+                    offset += u64::from(size);
+                    count += 1.0;
+                }
+            }
+            (count, offset as f64)
+        };
+        let (frozen_count, frozen_px) = push(0..frozen, 0);
+        let viewport = finite_px(viewport);
+        if viewport <= frozen_px || self.len() <= frozen {
+            return (frozen_count, 0.0);
+        }
+        let start = frozen_px + finite_px(scroll);
+        let first = self.locate(start).0.max(frozen);
+        let last = self.locate(start + (viewport - frozen_px) + overscan).0.min(self.len() - 1);
+        (frozen_count, push(first..last + 1, self.prefix_sum(first)).0)
+    }
 }
 
 /// Computes the standard row header width in pixels (`44px` Sheet / `40px` Table, auto-expanding by
@@ -448,6 +469,12 @@ pub const fn default_col_header_height_px(table_mode: bool) -> f32 {
     } else {
         SHEET_COL_HEADER_HEIGHT_PX as f32
     }
+}
+
+/// A pixel length from the page, `0` when it is negative or no finite number.
+#[inline]
+fn finite_px(px: f64) -> f64 {
+    if px.is_finite() { px.max(0.0) } else { 0.0 }
 }
 
 #[inline]
@@ -540,12 +567,6 @@ impl ViewportSpatialIndex {
         self.row_bit.set_hidden(visual_row, hidden);
     }
 
-    /// Toggles visibility of `visual_col` in `O(log C)`, restoring its prior width when unhidden.
-    #[inline]
-    pub fn set_col_hidden(&mut self, visual_col: u32, hidden: bool) {
-        self.col_bit.set_hidden(visual_col, hidden);
-    }
-
     #[inline]
     pub fn row_count(&self) -> u32 {
         self.row_bit.len()
@@ -610,6 +631,21 @@ impl ViewportSpatialIndex {
     #[inline]
     pub fn is_col_hidden(&self, visual_col: u32) -> bool {
         self.col_bit.is_hidden(visual_col)
+    }
+
+    /// Visible column and row headers for one scroll position, in a single flat array:
+    /// `[frozen_cols, scroll_cols, frozen_rows, scroll_rows, ...triples(index, offset_px, size_px)]`.
+    #[must_use]
+    pub fn visible_axis_layout(&self, scroll_x: f64, scroll_y: f64, vw: f64, vh: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(4 + 3 * 64);
+        out.extend_from_slice(&[0.0; 4]);
+        (out[0], out[1]) =
+            self.col_bit
+                .push_visible_headers(self.frozen_cols, scroll_x, vw, 120.0, &mut out);
+        (out[2], out[3]) =
+            self.row_bit
+                .push_visible_headers(self.frozen_rows, scroll_y, vh, 30.0, &mut out);
+        out
     }
 
     /// Cumulative Y offset of the top edge of `visual_row` in `O(log R)`.
@@ -689,16 +725,8 @@ impl ViewportSpatialIndex {
     ) -> VisibleViewportLayout {
         let raw_sx = sanitize_scroll_px(scroll_x);
         let raw_sy = sanitize_scroll_px(scroll_y);
-        let vw = if viewport_w.is_finite() {
-            viewport_w.max(0.0)
-        } else {
-            0.0
-        };
-        let vh = if viewport_h.is_finite() {
-            viewport_h.max(0.0)
-        } else {
-            0.0
-        };
+        let vw = finite_px(f64::from(viewport_w)) as f32;
+        let vh = finite_px(f64::from(viewport_h)) as f32;
         let ox = if origin_x_px.is_finite() {
             origin_x_px.max(0.0)
         } else {

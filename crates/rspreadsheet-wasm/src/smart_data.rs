@@ -1956,53 +1956,7 @@ impl WorkbookEngine {
         r2: u32,
         c2: u32,
     ) -> String {
-        let Some(sheet_u16) = u16::try_from(sheet).ok() else {
-            return String::from("{\"trimmedCells\":0}");
-        };
-        let Some(sheet_id) = self.sheet_id_at(sheet_u16) else {
-            return String::from("{\"trimmedCells\":0}");
-        };
-        let rect = normalized_clamped_rect(r1, c1, r2, c2);
-        let store = &self.wb.sheets[sheet_u16 as usize];
-
-        let mut updates: Vec<(CellCoord, String)> = Vec::new();
-        store.for_each_cell_in_visual_rect(rect, |_, _, rid, cid, view| {
-            let coord = CellCoord::new(sheet_id, rid, cid);
-            if view.formula.is_some()
-                || self.calc.is_spill_ghost((sheet_id, rid, cid)).is_some()
-                || self.pending_loaded_spill_ghosts.contains(&coord)
-            {
-                return;
-            }
-            if let CellValue::Text(sid) = view.value {
-                let raw = self.wb.strings.get(sid);
-                let cleaned = clean_whitespace_text(raw);
-                if cleaned != raw {
-                    updates.push((coord, cleaned));
-                }
-            }
-        });
-
-        if updates.is_empty() {
-            return String::from("{\"trimmedCells\":0}");
-        }
-        let count = updates.len() as u32;
-        let now_ms = self.last_now_ms;
-        let res = self.edit_cells(now_ms, |engine, now| {
-            let mut touched = Vec::with_capacity(updates.len());
-            for (coord, cleaned) in updates {
-                let val = if cleaned.is_empty() {
-                    CellValue::Empty
-                } else {
-                    CellValue::Text(engine.wb.strings.intern(&cleaned))
-                };
-                engine.write_plain_cell_value(coord, val, None, now)?;
-                touched.push(coord);
-            }
-            Ok(touched)
-        });
-        let applied = if res.is_ok() { count } else { 0 };
-        format!("{{\"trimmedCells\":{applied}}}")
+        self.rewrite_text_cells("trimmedCells", sheet, normalized_clamped_rect(r1, c1, r2, c2), clean_whitespace_text)
     }
 
     /// Changes letter casing (`"upper"|"lower"|"title"|"sentence"`, Unicode/Vietnamese aware) on
@@ -2021,49 +1975,9 @@ impl WorkbookEngine {
         let Some(case_mode) = CaseMode::parse(mode) else {
             return String::from("{\"changedCells\":0}");
         };
-        let Some(sheet_u16) = u16::try_from(sheet).ok() else {
-            return String::from("{\"changedCells\":0}");
-        };
-        let Some(sheet_id) = self.sheet_id_at(sheet_u16) else {
-            return String::from("{\"changedCells\":0}");
-        };
-        let rect = normalized_clamped_rect(r1, c1, r2, c2);
-        let store = &self.wb.sheets[sheet_u16 as usize];
-
-        let mut updates: Vec<(CellCoord, String)> = Vec::new();
-        store.for_each_cell_in_visual_rect(rect, |_, _, rid, cid, view| {
-            let coord = CellCoord::new(sheet_id, rid, cid);
-            if view.formula.is_some()
-                || self.calc.is_spill_ghost((sheet_id, rid, cid)).is_some()
-                || self.pending_loaded_spill_ghosts.contains(&coord)
-            {
-                return;
-            }
-            if let CellValue::Text(sid) = view.value {
-                let raw = self.wb.strings.get(sid);
-                let next = apply_case_mode(raw, case_mode);
-                if next != raw {
-                    updates.push((coord, next));
-                }
-            }
-        });
-
-        if updates.is_empty() {
-            return String::from("{\"changedCells\":0}");
-        }
-        let count = updates.len() as u32;
-        let now_ms = self.last_now_ms;
-        let res = self.edit_cells(now_ms, |engine, now| {
-            let mut touched = Vec::with_capacity(updates.len());
-            for (coord, next) in updates {
-                let sid = engine.wb.strings.intern(&next);
-                engine.write_plain_cell_value(coord, CellValue::Text(sid), None, now)?;
-                touched.push(coord);
-            }
-            Ok(touched)
-        });
-        let applied = if res.is_ok() { count } else { 0 };
-        format!("{{\"changedCells\":{applied}}}")
+        self.rewrite_text_cells("changedCells", sheet, normalized_clamped_rect(r1, c1, r2, c2), |raw| {
+            apply_case_mode(raw, case_mode)
+        })
     }
 
     /// Converts numeric text cells (including locale thousands/decimal, accounting parentheses,
@@ -3170,5 +3084,64 @@ impl WorkbookEngine {
                 self.apply_active_local_filter_view_to_spatial(idx);
             }
         }
+    }
+}
+
+impl WorkbookEngine {
+    /// Writes `rewrite(text)` back to every plain text cell of `rect` it changes, as one undo step.
+    /// Returns `{"<count_key>":n}`.
+    fn rewrite_text_cells(
+        &mut self,
+        count_key: &str,
+        sheet: u32,
+        rect: VisualRect,
+        rewrite: impl Fn(&str) -> String,
+    ) -> String {
+        let Some(sheet_u16) = u16::try_from(sheet).ok() else {
+            return format!("{{\"{count_key}\":0}}");
+        };
+        let Some(sheet_id) = self.sheet_id_at(sheet_u16) else {
+            return format!("{{\"{count_key}\":0}}");
+        };
+        let store = &self.wb.sheets[sheet_u16 as usize];
+
+        let mut updates: Vec<(CellCoord, String)> = Vec::new();
+        store.for_each_cell_in_visual_rect(rect, |_, _, rid, cid, view| {
+            let coord = CellCoord::new(sheet_id, rid, cid);
+            if view.formula.is_some()
+                || self.calc.is_spill_ghost((sheet_id, rid, cid)).is_some()
+                || self.pending_loaded_spill_ghosts.contains(&coord)
+            {
+                return;
+            }
+            if let CellValue::Text(sid) = view.value {
+                let raw = self.wb.strings.get(sid);
+                let next = rewrite(raw);
+                if next != raw {
+                    updates.push((coord, next));
+                }
+            }
+        });
+
+        if updates.is_empty() {
+            return format!("{{\"{count_key}\":0}}");
+        }
+        let count = updates.len() as u32;
+        let now_ms = self.last_now_ms;
+        let res = self.edit_cells(now_ms, |engine, now| {
+            let mut touched = Vec::with_capacity(updates.len());
+            for (coord, next) in updates {
+                let val = if next.is_empty() {
+                    CellValue::Empty
+                } else {
+                    CellValue::Text(engine.wb.strings.intern(&next))
+                };
+                engine.write_plain_cell_value(coord, val, None, now)?;
+                touched.push(coord);
+            }
+            Ok(touched)
+        });
+        let applied = if res.is_ok() { count } else { 0 };
+        format!("{{\"{count_key}\":{applied}}}")
     }
 }

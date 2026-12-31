@@ -98,7 +98,7 @@ pub fn split_formula_refs(formula: &str) -> Vec<FormulaPiece<'_>> {
         let start = i;
         match ch {
             '"' | '\'' => {
-                i = skip_quoted(formula, i, ch as u8);
+                i = skip_quoted(formula.as_bytes(), i, ch as u8);
                 prev_char = Some(ch);
                 if ch == '\'' && bytes.get(i) == Some(&b'!') {
                     i += 1;
@@ -282,17 +282,16 @@ pub fn split_formula_refs(formula: &str) -> Vec<FormulaPiece<'_>> {
 }
 
 /// End of the quoted text starting at `open`, where a doubled quote stands for itself.
-fn skip_quoted(formula: &str, open: usize, quote: u8) -> usize {
-    let bytes = formula.as_bytes();
+pub fn skip_quoted(formula: &[u8], open: usize, quote: u8) -> usize {
     let mut i = open + 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
+    while i < formula.len() {
+        if formula[i] == quote {
             i += 1;
-            if bytes.get(i) != Some(&quote) {
+            if formula.get(i) != Some(&quote) {
                 break;
             }
         }
-        i += formula[i..].chars().next().map_or(1, char::len_utf8);
+        i += 1;
     }
     i
 }

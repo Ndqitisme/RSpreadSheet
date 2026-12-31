@@ -1638,6 +1638,17 @@ impl CalcGraph {
         anchor: CellCoord,
         rect: VisualRect,
     ) -> bool {
+        self.visit_spill_ghosts_of_anchor(sheet, anchor, rect, |_, _| true)
+    }
+
+    /// Visits the cells that the array of `anchor` fills or would fill, until `f` returns `true`.
+    fn visit_spill_ghosts_of_anchor(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        anchor: CellCoord,
+        rect: VisualRect,
+        mut f: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
         if anchor.sheet != sheet.id {
             return false;
         }
@@ -1646,7 +1657,7 @@ impl CalcGraph {
                 if let (Some(vr), Some(vc)) =
                     (sheet.rows.index_of(gc.row), sheet.cols.index_of(gc.col))
                 {
-                    if rect.contains(vr, vc) {
+                    if rect.contains(vr, vc) && f(vr, vc) {
                         return true;
                     }
                 }
@@ -1665,6 +1676,7 @@ impl CalcGraph {
                         if avr.checked_add(slot.dr) == Some(vr)
                             && avc.checked_add(slot.dc) == Some(vc)
                             && rect.contains(vr, vc)
+                            && f(vr, vc)
                         {
                             return true;
                         }
@@ -1684,40 +1696,10 @@ impl CalcGraph {
     ) where
         F: FnMut(u32, u32),
     {
-        if anchor.sheet != sheet.id {
-            return;
-        }
-        if let Some(sp) = self.spills.get(&anchor) {
-            for &(gc, _) in &sp.ghost_cells {
-                if let (Some(vr), Some(vc)) =
-                    (sheet.rows.index_of(gc.row), sheet.cols.index_of(gc.col))
-                {
-                    if rect.contains(vr, vc) {
-                        f(vr, vc);
-                    }
-                }
-            }
-        }
-        if let Some(ghosts) = self.circular_spill_ghosts.get(&anchor) {
-            if let (Some(avr), Some(avc)) = (
-                sheet.rows.index_of(anchor.row),
-                sheet.cols.index_of(anchor.col),
-            ) {
-                for slot in ghosts {
-                    if let (Some(vr), Some(vc)) = (
-                        sheet.rows.index_of(slot.coord.row),
-                        sheet.cols.index_of(slot.coord.col),
-                    ) {
-                        if avr.checked_add(slot.dr) == Some(vr)
-                            && avc.checked_add(slot.dc) == Some(vc)
-                            && rect.contains(vr, vc)
-                        {
-                            f(vr, vc);
-                        }
-                    }
-                }
-            }
-        }
+        self.visit_spill_ghosts_of_anchor(sheet, anchor, rect, |vr, vc| {
+            f(vr, vc);
+            false
+        });
     }
 
     pub(crate) fn for_each_circular_spill_in_rect<F>(
@@ -1779,8 +1761,7 @@ impl CalcGraph {
     /// while deleting the entire `A2:A5` span marks it `#REF!`).
     ///
     /// Note: Even when callers mutate `SheetStore::remove_row_at` directly without calling this hook,
-    /// [`AxisSpanWitness`] shrinks boundary deletions automatically; calling this hook additionally
-    /// handles bulk deletions larger than `AxisSpanWitness::CAP` (`64` rows) at once.
+    /// [`AxisSpanWitness`] shrinks boundary deletions automatically.
     pub fn on_before_remove_rows(
         &mut self,
         wb: &Workbook,
@@ -1801,6 +1782,21 @@ impl CalcGraph {
         target_sheet: SheetId,
         runs: &[IndexRun],
     ) -> Vec<(CellCoord, Arc<ExprAst>)> {
+        self.shrink_before_removal(wb, target_sheet, true, runs)
+    }
+
+    fn shrink_before_removal(
+        &mut self,
+        wb: &Workbook,
+        target_sheet: SheetId,
+        rows: bool,
+        runs: &[IndexRun],
+    ) -> Vec<(CellCoord, Arc<ExprAst>)> {
+        let shrink = if rows {
+            shrink_ast_ranges_before_row_removal
+        } else {
+            shrink_ast_ranges_before_col_removal
+        };
         let mut captured = Vec::new();
         if runs.iter().all(|(start, end)| start >= end) {
             return captured;
@@ -1812,7 +1808,7 @@ impl CalcGraph {
         for fid in fids {
             let owner = self.formulas[&fid].owner;
             let orig_arc = Arc::clone(&self.formulas[&fid].ast);
-            if !removal_may_change_ast(wb, owner.sheet, target_sheet, sheet, true, runs, &orig_arc) {
+            if !removal_may_change_ast(wb, owner.sheet, target_sheet, sheet, rows, runs, &orig_arc) {
                 continue;
             }
             let mut ast_clone = (*orig_arc).clone();
@@ -1822,11 +1818,11 @@ impl CalcGraph {
                 owner.sheet,
                 target_sheet,
                 sheet,
-                true,
+                rows,
                 &mut ast_clone,
                 &mut changed,
             );
-            shrink_ast_ranges_before_row_removal(
+            shrink(
                 wb,
                 owner.sheet,
                 target_sheet,
@@ -1865,46 +1861,7 @@ impl CalcGraph {
         target_sheet: SheetId,
         runs: &[IndexRun],
     ) -> Vec<(CellCoord, Arc<ExprAst>)> {
-        let mut captured = Vec::new();
-        if runs.iter().all(|(start, end)| start >= end) {
-            return captured;
-        }
-        let Some(sheet) = wb.sheet(target_sheet) else {
-            return captured;
-        };
-        let fids: Vec<FormulaId> = self.formulas.keys().copied().collect();
-        for fid in fids {
-            let owner = self.formulas[&fid].owner;
-            let orig_arc = Arc::clone(&self.formulas[&fid].ast);
-            if !removal_may_change_ast(wb, owner.sheet, target_sheet, sheet, false, runs, &orig_arc) {
-                continue;
-            }
-            let mut ast_clone = (*orig_arc).clone();
-            let mut changed = false;
-            upgrade_ast_pending_tails_on_sheet(
-                wb,
-                owner.sheet,
-                target_sheet,
-                sheet,
-                false,
-                &mut ast_clone,
-                &mut changed,
-            );
-            shrink_ast_ranges_before_col_removal(
-                wb,
-                owner.sheet,
-                target_sheet,
-                sheet,
-                runs,
-                &mut ast_clone,
-                &mut changed,
-            );
-            if changed {
-                captured.push((owner, orig_arc));
-                self.replace_entry_ast_and_static_edges(wb, fid, Arc::new(ast_clone));
-            }
-        }
-        captured
+        self.shrink_before_removal(wb, target_sheet, false, runs)
     }
 
     /// Restores pre-shrink [`ExprAst`]s captured by [`Self::on_before_remove_rows_capturing`] or
@@ -5316,20 +5273,7 @@ fn refine_unqualified_structured_refs(wb: &Workbook, owner: CellCoord, root_ast:
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            _ => {}
+            _ => ast.push_children_mut(&mut stack),
         }
     }
 }
@@ -5339,20 +5283,7 @@ fn ast_has_structured_ref(root_ast: &ExprAst) -> bool {
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::StructuredRef(_) => return true,
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            _ => {}
+            _ => ast.push_children(&mut stack),
         }
     }
     false
@@ -5363,20 +5294,7 @@ fn collect_ast_name_refs(root_ast: &ExprAst, owner_sheet: SheetId, out: &mut Vec
     while let Some(ast) = stack.pop() {
         match ast {
             ExprAst::NameRef(name) => out.push((owner_sheet, name.to_string())),
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            _ => {}
+            _ => ast.push_children(&mut stack),
         }
     }
 }
@@ -5409,20 +5327,7 @@ fn ast_has_pending_tail_or_named_sheet(root_ast: &ExprAst) -> bool {
                     return true;
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children(&mut stack),
         }
     }
     false
@@ -5945,20 +5850,7 @@ fn collect_pending_tail_bounds(
                     entry.1 = entry.1.max(need_c);
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children(&mut stack),
         }
     }
 }
@@ -6130,20 +6022,7 @@ fn upgrade_ast_axes(
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children_mut(&mut stack),
         }
     }
 }
@@ -6287,20 +6166,7 @@ fn upgrade_ast_pending_tails_on_sheet(
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children_mut(&mut stack),
         }
     }
 }
@@ -6372,20 +6238,7 @@ fn shrink_ast_ranges_before_row_removal(
                 }
                 *changed = true;
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children_mut(&mut stack),
         }
     }
 }
@@ -6465,20 +6318,7 @@ fn shrink_ast_ranges_before_col_removal(
                 }
                 *changed = true;
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children_mut(&mut stack),
         }
     }
 }
@@ -6558,20 +6398,7 @@ fn ast_has_broken_ref(wb: &Workbook, owner: CellCoord, root_ast: &ExprAst) -> bo
                     return true;
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => ast.push_children(&mut stack),
         }
     }
     false

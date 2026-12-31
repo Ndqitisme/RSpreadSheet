@@ -45,44 +45,6 @@ impl RowId {
     pub const FIRST: Self = Self(0);
     /// In a [`StableRange`]: the last row Excel allows, so the range covers every row added later.
     pub const LAST: Self = Self(u64::MAX);
-
-    /// Encodes `(peer_id & 0xFF_FFFF) << 40 | (seq & 0xFF_FFFF_FFFF)`.
-    #[inline]
-    pub const fn new(peer_id: u32, seq: u64) -> Self {
-        let peer_part = ((peer_id & MAX_PEER_ID) as u64) << SEQ_BITS;
-        let seq_part = seq & MAX_SEQ;
-        Self(peer_part | seq_part)
-    }
-
-    /// Checked constructor returning `None` if `peer_id > MAX_PEER_ID` or `seq > MAX_SEQ`.
-    #[inline]
-    pub const fn try_new(peer_id: u32, seq: u64) -> Option<Self> {
-        if peer_id > MAX_PEER_ID || seq > MAX_SEQ {
-            None
-        } else {
-            Some(Self::new(peer_id, seq))
-        }
-    }
-
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn peer_id(self) -> u32 {
-        ((self.0 >> SEQ_BITS) & (MAX_PEER_ID as u64)) as u32
-    }
-
-    #[inline]
-    pub const fn seq(self) -> u64 {
-        self.0 & MAX_SEQ
-    }
 }
 
 /// Stable 64-bit column identifier encoded as `(peer_id_24bit << 40) | local_seq_40bit`.
@@ -97,44 +59,6 @@ impl ColId {
     pub const FIRST: Self = Self(0);
     /// In a [`StableRange`]: the last column Excel allows, so the range covers every column added later.
     pub const LAST: Self = Self(u64::MAX);
-
-    /// Encodes `(peer_id & 0xFF_FFFF) << 40 | (seq & 0xFF_FFFF_FFFF)`.
-    #[inline]
-    pub const fn new(peer_id: u32, seq: u64) -> Self {
-        let peer_part = ((peer_id & MAX_PEER_ID) as u64) << SEQ_BITS;
-        let seq_part = seq & MAX_SEQ;
-        Self(peer_part | seq_part)
-    }
-
-    /// Checked constructor returning `None` if `peer_id > MAX_PEER_ID` or `seq > MAX_SEQ`.
-    #[inline]
-    pub const fn try_new(peer_id: u32, seq: u64) -> Option<Self> {
-        if peer_id > MAX_PEER_ID || seq > MAX_SEQ {
-            None
-        } else {
-            Some(Self::new(peer_id, seq))
-        }
-    }
-
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn peer_id(self) -> u32 {
-        ((self.0 >> SEQ_BITS) & (MAX_PEER_ID as u64)) as u32
-    }
-
-    #[inline]
-    pub const fn seq(self) -> u64 {
-        self.0 & MAX_SEQ
-    }
 }
 
 /// Common trait implemented by 64-bit stable axis identifiers ([`RowId`] and [`ColId`]).
@@ -147,69 +71,85 @@ pub trait StableAxisId: Copy + Eq + std::hash::Hash + Ord + fmt::Debug {
     fn from_raw(raw: u64) -> Self;
 }
 
-impl StableAxisId for RowId {
-    #[inline]
-    fn from_peer_seq(peer_id: u32, seq: u64) -> Self {
-        Self::new(peer_id, seq)
-    }
+/// The parts that [`RowId`] and [`ColId`] share.
+macro_rules! stable_axis_id {
+    ($id:ident) => {
+        impl $id {
+            /// Encodes `(peer_id & 0xFF_FFFF) << 40 | (seq & 0xFF_FFFF_FFFF)`.
+            #[inline]
+            pub const fn new(peer_id: u32, seq: u64) -> Self {
+                let peer_part = ((peer_id & MAX_PEER_ID) as u64) << SEQ_BITS;
+                let seq_part = seq & MAX_SEQ;
+                Self(peer_part | seq_part)
+            }
 
-    #[inline]
-    fn try_from_peer_seq(peer_id: u32, seq: u64) -> Option<Self> {
-        Self::try_new(peer_id, seq)
-    }
+            /// Checked constructor returning `None` if `peer_id > MAX_PEER_ID` or `seq > MAX_SEQ`.
+            #[inline]
+            pub const fn try_new(peer_id: u32, seq: u64) -> Option<Self> {
+                if peer_id > MAX_PEER_ID || seq > MAX_SEQ {
+                    None
+                } else {
+                    Some(Self::new(peer_id, seq))
+                }
+            }
 
-    #[inline]
-    fn peer_id(self) -> u32 {
-        Self::peer_id(self)
-    }
+            #[inline]
+            pub const fn from_raw(raw: u64) -> Self {
+                Self(raw)
+            }
 
-    #[inline]
-    fn seq(self) -> u64 {
-        Self::seq(self)
-    }
+            #[inline]
+            pub const fn raw(self) -> u64 {
+                self.0
+            }
 
-    #[inline]
-    fn raw(self) -> u64 {
-        Self::raw(self)
-    }
+            #[inline]
+            pub const fn peer_id(self) -> u32 {
+                ((self.0 >> SEQ_BITS) & (MAX_PEER_ID as u64)) as u32
+            }
 
-    #[inline]
-    fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
+            #[inline]
+            pub const fn seq(self) -> u64 {
+                self.0 & MAX_SEQ
+            }
+        }
+
+        impl StableAxisId for $id {
+            #[inline]
+            fn from_peer_seq(peer_id: u32, seq: u64) -> Self {
+                Self::new(peer_id, seq)
+            }
+
+            #[inline]
+            fn try_from_peer_seq(peer_id: u32, seq: u64) -> Option<Self> {
+                Self::try_new(peer_id, seq)
+            }
+
+            #[inline]
+            fn peer_id(self) -> u32 {
+                Self::peer_id(self)
+            }
+
+            #[inline]
+            fn seq(self) -> u64 {
+                Self::seq(self)
+            }
+
+            #[inline]
+            fn raw(self) -> u64 {
+                Self::raw(self)
+            }
+
+            #[inline]
+            fn from_raw(raw: u64) -> Self {
+                Self(raw)
+            }
+        }
+    };
 }
 
-impl StableAxisId for ColId {
-    #[inline]
-    fn from_peer_seq(peer_id: u32, seq: u64) -> Self {
-        Self::new(peer_id, seq)
-    }
-
-    #[inline]
-    fn try_from_peer_seq(peer_id: u32, seq: u64) -> Option<Self> {
-        Self::try_new(peer_id, seq)
-    }
-
-    #[inline]
-    fn peer_id(self) -> u32 {
-        Self::peer_id(self)
-    }
-
-    #[inline]
-    fn seq(self) -> u64 {
-        Self::seq(self)
-    }
-
-    #[inline]
-    fn raw(self) -> u64 {
-        Self::raw(self)
-    }
-
-    #[inline]
-    fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-}
+stable_axis_id!(RowId);
+stable_axis_id!(ColId);
 
 /// Interned cell style identifier (`0` is always the default cell style).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
@@ -406,6 +346,16 @@ pub fn format_a1(visual_row: u32, visual_col: u32, abs_row: bool, abs_col: bool)
     }
     out.push_str(&(visual_row as u64 + 1).to_string());
     out
+}
+
+/// Formats `rect` as a relative A1 reference: `"A1"` for a single cell, `"A1:B2"` otherwise.
+pub fn format_rect_a1(rect: VisualRect) -> String {
+    let start = format_a1(rect.top_row, rect.left_col, false, false);
+    if rect.is_single_cell() {
+        return start;
+    }
+    let end = format_a1(rect.bottom_row, rect.right_col, false, false);
+    format!("{start}:{end}")
 }
 
 /// Parses an A1 cell token (`"A1"`, `"$C$10"`, `"xfd1048576"`) into `(visual_row, visual_col, abs_row, abs_col)`.

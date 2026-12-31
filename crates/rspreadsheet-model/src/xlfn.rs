@@ -1,7 +1,8 @@
 //! `[MS-XLSX]` OpenXML future-function (`_xlfn.`, `_xlfn._xlws.`) and parameter (`_xlpm.`) prefix mapping.
 //!
-//! Single source of truth shared between `rspreadsheet-calc` and `rspreadsheet-xlsx`.
+//! Single source of truth shared between `rspreadsheet-calc`, `rspreadsheet-xlsx`, and `rspreadsheet-io-xls`.
 
+use crate::formula_refs::{skip_quoted, skip_structured_ref_brackets};
 use crate::utf8::strip_ascii_prefix_ignore_case;
 
 /// Strips OpenXML formula prefixes (`_xlpm.`, `_xlfn._xlws.`, `_xlfn.`, `_xlws.`) case-insensitively.
@@ -28,6 +29,109 @@ pub fn strip_openxml_prefix(raw: &str) -> (&str, bool) {
         return (rest, false);
     }
     (raw, false)
+}
+
+/// Whether `ch` can start a formula identifier (function, defined name, or `LET` parameter).
+#[inline]
+pub fn is_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '\\'
+}
+
+/// Whether `ch` can follow the first character of a formula identifier.
+#[inline]
+pub fn is_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')
+}
+
+/// Scans an identifier starting at `start` (where `src[start..]` begins with `is_ident_start`),
+/// stopping before any `.` that starts an Excel 365 `TRIMRANGE` operator (`.:` or `.:.`).
+pub fn scan_formula_ident(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let Some(first) = src[start..].chars().next() else {
+        return start;
+    };
+    let mut i = start + first.len_utf8();
+    while i < bytes.len() {
+        let Some(c2) = src[i..].chars().next() else {
+            break;
+        };
+        if c2 == '.' && bytes.get(i + 1) == Some(&b':') {
+            break;
+        }
+        if is_ident_continue(c2) {
+            i += c2.len_utf8();
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// End of the string literal, quoted sheet name or structured reference that starts at `i`, where no
+/// function or parameter name can stand.
+pub fn opaque_part_end(src: &str, i: usize) -> Option<usize> {
+    match src.as_bytes()[i] {
+        quote @ (b'"' | b'\'') => Some(skip_quoted(src.as_bytes(), i, quote)),
+        b'[' => Some(skip_structured_ref_brackets(src, i)),
+        _ => None,
+    }
+}
+
+/// Strips leading `'='` and removes `_xlfn.`, `_xlws.`, and `_xlpm.` identifier prefixes outside
+/// string literals (`"..."`), single-quoted sheet names (`'...'`), and structured references (`[...]`).
+pub fn strip_openxml_formula_prefixes(raw_xml_formula: &str) -> String {
+    let src = raw_xml_formula.strip_prefix('=').unwrap_or(raw_xml_formula);
+    // Every prefix starts with `_x`, and most formulas have none.
+    if !src.as_bytes().windows(2).any(|w| w == b"_x" || w == b"_X") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let bytes = src.as_bytes();
+
+    while i < bytes.len() {
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if let Some(end) = opaque_part_end(src, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+
+        if is_ident_start(ch) {
+            let start = i;
+            i = scan_formula_ident(src, start);
+            let ident = &src[start..i];
+            out.push_str(strip_ident_prefixes(ident));
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Removes every stacked `_xlfn.`, `_xlws.`, `_xlpm.`, and `_xleta.` prefix from one identifier.
+pub fn strip_ident_prefixes(mut ident: &str) -> &str {
+    loop {
+        if let Some(rest) =
+            strip_ascii_prefix_ignore_case(ident, "_xleta.").filter(|r| !r.is_empty())
+        {
+            ident = rest;
+        } else if let Some(rest) = strip_ascii_prefix_ignore_case(ident, "_xlfn.")
+            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlws."))
+            .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlpm."))
+            .filter(|r| !r.is_empty())
+        {
+            ident = rest;
+        } else {
+            break;
+        }
+    }
+    ident
 }
 
 /// Returns the required `[MS-XLSX]` prefix (`"_xlfn._xlws."`, `"_xlfn."`, or `""`)

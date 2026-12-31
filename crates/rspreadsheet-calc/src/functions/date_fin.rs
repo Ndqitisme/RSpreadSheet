@@ -229,18 +229,9 @@ where
     ) {
         return EvalValue::Scalar(f(&sa, &sb, &sc));
     }
-    let arr_a = match session.to_array(a) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let arr_b = match session.to_array(b) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let arr_c = match session.to_array(c) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr_a = or_error!(session.to_array(a));
+    let arr_b = or_error!(session.to_array(b));
+    let arr_c = or_error!(session.to_array(c));
     let rows = arr_a.rows.max(arr_b.rows).max(arr_c.rows);
     let cols = arr_a.cols.max(arr_b.cols).max(arr_c.cols);
     let Some(total) = rows

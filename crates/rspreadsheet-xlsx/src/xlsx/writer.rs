@@ -21,6 +21,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::writer::Writer;
 use rspreadsheet_locale::round_15_significant;
+use rspreadsheet_model::formula_refs::skip_quoted;
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, CellView, CfValueObject, ColId, ColumnFilterKind,
@@ -28,7 +29,8 @@ use rspreadsheet_model::{
     OUTLINE_APPLY_STYLES, OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, OutlineGroup, PageOrder,
     PageOrientation, RichTextRun, RowId, SheetDrawing, SheetId, SheetStore, SheetVisibility,
     SortOrder, StableRange, StringId, StyleId, TextOperator, ValidationErrorStyle, VisualRect,
-    UnknownPartsStore, Workbook, col_index_to_letters, excel_names_eq_ignore_case, format_a1, quote_sheet_name,
+    UnknownPartsStore, Workbook, col_index_to_letters, dedupe_table_col_name, excel_names_eq_ignore_case, format_a1,
+    format_rect_a1, quote_sheet_name,
     outline_groups, resolve_stable_range, rule_base_cell,
 };
 
@@ -209,9 +211,7 @@ impl SharedStringsBuilder {
         drop(rich_index);
 
         let mut writer = Writer::new(out);
-        writer
-            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
         let mut root = BytesStart::new("sst");
         let count_s = total_refs.to_string();
@@ -224,9 +224,7 @@ impl SharedStringsBuilder {
             ("count", count_s.as_str()),
             ("uniqueCount", uniq_s.as_str()),
         ]);
-        writer
-            .write_event(Event::Start(root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(root))?;
 
         let mut line = String::with_capacity(256);
         for item in &entries {
@@ -253,9 +251,7 @@ impl SharedStringsBuilder {
                 .map_err(|e| IoError::Xml(e.to_string()))?;
         }
 
-        writer
-            .write_event(Event::End(BytesEnd::new("sst")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("sst")))?;
         Ok(writer.into_inner())
     }
 }
@@ -281,9 +277,7 @@ fn push_t_tag(out: &mut String, text: &str) {
 }
 
 fn write_rich_run<W: Write>(writer: &mut Writer<W>, run: &RichTextRun) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("r")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("r")))?;
 
     let has_props = run.font_family.is_some()
         || run.font_size_pt.is_some()
@@ -294,23 +288,15 @@ fn write_rich_run<W: Write>(writer: &mut Writer<W>, run: &RichTextRun) -> Result
         || run.fg_argb.is_some();
 
     if has_props {
-        writer
-            .write_event(Event::Start(BytesStart::new("rPr")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("rPr")))?;
         if run.bold {
-            writer
-                .write_event(Event::Empty(BytesStart::new("b")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("b")))?;
         }
         if run.italic {
-            writer
-                .write_event(Event::Empty(BytesStart::new("i")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("i")))?;
         }
         if run.strike {
-            writer
-                .write_event(Event::Empty(BytesStart::new("strike")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(BytesStart::new("strike")))?;
         }
         write_underline_tag(writer, run.underline)?;
         if let Some(sz_pt) = run.font_size_pt {
@@ -318,36 +304,26 @@ fn write_rich_run<W: Write>(writer: &mut Writer<W>, run: &RichTextRun) -> Result
                 let mut sz = BytesStart::new("sz");
                 let sz_s = format!("{sz_pt}");
                 sz.push_attribute(("val", sz_s.as_str()));
-                writer
-                    .write_event(Event::Empty(sz))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(sz))?;
             }
         }
         if let Some(argb) = run.fg_argb {
             let mut col = BytesStart::new("color");
             let hex = format!("{argb:08X}");
             col.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(col))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(col))?;
         }
         if let Some(ref fam) = run.font_family {
             let mut rf = BytesStart::new("rFont");
             rf.push_attribute(("val", fam.as_str()));
-            writer
-                .write_event(Event::Empty(rf))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(rf))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("rPr")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("rPr")))?;
     }
 
     write_t_tag(writer, &run.text)?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("r")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("r")))?;
     Ok(())
 }
 
@@ -491,10 +467,8 @@ pub fn extract_unsupported_content(wb: &Workbook) -> UnsupportedContentReport {
         .unwrap_or_default()
 }
 
-/// Clears the recorded [`UnsupportedContentReport`] on an in-memory workbook (for example after
-/// the user confirms overwriting the original `.xlsx`), while preserving all other round-trip
-/// sidecar metadata (`xf0Style`, sheet tab mappings, non-XLDAPR cell metadata).
-pub fn clear_unsupported_content(wb: &mut Workbook) {
+/// Stores the round-trip sidecar again when `edit` returns `true`. Without a readable sidecar nothing changes.
+fn edit_roundtrip_sidecar(wb: &mut Workbook, edit: impl FnOnce(&mut RoundtripSidecar) -> bool) {
     let existing_key = wb
         .unknown_parts
         .raw_zip_entries
@@ -510,15 +484,25 @@ pub fn clear_unsupported_content(wb: &mut Workbook) {
     let Ok(mut sidecar) = decode_roundtrip_sidecar(raw) else {
         return;
     };
-    if !sidecar.unsupported.has_unsupported() {
+    if !edit(&mut sidecar) {
         return;
     }
-    sidecar.unsupported = UnsupportedContentReport::default();
     if let Ok(encoded) = encode_roundtrip_sidecar(&sidecar) {
         wb.unknown_parts
             .raw_zip_entries
             .insert(key, Arc::from(encoded));
     }
+}
+
+/// Clears the recorded [`UnsupportedContentReport`] on an in-memory workbook (for example after
+/// the user confirms overwriting the original `.xlsx`), while preserving all other round-trip
+/// sidecar metadata (`xf0Style`, sheet tab mappings, non-XLDAPR cell metadata).
+pub fn clear_unsupported_content(wb: &mut Workbook) {
+    edit_roundtrip_sidecar(wb, |sidecar| {
+        let had_unsupported = sidecar.unsupported.has_unsupported();
+        sidecar.unsupported = UnsupportedContentReport::default();
+        had_unsupported
+    });
 }
 
 /// Copies the outline flags and any preserved `<sheetProtection>` XML from `from_sheet` to `to_sheet` inside `wb`'s
@@ -527,38 +511,19 @@ pub fn clear_unsupported_content(wb: &mut Workbook) {
 pub fn copy_preserved_sheet_protection(wb: &mut Workbook, from_sheet: SheetId, to_sheet: SheetId) {
     let outline_flags = wb.unknown_parts.outline_flags(from_sheet);
     wb.unknown_parts.set_outline_flags(to_sheet, outline_flags);
-    let existing_key = wb
-        .unknown_parts
-        .raw_zip_entries
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case(INTERNAL_ROUNDTRIP_SIDECAR_PATH))
-        .cloned();
-    let Some(key) = existing_key else {
-        return;
-    };
-    let Some(raw) = wb.unknown_parts.raw_zip_entries.get(&key) else {
-        return;
-    };
-    let Ok(mut sidecar) = decode_roundtrip_sidecar(raw) else {
-        return;
-    };
-    let Some(prot_xml) = sidecar
-        .sheet_protections
-        .iter()
-        .find(|(sid, _)| *sid == from_sheet)
-        .map(|(_, xml)| xml.clone())
-    else {
-        return;
-    };
-    sidecar
-        .sheet_protections
-        .retain(|(sid, _)| *sid != to_sheet);
-    sidecar.sheet_protections.push((to_sheet, prot_xml));
-    if let Ok(encoded) = encode_roundtrip_sidecar(&sidecar) {
-        wb.unknown_parts
-            .raw_zip_entries
-            .insert(key, Arc::from(encoded));
-    }
+    edit_roundtrip_sidecar(wb, |sidecar| {
+        let protections = &mut sidecar.sheet_protections;
+        let Some(prot_xml) = protections
+            .iter()
+            .find(|(sid, _)| *sid == from_sheet)
+            .map(|(_, xml)| xml.clone())
+        else {
+            return false;
+        };
+        protections.retain(|(sid, _)| *sid != to_sheet);
+        protections.push((to_sheet, prot_xml));
+        true
+    });
 }
 
 /// Serializes a [`Workbook`] and its formulas (via [`FormulaExportSource`]) into a valid OpenXML
@@ -1955,9 +1920,7 @@ fn write_workbook_xml(
     }
 
     let mut writer = Writer::new(Vec::with_capacity(1024));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("workbook");
     root.extend_attributes([
@@ -1970,18 +1933,14 @@ fn write_workbook_xml(
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         ),
     ]);
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     // `<workbookPr>`
     let mut wb_pr = BytesStart::new("workbookPr");
     if wb.date_system_1904 {
         wb_pr.push_attribute(("date1904", "1"));
     }
-    writer
-        .write_event(Event::Empty(wb_pr))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(wb_pr))?;
 
     // `<bookViews><workbookView activeTab="..."/></bookViews>`
     let active_tab_idx = sheet_id_to_tab_idx
@@ -1993,23 +1952,15 @@ fn write_workbook_xml(
                 .and_then(|s| sheet_id_to_tab_idx.get(&s.id).copied())
         })
         .unwrap_or(0);
-    writer
-        .write_event(Event::Start(BytesStart::new("bookViews")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("bookViews")))?;
     let mut wv = BytesStart::new("workbookView");
     let at_s = active_tab_idx.to_string();
     wv.push_attribute(("activeTab", at_s.as_str()));
-    writer
-        .write_event(Event::Empty(wv))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("bookViews")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(wv))?;
+    writer.write_event(Event::End(BytesEnd::new("bookViews")))?;
 
     // `<sheets>` (both live worksheets and preserved non-worksheet tabs like Chartsheets!)
-    writer
-        .write_event(Event::Start(BytesStart::new("sheets")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("sheets")))?;
     for tab in final_tabs {
         match tab {
             FinalWorkbookTab::Worksheet {
@@ -2031,9 +1982,7 @@ fn write_workbook_xml(
                     SheetVisibility::VeryHidden => s_elem.push_attribute(("state", "veryHidden")),
                 }
                 s_elem.push_attribute(("r:id", rel_id.as_str()));
-                writer
-                    .write_event(Event::Empty(s_elem))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(s_elem))?;
             }
             FinalWorkbookTab::NonWorksheet {
                 name,
@@ -2052,39 +2001,27 @@ fn write_workbook_xml(
                     s_elem.push_attribute(("state", st.as_str()));
                 }
                 s_elem.push_attribute(("r:id", rel_id.as_str()));
-                writer
-                    .write_event(Event::Empty(s_elem))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(s_elem))?;
             }
         }
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("sheets")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("sheets")))?;
 
     // `<externalReferences>` (strict ECMA-376 position: immediately after `</sheets>`, before `<definedNames>`!)
     if !external_ref_rids.is_empty() {
-        writer
-            .write_event(Event::Start(BytesStart::new("externalReferences")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("externalReferences")))?;
         for rid in external_ref_rids {
             let mut ext_ref = BytesStart::new("externalReference");
             ext_ref.push_attribute(("r:id", *rid));
-            writer
-                .write_event(Event::Empty(ext_ref))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(ext_ref))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("externalReferences")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("externalReferences")))?;
     }
 
     // `<definedNames>`
     let all_dns = collect_export_defined_names(wb, &sheet_id_to_tab_idx);
     if !all_dns.is_empty() {
-        writer
-            .write_event(Event::Start(BytesStart::new("definedNames")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("definedNames")))?;
         for dn in &all_dns {
             let mut elem = BytesStart::new("definedName");
             let clean_dn_name = crate::xlsx::xml_util::strip_illegal_xml10_chars(&dn.name);
@@ -2100,21 +2037,13 @@ fn write_workbook_xml(
                 let clean_comment = crate::xlsx::xml_util::strip_illegal_xml10_chars(comment);
                 elem.push_attribute(("comment", clean_comment.as_ref()));
             }
-            writer
-                .write_event(Event::Start(elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(elem))?;
             let xml_f = ensure_openxml_formula_prefixes(&dn.formula);
             let clean_xml_f = crate::xlsx::xml_util::strip_illegal_xml10_chars(&xml_f);
-            writer
-                .write_event(Event::Text(BytesText::new(&clean_xml_f)))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("definedName")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Text(BytesText::new(&clean_xml_f)))?;
+            writer.write_event(Event::End(BytesEnd::new("definedName")))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("definedNames")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("definedNames")))?;
     }
 
     // Preserved workbook-level `<extLst>` (guaranteed W3C XML Namespace complete!).
@@ -2127,9 +2056,7 @@ fn write_workbook_xml(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("workbook")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("workbook")))?;
     Ok(writer.into_inner())
 }
 
@@ -2294,9 +2221,7 @@ fn write_worksheet_xml_to<W: Write>(
         .unwrap_or(0);
 
     let mut writer = Writer::new(out);
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("worksheet");
     root.extend_attributes([
@@ -2309,23 +2234,17 @@ fn write_worksheet_xml_to<W: Write>(
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
         ),
     ]);
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     // 1. `<sheetPr>` (strict ECMA-376 position #1)
     let outline_flags = wb.unknown_parts.outline_flags(sh.id);
     if sh.tab_color_argb.is_some() || sh.page_setup.use_fit_to_page || outline_flags != 0 {
-        writer
-            .write_event(Event::Start(BytesStart::new("sheetPr")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("sheetPr")))?;
         if let Some(argb) = sh.tab_color_argb {
             let mut tc = BytesStart::new("tabColor");
             let hex = format!("{argb:08X}");
             tc.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(tc))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(tc))?;
         }
         if outline_flags != 0 {
             let mut outline = BytesStart::new("outlinePr");
@@ -2338,37 +2257,27 @@ fn write_worksheet_xml_to<W: Write>(
                     outline.push_attribute((name, value));
                 }
             }
-            writer
-                .write_event(Event::Empty(outline))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(outline))?;
         }
         if sh.page_setup.use_fit_to_page {
             let mut psp = BytesStart::new("pageSetUpPr");
             psp.push_attribute(("fitToPage", "1"));
-            writer
-                .write_event(Event::Empty(psp))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(psp))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("sheetPr")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("sheetPr")))?;
     }
 
     // 2. `<dimension ref="..."/>`
     let dim_ref = match sh.used_visual_bounds() {
-        Some(rect) => format_visual_rect_a1(rect),
+        Some(rect) => format_rect_a1(rect),
         None => "A1".to_string(),
     };
     let mut dim_elem = BytesStart::new("dimension");
     dim_elem.push_attribute(("ref", dim_ref.as_str()));
-    writer
-        .write_event(Event::Empty(dim_elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(dim_elem))?;
 
     // 3. `<sheetViews>` (with optional Freeze Panes `<pane>`)
-    writer
-        .write_event(Event::Start(BytesStart::new("sheetViews")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("sheetViews")))?;
     let mut sv = BytesStart::new("sheetView");
     if !sh.show_gridlines {
         sv.push_attribute(("showGridLines", "0"));
@@ -2381,9 +2290,7 @@ fn write_worksheet_xml_to<W: Write>(
         sv.push_attribute(("tabSelected", "1"));
     }
     if sh.frozen_rows > 0 || sh.frozen_cols > 0 {
-        writer
-            .write_event(Event::Start(sv))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(sv))?;
         let mut pane = BytesStart::new("pane");
         if sh.frozen_cols > 0 {
             let xs = sh.frozen_cols.to_string();
@@ -2405,20 +2312,12 @@ fn write_worksheet_xml_to<W: Write>(
             ("activePane", active_pane),
             ("state", "frozen"),
         ]);
-        writer
-            .write_event(Event::Empty(pane))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("sheetView")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(pane))?;
+        writer.write_event(Event::End(BytesEnd::new("sheetView")))?;
     } else {
-        writer
-            .write_event(Event::Empty(sv))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(sv))?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("sheetViews")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("sheetViews")))?;
 
     // 4. `<sheetFormatPr>`
     let mut sfp = BytesStart::new("sheetFormatPr");
@@ -2436,16 +2335,12 @@ fn write_worksheet_xml_to<W: Write>(
             sfp.push_attribute((name, deepest.to_string().as_str()));
         }
     }
-    writer
-        .write_event(Event::Empty(sfp))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(sfp))?;
 
     // 5. `<cols>` (ONLY emitted when at least one column has custom width / hidden / outline!)
     let col_runs = collect_custom_col_runs(sh, &shut_summaries(&col_groups));
     if !col_runs.is_empty() {
-        writer
-            .write_event(Event::Start(BytesStart::new("cols")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("cols")))?;
         for (min_1b, max_1b, m) in col_runs {
             let mut c_elem = BytesStart::new("col");
             let min_s = min_1b.to_string();
@@ -2469,13 +2364,9 @@ fn write_worksheet_xml_to<W: Write>(
             if m.collapsed {
                 c_elem.push_attribute(("collapsed", "1"));
             }
-            writer
-                .write_event(Event::Empty(c_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(c_elem))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("cols")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("cols")))?;
     }
 
     // 6. `<sheetData>`
@@ -2516,20 +2407,14 @@ fn write_worksheet_xml_to<W: Write>(
         let mut mc_root = BytesStart::new("mergeCells");
         let cnt_s = active_merges.len().to_string();
         mc_root.push_attribute(("count", cnt_s.as_str()));
-        writer
-            .write_event(Event::Start(mc_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(mc_root))?;
         for (_, rect) in active_merges.iter() {
             let mut mc = BytesStart::new("mergeCell");
-            let r_str = format_visual_rect_a1(*rect);
+            let r_str = format_rect_a1(*rect);
             mc.push_attribute(("ref", r_str.as_str()));
-            writer
-                .write_event(Event::Empty(mc))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(mc))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("mergeCells")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("mergeCells")))?;
     }
 
     // 9. `<conditionalFormatting>`, with strictly unique positive priorities as Excel requires.
@@ -2579,15 +2464,11 @@ fn write_worksheet_xml_to<W: Write>(
         let mut dv_root = BytesStart::new("dataValidations");
         let cnt_s = valid_dvs.len().to_string();
         dv_root.push_attribute(("count", cnt_s.as_str()));
-        writer
-            .write_event(Event::Start(dv_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(dv_root))?;
         for (dv, sqref) in valid_dvs {
             write_data_validation_rule(&mut writer, dv, &sqref)?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("dataValidations")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("dataValidations")))?;
     }
 
     // 11. `<hyperlinks>` (preserving existing sheet `.rels` and pruning orphan `.rels` when the
@@ -2604,9 +2485,7 @@ fn write_worksheet_xml_to<W: Write>(
     let mut added_hlink_rels = false;
 
     if !hyperlinks_to_write.is_empty() {
-        writer
-            .write_event(Event::Start(BytesStart::new("hyperlinks")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("hyperlinks")))?;
         for (vr, vc, hl) in &hyperlinks_to_write {
             let mut h_elem = BytesStart::new("hyperlink");
             let a1 = format_a1(*vr, *vc, false, false);
@@ -2643,13 +2522,9 @@ fn write_worksheet_xml_to<W: Write>(
                 let clean_disp = crate::xlsx::xml_util::strip_illegal_xml10_chars(disp);
                 h_elem.push_attribute(("display", clean_disp.as_ref()));
             }
-            writer
-                .write_event(Event::Empty(h_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(h_elem))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("hyperlinks")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("hyperlinks")))?;
     }
 
     // 12. `<printOptions>`
@@ -2672,9 +2547,7 @@ fn write_worksheet_xml_to<W: Write>(
         if ps.center_vertically {
             po.push_attribute(("verticalCentered", "1"));
         }
-        writer
-            .write_event(Event::Empty(po))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(po))?;
     }
 
     // 13. `<pageMargins>`
@@ -2695,9 +2568,7 @@ fn write_worksheet_xml_to<W: Write>(
             ("header", h.as_str()),
             ("footer", f.as_str()),
         ]);
-        writer
-            .write_event(Event::Empty(pm))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(pm))?;
     }
 
     // 14. `<pageSetup>`
@@ -2730,9 +2601,7 @@ fn write_worksheet_xml_to<W: Write>(
         if ps.black_and_white {
             p_elem.push_attribute(("blackAndWhite", "1"));
         }
-        writer
-            .write_event(Event::Empty(p_elem))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(p_elem))?;
     }
 
     // 15. `<headerFooter>`
@@ -2751,9 +2620,7 @@ fn write_worksheet_xml_to<W: Write>(
         if hf.different_first {
             hf_elem.push_attribute(("differentFirst", "1"));
         }
-        writer
-            .write_event(Event::Start(hf_elem))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(hf_elem))?;
         for (tag, val_opt) in [
             ("oddHeader", &hf.odd_header),
             ("oddFooter", &hf.odd_footer),
@@ -2763,21 +2630,13 @@ fn write_worksheet_xml_to<W: Write>(
             ("firstFooter", &hf.first_footer),
         ] {
             if let Some(txt) = val_opt {
-                writer
-                    .write_event(Event::Start(BytesStart::new(tag)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Start(BytesStart::new(tag)))?;
                 let clean_txt = crate::xlsx::xml_util::strip_illegal_xml10_chars(txt);
-                writer
-                    .write_event(Event::Text(BytesText::new(&clean_txt)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new(tag)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Text(BytesText::new(&clean_txt)))?;
+                writer.write_event(Event::End(BytesEnd::new(tag)))?;
             }
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("headerFooter")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("headerFooter")))?;
     }
 
     // 16 & 17. `<rowBreaks>` and `<colBreaks>`
@@ -2809,18 +2668,14 @@ fn write_worksheet_xml_to<W: Write>(
         if r.rel_type == REL_TYPE_DRAWING || r.rel_type == REL_TYPE_DRAWING_STRICT {
             let mut d = BytesStart::new("drawing");
             d.push_attribute(("r:id", r.id.as_str()));
-            writer
-                .write_event(Event::Empty(d))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(d))?;
         }
     }
     for r in existing_sh_rels {
         if r.rel_type == REL_TYPE_VML_DRAWING {
             let mut ld = BytesStart::new("legacyDrawing");
             ld.push_attribute(("r:id", r.id.as_str()));
-            writer
-                .write_event(Event::Empty(ld))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(ld))?;
         }
     }
     let table_rels: Vec<&OpcRelationship> = existing_sh_rels
@@ -2831,19 +2686,13 @@ fn write_worksheet_xml_to<W: Write>(
         let mut tp_root = BytesStart::new("tableParts");
         let cnt = table_rels.len().to_string();
         tp_root.push_attribute(("count", cnt.as_str()));
-        writer
-            .write_event(Event::Start(tp_root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(tp_root))?;
         for tr in table_rels {
             let mut tp = BytesStart::new("tablePart");
             tp.push_attribute(("r:id", tr.id.as_str()));
-            writer
-                .write_event(Event::Empty(tp))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(tp))?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("tableParts")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("tableParts")))?;
     }
 
     // 21. Worksheet-level `<extLst>` (merges generated x14:conditionalFormattings DataBars with
@@ -2858,9 +2707,7 @@ fn write_worksheet_xml_to<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("worksheet")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("worksheet")))?;
 
     let rels_update = if added_hlink_rels || had_old_hlink_rels {
         if final_sh_rels.is_empty() {
@@ -3065,9 +2912,7 @@ fn write_sheet_data_section<W: Write>(
         }
     }
 
-    writer
-        .write_event(Event::Start(BytesStart::new("sheetData")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("sheetData")))?;
 
     // Visit ONLY populated / custom-metric / preserved-metadata rows (`O(pop log pop)` instead of
     // iterating `1,048,576` empty rows on sparse workbooks!).
@@ -3357,31 +3202,17 @@ fn write_sheet_data_section<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("sheetData")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("sheetData")))?;
 
     let _ = StyleId::DEFAULT;
     Ok(())
-}
-
-fn format_visual_rect_a1(rect: VisualRect) -> String {
-    if rect.is_single_cell() {
-        format_a1(rect.top_row, rect.left_col, false, false)
-    } else {
-        format!(
-            "{}:{}",
-            format_a1(rect.top_row, rect.left_col, false, false),
-            format_a1(rect.bottom_row, rect.right_col, false, false)
-        )
-    }
 }
 
 fn format_sqref(ranges: &[StableRange], sh: &SheetStore) -> Option<String> {
     let mut parts = Vec::with_capacity(ranges.len());
     for r in ranges {
         if let Some(rect) = resolve_stable_range(r, &sh.rows, &sh.cols) {
-            parts.push(format_visual_rect_a1(rect));
+            parts.push(format_rect_a1(rect));
         }
     }
     if parts.is_empty() {
@@ -3400,7 +3231,7 @@ fn write_auto_filter_section<W: Write>(
     filter_color_dxf_map: &HashMap<(usize, ColId), u32>,
 ) -> Result<(), IoError> {
     let mut af_elem = BytesStart::new("autoFilter");
-    let ref_s = format_visual_rect_a1(rect);
+    let ref_s = format_rect_a1(rect);
     af_elem.push_attribute(("ref", ref_s.as_str()));
 
     if af.column_filters.is_empty() && af.sort_specs.is_empty() {
@@ -3409,9 +3240,7 @@ fn write_auto_filter_section<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()));
     }
 
-    writer
-        .write_event(Event::Start(af_elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(af_elem))?;
 
     for cf in &af.column_filters {
         let Some(vcol) = sh.cols.index_of(cf.col) else {
@@ -3423,44 +3252,32 @@ fn write_auto_filter_section<W: Write>(
         let rel_col = (vcol - rect.left_col).to_string();
         let mut fc = BytesStart::new("filterColumn");
         fc.push_attribute(("colId", rel_col.as_str()));
-        writer
-            .write_event(Event::Start(fc))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(fc))?;
         let color_dxf_id = filter_color_dxf_map.get(&(sheet_idx, cf.col)).copied();
         write_column_filter(writer, &cf.kind, color_dxf_id)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("filterColumn")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("filterColumn")))?;
     }
 
     if !af.sort_specs.is_empty() {
         let mut ss = BytesStart::new("sortState");
         ss.push_attribute(("ref", ref_s.as_str()));
-        writer
-            .write_event(Event::Start(ss))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(ss))?;
         for sp in &af.sort_specs {
             if let Some(vcol) = sh.cols.index_of(sp.col) {
                 let col_rect = VisualRect::normalized(rect.top_row, vcol, rect.bottom_row, vcol);
-                let col_ref = format_visual_rect_a1(col_rect);
+                let col_ref = format_rect_a1(col_rect);
                 let mut sc = BytesStart::new("sortCondition");
                 if sp.order == SortOrder::Descending {
                     sc.push_attribute(("descending", "1"));
                 }
                 sc.push_attribute(("ref", col_ref.as_str()));
-                writer
-                    .write_event(Event::Empty(sc))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(sc))?;
             }
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("sortState")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("sortState")))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("autoFilter")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("autoFilter")))?;
     Ok(())
 }
 
@@ -3577,9 +3394,7 @@ fn write_column_filter<W: Write>(
                 Event::End(BytesEnd::new("mc:Choice")),
                 Event::End(BytesEnd::new("mc:AlternateContent")),
             ] {
-                writer
-                    .write_event(event)
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(event)?;
             }
             return Ok(());
         }
@@ -3601,9 +3416,7 @@ fn write_column_filter<W: Write>(
         .chain(items.into_iter().map(Event::Empty))
         .chain(std::iter::once(Event::End(end)));
     for event in events {
-        writer
-            .write_event(event)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(event)?;
     }
     Ok(())
 }
@@ -3736,39 +3549,23 @@ fn write_data_validation_rule<W: Write>(
             .map_err(|e| IoError::Xml(e.to_string()));
     }
 
-    writer
-        .write_event(Event::Start(elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(elem))?;
 
-    writer
-        .write_event(Event::Start(BytesStart::new("formula1")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("formula1")))?;
     let f1_xml = ensure_openxml_formula_prefixes(f1);
     let clean_f1 = crate::xlsx::xml_util::strip_illegal_xml10_chars(&f1_xml);
-    writer
-        .write_event(Event::Text(BytesText::new(&clean_f1)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("formula1")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Text(BytesText::new(&clean_f1)))?;
+    writer.write_event(Event::End(BytesEnd::new("formula1")))?;
 
     if let Some(f2_raw) = f2 {
-        writer
-            .write_event(Event::Start(BytesStart::new("formula2")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(BytesStart::new("formula2")))?;
         let f2_xml = ensure_openxml_formula_prefixes(f2_raw);
         let clean_f2 = crate::xlsx::xml_util::strip_illegal_xml10_chars(&f2_xml);
-        writer
-            .write_event(Event::Text(BytesText::new(&clean_f2)))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        writer
-            .write_event(Event::End(BytesEnd::new("formula2")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Text(BytesText::new(&clean_f2)))?;
+        writer.write_event(Event::End(BytesEnd::new("formula2")))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("dataValidation")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("dataValidation")))?;
     Ok(())
 }
 
@@ -3786,9 +3583,7 @@ fn write_conditional_format_rule<W: Write>(
 ) -> Result<(), IoError> {
     let mut cf_root = BytesStart::new("conditionalFormatting");
     cf_root.push_attribute(("sqref", sqref));
-    writer
-        .write_event(Event::Start(cf_root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cf_root))?;
 
     let mut r_elem = BytesStart::new("cfRule");
     let prio_s = priority.to_string();
@@ -3816,9 +3611,7 @@ fn write_conditional_format_rule<W: Write>(
                 let clean_v = crate::xlsx::xml_util::strip_illegal_xml10_chars(value);
                 r_elem.push_attribute((*name, clean_v.as_ref()));
             }
-            writer
-                .write_event(Event::Start(r_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(r_elem))?;
             match &rule.kind {
                 ConditionalFormatKind::CellValue {
                     formula1, formula2, ..
@@ -3834,18 +3627,12 @@ fn write_conditional_format_rule<W: Write>(
                     }
                 }
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("cfRule")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("cfRule")))?;
         }
         ConditionalFormatKind::ColorScale { min, mid, max } => {
             r_elem.extend_attributes([("type", "colorScale"), ("priority", prio_s.as_str())]);
-            writer
-                .write_event(Event::Start(r_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("colorScale")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(r_elem))?;
+            writer.write_event(Event::Start(BytesStart::new("colorScale")))?;
             write_cfvo_tag(writer, &min.0, None)?;
             if let Some(m) = mid {
                 write_cfvo_tag(writer, &m.0, None)?;
@@ -3859,16 +3646,10 @@ fn write_conditional_format_rule<W: Write>(
                 let mut col = BytesStart::new("color");
                 let hex = format!("{argb:08X}");
                 col.push_attribute(("rgb", hex.as_str()));
-                writer
-                    .write_event(Event::Empty(col))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(col))?;
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("colorScale")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("cfRule")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("colorScale")))?;
+            writer.write_event(Event::End(BytesEnd::new("cfRule")))?;
         }
         ConditionalFormatKind::DataBar {
             min,
@@ -3879,27 +3660,19 @@ fn write_conditional_format_rule<W: Write>(
             show_value,
         } => {
             r_elem.extend_attributes([("type", "dataBar"), ("priority", prio_s.as_str())]);
-            writer
-                .write_event(Event::Start(r_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(r_elem))?;
             let mut db = BytesStart::new("dataBar");
             if !*show_value {
                 db.push_attribute(("showValue", "0"));
             }
-            writer
-                .write_event(Event::Start(db))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(db))?;
             write_cfvo_tag(writer, min, None)?;
             write_cfvo_tag(writer, max, None)?;
             let mut col = BytesStart::new("color");
             let hex = format!("{fill_argb:08X}");
             col.push_attribute(("rgb", hex.as_str()));
-            writer
-                .write_event(Event::Empty(col))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("dataBar")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(col))?;
+            writer.write_event(Event::End(BytesEnd::new("dataBar")))?;
             if crate::xlsx::x14_cf::databar_needs_x14(
                 *border_argb,
                 *negative_fill_argb,
@@ -3921,9 +3694,7 @@ fn write_conditional_format_rule<W: Write>(
                 )?;
                 x14_cf_fragments.push(frag);
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("cfRule")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("cfRule")))?;
         }
         ConditionalFormatKind::IconSet {
             kind,
@@ -3932,9 +3703,7 @@ fn write_conditional_format_rule<W: Write>(
             show_value,
         } => {
             r_elem.extend_attributes([("type", "iconSet"), ("priority", prio_s.as_str())]);
-            writer
-                .write_event(Event::Start(r_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(r_elem))?;
             let mut is_elem = BytesStart::new("iconSet");
             is_elem.push_attribute(("iconSet", kind.name()));
             if !*show_value {
@@ -3943,9 +3712,7 @@ fn write_conditional_format_rule<W: Write>(
             if *reverse {
                 is_elem.push_attribute(("reverse", "1"));
             }
-            writer
-                .write_event(Event::Start(is_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(is_elem))?;
             let required_count = match kind {
                 IconSetKind::Arrows3
                 | IconSetKind::TrafficLights3
@@ -3970,18 +3737,12 @@ fn write_conditional_format_rule<W: Write>(
                     }
                 }
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("iconSet")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("cfRule")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("iconSet")))?;
+            writer.write_event(Event::End(BytesEnd::new("cfRule")))?;
         }
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("conditionalFormatting")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("conditionalFormatting")))?;
     Ok(())
 }
 
@@ -4054,17 +3815,11 @@ fn highlight_rule_attributes(
 }
 
 fn write_cf_formula_child<W: Write>(writer: &mut Writer<W>, f: &str) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("formula")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("formula")))?;
     let xml_f = ensure_openxml_formula_prefixes(f);
     let clean_f = crate::xlsx::xml_util::strip_illegal_xml10_chars(&xml_f);
-    writer
-        .write_event(Event::Text(BytesText::new(&clean_f)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("formula")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Text(BytesText::new(&clean_f)))?;
+    writer.write_event(Event::End(BytesEnd::new("formula")))?;
     Ok(())
 }
 
@@ -4115,9 +3870,7 @@ fn write_breaks_section<W: Write>(
         ("count", cnt.as_str()),
         ("manualBreakCount", cnt.as_str()),
     ]);
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
     let max_s = max_orth.to_string();
     for &b in breaks_1based {
         let mut brk = BytesStart::new("brk");
@@ -4127,13 +3880,9 @@ fn write_breaks_section<W: Write>(
             ("max", max_s.as_str()),
             ("man", "1"),
         ]);
-        writer
-            .write_event(Event::Empty(brk))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(brk))?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new(tag)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new(tag)))?;
     Ok(())
 }
 
@@ -4160,10 +3909,7 @@ fn build_or_merge_content_types_xml<'a>(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader
-                .read_event_into(&mut buf)
-                .map_err(|e| IoError::Xml(e.to_string()))?
-            {
+            match reader.read_event_into(&mut buf)? {
                 Event::Start(e) => {
                     if e.local_name().as_ref() != "Types" {
                         collect_ct_tag(&e, &mut defaults, &mut overrides)?;
@@ -4244,37 +3990,27 @@ fn build_or_merge_content_types_xml<'a>(
     let mut writer = Writer::new(Vec::with_capacity(
         256 + (defaults.len() + overrides.len()) * 110,
     ));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("Types");
     root.push_attribute((
         "xmlns",
         "http://schemas.openxmlformats.org/package/2006/content-types",
     ));
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     for (ext, ct) in &defaults {
         let mut d = BytesStart::new("Default");
         d.extend_attributes([("Extension", ext.as_str()), ("ContentType", ct.as_str())]);
-        writer
-            .write_event(Event::Empty(d))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(d))?;
     }
     for (part, ct) in &overrides {
         let mut ov = BytesStart::new("Override");
         ov.extend_attributes([("PartName", part.as_str()), ("ContentType", ct.as_str())]);
-        writer
-            .write_event(Event::Empty(ov))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(ov))?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("Types")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("Types")))?;
     Ok(writer.into_inner())
 }
 
@@ -4393,10 +4129,7 @@ fn scan_orig_table_meta(orig_xml: &[u8]) -> Result<OrigTableMeta, IoError> {
     let mut col_names = Vec::new();
     loop {
         sbuf.clear();
-        match scan
-            .read_event_into(&mut sbuf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match scan.read_event_into(&mut sbuf)? {
             Event::Start(e) => {
                 let local = e.local_name();
                 if local.as_ref() == "table" && table_id.is_none() {
@@ -4431,10 +4164,6 @@ fn scan_orig_table_meta(orig_xml: &[u8]) -> Result<OrigTableMeta, IoError> {
         table_name,
         col_names,
     })
-}
-
-fn dedupe_table_col_name(desired: &str, reserved: &[String]) -> String {
-    rspreadsheet_model::dedupe_table_col_name(desired, reserved)
 }
 
 fn unescape_table_col_token(raw: &str) -> String {
@@ -4563,18 +4292,7 @@ fn rewrite_structured_formula_column_names(
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_quoted(bytes, i, b'"');
             out.push_str(&formula[start..i]);
             continue;
         }
@@ -4582,18 +4300,7 @@ fn rewrite_structured_formula_column_names(
         // Single-quoted worksheet / external-workbook names (`'Report [Gia]'!A1`): copy verbatim.
         if bytes[i] == b'\'' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_quoted(bytes, i, b'\'');
             out.push_str(&formula[start..i]);
             continue;
         }
@@ -4746,11 +4453,11 @@ fn rewrite_table_column_xml(
     let clean_nm = new_name.map(crate::xlsx::xml_util::strip_illegal_xml10_chars);
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
         match &ev {
-            Event::Start(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
+            Event::Start(e) | Event::Empty(e)
+                if !patched_root && e.local_name().as_ref() == "tableColumn" =>
+            {
                 patched_root = true;
                 if let Some(ref clean_nm) = clean_nm {
                     let mut out = BytesStart::new(e.name().as_ref().to_string());
@@ -4767,39 +4474,12 @@ fn rewrite_table_column_xml(
                     if !saw_name {
                         out.push_attribute(("name", clean_nm.as_ref()));
                     }
-                    writer
-                        .write_event(Event::Start(out))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(match ev {
+                        Event::Empty(_) => Event::Empty(out),
+                        _ => Event::Start(out),
+                    })?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                }
-            }
-            Event::Empty(e) if !patched_root && e.local_name().as_ref() == "tableColumn" => {
-                patched_root = true;
-                if let Some(ref clean_nm) = clean_nm {
-                    let mut out = BytesStart::new(e.name().as_ref().to_string());
-                    let mut saw_name = false;
-                    for attr_res in e.attributes().with_checks(false) {
-                        let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
-                        if attr.key.local_name().as_ref() == "name" {
-                            out.push_attribute((attr.key.as_ref(), clean_nm.as_ref()));
-                            saw_name = true;
-                        } else {
-                            out.push_attribute((attr.key.as_ref(), attr.value.as_ref()));
-                        }
-                    }
-                    if !saw_name {
-                        out.push_attribute(("name", clean_nm.as_ref()));
-                    }
-                    writer
-                        .write_event(Event::Empty(out))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Start(e)
@@ -4818,21 +4498,13 @@ fn rewrite_table_column_xml(
                     col_renames,
                 );
                 let clean_f = crate::xlsx::xml_util::strip_illegal_xml10_chars(&rewritten);
-                writer
-                    .write_event(Event::Start(start_owned))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(clean_f.as_ref())))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new(end_name)))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Start(start_owned))?;
+                writer.write_event(Event::Text(BytesText::new(clean_f.as_ref())))?;
+                writer.write_event(Event::End(BytesEnd::new(end_name)))?;
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }
@@ -5210,13 +4882,11 @@ fn synthesize_table_xml(
     }
 
     let mut writer = Writer::new(Vec::with_capacity(512));
-    writer
-        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
 
     let mut root = BytesStart::new("table");
     let id_s = xml_table_id.to_string();
-    let ref_s = format_visual_rect_a1(rect);
+    let ref_s = format_rect_a1(rect);
     let clean_name = crate::xlsx::xml_util::strip_illegal_xml10_chars(table_name);
     root.extend_attributes([
         (
@@ -5238,9 +4908,7 @@ fn synthesize_table_xml(
     } else {
         root.push_attribute(("totalsRowShown", "0"));
     }
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     if table.header_row_count > 0 {
         let af_rect = VisualRect {
@@ -5252,20 +4920,16 @@ fn synthesize_table_xml(
                 .max(rect.top_row),
             right_col: rect.right_col,
         };
-        let af_s = format_visual_rect_a1(af_rect);
+        let af_s = format_rect_a1(af_rect);
         let mut af = BytesStart::new("autoFilter");
         af.push_attribute(("ref", af_s.as_str()));
-        writer
-            .write_event(Event::Empty(af))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(af))?;
     }
 
     let mut cols_elem = BytesStart::new("tableColumns");
     let count_s = resolved_cols.len().to_string();
     cols_elem.push_attribute(("count", count_s.as_str()));
-    writer
-        .write_event(Event::Start(cols_elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cols_elem))?;
 
     for (idx, &(_, cid, ref col_name)) in resolved_cols.iter().enumerate() {
         let col_def = table.columns.iter().find(|c| c.col == cid);
@@ -5318,44 +4982,24 @@ fn synthesize_table_xml(
         };
 
         if calc_formula.is_none() && totals_formula.is_none() {
-            writer
-                .write_event(Event::Empty(col_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(col_elem))?;
         } else {
-            writer
-                .write_event(Event::Start(col_elem))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(col_elem))?;
             if let Some(ref cf) = calc_formula {
-                writer
-                    .write_event(Event::Start(BytesStart::new("calculatedColumnFormula")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(cf)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("calculatedColumnFormula")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Start(BytesStart::new("calculatedColumnFormula")))?;
+                writer.write_event(Event::Text(BytesText::new(cf)))?;
+                writer.write_event(Event::End(BytesEnd::new("calculatedColumnFormula")))?;
             }
             if let Some(ref tf) = totals_formula {
-                writer
-                    .write_event(Event::Start(BytesStart::new("totalsRowFormula")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::Text(BytesText::new(tf)))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
-                writer
-                    .write_event(Event::End(BytesEnd::new("totalsRowFormula")))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Start(BytesStart::new("totalsRowFormula")))?;
+                writer.write_event(Event::Text(BytesText::new(tf)))?;
+                writer.write_event(Event::End(BytesEnd::new("totalsRowFormula")))?;
             }
-            writer
-                .write_event(Event::End(BytesEnd::new("tableColumn")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::End(BytesEnd::new("tableColumn")))?;
         }
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("tableColumns")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("tableColumns")))?;
 
     let mut style_elem = BytesStart::new("tableStyleInfo");
     let clean_style_name = table
@@ -5384,13 +5028,9 @@ fn synthesize_table_xml(
             if table.style_info.show_column_stripes { "1" } else { "0" },
         ),
     ]);
-    writer
-        .write_event(Event::Empty(style_elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(style_elem))?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("table")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("table")))?;
 
     Ok((writer.into_inner(), header_overrides))
 }
@@ -5431,10 +5071,7 @@ fn rewrite_table_xml(
         let mut in_cols = false;
         loop {
             sbuf.clear();
-            match scan
-                .read_event_into(&mut sbuf)
-                .map_err(|e| IoError::Xml(e.to_string()))?
-            {
+            match scan.read_event_into(&mut sbuf)? {
                 Event::Start(e) => {
                     if e.local_name().as_ref() == "tableColumns" {
                         in_cols = true;
@@ -5466,9 +5103,9 @@ fn rewrite_table_xml(
         }
     }
 
-    let new_ref_str = format_visual_rect_a1(new_rect);
+    let new_ref_str = format_rect_a1(new_rect);
     let new_af_str = new_af_rect
-        .map(format_visual_rect_a1)
+        .map(format_rect_a1)
         .unwrap_or_else(|| new_ref_str.clone());
 
     let mut reader = Reader::from_reader(orig_xml);
@@ -5479,9 +5116,7 @@ fn rewrite_table_xml(
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
         match &ev {
             Event::Start(e) => {
                 let cur_depth = depth;
@@ -5490,15 +5125,11 @@ fn rewrite_table_xml(
                 match local.as_ref() {
                     "table" if cur_depth == 0 => {
                         let rewritten = rewrite_table_root_attrs(e, &new_ref_str, clear_totals_row)?;
-                        writer
-                            .write_event(Event::Start(rewritten))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Start(rewritten))?;
                     }
                     "autoFilter" if cur_depth == 1 => {
                         let rewritten = rewrite_ref_attr_only(e, &new_af_str)?;
-                        writer
-                            .write_event(Event::Start(rewritten))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Start(rewritten))?;
                     }
                     "tableColumns" if cur_depth == 1 && col_plan.is_some() => {
                         let plan = col_plan.unwrap_or(&[]);
@@ -5515,9 +5146,7 @@ fn rewrite_table_xml(
                         depth -= 1;
                     }
                     _ => {
-                        writer
-                            .write_event(ev.borrow())
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(ev.borrow())?;
                     }
                 }
             }
@@ -5526,34 +5155,24 @@ fn rewrite_table_xml(
                 match local.as_ref() {
                     "table" if depth == 0 => {
                         let rewritten = rewrite_table_root_attrs(e, &new_ref_str, clear_totals_row)?;
-                        writer
-                            .write_event(Event::Empty(rewritten))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Empty(rewritten))?;
                     }
                     "autoFilter" if depth == 1 => {
                         let rewritten = rewrite_ref_attr_only(e, &new_af_str)?;
-                        writer
-                            .write_event(Event::Empty(rewritten))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Empty(rewritten))?;
                     }
                     _ => {
-                        writer
-                            .write_event(ev.borrow())
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(ev.borrow())?;
                     }
                 }
             }
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }
@@ -5634,9 +5253,7 @@ fn write_rewritten_table_columns(
     if !saw_count {
         root.push_attribute(("count", cnt_str.as_str()));
     }
-    writer
-        .write_event(Event::Start(root))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(root))?;
 
     for item in plan {
         match item {
@@ -5673,15 +5290,11 @@ fn write_rewritten_table_columns(
                     ("id", id_s.as_str()),
                     ("name", clean_nm.as_ref()),
                 ]);
-                writer
-                    .write_event(Event::Empty(col_elem))
-                    .map_err(|e| IoError::Xml(e.to_string()))?;
+                writer.write_event(Event::Empty(col_elem))?;
             }
         }
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new(tag_name)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new(tag_name)))?;
     Ok(())
 }

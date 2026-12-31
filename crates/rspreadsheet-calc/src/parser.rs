@@ -1945,31 +1945,7 @@ impl<'a> Parser<'a> {
 
                 // Case 5: Single cell reference (`A1`, `$C$10`, `XFD1048576`)
                 if let Some((vr, vc, abs_r, abs_c)) = parse_a1_cell(&raw_ident) {
-                    let target_sheet = self.wb.sheet(self.owner_sheet);
-                    let row = BoundAxis::bind_on_axis(
-                        target_sheet.map(|s| &s.rows),
-                        vr,
-                        abs_r,
-                        EXCEL_MAX_ROWS,
-                    );
-                    let col = BoundAxis::bind_on_axis(
-                        target_sheet.map(|s| &s.cols),
-                        vc,
-                        abs_c,
-                        EXCEL_MAX_COLS,
-                    );
-                    let spill_range = if self.peek().kind == TokenKind::Hash {
-                        self.bump();
-                        true
-                    } else {
-                        false
-                    };
-                    return Ok(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
-                        sheet: BoundSheet::Current,
-                        row,
-                        col,
-                        spill_range,
-                    })));
+                    return Ok(self.bind_cell_ref(BoundSheet::Current, vr, vc, abs_r, abs_c));
                 }
 
                 // Case 6: Defined name or eta-reduced function name
@@ -2048,31 +2024,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if let Some((vr, vc, abs_r, abs_c)) = parse_a1_cell(&ident) {
-                    let target_sheet = self.resolve_sheet_store(&bound_sheet);
-                    let row = BoundAxis::bind_on_axis(
-                        target_sheet.map(|s| &s.rows),
-                        vr,
-                        abs_r,
-                        EXCEL_MAX_ROWS,
-                    );
-                    let col = BoundAxis::bind_on_axis(
-                        target_sheet.map(|s| &s.cols),
-                        vc,
-                        abs_c,
-                        EXCEL_MAX_COLS,
-                    );
-                    let spill_range = if self.peek().kind == TokenKind::Hash {
-                        self.bump();
-                        true
-                    } else {
-                        false
-                    };
-                    return Ok(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
-                        sheet: bound_sheet,
-                        row,
-                        col,
-                        spill_range,
-                    })));
+                    return Ok(self.bind_cell_ref(bound_sheet, vr, vc, abs_r, abs_c));
                 }
                 // Sheet-scoped external defined name (`[1]Sheet1!ExtPrice`, `'[2]Sheet 1'!RateTable`).
                 if matches!(bound_sheet, BoundSheet::External(_))
@@ -2473,6 +2425,41 @@ impl<'a> Parser<'a> {
         } else {
             BoundSheet::Named(raw_unquoted.into())
         }
+    }
+
+    fn bind_cell_ref(
+        &mut self,
+        sheet: BoundSheet,
+        vr: u32,
+        vc: u32,
+        abs_r: bool,
+        abs_c: bool,
+    ) -> ExprAst {
+        let target_sheet = self.resolve_sheet_store(&sheet);
+        let row = BoundAxis::bind_on_axis(
+            target_sheet.map(|s| &s.rows),
+            vr,
+            abs_r,
+            EXCEL_MAX_ROWS,
+        );
+        let col = BoundAxis::bind_on_axis(
+            target_sheet.map(|s| &s.cols),
+            vc,
+            abs_c,
+            EXCEL_MAX_COLS,
+        );
+        let spill_range = if self.peek().kind == TokenKind::Hash {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
+            sheet,
+            row,
+            col,
+            spill_range,
+        }))
     }
 
     fn resolve_sheet_store(&self, sheet: &BoundSheet) -> Option<&'a SheetStore> {

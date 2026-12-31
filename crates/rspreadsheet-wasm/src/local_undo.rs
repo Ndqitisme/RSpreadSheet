@@ -48,6 +48,45 @@ pub(crate) struct DeletedCellSnapshot {
     pub extra: Option<CellExtra>,
 }
 
+/// Parts of a sheet that refer to its rows and columns and change when some of them are deleted.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct SheetFeatures {
+    page_setup: PageSetup,
+    merges: Vec<MergedRegion>,
+    auto_filter: Option<AutoFilterState>,
+    conditional_formats: Vec<ConditionalFormatRule>,
+    data_validations: Vec<DataValidationRule>,
+    tables: Vec<TableDef>,
+    drawings: Vec<SheetDrawing>,
+}
+
+impl SheetFeatures {
+    pub(crate) fn of(store: &SheetStore) -> Self {
+        Self {
+            page_setup: store.page_setup.clone(),
+            merges: store.merges.clone(),
+            auto_filter: store.auto_filter.clone(),
+            conditional_formats: store.conditional_formats.clone(),
+            data_validations: store.data_validations.clone(),
+            tables: store.tables.clone(),
+            drawings: store.drawings.clone(),
+        }
+    }
+
+    pub(crate) fn restore(self, store: &mut SheetStore) {
+        store.page_setup = self.page_setup;
+        store.merges.clear();
+        for merge in self.merges {
+            let _ = store.add_merge(merge);
+        }
+        store.auto_filter = self.auto_filter;
+        store.conditional_formats = self.conditional_formats;
+        store.data_validations = self.data_validations;
+        store.tables = self.tables;
+        store.drawings = self.drawings;
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct DeletedRowsSnapshot {
     pub sheet: SheetId,
@@ -58,13 +97,7 @@ pub(crate) struct DeletedRowsSnapshot {
     pub cells: Vec<DeletedCellSnapshot>,
     pub pre_shrink_asts: Vec<(CellCoord, Arc<ExprAst>)>,
     pub prev_anchored_asts: Vec<(CellCoord, Option<ExprAst>)>,
-    pub page_setup: PageSetup,
-    pub merges: Vec<MergedRegion>,
-    pub auto_filter: Option<AutoFilterState>,
-    pub conditional_formats: Vec<ConditionalFormatRule>,
-    pub data_validations: Vec<DataValidationRule>,
-    pub tables: Vec<TableDef>,
-    pub drawings: Vec<SheetDrawing>,
+    pub features: SheetFeatures,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -77,13 +110,7 @@ pub(crate) struct DeletedColsSnapshot {
     pub cells: Vec<DeletedCellSnapshot>,
     pub pre_shrink_asts: Vec<(CellCoord, Arc<ExprAst>)>,
     pub prev_anchored_asts: Vec<(CellCoord, Option<ExprAst>)>,
-    pub page_setup: PageSetup,
-    pub merges: Vec<MergedRegion>,
-    pub auto_filter: Option<AutoFilterState>,
-    pub conditional_formats: Vec<ConditionalFormatRule>,
-    pub data_validations: Vec<DataValidationRule>,
-    pub tables: Vec<TableDef>,
-    pub drawings: Vec<SheetDrawing>,
+    pub features: SheetFeatures,
 }
 
 #[derive(Clone, PartialEq, Debug)]

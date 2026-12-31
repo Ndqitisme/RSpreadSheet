@@ -299,11 +299,6 @@ impl LocaleId {
         }
     }
 
-    /// Whether this locale uses right-to-left script direction.
-    pub const fn is_rtl(self) -> bool {
-        matches!(self, Self::ArSa | Self::UrPk | Self::FaIr | Self::HeIl)
-    }
-
     /// Whether this locale prefers year-first date order (`yyyy/m/d` or `yyyy-mm-dd`).
     pub const fn is_ymd_date(self) -> bool {
         matches!(

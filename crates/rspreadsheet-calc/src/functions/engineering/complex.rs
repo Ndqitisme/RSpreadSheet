@@ -325,14 +325,8 @@ pub(super) fn fn_complex(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if !(2..=3).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let re = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let im = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let re = or_error!(arg_num_no_bool(session, &args[0]));
+    let im = or_error!(arg_num_no_bool(session, &args[1]));
     let suffix = match args.get(2) {
         None | Some(EvalValue::Omitted) => Suffix::I,
         Some(v) => match session.to_scalar(v) {
@@ -350,10 +344,7 @@ pub(super) fn fn_imabs(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     finite_or_num(z.re.hypot(z.im))
 }
 
@@ -381,10 +372,7 @@ pub(super) fn fn_imargument(session: &mut EvalSession<'_>, args: &[EvalValue]) -
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     if z.re == 0.0 && z.im == 0.0 {
         return EvalValue::error(CellError::Div0);
     }
@@ -395,10 +383,7 @@ pub(super) fn fn_imconjugate(session: &mut EvalSession<'_>, args: &[EvalValue]) 
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     format_complex(z.re, -z.im, z.resolved_suffix())
 }
 
@@ -406,10 +391,7 @@ pub(super) fn fn_imsum(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let (items, suffix) = match collect_variadic_complex(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (items, suffix) = or_error!(collect_variadic_complex(session, args));
     let mut re = 0.0;
     let mut im = 0.0;
     for z in items {
@@ -423,18 +405,9 @@ pub(super) fn fn_imsub(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let z1 = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
-    let z2 = match arg_complex(session, &args[1]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
-    let suffix = match merge_suffix(z1.suffix, z2.suffix) {
-        Ok(s) => s.unwrap_or(Suffix::I),
-        Err(e) => return EvalValue::error(e),
-    };
+    let z1 = or_error!(arg_complex(session, &args[0]));
+    let z2 = or_error!(arg_complex(session, &args[1]));
+    let suffix = or_error!(merge_suffix(z1.suffix, z2.suffix)).unwrap_or(Suffix::I);
     format_complex(z1.re - z2.re, z1.im - z2.im, suffix)
 }
 
@@ -442,10 +415,7 @@ pub(super) fn fn_improduct(session: &mut EvalSession<'_>, args: &[EvalValue]) ->
     if args.is_empty() {
         return EvalValue::error(CellError::Value);
     }
-    let (items, suffix) = match collect_variadic_complex(session, args) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (items, suffix) = or_error!(collect_variadic_complex(session, args));
     if items.is_empty() {
         return EvalValue::text("0");
     }
@@ -464,18 +434,9 @@ pub(super) fn fn_imdiv(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let z1 = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
-    let z2 = match arg_complex(session, &args[1]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
-    let suffix = match merge_suffix(z1.suffix, z2.suffix) {
-        Ok(s) => s.unwrap_or(Suffix::I),
-        Err(e) => return EvalValue::error(e),
-    };
+    let z1 = or_error!(arg_complex(session, &args[0]));
+    let z2 = or_error!(arg_complex(session, &args[1]));
+    let suffix = or_error!(merge_suffix(z1.suffix, z2.suffix)).unwrap_or(Suffix::I);
     match complex_div(z1.re, z1.im, z2.re, z2.im) {
         Some((re, im)) => format_complex(re, im, suffix),
         None => EvalValue::error(CellError::Num),
@@ -486,10 +447,7 @@ pub(super) fn fn_imsqrt(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     let r = z.re.hypot(z.im);
     let (re, im) = if r == 0.0 {
         (0.0, 0.0)
@@ -508,14 +466,8 @@ pub(super) fn fn_impower(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if args.len() != 2 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
-    let n = match arg_num_no_bool(session, &args[1]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
+    let n = or_error!(arg_num_no_bool(session, &args[1]));
     let r = z.re.hypot(z.im);
     if r == 0.0 {
         if n > 0.0 {
@@ -533,10 +485,7 @@ pub(super) fn fn_imexp(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     let ex = z.re.exp();
     format_complex(ex * z.im.cos(), ex * z.im.sin(), z.resolved_suffix())
 }
@@ -545,10 +494,7 @@ pub(super) fn fn_imln(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eval
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     let r = z.re.hypot(z.im);
     if r == 0.0 {
         return EvalValue::error(CellError::Num);
@@ -560,10 +506,7 @@ pub(super) fn fn_imlog10(session: &mut EvalSession<'_>, args: &[EvalValue]) -> E
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     let r = z.re.hypot(z.im);
     if r == 0.0 {
         return EvalValue::error(CellError::Num);
@@ -575,10 +518,7 @@ pub(super) fn fn_imlog2(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     let r = z.re.hypot(z.im);
     if r == 0.0 {
         return EvalValue::error(CellError::Num);
@@ -590,10 +530,7 @@ pub(super) fn fn_imsin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     format_complex(
         z.re.sin() * z.im.cosh(),
         z.re.cos() * z.im.sinh(),
@@ -605,10 +542,7 @@ pub(super) fn fn_imcos(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     format_complex(
         z.re.cos() * z.im.cosh(),
         -z.re.sin() * z.im.sinh(),
@@ -620,10 +554,7 @@ pub(super) fn fn_imtan(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     // tan(x + iy) = (sin(2x) + i sinh(2y)) / (cos(2x) + cosh(2y)), written without the
     // cancellation that dividing sin by cos brings.
     let cos_re = z.re.cos();
@@ -651,10 +582,7 @@ pub(super) fn fn_imcot(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     // cot(x + iy) = (sin(2x) - i sinh(2y)) / (cosh(2y) - cos(2x)).
     let sin_re = z.re.sin();
     let sinh_im = z.im.sinh();
@@ -669,10 +597,7 @@ pub(super) fn fn_imsec(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     if z.im.abs() > 710.0 {
         return format_complex(0.0, 0.0, z.resolved_suffix());
     }
@@ -688,10 +613,7 @@ pub(super) fn fn_imcsc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Eva
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     if z.im.abs() > 710.0 {
         return format_complex(0.0, 0.0, z.resolved_suffix());
     }
@@ -707,10 +629,7 @@ pub(super) fn fn_imsinh(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     format_complex(
         z.re.sinh() * z.im.cos(),
         z.re.cosh() * z.im.sin(),
@@ -722,10 +641,7 @@ pub(super) fn fn_imcosh(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     format_complex(
         z.re.cosh() * z.im.cos(),
         z.re.sinh() * z.im.sin(),
@@ -737,10 +653,7 @@ pub(super) fn fn_imsech(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     if z.re.abs() > 710.0 {
         return format_complex(0.0, 0.0, z.resolved_suffix());
     }
@@ -756,10 +669,7 @@ pub(super) fn fn_imcsch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Ev
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let z = match arg_complex(session, &args[0]) {
-        Ok(z) => z,
-        Err(e) => return EvalValue::error(e),
-    };
+    let z = or_error!(arg_complex(session, &args[0]));
     if z.re.abs() > 710.0 {
         return format_complex(0.0, 0.0, z.resolved_suffix());
     }

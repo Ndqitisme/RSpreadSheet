@@ -14,7 +14,7 @@ use rspreadsheet_model::{
     EXCEL_MAX_ROWS, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
     PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
     StyleId, TableDef, UnknownPartsStore, VisualRect, Workbook, WorkbookError,
-    excel_names_eq_ignore_case, validate_sheet_name,
+    excel_names_eq_ignore_case, truncate_utf16, validate_sheet_name,
 };
 
 use crate::error::CollabError;
@@ -1132,54 +1132,37 @@ impl CompactCellReg {
         style_seq: u64,
     ) -> Self {
         if let (Ok(cseq), Ok(sseq)) = (u32::try_from(content_seq), u32::try_from(style_seq)) {
-            return match value {
-                CompactValue::Empty if cseq == 0 => Self::BootstrapEmpty {
+            match value {
+                CompactValue::Empty if cseq == 0 => return Self::BootstrapEmpty {
                     style_id,
                     style_seq: sseq,
                 },
-                CompactValue::NumberBits(bits) if cseq > 0 => Self::BootstrapNum {
+                CompactValue::NumberBits(bits) if cseq > 0 => return Self::BootstrapNum {
                     bits,
                     content_seq: cseq,
                     style_id,
                     style_seq: sseq,
                 },
-                CompactValue::Text(str_id) if cseq > 0 => Self::BootstrapText {
+                CompactValue::Text(str_id) if cseq > 0 => return Self::BootstrapText {
                     str_id,
                     content_seq: cseq,
                     style_id,
                     style_seq: sseq,
                 },
-                CompactValue::Bool(val) if cseq > 0 => Self::BootstrapBool {
+                CompactValue::Bool(val) if cseq > 0 => return Self::BootstrapBool {
                     val,
                     content_seq: cseq,
                     style_id,
                     style_seq: sseq,
                 },
-                CompactValue::Error(err) if cseq > 0 => Self::BootstrapError {
+                CompactValue::Error(err) if cseq > 0 => return Self::BootstrapError {
                     err,
                     content_seq: cseq,
                     style_id,
                     style_seq: sseq,
                 },
-                _ => Self::Full(Box::new(FullCellReg {
-                    content_value: value,
-                    content_formula: None,
-                    content_is_cse_array: false,
-                    content_hlc: if content_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
-                    content_op: if content_seq > 0 {
-                        OpId::new(BOOTSTRAP_PEER_ID, content_seq)
-                    } else {
-                        OpId::ZERO
-                    },
-                    style_id,
-                    style_hlc: if style_seq > 0 { Hlc::BOOTSTRAP } else { Hlc::ZERO },
-                    style_op: if style_seq > 0 {
-                        OpId::new(BOOTSTRAP_PEER_ID, style_seq)
-                    } else {
-                        OpId::ZERO
-                    },
-                })),
-            };
+                _ => {}
+            }
         }
         Self::Full(Box::new(FullCellReg {
             content_value: value,
@@ -2800,20 +2783,6 @@ fn sanitize_sheet_name(raw: &str, id: SheetId) -> String {
     }
 }
 
-fn truncate_utf16(s: &str, max_units: usize) -> String {
-    let mut used = 0usize;
-    let mut out = String::new();
-    for ch in s.chars() {
-        let len16 = ch.len_utf16();
-        if used + len16 > max_units {
-            break;
-        }
-        used += len16;
-        out.push(ch);
-    }
-    out
-}
-
 /// Pure-`std` 2D Spreadsheet CRDT Replica with HLC LWW registers, fractional indexing
 /// with window rebalancing, tombstones, `RSOP v1` sync, per-peer undo/redo, and time-travel.
 #[derive(Clone)]
@@ -3598,7 +3567,7 @@ impl CollabReplica {
                 }
                 self.ensure_sheet_exists(sheet)?;
                 let (live_len, mut left_key, mut right_key, tied) =
-                    self.row_insert_bounds(sheet, at_visual_idx);
+                    self.insert_bounds::<RowId>(sheet, at_visual_idx);
                 let total = (live_len as u64).saturating_add(count as u64);
                 if total > EXCEL_MAX_ROWS as u64 {
                     return Err(CollabError::GridBounds(
@@ -3615,9 +3584,9 @@ impl CollabReplica {
                 // any neighboring untied rows.
                 if tied {
                     if let Some(ref tie_key) = left_key {
-                        self.resolve_row_tie_for_key(sheet, tie_key, None, now_ms, dirty)?;
+                        self.resolve_axis_tie_for_key::<RowId>(sheet, tie_key, None, now_ms, dirty)?;
                     }
-                    let (_, lk, rk, _) = self.row_insert_bounds(sheet, at_visual_idx);
+                    let (_, lk, rk, _) = self.insert_bounds::<RowId>(sheet, at_visual_idx);
                     left_key = lk;
                     right_key = rk;
                 }
@@ -3653,13 +3622,13 @@ impl CollabReplica {
                 }
 
                 if need_rebalance {
-                    self.rebalance_overlong_rows(sheet, now_ms, dirty)?;
+                    self.rebalance_overlong_axis::<RowId>(sheet, now_ms, dirty)?;
                 }
             }
             LocalMutation::InsertRowsAt { sheet, at } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
-                let mut live = self.live_rows(sheet);
+                let mut live = self.live_axis::<RowId>(sheet);
                 let total = live.len() as u64 + at.len() as u64;
                 if total > EXCEL_MAX_ROWS as u64 {
                     return Err(CollabError::GridBounds(
@@ -3675,8 +3644,8 @@ impl CollabReplica {
                     if let Some((Some((_, left)), Some((_, right)))) = pair {
                         if left >= right {
                             let key = left.clone();
-                            self.resolve_row_tie_for_key(sheet, &key, None, now_ms, dirty)?;
-                            live = self.live_rows(sheet);
+                            self.resolve_axis_tie_for_key::<RowId>(sheet, &key, None, now_ms, dirty)?;
+                            live = self.live_axis::<RowId>(sheet);
                         }
                     }
                 }
@@ -3715,7 +3684,7 @@ impl CollabReplica {
                     }
                 }
                 if need_rebalance {
-                    self.rebalance_overlong_rows(sheet, now_ms, dirty)?;
+                    self.rebalance_overlong_axis::<RowId>(sheet, now_ms, dirty)?;
                 }
             }
             LocalMutation::DeleteRows { sheet, rows } => {
@@ -3723,7 +3692,7 @@ impl CollabReplica {
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
                 for rid in rows {
                     // Shrink or dissolve any active merges referencing `rid` before tombstoning `rid`.
-                    self.adjust_merges_for_deleted_row(sheet, rid, now_ms, dirty)?;
+                    self.adjust_merges_for_deleted_axis(sheet, rid, now_ms, dirty)?;
                     let Some((was_alive, prev_hlc)) = self
                         .state
                         .sheets
@@ -3776,7 +3745,7 @@ impl CollabReplica {
                     return Ok(());
                 }
 
-                let all_live = self.live_rows(sheet);
+                let all_live = self.live_axis::<RowId>(sheet);
                 let Some(from_idx) = all_live.iter().position(|(id, _)| *id == row) else {
                     return Ok(());
                 };
@@ -3789,7 +3758,7 @@ impl CollabReplica {
                 }
                 let to = (target_visual_idx as usize).min(others.len());
                 if from_idx != to {
-                    self.dissolve_merges_broken_by_row_move(
+                    self.dissolve_merges_broken_by_axis_move::<RowId>(
                         sheet,
                         from_idx as u32,
                         to as u32,
@@ -3812,9 +3781,9 @@ impl CollabReplica {
                 }
                 if to > 0 && to < others.len() && others[to - 1].1 >= others[to].1 {
                     let tie_key = others[to - 1].1.clone();
-                    self.resolve_row_tie_for_key(sheet, &tie_key, Some(row), now_ms, dirty)?;
+                    self.resolve_axis_tie_for_key::<RowId>(sheet, &tie_key, Some(row), now_ms, dirty)?;
                     others = self
-                        .live_rows(sheet)
+                        .live_axis::<RowId>(sheet)
                         .into_iter()
                         .filter(|(id, _)| *id != row)
                         .collect();
@@ -3847,7 +3816,7 @@ impl CollabReplica {
                     );
                 }
                 if needs_reb {
-                    self.rebalance_overlong_rows(sheet, now_ms, dirty)?;
+                    self.rebalance_overlong_axis::<RowId>(sheet, now_ms, dirty)?;
                 }
             }
             LocalMutation::SetRowMetric { sheet, row, metric } => {
@@ -3890,7 +3859,7 @@ impl CollabReplica {
                 }
                 self.ensure_sheet_exists(sheet)?;
                 let (live_len, mut left_key, mut right_key, tied) =
-                    self.col_insert_bounds(sheet, at_visual_idx);
+                    self.insert_bounds::<ColId>(sheet, at_visual_idx);
                 let total = (live_len as u64).saturating_add(count as u64);
                 if total > EXCEL_MAX_COLS as u64 {
                     return Err(CollabError::GridBounds(
@@ -3904,9 +3873,9 @@ impl CollabReplica {
 
                 if tied {
                     if let Some(ref tie_key) = left_key {
-                        self.resolve_col_tie_for_key(sheet, tie_key, None, now_ms, dirty)?;
+                        self.resolve_axis_tie_for_key::<ColId>(sheet, tie_key, None, now_ms, dirty)?;
                     }
-                    let (_, lk, rk, _) = self.col_insert_bounds(sheet, at_visual_idx);
+                    let (_, lk, rk, _) = self.insert_bounds::<ColId>(sheet, at_visual_idx);
                     left_key = lk;
                     right_key = rk;
                 }
@@ -3942,14 +3911,14 @@ impl CollabReplica {
                 }
 
                 if need_rebalance {
-                    self.rebalance_overlong_cols(sheet, now_ms, dirty)?;
+                    self.rebalance_overlong_axis::<ColId>(sheet, now_ms, dirty)?;
                 }
             }
             LocalMutation::DeleteCols { sheet, cols } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
                 for cid in cols {
-                    self.adjust_merges_for_deleted_col(sheet, cid, now_ms, dirty)?;
+                    self.adjust_merges_for_deleted_axis(sheet, cid, now_ms, dirty)?;
                     let Some((was_alive, prev_hlc)) = self
                         .state
                         .sheets
@@ -4002,7 +3971,7 @@ impl CollabReplica {
                     return Ok(());
                 }
 
-                let all_live = self.live_cols(sheet);
+                let all_live = self.live_axis::<ColId>(sheet);
                 let Some(from_idx) = all_live.iter().position(|(id, _)| *id == col) else {
                     return Ok(());
                 };
@@ -4015,7 +3984,7 @@ impl CollabReplica {
                 }
                 let to = (target_visual_idx as usize).min(others.len());
                 if from_idx != to {
-                    self.dissolve_merges_broken_by_col_move(
+                    self.dissolve_merges_broken_by_axis_move::<ColId>(
                         sheet,
                         from_idx as u32,
                         to as u32,
@@ -4038,9 +4007,9 @@ impl CollabReplica {
                 }
                 if to > 0 && to < others.len() && others[to - 1].1 >= others[to].1 {
                     let tie_key = others[to - 1].1.clone();
-                    self.resolve_col_tie_for_key(sheet, &tie_key, Some(col), now_ms, dirty)?;
+                    self.resolve_axis_tie_for_key::<ColId>(sheet, &tie_key, Some(col), now_ms, dirty)?;
                     others = self
-                        .live_cols(sheet)
+                        .live_axis::<ColId>(sheet)
                         .into_iter()
                         .filter(|(id, _)| *id != col)
                         .collect();
@@ -4073,7 +4042,7 @@ impl CollabReplica {
                     );
                 }
                 if needs_reb {
-                    self.rebalance_overlong_cols(sheet, now_ms, dirty)?;
+                    self.rebalance_overlong_axis::<ColId>(sheet, now_ms, dirty)?;
                 }
             }
             LocalMutation::SetColMetric { sheet, col, metric } => {
@@ -4224,25 +4193,7 @@ impl CollabReplica {
                     .map(|r| (r.value, r.hlc))
                     .unwrap_or((false, Hlc::ZERO));
                 if !prev_alive {
-                    let hlc = self.emit_local_op(
-                        now_ms,
-                        OpPayload::SetMergeAlive {
-                            sheet,
-                            region: canonical,
-                            alive: true,
-                        },
-                        dirty,
-                    )?;
-                    self.undo_mgr.record_local_change(
-                        prev_hlc,
-                        hlc,
-                        UndoTransition::MergeAlive {
-                            sheet,
-                            region: canonical,
-                            prev: false,
-                            next: true,
-                        },
-                    );
+                    self.set_merge_alive(sheet, canonical, true, prev_hlc, now_ms, dirty)?;
                 }
             }
             LocalMutation::RemoveMerge { sheet, region } => {
@@ -4258,25 +4209,7 @@ impl CollabReplica {
                         .map(|r| (r.value, r.hlc))
                         .unwrap_or((false, Hlc::ZERO));
                     if prev_alive {
-                        let hlc = self.emit_local_op(
-                            now_ms,
-                            OpPayload::SetMergeAlive {
-                                sheet,
-                                region: target,
-                                alive: false,
-                            },
-                            dirty,
-                        )?;
-                        self.undo_mgr.record_local_change(
-                            prev_hlc,
-                            hlc,
-                            UndoTransition::MergeAlive {
-                                sheet,
-                                region: target,
-                                prev: true,
-                                next: false,
-                            },
-                        );
+                        self.set_merge_alive(sheet, target, false, prev_hlc, now_ms, dirty)?;
                     }
                 }
             }
@@ -4732,34 +4665,13 @@ impl CollabReplica {
         }
 
         if any_emitted {
-            if let Some(surv_id) = pre_survivor {
-                if self
-                    .state
-                    .sheets
-                    .get(&surv_id)
-                    .is_some_and(|s| !s.alive.value)
-                {
-                    let _ = self.emit_local_op(
-                        now_ms,
-                        OpPayload::SetSheetAlive {
-                            sheet: surv_id,
-                            alive: true,
-                        },
-                        &mut dirty,
-                    );
-                }
-            }
+            self.keep_sheet_alive(pre_survivor, now_ms, &mut dirty);
         }
 
         self.undo_mgr.relink_undo_targets(relinks);
         self.undo_mgr.push_to_redo(tx);
         if any_emitted {
-            let applied_indices: Vec<usize> = (oplog_start..self.oplog.len()).collect();
-            if !self.try_apply_ops_incrementally(wb, &applied_indices) {
-                *wb = self.state.materialize_workbook();
-                self.wb_canonicalized = true;
-                self.projection_epoch += 1;
-            }
+            self.apply_oplog_tail(wb, oplog_start);
         }
         dirty.into_iter().collect()
     }
@@ -4835,36 +4747,39 @@ impl CollabReplica {
         }
 
         if any_emitted {
-            if let Some(surv_id) = pre_survivor {
-                if self
-                    .state
-                    .sheets
-                    .get(&surv_id)
-                    .is_some_and(|s| !s.alive.value)
-                {
-                    let _ = self.emit_local_op(
-                        now_ms,
-                        OpPayload::SetSheetAlive {
-                            sheet: surv_id,
-                            alive: true,
-                        },
-                        &mut dirty,
-                    );
-                }
-            }
+            self.keep_sheet_alive(pre_survivor, now_ms, &mut dirty);
         }
 
         self.undo_mgr.relink_redo_targets(relinks);
         self.undo_mgr.push_restored_undo(tx);
         if any_emitted {
-            let applied_indices: Vec<usize> = (oplog_start..self.oplog.len()).collect();
-            if !self.try_apply_ops_incrementally(wb, &applied_indices) {
-                *wb = self.state.materialize_workbook();
-                self.wb_canonicalized = true;
-                self.projection_epoch += 1;
-            }
+            self.apply_oplog_tail(wb, oplog_start);
         }
         dirty.into_iter().collect()
+    }
+
+    /// Brings back the sheet that was the last one when undo or redo has just deleted it.
+    fn keep_sheet_alive(
+        &mut self,
+        survivor: Option<SheetId>,
+        now_ms: u64,
+        dirty: &mut BTreeSet<CellCoord>,
+    ) {
+        let Some(sheet) = survivor else { return };
+        if self.state.sheets.get(&sheet).is_some_and(|s| !s.alive.value) {
+            let payload = OpPayload::SetSheetAlive { sheet, alive: true };
+            let _ = self.emit_local_op(now_ms, payload, dirty);
+        }
+    }
+
+    /// Applies the operations from `oplog_start` on to `wb`, or rebuilds it when they need that.
+    fn apply_oplog_tail(&mut self, wb: &mut Workbook, oplog_start: usize) {
+        let applied_indices: Vec<usize> = (oplog_start..self.oplog.len()).collect();
+        if !self.try_apply_ops_incrementally(wb, &applied_indices) {
+            *wb = self.state.materialize_workbook();
+            self.wb_canonicalized = true;
+            self.projection_epoch += 1;
+        }
     }
 
     /// Encodes this replica's current [`StateVector`] in compact `RSSV v1` binary format.
@@ -5642,7 +5557,7 @@ impl CollabReplica {
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
         if let Some(surv_id) = self.state.survivor_sheet_id() {
-            let _ = self.emit_local_op(
+            self.emit_local_op(
                 now_ms,
                 OpPayload::SetSheetAlive {
                     sheet: surv_id,
@@ -5811,19 +5726,27 @@ impl CollabReplica {
         self.state.effective_live_sheets()
     }
 
-    fn live_rows(&self, sheet: SheetId) -> Vec<(RowId, FracKey)> {
-        let Some(sc) = self.state.sheets.get(&sheet) else {
-            return Vec::new();
-        };
-        live_in_order(&sc.rows)
+    fn live_axis<Id: ReplicaAxis>(&self, sheet: SheetId) -> Vec<(Id, FracKey)> {
+        self.live_axis_with_pos_owner(sheet)
             .into_iter()
-            .map(|e| (e.id, e.pos.value.clone()))
+            .map(|(id, pos, _)| (id, pos))
             .collect()
     }
 
-    /// Zero-clone neighbor lookup returning `(total_live_rows, left_key, right_key, tied_neighbors)`
+    /// Ids of the rows and of the columns that are not deleted, in the order they are shown.
+    fn live_axis_ids(&self, sheet: SheetId) -> (Vec<RowId>, Vec<ColId>) {
+        let Some(sc) = self.state.sheets.get(&sheet) else {
+            return (Vec::new(), Vec::new());
+        };
+        (
+            live_in_order(&sc.rows).into_iter().map(|e| e.id).collect(),
+            live_in_order(&sc.cols).into_iter().map(|e| e.id).collect(),
+        )
+    }
+
+    /// Zero-clone neighbor lookup returning `(total_live, left_key, right_key, tied_neighbors)`
     /// for inserting at `at_visual_idx` without cloning all 2,000+ `FracKey` byte vectors!
-    fn row_insert_bounds(
+    fn insert_bounds<Id: ReplicaAxis>(
         &self,
         sheet: SheetId,
         at_visual_idx: u32,
@@ -5831,28 +5754,7 @@ impl CollabReplica {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return (0, None, None, false);
         };
-        insert_bounds(&live_in_order(&sc.rows), at_visual_idx)
-    }
-
-    fn col_insert_bounds(
-        &self,
-        sheet: SheetId,
-        at_visual_idx: u32,
-    ) -> (usize, Option<FracKey>, Option<FracKey>, bool) {
-        let Some(sc) = self.state.sheets.get(&sheet) else {
-            return (0, None, None, false);
-        };
-        insert_bounds(&live_in_order(&sc.cols), at_visual_idx)
-    }
-
-    fn live_cols(&self, sheet: SheetId) -> Vec<(ColId, FracKey)> {
-        let Some(sc) = self.state.sheets.get(&sheet) else {
-            return Vec::new();
-        };
-        live_in_order(&sc.cols)
-            .into_iter()
-            .map(|e| (e.id, e.pos.value.clone()))
-            .collect()
+        insert_bounds(&live_in_order(Id::entries(sc)), at_visual_idx)
     }
 
     fn sheet_default_row_px(&self, sheet: SheetId) -> u16 {
@@ -6000,10 +5902,10 @@ impl CollabReplica {
         }
         last_row.map_or(true, |(sheet, row)| {
             let shown = wb.sheet(sheet).and_then(|s| s.rows.index_of(row));
-            shown.is_some_and(|i| i as usize + 1 == self.live_rows(sheet).len())
+            shown.is_some_and(|i| i as usize + 1 == self.live_axis::<RowId>(sheet).len())
         }) && last_col.map_or(true, |(sheet, col)| {
             let shown = wb.sheet(sheet).and_then(|s| s.cols.index_of(col));
-            shown.is_some_and(|i| i as usize + 1 == self.live_cols(sheet).len())
+            shown.is_some_and(|i| i as usize + 1 == self.live_axis::<ColId>(sheet).len())
         })
     }
 
@@ -6420,41 +6322,31 @@ impl CollabReplica {
         }
     }
 
-    fn live_rows_with_pos_owner(&self, sheet: SheetId) -> Vec<(RowId, FracKey, u32)> {
+    fn live_axis_with_pos_owner<Id: ReplicaAxis>(&self, sheet: SheetId) -> Vec<(Id, FracKey, u32)> {
         let Some(sc) = self.state.sheets.get(&sheet) else {
             return Vec::new();
         };
-        live_in_order(&sc.rows)
+        live_in_order(Id::entries(sc))
             .into_iter()
             .map(|e| (e.id, e.pos.value.clone(), e.pos.origin_op.peer_id))
             .collect()
     }
 
-    fn live_cols_with_pos_owner(&self, sheet: SheetId) -> Vec<(ColId, FracKey, u32)> {
-        let Some(sc) = self.state.sheets.get(&sheet) else {
-            return Vec::new();
-        };
-        live_in_order(&sc.cols)
-            .into_iter()
-            .map(|e| (e.id, e.pos.value.clone(), e.pos.origin_op.peer_id))
-            .collect()
-    }
-
-    /// Separates ONLY rows sharing `tie_key` strictly inside `(tie_key, next_distinct_key)` so
-    /// untied neighbor rows are never touched or inverted across offline peers, and internal
-    /// maintenance never pushes `UndoTransition::RowPos` onto `PeerUndoManager`.
-    fn resolve_row_tie_for_key(
+    /// Separates ONLY rows or columns sharing `tie_key` strictly inside `(tie_key, next_distinct_key)` so
+    /// untied neighbors are never touched or inverted across offline peers, and internal
+    /// maintenance never pushes a position transition onto `PeerUndoManager`.
+    fn resolve_axis_tie_for_key<Id: ReplicaAxis>(
         &mut self,
         sheet: SheetId,
         tie_key: &FracKey,
-        excluded_row: Option<RowId>,
+        excluded: Option<Id>,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        let live: Vec<(RowId, FracKey)> = self
-            .live_rows(sheet)
+        let live: Vec<(Id, FracKey)> = self
+            .live_axis::<Id>(sheet)
             .into_iter()
-            .filter(|(id, _)| Some(*id) != excluded_row)
+            .filter(|(id, _)| Some(*id) != excluded)
             .collect();
         let Some(t_lo) = live.iter().position(|(_, k)| k == tie_key) else {
             return Ok(());
@@ -6469,195 +6361,105 @@ impl CollabReplica {
         let right_bound = live.get(t_hi).map(|(_, k)| k);
         let fresh = FracKey::try_between_n(Some(tie_key), right_bound, t_hi - t_lo - 1)?;
         let mut any_overlong = false;
-        for ((rid, old_key), new_key) in live[t_lo + 1..t_hi].iter().zip(fresh) {
+        for ((id, old_key), new_key) in live[t_lo + 1..t_hi].iter().zip(fresh) {
             if *old_key == new_key {
                 continue;
             }
             if new_key.needs_rebalance() {
                 any_overlong = true;
             }
-            let prev_hlc = self
-                .state
-                .sheets
-                .get(&sheet)
-                .and_then(|s| s.rows.get(rid))
-                .map_or(Hlc::ZERO, |e| e.pos.hlc);
-            let hlc = self.emit_local_op(
-                now_ms,
-                OpPayload::SetRowPos {
-                    sheet,
-                    row: *rid,
-                    pos: new_key.clone(),
-                },
-                dirty,
-            )?;
-            self.undo_mgr.on_internal_rebalance_pos(
-                UndoTarget::RowPos(sheet, *rid),
-                prev_hlc,
-                hlc,
-                &new_key,
-            );
+            self.move_axis_entry(sheet, *id, new_key, now_ms, dirty)?;
         }
         if any_overlong {
-            self.rebalance_overlong_rows(sheet, now_ms, dirty)?;
+            self.rebalance_overlong_axis::<Id>(sheet, now_ms, dirty)?;
         }
         Ok(())
     }
 
-    fn resolve_col_tie_for_key(
+    /// Rebalances any live row or column [`FracKey`] exceeding `MAX_FRACKEY_LEN` (`24` bytes), pinning
+    /// foreign/bootstrap anchors untouched whenever self-owned bounds have headroom and never
+    /// recording internal maintenance position transitions into `PeerUndoManager`.
+    fn rebalance_overlong_axis<Id: ReplicaAxis>(
         &mut self,
         sheet: SheetId,
-        tie_key: &FracKey,
-        excluded_col: Option<ColId>,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        let live: Vec<(ColId, FracKey)> = self
-            .live_cols(sheet)
-            .into_iter()
-            .filter(|(id, _)| Some(*id) != excluded_col)
-            .collect();
-        let Some(t_lo) = live.iter().position(|(_, k)| k == tie_key) else {
-            return Ok(());
+        loop {
+            let live = self.live_axis_with_pos_owner::<Id>(sheet);
+            let Some(bad_idx) = live.iter().position(|(_, k, _)| k.needs_rebalance()) else {
+                return Ok(());
+            };
+            let (lo, hi, new_keys) = plan_safe_axis_rebalance(&live, bad_idx, self.peer_id)?;
+            let mut progressed = false;
+            for ((id, old_key, _), new_key) in live[lo..hi].iter().zip(new_keys) {
+                if *old_key == new_key {
+                    continue;
+                }
+                progressed = true;
+                self.move_axis_entry(sheet, *id, new_key, now_ms, dirty)?;
+            }
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Gives a row or column a new position without adding an undo step.
+    fn move_axis_entry<Id: ReplicaAxis>(
+        &mut self,
+        sheet: SheetId,
+        id: Id,
+        pos: FracKey,
+        now_ms: u64,
+        dirty: &mut BTreeSet<CellCoord>,
+    ) -> Result<(), CollabError> {
+        let prev_hlc = self
+            .state
+            .sheets
+            .get(&sheet)
+            .and_then(|s| Id::entries(s).get(&id))
+            .map_or(Hlc::ZERO, |e| e.pos.hlc);
+        let hlc = self.emit_local_op(now_ms, id.pos_op(sheet, pos.clone()), dirty)?;
+        self.undo_mgr
+            .on_internal_rebalance_pos(id.pos_target(sheet), prev_hlc, hlc, &pos);
+        Ok(())
+    }
+
+    fn active_merges(&self, sheet: SheetId) -> Vec<(MergedRegion, Hlc)> {
+        let Some(sc) = self.state.sheets.get(&sheet) else {
+            return Vec::new();
         };
-        let mut t_hi = t_lo + 1;
-        while t_hi < live.len() && &live[t_hi].1 == tie_key {
-            t_hi += 1;
-        }
-        if t_hi - t_lo <= 1 {
-            return Ok(());
-        }
-        let right_bound = live.get(t_hi).map(|(_, k)| k);
-        let fresh = FracKey::try_between_n(Some(tie_key), right_bound, t_hi - t_lo - 1)?;
-        let mut any_overlong = false;
-        for ((cid, old_key), new_key) in live[t_lo + 1..t_hi].iter().zip(fresh) {
-            if *old_key == new_key {
-                continue;
-            }
-            if new_key.needs_rebalance() {
-                any_overlong = true;
-            }
-            let prev_hlc = self
-                .state
-                .sheets
-                .get(&sheet)
-                .and_then(|s| s.cols.get(cid))
-                .map_or(Hlc::ZERO, |e| e.pos.hlc);
-            let hlc = self.emit_local_op(
-                now_ms,
-                OpPayload::SetColPos {
-                    sheet,
-                    col: *cid,
-                    pos: new_key.clone(),
-                },
-                dirty,
-            )?;
-            self.undo_mgr.on_internal_rebalance_pos(
-                UndoTarget::ColPos(sheet, *cid),
-                prev_hlc,
-                hlc,
-                &new_key,
-            );
-        }
-        if any_overlong {
-            self.rebalance_overlong_cols(sheet, now_ms, dirty)?;
-        }
+        sc.merges
+            .iter()
+            .filter(|(_, r)| r.value)
+            .map(|(&key, r)| (MergedRegion::from(key), r.hlc))
+            .collect()
+    }
+
+    /// Adds or removes a merge as a step of the open undo transaction.
+    fn set_merge_alive(
+        &mut self,
+        sheet: SheetId,
+        region: MergedRegion,
+        alive: bool,
+        prev_hlc: Hlc,
+        now_ms: u64,
+        dirty: &mut BTreeSet<CellCoord>,
+    ) -> Result<(), CollabError> {
+        let payload = OpPayload::SetMergeAlive { sheet, region, alive };
+        let hlc = self.emit_local_op(now_ms, payload, dirty)?;
+        self.undo_mgr.record_local_change(
+            prev_hlc,
+            hlc,
+            UndoTransition::MergeAlive {
+                sheet,
+                region,
+                prev: !alive,
+                next: alive,
+            },
+        );
         Ok(())
-    }
-
-    /// Rebalances any live row [`FracKey`] exceeding `MAX_FRACKEY_LEN` (`24` bytes), pinning
-    /// foreign/bootstrap anchor rows untouched whenever self-owned bounds have headroom and never
-    /// recording internal maintenance `RowPos` transitions into `PeerUndoManager`.
-    fn rebalance_overlong_rows(
-        &mut self,
-        sheet: SheetId,
-        now_ms: u64,
-        dirty: &mut BTreeSet<CellCoord>,
-    ) -> Result<(), CollabError> {
-        loop {
-            let live = self.live_rows_with_pos_owner(sheet);
-            let Some(bad_idx) = live.iter().position(|(_, k, _)| k.needs_rebalance()) else {
-                return Ok(());
-            };
-            let (lo, hi, new_keys) = plan_safe_axis_rebalance(&live, bad_idx, self.peer_id)?;
-            let mut progressed = false;
-            for ((rid, old_key, _), new_key) in live[lo..hi].iter().zip(new_keys) {
-                if *old_key == new_key {
-                    continue;
-                }
-                progressed = true;
-                let prev_hlc = self
-                    .state
-                    .sheets
-                    .get(&sheet)
-                    .and_then(|s| s.rows.get(rid))
-                    .map_or(Hlc::ZERO, |e| e.pos.hlc);
-                let hlc = self.emit_local_op(
-                    now_ms,
-                    OpPayload::SetRowPos {
-                        sheet,
-                        row: *rid,
-                        pos: new_key.clone(),
-                    },
-                    dirty,
-                )?;
-                self.undo_mgr.on_internal_rebalance_pos(
-                    UndoTarget::RowPos(sheet, *rid),
-                    prev_hlc,
-                    hlc,
-                    &new_key,
-                );
-            }
-            if !progressed {
-                return Ok(());
-            }
-        }
-    }
-
-    fn rebalance_overlong_cols(
-        &mut self,
-        sheet: SheetId,
-        now_ms: u64,
-        dirty: &mut BTreeSet<CellCoord>,
-    ) -> Result<(), CollabError> {
-        loop {
-            let live = self.live_cols_with_pos_owner(sheet);
-            let Some(bad_idx) = live.iter().position(|(_, k, _)| k.needs_rebalance()) else {
-                return Ok(());
-            };
-            let (lo, hi, new_keys) = plan_safe_axis_rebalance(&live, bad_idx, self.peer_id)?;
-            let mut progressed = false;
-            for ((cid, old_key, _), new_key) in live[lo..hi].iter().zip(new_keys) {
-                if *old_key == new_key {
-                    continue;
-                }
-                progressed = true;
-                let prev_hlc = self
-                    .state
-                    .sheets
-                    .get(&sheet)
-                    .and_then(|s| s.cols.get(cid))
-                    .map_or(Hlc::ZERO, |e| e.pos.hlc);
-                let hlc = self.emit_local_op(
-                    now_ms,
-                    OpPayload::SetColPos {
-                        sheet,
-                        col: *cid,
-                        pos: new_key.clone(),
-                    },
-                    dirty,
-                )?;
-                self.undo_mgr.on_internal_rebalance_pos(
-                    UndoTarget::ColPos(sheet, *cid),
-                    prev_hlc,
-                    hlc,
-                    &new_key,
-                );
-            }
-            if !progressed {
-                return Ok(());
-            }
-        }
     }
 
     fn validate_and_canonicalize_merge(
@@ -6665,8 +6467,7 @@ impl CollabReplica {
         sheet: SheetId,
         region: MergedRegion,
     ) -> Result<MergedRegion, CollabError> {
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
+        let (rows, cols) = self.live_axis_ids(sheet);
 
         let r1 = rows
             .iter()
@@ -6696,12 +6497,7 @@ impl CollabReplica {
                     continue;
                 }
                 let existing = MergedRegion::from(existing_key);
-                if let (Some(er1), Some(er2), Some(ec1), Some(ec2)) = (
-                    rows.iter().position(|&r| r == existing.top_row),
-                    rows.iter().position(|&r| r == existing.bottom_row),
-                    cols.iter().position(|&c| c == existing.left_col),
-                    cols.iter().position(|&c| c == existing.right_col),
-                ) {
+                if let Some((er1, er2, ec1, ec2)) = merge_corners(&rows, &cols, &existing) {
                     let erect =
                         VisualRect::normalized(er1 as u32, ec1 as u32, er2 as u32, ec2 as u32);
                     if !erect.is_single_cell() && rect.intersects(erect) {
@@ -6736,14 +6532,8 @@ impl CollabReplica {
         {
             return vec![region];
         }
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
-        let (Some(r1), Some(r2), Some(c1), Some(c2)) = (
-            rows.iter().position(|&r| r == region.top_row),
-            rows.iter().position(|&r| r == region.bottom_row),
-            cols.iter().position(|&c| c == region.left_col),
-            cols.iter().position(|&c| c == region.right_col),
-        ) else {
+        let (rows, cols) = self.live_axis_ids(sheet);
+        let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &region) else {
             return Vec::new();
         };
         let target_rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
@@ -6753,12 +6543,7 @@ impl CollabReplica {
                 continue;
             }
             let existing = MergedRegion::from(existing_key);
-            if let (Some(er1), Some(er2), Some(ec1), Some(ec2)) = (
-                rows.iter().position(|&r| r == existing.top_row),
-                rows.iter().position(|&r| r == existing.bottom_row),
-                cols.iter().position(|&c| c == existing.left_col),
-                cols.iter().position(|&c| c == existing.right_col),
-            ) {
+            if let Some((er1, er2, ec1, ec2)) = merge_corners(&rows, &cols, &existing) {
                 let erect =
                     VisualRect::normalized(er1 as u32, ec1 as u32, er2 as u32, ec2 as u32);
                 if erect.intersects(target_rect) {
@@ -6769,131 +6554,66 @@ impl CollabReplica {
         matches
     }
 
-    fn adjust_merges_for_deleted_row(
+    fn adjust_merges_for_deleted_axis<Id: ReplicaAxis>(
         &mut self,
         sheet: SheetId,
-        deleted_row: RowId,
+        deleted: Id,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        // Finding the row below orders every row of the sheet.
+        // Finding the neighbour orders every row and column of the sheet.
         let merged = self.state.sheets.get(&sheet).is_some_and(|s| s.merges.values().any(|m| m.value));
         if !merged {
             return Ok(());
         }
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
-        let Some(v_row) = rows.iter().position(|&r| r == deleted_row) else {
+        let (rows, cols) = self.live_axis_ids(sheet);
+        let Some(at) = Id::pick(&rows, &cols).iter().position(|&id| id == deleted) else {
             return Ok(());
         };
-        let v_row = v_row as u32;
+        let at = at as u32;
 
-        let active: Vec<(MergedRegion, Hlc)> = self
-            .state
-            .sheets
-            .get(&sheet)
-            .map(|sc| {
-                sc.merges
-                    .iter()
-                    .filter_map(|(&mk, r)| {
-                        if r.value {
-                            Some((MergedRegion::from(mk), r.hlc))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (m, prev_hlc) in active {
-            let (Some(r1), Some(r2), Some(c1), Some(c2)) = (
-                rows.iter().position(|&r| r == m.top_row),
-                rows.iter().position(|&r| r == m.bottom_row),
-                cols.iter().position(|&c| c == m.left_col),
-                cols.iter().position(|&c| c == m.right_col),
-            ) else {
+        for (m, prev_hlc) in self.active_merges(sheet) {
+            let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &m) else {
                 continue;
             };
-            let rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
-            if v_row != rect.top_row && v_row != rect.bottom_row {
+            let mut rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
+            let (start, end) = Id::span_mut(&mut rect);
+            if at != *start && at != *end {
                 continue;
             }
-            // Remove old boundary merge
-            let hlc_rem = self.emit_local_op(
-                now_ms,
-                OpPayload::SetMergeAlive {
-                    sheet,
-                    region: m,
-                    alive: false,
-                },
-                dirty,
-            )?;
-            self.undo_mgr.record_local_change(
-                prev_hlc,
-                hlc_rem,
-                UndoTransition::MergeAlive {
-                    sheet,
-                    region: m,
-                    prev: true,
-                    next: false,
-                },
-            );
+            self.set_merge_alive(sheet, m, false, prev_hlc, now_ms, dirty)?;
 
-            // Re-add shrunk merge if still larger than 1x1
-            if rect.top_row < rect.bottom_row {
-                let new_top = if v_row == rect.top_row {
-                    rect.top_row + 1
-                } else {
-                    rect.top_row
-                };
-                let new_bot = if v_row == rect.bottom_row {
-                    rect.bottom_row - 1
-                } else {
-                    rect.bottom_row
-                };
-                if new_top < new_bot || rect.left_col < rect.right_col {
-                    let shrunk = MergedRegion {
-                        top_row: rows[new_top as usize],
-                        left_col: cols[rect.left_col as usize],
-                        bottom_row: rows[new_bot as usize],
-                        right_col: cols[rect.right_col as usize],
-                    };
-                    let (shrunk_prev_alive, shrunk_prev_hlc) = self
-                        .state
-                        .sheets
-                        .get(&sheet)
-                        .and_then(|s| s.merges.get(&MergeKey::from(shrunk)))
-                        .map(|r| (r.value, r.hlc))
-                        .unwrap_or((false, Hlc::ZERO));
-                    if !shrunk_prev_alive {
-                        let hlc_add = self.emit_local_op(
-                            now_ms,
-                            OpPayload::SetMergeAlive {
-                                sheet,
-                                region: shrunk,
-                                alive: true,
-                            },
-                            dirty,
-                        )?;
-                        self.undo_mgr.record_local_change(
-                            shrunk_prev_hlc,
-                            hlc_add,
-                            UndoTransition::MergeAlive {
-                                sheet,
-                                region: shrunk,
-                                prev: false,
-                                next: true,
-                            },
-                        );
-                    }
-                }
+            if *start == *end {
+                continue;
+            }
+            if at == *start {
+                *start += 1;
+            } else {
+                *end -= 1;
+            }
+            if rect.is_single_cell() {
+                continue;
+            }
+            let shrunk = MergedRegion {
+                top_row: rows[rect.top_row as usize],
+                left_col: cols[rect.left_col as usize],
+                bottom_row: rows[rect.bottom_row as usize],
+                right_col: cols[rect.right_col as usize],
+            };
+            let (alive, hlc) = self
+                .state
+                .sheets
+                .get(&sheet)
+                .and_then(|s| s.merges.get(&MergeKey::from(shrunk)))
+                .map_or((false, Hlc::ZERO), |r| (r.value, r.hlc));
+            if !alive {
+                self.set_merge_alive(sheet, shrunk, true, hlc, now_ms, dirty)?;
             }
         }
         Ok(())
     }
 
-    fn dissolve_merges_broken_by_row_move(
+    fn dissolve_merges_broken_by_axis_move<Id: ReplicaAxis>(
         &mut self,
         sheet: SheetId,
         from: u32,
@@ -6901,131 +6621,20 @@ impl CollabReplica {
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
-        let active: Vec<(MergedRegion, Hlc)> = self
-            .state
-            .sheets
-            .get(&sheet)
-            .map(|sc| {
-                sc.merges
-                    .iter()
-                    .filter_map(|(&mk, r)| {
-                        if r.value {
-                            Some((MergedRegion::from(mk), r.hlc))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (m, prev_hlc) in active {
-            let (Some(r1), Some(r2), Some(c1), Some(c2)) = (
-                rows.iter().position(|&r| r == m.top_row),
-                rows.iter().position(|&r| r == m.bottom_row),
-                cols.iter().position(|&c| c == m.left_col),
-                cols.iter().position(|&c| c == m.right_col),
-            ) else {
+        let (rows, cols) = self.live_axis_ids(sheet);
+        for (m, prev_hlc) in self.active_merges(sheet) {
+            let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &m) else {
                 continue;
             };
-            let top = r1 as u32;
-            let bot = r2 as u32;
-            if top > bot || (c1 as u32) > (c2 as u32) {
+            if r1 > r2 || c1 > c2 {
                 continue;
             }
-            let new_top = map_moved_index(top, from, to);
-            let new_bot = map_moved_index(bot, from, to);
-            if new_top > new_bot || (new_bot - new_top) != (bot - top) {
-                let hlc_rem = self.emit_local_op(
-                    now_ms,
-                    OpPayload::SetMergeAlive {
-                        sheet,
-                        region: m,
-                        alive: false,
-                    },
-                    dirty,
-                )?;
-                self.undo_mgr.record_local_change(
-                    prev_hlc,
-                    hlc_rem,
-                    UndoTransition::MergeAlive {
-                        sheet,
-                        region: m,
-                        prev: true,
-                        next: false,
-                    },
-                );
-            }
-        }
-        Ok(())
-    }
-
-    fn dissolve_merges_broken_by_col_move(
-        &mut self,
-        sheet: SheetId,
-        from: u32,
-        to: u32,
-        now_ms: u64,
-        dirty: &mut BTreeSet<CellCoord>,
-    ) -> Result<(), CollabError> {
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
-        let active: Vec<(MergedRegion, Hlc)> = self
-            .state
-            .sheets
-            .get(&sheet)
-            .map(|sc| {
-                sc.merges
-                    .iter()
-                    .filter_map(|(&mk, r)| {
-                        if r.value {
-                            Some((MergedRegion::from(mk), r.hlc))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (m, prev_hlc) in active {
-            let (Some(r1), Some(r2), Some(c1), Some(c2)) = (
-                rows.iter().position(|&r| r == m.top_row),
-                rows.iter().position(|&r| r == m.bottom_row),
-                cols.iter().position(|&c| c == m.left_col),
-                cols.iter().position(|&c| c == m.right_col),
-            ) else {
-                continue;
-            };
-            let left = c1 as u32;
-            let right = c2 as u32;
-            if (r1 as u32) > (r2 as u32) || left > right {
-                continue;
-            }
-            let new_left = map_moved_index(left, from, to);
-            let new_right = map_moved_index(right, from, to);
-            if new_left > new_right || (new_right - new_left) != (right - left) {
-                let hlc_rem = self.emit_local_op(
-                    now_ms,
-                    OpPayload::SetMergeAlive {
-                        sheet,
-                        region: m,
-                        alive: false,
-                    },
-                    dirty,
-                )?;
-                self.undo_mgr.record_local_change(
-                    prev_hlc,
-                    hlc_rem,
-                    UndoTransition::MergeAlive {
-                        sheet,
-                        region: m,
-                        prev: true,
-                        next: false,
-                    },
-                );
+            let mut rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
+            let (start, end) = Id::span_mut(&mut rect);
+            let new_start = map_moved_index(*start, from, to);
+            let new_end = map_moved_index(*end, from, to);
+            if new_start > new_end || new_end - new_start != *end - *start {
+                self.set_merge_alive(sheet, m, false, prev_hlc, now_ms, dirty)?;
             }
         }
         Ok(())
@@ -7141,123 +6750,6 @@ impl CollabReplica {
             }
             _ => true,
         }
-    }
-
-    fn adjust_merges_for_deleted_col(
-        &mut self,
-        sheet: SheetId,
-        deleted_col: ColId,
-        now_ms: u64,
-        dirty: &mut BTreeSet<CellCoord>,
-    ) -> Result<(), CollabError> {
-        let rows: Vec<RowId> = self.live_rows(sheet).into_iter().map(|(id, _)| id).collect();
-        let cols: Vec<ColId> = self.live_cols(sheet).into_iter().map(|(id, _)| id).collect();
-        let Some(v_col) = cols.iter().position(|&c| c == deleted_col) else {
-            return Ok(());
-        };
-        let v_col = v_col as u32;
-
-        let active: Vec<(MergedRegion, Hlc)> = self
-            .state
-            .sheets
-            .get(&sheet)
-            .map(|sc| {
-                sc.merges
-                    .iter()
-                    .filter_map(|(&mk, r)| {
-                        if r.value {
-                            Some((MergedRegion::from(mk), r.hlc))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (m, prev_hlc) in active {
-            let (Some(r1), Some(r2), Some(c1), Some(c2)) = (
-                rows.iter().position(|&r| r == m.top_row),
-                rows.iter().position(|&r| r == m.bottom_row),
-                cols.iter().position(|&c| c == m.left_col),
-                cols.iter().position(|&c| c == m.right_col),
-            ) else {
-                continue;
-            };
-            let rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
-            if v_col != rect.left_col && v_col != rect.right_col {
-                continue;
-            }
-            let hlc_rem = self.emit_local_op(
-                now_ms,
-                OpPayload::SetMergeAlive {
-                    sheet,
-                    region: m,
-                    alive: false,
-                },
-                dirty,
-            )?;
-            self.undo_mgr.record_local_change(
-                prev_hlc,
-                hlc_rem,
-                UndoTransition::MergeAlive {
-                    sheet,
-                    region: m,
-                    prev: true,
-                    next: false,
-                },
-            );
-
-            if rect.left_col < rect.right_col {
-                let new_left = if v_col == rect.left_col {
-                    rect.left_col + 1
-                } else {
-                    rect.left_col
-                };
-                let new_right = if v_col == rect.right_col {
-                    rect.right_col - 1
-                } else {
-                    rect.right_col
-                };
-                if rect.top_row < rect.bottom_row || new_left < new_right {
-                    let shrunk = MergedRegion {
-                        top_row: rows[rect.top_row as usize],
-                        left_col: cols[new_left as usize],
-                        bottom_row: rows[rect.bottom_row as usize],
-                        right_col: cols[new_right as usize],
-                    };
-                    let (shrunk_prev_alive, shrunk_prev_hlc) = self
-                        .state
-                        .sheets
-                        .get(&sheet)
-                        .and_then(|s| s.merges.get(&MergeKey::from(shrunk)))
-                        .map(|r| (r.value, r.hlc))
-                        .unwrap_or((false, Hlc::ZERO));
-                    if !shrunk_prev_alive {
-                        let hlc_add = self.emit_local_op(
-                            now_ms,
-                            OpPayload::SetMergeAlive {
-                                sheet,
-                                region: shrunk,
-                                alive: true,
-                            },
-                            dirty,
-                        )?;
-                        self.undo_mgr.record_local_change(
-                            shrunk_prev_hlc,
-                            hlc_add,
-                            UndoTransition::MergeAlive {
-                                sheet,
-                                region: shrunk,
-                                prev: false,
-                                next: true,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     fn current_target_hlc(&self, target: &UndoTarget) -> Hlc {
@@ -7697,155 +7189,8 @@ fn stream_core_ops_into(
             });
         }
 
-        for re in sc.rows.values() {
-            let shared_upsert = if re.alive.value
-                && re.alive.origin_op.seq > 0
-                && (re.alive.origin_op == re.pos.origin_op
-                    || re.alive.origin_op == re.metric.origin_op)
-            {
-                Some((re.alive.origin_op, re.alive.hlc))
-            } else if re.pos.origin_op.seq > 0 && re.pos.origin_op == re.metric.origin_op {
-                Some((re.pos.origin_op, re.pos.hlc))
-            } else {
-                None
-            };
-
-            if let Some((uid, uhlc)) = shared_upsert {
-                if keep(uid, uhlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, uid, uhlc, 0x10);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        encode_frackey(w, &re.pos.value);
-                        encode_axis_metric(w, re.metric.value);
-                    });
-                }
-                if keep(re.pos.origin_op, re.pos.hlc) && re.pos.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.pos.origin_op, re.pos.hlc, 0x12);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        encode_frackey(w, &re.pos.value);
-                    });
-                }
-                if keep(re.metric.origin_op, re.metric.hlc) && re.metric.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.metric.origin_op, re.metric.hlc, 0x13);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        encode_axis_metric(w, re.metric.value);
-                    });
-                }
-                if keep(re.alive.origin_op, re.alive.hlc) && re.alive.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.alive.origin_op, re.alive.hlc, 0x11);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        w.write_bool(re.alive.value);
-                    });
-                }
-            } else {
-                if keep(re.pos.origin_op, re.pos.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.pos.origin_op, re.pos.hlc, 0x12);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        encode_frackey(w, &re.pos.value);
-                    });
-                }
-                if keep(re.metric.origin_op, re.metric.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.metric.origin_op, re.metric.hlc, 0x13);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        encode_axis_metric(w, re.metric.value);
-                    });
-                }
-                if keep(re.alive.origin_op, re.alive.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, re.alive.origin_op, re.alive.hlc, 0x11);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(re.id.0);
-                        w.write_bool(re.alive.value);
-                    });
-                }
-            }
-        }
-
-        for ce in sc.cols.values() {
-            let shared_upsert = if ce.alive.value
-                && ce.alive.origin_op.seq > 0
-                && (ce.alive.origin_op == ce.pos.origin_op
-                    || ce.alive.origin_op == ce.metric.origin_op)
-            {
-                Some((ce.alive.origin_op, ce.alive.hlc))
-            } else if ce.pos.origin_op.seq > 0 && ce.pos.origin_op == ce.metric.origin_op {
-                Some((ce.pos.origin_op, ce.pos.hlc))
-            } else {
-                None
-            };
-
-            if let Some((uid, uhlc)) = shared_upsert {
-                if keep(uid, uhlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, uid, uhlc, 0x20);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        encode_frackey(w, &ce.pos.value);
-                        encode_axis_metric(w, ce.metric.value);
-                    });
-                }
-                if keep(ce.pos.origin_op, ce.pos.hlc) && ce.pos.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.pos.origin_op, ce.pos.hlc, 0x22);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        encode_frackey(w, &ce.pos.value);
-                    });
-                }
-                if keep(ce.metric.origin_op, ce.metric.hlc) && ce.metric.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.metric.origin_op, ce.metric.hlc, 0x23);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        encode_axis_metric(w, ce.metric.value);
-                    });
-                }
-                if keep(ce.alive.origin_op, ce.alive.hlc) && ce.alive.origin_op != uid {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.alive.origin_op, ce.alive.hlc, 0x21);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        w.write_bool(ce.alive.value);
-                    });
-                }
-            } else {
-                if keep(ce.pos.origin_op, ce.pos.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.pos.origin_op, ce.pos.hlc, 0x22);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        encode_frackey(w, &ce.pos.value);
-                    });
-                }
-                if keep(ce.metric.origin_op, ce.metric.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.metric.origin_op, ce.metric.hlc, 0x23);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        encode_axis_metric(w, ce.metric.value);
-                    });
-                }
-                if keep(ce.alive.origin_op, ce.alive.hlc) {
-                    writer.emit_with(|w| {
-                        encode_op_header(w, ce.alive.origin_op, ce.alive.hlc, 0x21);
-                        w.write_u16_le(sc.id.0);
-                        w.write_u64_le(ce.id.0);
-                        w.write_bool(ce.alive.value);
-                    });
-                }
-            }
-        }
+        write_axis_ops(writer, sc.id, &sc.rows, &keep);
+        write_axis_ops(writer, sc.id, &sc.cols, &keep);
 
         if keep(sc.freeze.origin_op, sc.freeze.hlc) {
             writer.emit_with(|w| {
@@ -8037,245 +7382,13 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
             );
         }
 
-        for re in sc.rows.values() {
-            let shared_upsert = if re.alive.value
-                && re.alive.origin_op.seq > 0
-                && (re.alive.origin_op == re.pos.origin_op
-                    || re.alive.origin_op == re.metric.origin_op)
-            {
-                Some((re.alive.origin_op, re.alive.hlc))
-            } else if re.pos.origin_op.seq > 0 && re.pos.origin_op == re.metric.origin_op {
-                Some((re.pos.origin_op, re.pos.hlc))
-            } else {
-                None
-            };
-
-            if let Some((uid, uhlc)) = shared_upsert {
-                if keep(uid, uhlc) {
-                    by_id.insert(
-                        uid,
-                        CrdtOp {
-                            id: uid,
-                            hlc: uhlc,
-                            payload: OpPayload::UpsertRow {
-                                sheet: sc.id,
-                                row: re.id,
-                                pos: re.pos.value.clone(),
-                                metric: re.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(re.pos.origin_op, re.pos.hlc) && re.pos.origin_op != uid {
-                    by_id.insert(
-                        re.pos.origin_op,
-                        CrdtOp {
-                            id: re.pos.origin_op,
-                            hlc: re.pos.hlc,
-                            payload: OpPayload::SetRowPos {
-                                sheet: sc.id,
-                                row: re.id,
-                                pos: re.pos.value.clone(),
-                            },
-                        },
-                    );
-                }
-                if keep(re.metric.origin_op, re.metric.hlc) && re.metric.origin_op != uid {
-                    by_id.insert(
-                        re.metric.origin_op,
-                        CrdtOp {
-                            id: re.metric.origin_op,
-                            hlc: re.metric.hlc,
-                            payload: OpPayload::SetRowMetric {
-                                sheet: sc.id,
-                                row: re.id,
-                                metric: re.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(re.alive.origin_op, re.alive.hlc) && re.alive.origin_op != uid {
-                    by_id.insert(
-                        re.alive.origin_op,
-                        CrdtOp {
-                            id: re.alive.origin_op,
-                            hlc: re.alive.hlc,
-                            payload: OpPayload::SetRowAlive {
-                                sheet: sc.id,
-                                row: re.id,
-                                alive: re.alive.value,
-                            },
-                        },
-                    );
-                }
-            } else {
-                if keep(re.pos.origin_op, re.pos.hlc) {
-                    by_id.insert(
-                        re.pos.origin_op,
-                        CrdtOp {
-                            id: re.pos.origin_op,
-                            hlc: re.pos.hlc,
-                            payload: OpPayload::SetRowPos {
-                                sheet: sc.id,
-                                row: re.id,
-                                pos: re.pos.value.clone(),
-                            },
-                        },
-                    );
-                }
-                if keep(re.metric.origin_op, re.metric.hlc) {
-                    by_id.insert(
-                        re.metric.origin_op,
-                        CrdtOp {
-                            id: re.metric.origin_op,
-                            hlc: re.metric.hlc,
-                            payload: OpPayload::SetRowMetric {
-                                sheet: sc.id,
-                                row: re.id,
-                                metric: re.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(re.alive.origin_op, re.alive.hlc) {
-                    by_id.insert(
-                        re.alive.origin_op,
-                        CrdtOp {
-                            id: re.alive.origin_op,
-                            hlc: re.alive.hlc,
-                            payload: OpPayload::SetRowAlive {
-                                sheet: sc.id,
-                                row: re.id,
-                                alive: re.alive.value,
-                            },
-                        },
-                    );
-                }
-            }
-        }
-
-        for ce in sc.cols.values() {
-            let shared_upsert = if ce.alive.value
-                && ce.alive.origin_op.seq > 0
-                && (ce.alive.origin_op == ce.pos.origin_op
-                    || ce.alive.origin_op == ce.metric.origin_op)
-            {
-                Some((ce.alive.origin_op, ce.alive.hlc))
-            } else if ce.pos.origin_op.seq > 0 && ce.pos.origin_op == ce.metric.origin_op {
-                Some((ce.pos.origin_op, ce.pos.hlc))
-            } else {
-                None
-            };
-
-            if let Some((uid, uhlc)) = shared_upsert {
-                if keep(uid, uhlc) {
-                    by_id.insert(
-                        uid,
-                        CrdtOp {
-                            id: uid,
-                            hlc: uhlc,
-                            payload: OpPayload::UpsertCol {
-                                sheet: sc.id,
-                                col: ce.id,
-                                pos: ce.pos.value.clone(),
-                                metric: ce.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(ce.pos.origin_op, ce.pos.hlc) && ce.pos.origin_op != uid {
-                    by_id.insert(
-                        ce.pos.origin_op,
-                        CrdtOp {
-                            id: ce.pos.origin_op,
-                            hlc: ce.pos.hlc,
-                            payload: OpPayload::SetColPos {
-                                sheet: sc.id,
-                                col: ce.id,
-                                pos: ce.pos.value.clone(),
-                            },
-                        },
-                    );
-                }
-                if keep(ce.metric.origin_op, ce.metric.hlc) && ce.metric.origin_op != uid {
-                    by_id.insert(
-                        ce.metric.origin_op,
-                        CrdtOp {
-                            id: ce.metric.origin_op,
-                            hlc: ce.metric.hlc,
-                            payload: OpPayload::SetColMetric {
-                                sheet: sc.id,
-                                col: ce.id,
-                                metric: ce.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(ce.alive.origin_op, ce.alive.hlc) && ce.alive.origin_op != uid {
-                    by_id.insert(
-                        ce.alive.origin_op,
-                        CrdtOp {
-                            id: ce.alive.origin_op,
-                            hlc: ce.alive.hlc,
-                            payload: OpPayload::SetColAlive {
-                                sheet: sc.id,
-                                col: ce.id,
-                                alive: ce.alive.value,
-                            },
-                        },
-                    );
-                }
-            } else {
-                if keep(ce.pos.origin_op, ce.pos.hlc) {
-                    by_id.insert(
-                        ce.pos.origin_op,
-                        CrdtOp {
-                            id: ce.pos.origin_op,
-                            hlc: ce.pos.hlc,
-                            payload: OpPayload::SetColPos {
-                                sheet: sc.id,
-                                col: ce.id,
-                                pos: ce.pos.value.clone(),
-                            },
-                        },
-                    );
-                }
-                if keep(ce.metric.origin_op, ce.metric.hlc) {
-                    by_id.insert(
-                        ce.metric.origin_op,
-                        CrdtOp {
-                            id: ce.metric.origin_op,
-                            hlc: ce.metric.hlc,
-                            payload: OpPayload::SetColMetric {
-                                sheet: sc.id,
-                                col: ce.id,
-                                metric: ce.metric.value,
-                            },
-                        },
-                    );
-                }
-                if keep(ce.alive.origin_op, ce.alive.hlc) {
-                    by_id.insert(
-                        ce.alive.origin_op,
-                        CrdtOp {
-                            id: ce.alive.origin_op,
-                            hlc: ce.alive.hlc,
-                            payload: OpPayload::SetColAlive {
-                                sheet: sc.id,
-                                col: ce.id,
-                                alive: ce.alive.value,
-                            },
-                        },
-                    );
-                }
-            }
-        }
-
         let mut push = |id: OpId, hlc: Hlc, payload: OpPayload| {
             if keep(id, hlc) {
                 by_id.insert(id, CrdtOp { id, hlc, payload });
             }
         };
+        push_axis_ops(sc.id, &sc.rows, &mut push);
+        push_axis_ops(sc.id, &sc.cols, &mut push);
         push(
             sc.freeze.origin_op,
             sc.freeze.hlc,
@@ -8389,6 +7502,186 @@ fn synthesize_ops_from_core(base: &CrdtCoreState, only_bootstrap: bool) -> Vec<C
     let mut ops: Vec<CrdtOp> = by_id.into_values().collect();
     ops.compact_sort_by_key(|op| (op.hlc, op.id));
     ops
+}
+
+/// What the replica does the same way for rows and for columns.
+trait ReplicaAxis: StableAxisId {
+    /// Wire tag of the upsert operation, followed by those for alive, position and metric.
+    const OP_TAGS: u8;
+    fn entries(sheet: &SheetCrdt) -> &BTreeMap<Self, AxisEntry<Self>>;
+    fn pick<'a>(rows: &'a [RowId], cols: &'a [ColId]) -> &'a [Self];
+    fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32);
+    fn upsert_op(self, sheet: SheetId, pos: FracKey, metric: AxisMetric) -> OpPayload;
+    fn pos_op(self, sheet: SheetId, pos: FracKey) -> OpPayload;
+    fn metric_op(self, sheet: SheetId, metric: AxisMetric) -> OpPayload;
+    fn alive_op(self, sheet: SheetId, alive: bool) -> OpPayload;
+    fn pos_target(self, sheet: SheetId) -> UndoTarget;
+}
+
+impl ReplicaAxis for RowId {
+    const OP_TAGS: u8 = 0x10;
+
+    fn entries(sheet: &SheetCrdt) -> &BTreeMap<Self, AxisEntry<Self>> {
+        &sheet.rows
+    }
+
+    fn pick<'a>(rows: &'a [RowId], _cols: &'a [ColId]) -> &'a [Self] {
+        rows
+    }
+
+    fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32) {
+        (&mut rect.top_row, &mut rect.bottom_row)
+    }
+
+    fn upsert_op(self, sheet: SheetId, pos: FracKey, metric: AxisMetric) -> OpPayload {
+        OpPayload::UpsertRow { sheet, row: self, pos, metric }
+    }
+
+    fn pos_op(self, sheet: SheetId, pos: FracKey) -> OpPayload {
+        OpPayload::SetRowPos { sheet, row: self, pos }
+    }
+
+    fn metric_op(self, sheet: SheetId, metric: AxisMetric) -> OpPayload {
+        OpPayload::SetRowMetric { sheet, row: self, metric }
+    }
+
+    fn alive_op(self, sheet: SheetId, alive: bool) -> OpPayload {
+        OpPayload::SetRowAlive { sheet, row: self, alive }
+    }
+
+    fn pos_target(self, sheet: SheetId) -> UndoTarget {
+        UndoTarget::RowPos(sheet, self)
+    }
+}
+
+impl ReplicaAxis for ColId {
+    const OP_TAGS: u8 = 0x20;
+
+    fn entries(sheet: &SheetCrdt) -> &BTreeMap<Self, AxisEntry<Self>> {
+        &sheet.cols
+    }
+
+    fn pick<'a>(_rows: &'a [RowId], cols: &'a [ColId]) -> &'a [Self] {
+        cols
+    }
+
+    fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32) {
+        (&mut rect.left_col, &mut rect.right_col)
+    }
+
+    fn upsert_op(self, sheet: SheetId, pos: FracKey, metric: AxisMetric) -> OpPayload {
+        OpPayload::UpsertCol { sheet, col: self, pos, metric }
+    }
+
+    fn pos_op(self, sheet: SheetId, pos: FracKey) -> OpPayload {
+        OpPayload::SetColPos { sheet, col: self, pos }
+    }
+
+    fn metric_op(self, sheet: SheetId, metric: AxisMetric) -> OpPayload {
+        OpPayload::SetColMetric { sheet, col: self, metric }
+    }
+
+    fn alive_op(self, sheet: SheetId, alive: bool) -> OpPayload {
+        OpPayload::SetColAlive { sheet, col: self, alive }
+    }
+
+    fn pos_target(self, sheet: SheetId) -> UndoTarget {
+        UndoTarget::ColPos(sheet, self)
+    }
+}
+
+/// The operation that set more than one register of a row or column, which one upsert stands for.
+fn shared_upsert<Id>(entry: &AxisEntry<Id>) -> Option<(OpId, Hlc)> {
+    let (pos, alive, metric) = (&entry.pos, &entry.alive, &entry.metric);
+    if alive.value
+        && alive.origin_op.seq > 0
+        && (alive.origin_op == pos.origin_op || alive.origin_op == metric.origin_op)
+    {
+        Some((alive.origin_op, alive.hlc))
+    } else if pos.origin_op.seq > 0 && pos.origin_op == metric.origin_op {
+        Some((pos.origin_op, pos.hlc))
+    } else {
+        None
+    }
+}
+
+fn write_axis_ops<Id: ReplicaAxis>(
+    writer: &mut RsopStreamWriter,
+    sheet: SheetId,
+    entries: &BTreeMap<Id, AxisEntry<Id>>,
+    keep: &impl Fn(OpId, Hlc) -> bool,
+) {
+    for entry in entries.values() {
+        let shared = shared_upsert(entry);
+        let mut emit = |id: OpId, hlc: Hlc, tag: u8, body: &dyn Fn(&mut crate::oplog::VarWriter)| {
+            if keep(id, hlc) {
+                writer.emit_with(|w| {
+                    encode_op_header(w, id, hlc, Id::OP_TAGS + tag);
+                    w.write_u16_le(sheet.0);
+                    w.write_u64_le(entry.id.raw());
+                    body(w);
+                });
+            }
+        };
+        if let Some((id, hlc)) = shared {
+            emit(id, hlc, 0, &|w| {
+                encode_frackey(w, &entry.pos.value);
+                encode_axis_metric(w, entry.metric.value);
+            });
+        }
+        let alone = |id: OpId| !shared.is_some_and(|(shared_id, _)| shared_id == id);
+        if alone(entry.pos.origin_op) {
+            emit(entry.pos.origin_op, entry.pos.hlc, 2, &|w| encode_frackey(w, &entry.pos.value));
+        }
+        if alone(entry.metric.origin_op) {
+            emit(entry.metric.origin_op, entry.metric.hlc, 3, &|w| {
+                encode_axis_metric(w, entry.metric.value);
+            });
+        }
+        if alone(entry.alive.origin_op) {
+            emit(entry.alive.origin_op, entry.alive.hlc, 1, &|w| w.write_bool(entry.alive.value));
+        }
+    }
+}
+
+fn push_axis_ops<Id: ReplicaAxis>(
+    sheet: SheetId,
+    entries: &BTreeMap<Id, AxisEntry<Id>>,
+    push: &mut impl FnMut(OpId, Hlc, OpPayload),
+) {
+    for entry in entries.values() {
+        let shared = shared_upsert(entry);
+        if let Some((id, hlc)) = shared {
+            push(id, hlc, entry.id.upsert_op(sheet, entry.pos.value.clone(), entry.metric.value));
+        }
+        let alone = |id: OpId| !shared.is_some_and(|(shared_id, _)| shared_id == id);
+        if alone(entry.pos.origin_op) {
+            let pos = entry.pos.value.clone();
+            push(entry.pos.origin_op, entry.pos.hlc, entry.id.pos_op(sheet, pos));
+        }
+        if alone(entry.metric.origin_op) {
+            let op = entry.id.metric_op(sheet, entry.metric.value);
+            push(entry.metric.origin_op, entry.metric.hlc, op);
+        }
+        if alone(entry.alive.origin_op) {
+            let op = entry.id.alive_op(sheet, entry.alive.value);
+            push(entry.alive.origin_op, entry.alive.hlc, op);
+        }
+    }
+}
+
+/// Where the first row, last row, first column and last column of `region` are shown.
+fn merge_corners(
+    rows: &[RowId],
+    cols: &[ColId],
+    region: &MergedRegion,
+) -> Option<(usize, usize, usize, usize)> {
+    Some((
+        rows.iter().position(|&r| r == region.top_row)?,
+        rows.iter().position(|&r| r == region.bottom_row)?,
+        cols.iter().position(|&c| c == region.left_col)?,
+        cols.iter().position(|&c| c == region.right_col)?,
+    ))
 }
 
 /// Rows or columns that are not deleted, in the order they are shown.

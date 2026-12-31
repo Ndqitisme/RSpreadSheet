@@ -393,18 +393,6 @@ impl CellInkMap {
         }
     }
 
-    /// 4-argument constructor matching `new CellInkMap(cellBack, cellText, darkInk, lightInk)` in C#
-    /// (with `grid_line = 0x0000_0000` transparent).
-    #[inline]
-    pub fn without_grid_line(
-        cell_back: u32,
-        cell_text: u32,
-        dark_ink: u32,
-        light_ink: u32,
-    ) -> Self {
-        Self::new(cell_back, cell_text, dark_ink, light_ink, 0)
-    }
-
     /// Constructs a `CellInkMap` from a [`ThemePalette`].
     #[inline]
     pub fn from_palette(palette: &ThemePalette) -> Self {

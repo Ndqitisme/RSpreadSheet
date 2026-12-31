@@ -94,10 +94,7 @@ fn lift_args(
     for arg in args {
         let arr = match session.try_as_legacy_or_fast_scalar(arg) {
             Some(sc) => Array2D::single(sc),
-            None => match session.to_array(arg) {
-                Ok(arr) => arr,
-                Err(e) => return EvalValue::error(e),
-            },
+            None => or_error!(session.to_array(arg)),
         };
         rows = rows.max(arr.rows);
         cols = cols.max(arr.cols);
@@ -213,18 +210,9 @@ fn fn_textsplit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let col_delims = match collect_delimiter_list(session, args.get(1)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
-    let row_delims = match collect_delimiter_list(session, args.get(2)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let text = or_error!(session.to_scalar(&args[0]).to_text(session.culture));
+    let col_delims = or_error!(collect_delimiter_list(session, args.get(1)));
+    let row_delims = or_error!(collect_delimiter_list(session, args.get(2)));
     // At least one kind of delimiter is needed, and none may be an empty text.
     let given = || col_delims.iter().chain(&row_delims).flatten();
     if given().next().is_none() || given().any(String::is_empty) {
@@ -233,10 +221,7 @@ fn fn_textsplit(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
 
     let ignore_empty = match args.get(3) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
     let match_mode = match args.get(4) {
         None | Some(EvalValue::Omitted) => 0i64,
@@ -341,10 +326,7 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 3 {
         return EvalValue::error(CellError::Value);
     }
-    let delim_arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let delim_arr = or_error!(session.to_array(&args[0]));
     let mut delims = Vec::with_capacity(delim_arr.values.len());
     for sc in &delim_arr.values {
         match sc.to_text(session.culture) {
@@ -354,10 +336,7 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     }
     let ignore_empty = match &args[1] {
         EvalValue::Omitted => true,
-        v => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        v => or_error!(session.to_scalar(v).to_bool()),
     };
     // Unlike `CONCAT`, Excel returns `#CALC!` when the joined text gets too long.
     let too_long = || EvalValue::error(CellError::Calc);
@@ -385,15 +364,9 @@ fn fn_textjoin(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
             continue;
         }
-        let arr = match session.to_array(arg) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let arr = or_error!(session.to_array(arg));
         for sc in &arr.values {
-            let s = match sc.to_text(session.culture) {
-                Ok(t) => t,
-                Err(e) => return EvalValue::error(e),
-            };
+            let s = or_error!(sc.to_text(session.culture));
             if ignore_empty && s.is_empty() {
                 continue;
             }
@@ -414,30 +387,18 @@ fn fn_split(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 4 {
         return EvalValue::error(CellError::Value);
     }
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let delim = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let text = or_error!(session.to_scalar(&args[0]).to_text(session.culture));
+    let delim = or_error!(session.to_scalar(&args[1]).to_text(session.culture));
     if delim.is_empty() {
         return EvalValue::error(CellError::Value);
     }
     let split_by_each = match args.get(2) {
         None | Some(EvalValue::Omitted) => true,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
     let remove_empty = match args.get(3) {
         None | Some(EvalValue::Omitted) => true,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     // Google Sheets reads a part as if it were typed into a cell, so `"007"` becomes 7.
@@ -477,10 +438,7 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let culture = *session.culture;
-    let delim = match session.to_scalar(&args[0]).to_text(&culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let delim = or_error!(session.to_scalar(&args[0]).to_text(&culture));
 
     let mut out = String::new();
     let mut out_chars = 0usize;
@@ -523,10 +481,7 @@ fn fn_join(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
             EvalValue::Reference(rref) => {
                 for area in &rref.areas {
-                    let arr = match session.materialize_area(area) {
-                        Ok(a) => a,
-                        Err(e) => return EvalValue::error(e),
-                    };
+                    let arr = or_error!(session.materialize_area(area));
                     for sc in &arr.values {
                         match sc.to_text(&culture) {
                             Ok(s) => {
@@ -643,10 +598,7 @@ fn fn_text_before_or_after(
     }
     let date1904 = session.date1904();
     let culture = *session.culture;
-    let Some(delims) = (match collect_delimiter_list(session, args.get(1)) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    }) else {
+    let Some(delims) = (or_error!(collect_delimiter_list(session, args.get(1)))) else {
         return EvalValue::error(CellError::Value);
     };
 
@@ -923,18 +875,9 @@ fn fn_mid(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool) ->
     ) {
         return EvalValue::Scalar(eval_mid_scalar(&s0, &s1, &s2, byte_mode, &culture, date1904));
     }
-    let a0 = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a1 = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a2 = match session.to_array(&args[2]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let a0 = or_error!(session.to_array(&args[0]));
+    let a1 = or_error!(session.to_array(&args[1]));
+    let a2 = or_error!(session.to_array(&args[2]));
     let rows = a0.rows.max(a1.rows).max(a2.rows);
     let cols = a0.cols.max(a1.cols).max(a2.cols);
     let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
@@ -1150,18 +1093,9 @@ fn fn_substitute(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue
         }
     }
 
-    let a0 = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a1 = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a2 = match session.to_array(&args[2]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let a0 = or_error!(session.to_array(&args[0]));
+    let a1 = or_error!(session.to_array(&args[1]));
+    let a2 = or_error!(session.to_array(&args[2]));
     let a3 = match inst_arg {
         None => None,
         Some(v) => match session.to_array(v) {
@@ -1301,22 +1235,10 @@ fn fn_replace(session: &mut EvalSession<'_>, args: &[EvalValue], byte_mode: bool
             &s0, &s1, &s2, &s3, byte_mode, &culture, date1904,
         ));
     }
-    let a0 = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a1 = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a2 = match session.to_array(&args[2]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a3 = match session.to_array(&args[3]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let a0 = or_error!(session.to_array(&args[0]));
+    let a1 = or_error!(session.to_array(&args[1]));
+    let a2 = or_error!(session.to_array(&args[2]));
+    let a3 = or_error!(session.to_array(&args[3]));
     let rows = a0.rows.max(a1.rows).max(a2.rows).max(a3.rows);
     let cols = a0.cols.max(a1.cols).max(a2.cols).max(a3.cols);
     let Some(total) = rows.checked_mul(cols).filter(|&t| t <= MAX_ARRAY_CELLS) else {
@@ -1514,14 +1436,8 @@ fn fn_find_or_search(
         }
     }
 
-    let a0 = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let a1 = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let a0 = or_error!(session.to_array(&args[0]));
+    let a1 = or_error!(session.to_array(&args[1]));
     let a2 = match start_arg {
         None => None,
         Some(v) => match session.to_array(v) {
@@ -2174,10 +2090,7 @@ fn fn_arraytotext(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValu
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let strict = match args.get(1) {
         None | Some(EvalValue::Omitted) => false,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -2473,26 +2386,14 @@ fn fn_regexextract(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
             run().unwrap_or_else(EvalScalar::Error)
         });
     }
-    let text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(t) => t,
-        Err(e) => return EvalValue::error(e),
-    };
-    let pat = match session.to_scalar(&args[1]).to_text(session.culture) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
+    let text = or_error!(session.to_scalar(&args[0]).to_text(session.culture));
+    let pat = or_error!(session.to_scalar(&args[1]).to_text(session.culture));
     let cs = match args.get(3) {
         None | Some(EvalValue::Omitted) => 0i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) => c,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_i64_trunc(date1904)),
     };
 
-    let re = match build_excel_regex(&pat, cs) {
-        Ok(r) => r,
-        Err(e) => return EvalValue::error(e),
-    };
+    let re = or_error!(build_excel_regex(&pat, cs));
 
     if return_mode == 1 {
         let hits: Vec<EvalScalar> = re

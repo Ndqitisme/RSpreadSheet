@@ -625,22 +625,6 @@ impl WalFile {
         Ok(())
     }
 
-    /// Atomically replaces the WAL with a fresh compacted snapshot (`RSSN v1`), keeping disk
-    /// footprint bounded across long-lived collaboration sessions while enforcing record, WAL file,
-    /// and directory storage budgets.
-    pub fn rewrite_compacted(
-        &mut self,
-        compacted_snapshot_rssn: &[u8],
-        now_ms: u64,
-    ) -> Result<(), StorageError> {
-        let parent_dir = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf);
-        self.rewrite_compacted_in_dir(parent_dir.as_deref(), compacted_snapshot_rssn, now_ms)
-    }
-
     /// Atomically replaces the WAL with a compacted snapshot (`RSSN v2`), checking `data_dir`
     /// storage quota alongside `max_wal_snapshot_bytes` and `max_wal_file_bytes`.
     pub fn rewrite_compacted_in_dir(

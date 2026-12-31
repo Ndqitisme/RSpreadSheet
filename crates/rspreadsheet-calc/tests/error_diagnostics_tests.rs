@@ -70,6 +70,14 @@ fn diagnostics_trace_multi_hop_propagation_and_respect_iferror_masking() {
     assert_eq!(map.len(), 4);
     assert!(map.get(a5).is_none());
     assert_eq!(map.get(a3).unwrap().origin, a1);
+
+    // Of several missing sheets, the message names the first one in the formula.
+    graph
+        .parse_and_bind(&wb, (sid, r4, c0e), "=SUM(Missing1!A1, Missing2!A1)")
+        .unwrap();
+    graph.recalculate_all(&mut wb);
+    let d5 = diagnose_cell_error(&wb, &graph, a5).expect("A5 diagnostic");
+    assert!(d5.message.contains("Missing1"), "{}", d5.message);
 }
 
 #[test]

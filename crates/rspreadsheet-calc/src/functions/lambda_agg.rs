@@ -172,10 +172,7 @@ fn fn_map(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let Some((function, arrays)) = args.split_last().filter(|(_, arrays)| !arrays.is_empty()) else {
         return EvalValue::error(CellError::Value);
     };
-    let callable = match callable_for(function, arrays.len()) {
-        Ok(c) => c,
-        Err(e) => return EvalValue::error(e),
-    };
+    let callable = or_error!(callable_for(function, arrays.len()));
     let mut sources = Vec::with_capacity(arrays.len());
     for arg in arrays {
         match LambdaSource::from_arg(session, arg) {
@@ -213,14 +210,8 @@ fn fn_reduce_or_scan(
     if args.len() != 3 {
         return EvalValue::error(CellError::Value);
     }
-    let source = match LambdaSource::from_arg(session, &args[1]) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let callable = match callable_for(&args[2], 2) {
-        Ok(c) => c,
-        Err(e) => return EvalValue::error(e),
-    };
+    let source = or_error!(LambdaSource::from_arg(session, &args[1]));
+    let callable = or_error!(callable_for(&args[2], 2));
 
     let (rows, cols) = (source.rows(), source.cols());
     // Without an initial value the first item is the start and is not passed to the function.
@@ -271,10 +262,7 @@ fn fn_makearray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     let Some(total) = rows.checked_mul(cols).filter(|&t| t <= 4_194_304) else {
         return EvalValue::error(CellError::Num);
     };
-    let callable = match callable_for(&args[2], 2) {
-        Ok(c) => c,
-        Err(e) => return EvalValue::error(e),
-    };
+    let callable = or_error!(callable_for(&args[2], 2));
 
     let mut out = Vec::with_capacity(total);
     for r in 1..=rows {
@@ -303,14 +291,8 @@ fn fn_byrow_or_bycol(
             Err(e) => EvalValue::error(e),
         };
     }
-    let source = match LambdaSource::from_arg(session, &args[0]) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
-    let callable = match callable_for(&args[1], 1) {
-        Ok(c) => c,
-        Err(e) => return EvalValue::error(e),
-    };
+    let source = or_error!(LambdaSource::from_arg(session, &args[0]));
+    let callable = or_error!(callable_for(&args[1], 1));
 
     let (rows, cols) = (source.rows(), source.cols());
     let count = if by_row { rows } else { cols };
@@ -348,14 +330,8 @@ fn fn_percentof(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
         &args[1..2],
     );
     let date1904 = session.date1904();
-    let num = match session.to_scalar(&num_val).to_number(date1904) {
-        Ok(n) => n,
-        Err(e) => return EvalValue::error(e),
-    };
-    let den = match session.to_scalar(&den_val).to_number(date1904) {
-        Ok(d) => d,
-        Err(e) => return EvalValue::error(e),
-    };
+    let num = or_error!(session.to_scalar(&num_val).to_number(date1904));
+    let den = or_error!(session.to_scalar(&den_val).to_number(date1904));
     if excel_float_eq(den, 0.0) {
         EvalValue::error(CellError::Div0)
     } else {
@@ -850,27 +826,15 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let row_fields = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let values = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let row_fields = or_error!(session.to_array(&args[0]));
+    let values = or_error!(session.to_array(&args[1]));
     if row_fields.rows != values.rows {
         return EvalValue::error(CellError::Value);
     }
-    let ValueColumns { values, functions, labels } = match value_columns(values, &args[2]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let ValueColumns { values, functions, labels } = or_error!(value_columns(values, &args[2]));
 
     let (input_has_headers, show_headers) =
-        match parse_field_headers_mode(session, args.get(3), &values, row_fields.cols > 1) {
-            Ok(p) => p,
-            Err(e) => return EvalValue::error(e),
-        };
+        or_error!(parse_field_headers_mode(session, args.get(3), &values, row_fields.cols > 1));
 
     let total_depth = match args.get(4) {
         None | Some(EvalValue::Omitted) => 1i64,
@@ -882,19 +846,13 @@ fn fn_groupby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     };
 
     let out_cols = row_fields.cols + values.cols;
-    let sort_specs = match parse_sort_specs(session, args.get(5), out_cols) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let sort_specs = or_error!(parse_sort_specs(session, args.get(5), out_cols));
 
     let data_start_row = usize::from(input_has_headers);
     let filter_mask: Option<Vec<bool>> = match args.get(6) {
         None | Some(EvalValue::Omitted) => None,
         Some(v) => {
-            let farr = match session.to_array(v) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let farr = or_error!(session.to_array(v));
             if farr.cols != 1 || farr.rows != row_fields.rows {
                 return EvalValue::error(CellError::Value);
             }
@@ -1132,32 +1090,17 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return fn_groupby(session, &row_side);
     }
     let date1904 = session.date1904();
-    let row_fields = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let col_fields = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let values = match session.to_array(&args[2]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let row_fields = or_error!(session.to_array(&args[0]));
+    let col_fields = or_error!(session.to_array(&args[1]));
+    let values = or_error!(session.to_array(&args[2]));
     if row_fields.rows != values.rows || col_fields.rows != values.rows {
         return EvalValue::error(CellError::Value);
     }
-    let ValueColumns { values, functions, labels } = match value_columns(values, &args[3]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let ValueColumns { values, functions, labels } = or_error!(value_columns(values, &args[3]));
 
     let several_levels = row_fields.cols > 1 || col_fields.cols > 1;
     let (input_has_headers, show_headers) =
-        match parse_field_headers_mode(session, args.get(4), &values, several_levels) {
-            Ok(p) => p,
-            Err(e) => return EvalValue::error(e),
-        };
+        or_error!(parse_field_headers_mode(session, args.get(4), &values, several_levels));
 
     let row_total_depth = match args.get(5) {
         None | Some(EvalValue::Omitted) => 1i64,
@@ -1167,11 +1110,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         },
     };
-    let row_sort_specs = match parse_sort_specs(session, args.get(6), row_fields.cols + values.cols)
-    {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let row_sort_specs = or_error!(parse_sort_specs(session, args.get(6), row_fields.cols + values.cols));
     let col_total_depth = match args.get(7) {
         None | Some(EvalValue::Omitted) => 1i64,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -1180,11 +1119,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             Err(e) => return EvalValue::error(e),
         },
     };
-    let col_sort_specs = match parse_sort_specs(session, args.get(8), col_fields.cols + values.cols)
-    {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let col_sort_specs = or_error!(parse_sort_specs(session, args.get(8), col_fields.cols + values.cols));
 
     if (row_total_depth.abs() == 2 && row_fields.cols < 2)
         || (col_total_depth.abs() == 2 && col_fields.cols < 2)
@@ -1196,10 +1131,7 @@ fn fn_pivotby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let filter_mask: Option<Vec<bool>> = match args.get(9) {
         None | Some(EvalValue::Omitted) => None,
         Some(v) => {
-            let farr = match session.to_array(v) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let farr = or_error!(session.to_array(v));
             if farr.cols != 1 || farr.rows != values.rows {
                 return EvalValue::error(CellError::Value);
             }

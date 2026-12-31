@@ -56,7 +56,7 @@ pub fn inflate_media_payload(payload: &MediaPayload) -> Result<Vec<u8>, IoError>
                 Err(err) if err.status == TINFLStatus::HasMoreOutput => {
                     return Err(IoError::Zip(OpcError::DecompressionLimitExceeded {
                         entry: "<media>".to_string(),
-                        limit_bytes: *uncompressed_len,
+                        limit_bytes: *uncompressed_len as u64,
                     }));
                 }
                 Err(err) => {
@@ -457,10 +457,7 @@ pub(crate) fn parse_drawing_xml(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "twoCellAnchor" => parse_anchor(&mut reader, &e, AnchorTag::TwoCell, &mut ctx)?,
                 "oneCellAnchor" => parse_anchor(&mut reader, &e, AnchorTag::OneCell, &mut ctx)?,
@@ -508,10 +505,7 @@ fn parse_alt_content_top(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "Choice" => {
                     let before = ctx
@@ -557,10 +551,7 @@ fn parse_alt_branch(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "twoCellAnchor" => {
                     if emit {
@@ -640,10 +631,7 @@ fn parse_anchor(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "from" => from_pt = parse_anchor_point(reader, &e)?,
                 "to" => {
@@ -755,10 +743,7 @@ fn parse_alt_content_in_anchor(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "Choice" => {
                     let before = out.len();
@@ -801,10 +786,7 @@ fn parse_drawing_children(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "pic" => {
                     if let Some(item) = parse_pic(reader, &e, group, ctx)? {
@@ -850,10 +832,7 @@ fn parse_anchor_point(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "col" => {
                     let txt = read_element_text(reader, &e)?;
@@ -896,10 +875,7 @@ fn parse_nv_props(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Result<
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 match e.local_name().as_ref() {
                     "cNvPr" => {
@@ -961,10 +937,7 @@ fn parse_blip_fill(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "blip" => {
                     if info.embed_rid.is_none() {
@@ -1043,10 +1016,7 @@ fn parse_xfrm(reader: &mut Reader<&[u8]>, start: &BytesStart<'_>) -> Result<Xfrm
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 apply_xfrm_child(&e, &mut info)?;
                 skip_element(reader, &e)?;
@@ -1110,10 +1080,7 @@ fn parse_sp_pr(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "xfrm" => info.xfrm = parse_xfrm(reader, &e)?,
                 "prstGeom" => {
@@ -1194,10 +1161,7 @@ fn parse_ln(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "noFill" => {
                     info.stroke_explicit = true;
@@ -1248,10 +1212,7 @@ fn parse_shape_style(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let idx_nonzero = attr_local(&e, "idx")?
                     .as_deref()
@@ -1302,10 +1263,7 @@ fn parse_tx_body(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "bodyPr" => {
                     if let Some(anc) = attr_local(&e, "anchor")? {
@@ -1356,10 +1314,7 @@ fn parse_tx_paragraph(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "pPr" => {
                     if !*got_align {
@@ -1420,10 +1375,7 @@ fn parse_tx_run(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "rPr" => {
                     if !*got_run_style {
@@ -1477,10 +1429,7 @@ fn parse_rpr_attrs_and_children(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|err| IoError::Xml(err.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(ch) => {
                 if ch.local_name().as_ref() == "solidFill" && info.font_argb.is_none() {
                     info.font_argb = parse_first_color_in_element(reader, &ch, palette)?;
@@ -1510,10 +1459,7 @@ fn parse_pic(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "nvPicPr" => nv = parse_nv_props(reader, &e)?,
                 "blipFill" => blip = parse_blip_fill(reader, &e)?,
@@ -1570,10 +1516,7 @@ fn parse_sp(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "nvSpPr" => nv = parse_nv_props(reader, &e)?,
                 "spPr" => sp_pr = parse_sp_pr(reader, &e, ctx.palette)?,
@@ -1673,10 +1616,7 @@ fn parse_cxn_sp(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "nvCxnSpPr" => nv = parse_nv_props(reader, &e)?,
                 "spPr" => sp_pr = parse_sp_pr(reader, &e, ctx.palette)?,
@@ -1737,10 +1677,7 @@ fn parse_graphic_frame(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "nvGraphicFramePr" => nv = parse_nv_props(reader, &e)?,
                 "xfrm" => xfrm = parse_xfrm(reader, &e)?,
@@ -1784,10 +1721,7 @@ fn scan_graphic_info(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.name() == end_name {
                     depth += 1;
@@ -1862,10 +1796,7 @@ fn parse_grp_sp(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "nvGrpSpPr" => nv = parse_nv_props(reader, &e)?,
                 "grpSpPr" => {
@@ -1935,10 +1866,7 @@ fn parse_grp_sp_pr(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.local_name().as_ref() == "xfrm" {
                     xfrm = parse_xfrm(reader, &e)?;
@@ -2071,10 +1999,7 @@ fn parse_first_color_in_element(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if color.is_none() && is_color_tag(e.local_name().as_ref()) {
                     color = parse_color_node(reader, &e, false, palette)?;
@@ -2106,10 +2031,7 @@ fn parse_first_color_deep(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.name() == end_name {
                     depth += 1;
@@ -2177,10 +2099,7 @@ fn parse_color_node(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|err| IoError::Xml(err.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(ch) => {
                 apply_color_modifier(&ch, &mut argb, &mut lum_mod, &mut lum_off)?;
                 skip_element(reader, &ch)?;

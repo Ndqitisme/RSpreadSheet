@@ -3,7 +3,8 @@
 use std::fmt;
 
 pub use rspreadsheet_model::{
-    VisualRect, col_index_to_letters, col_letters_to_index, format_a1, quote_sheet_name,
+    VisualRect, col_index_to_letters, col_letters_to_index, format_a1, format_rect_a1,
+    quote_sheet_name,
     unquote_sheet_name,
 };
 use rspreadsheet_model::parse_a1_cell;
@@ -52,13 +53,7 @@ impl RangeAddress {
     /// Formats this range address as an Excel A1 reference (`"A1:C10"` or `"Sheet1!A1:C10"`).
     #[must_use]
     pub fn to_a1(&self) -> String {
-        let start = format_a1(self.rect.top_row, self.rect.left_col, false, false);
-        let body = if self.rect.is_single_cell() {
-            start
-        } else {
-            let end = format_a1(self.rect.bottom_row, self.rect.right_col, false, false);
-            format!("{start}:{end}")
-        };
+        let body = format_rect_a1(self.rect);
         match &self.sheet {
             Some(sheet) => format!("{}!{body}", quote_sheet_name(sheet)),
             None => body,

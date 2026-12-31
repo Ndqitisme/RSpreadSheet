@@ -30,11 +30,12 @@ use rspreadsheet_collab::{
     encode_rsws_frame_with_options, rsws_error_code,
 };
 use rspreadsheet_locale::NumberCulture;
+use rspreadsheet_model::formula_refs::{skip_quoted, skip_structured_ref_brackets};
 use rspreadsheet_model::utf8::{prefix_at_most_bytes, strip_ascii_prefix_ignore_case};
 use rspreadsheet_model::{
     BorderEdge, BorderStyle, CellBorders, CellCoord, CellStyle, CellValue, ColId, FormulaId,
     HorizontalAlign, MAX_PEER_ID, RowId, SheetId, SheetStore, StyleId, UnderlineStyle,
-    UnknownPartsStore, VerticalAlign, Workbook,
+    UnknownPartsStore, VerticalAlign, Workbook, format_rect_a1,
 };
 use rspreadsheet_xlsx::{
     DEFAULT_MAX_UNCOMPRESSED_BYTES, DeferredFormula, FormulaExport, LoadOptions, MapFormulaSource,
@@ -45,7 +46,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::auth::RoomRole;
 use crate::checkpoint::{
-    RoomCheckpointDraft, RoomCheckpointSlot, apply_checkpoint_to_bootstrapped_replica,
+    RoomCheckpointDraft, RoomCheckpointSlot, SliceCursor, apply_checkpoint_to_bootstrapped_replica,
     find_matching_room_checkpoint, remap_workbook_to_checkpoint, remove_room_checkpoint_if_exists,
 };
 use crate::crdt_formula::{
@@ -385,6 +386,58 @@ struct RoomOpenParams {
     fixed_target_xlsx: bool,
     create_if_missing: bool,
     now_ms: u64,
+}
+
+/// Everything a save of the room's `.xlsx` needs once the room lock is released.
+struct XlsxSaveJob {
+    target: PathBuf,
+    data_dir: PathBuf,
+    room_id: String,
+    wal_is_clean: bool,
+    checkpoint_draft: Option<RoomCheckpointDraft>,
+    workbook: Workbook,
+    formulas: MapFormulaSource,
+    xf0_override: Option<CellStyle>,
+    limits: StorageLimits,
+}
+
+impl XlsxSaveJob {
+    fn capture(state: &RoomState, checkpoint_draft: Option<RoomCheckpointDraft>) -> Self {
+        let (workbook, formulas) = state.build_export_workbook();
+        Self {
+            target: state.xlsx_path.clone(),
+            data_dir: state.data_dir.clone(),
+            room_id: state.room_id.clone(),
+            wal_is_clean: state.wal_is_clean_snapshot,
+            checkpoint_draft,
+            workbook,
+            formulas,
+            xf0_override: state.replica.default_style().cloned(),
+            limits: state.wal_limits().unwrap_or_default(),
+        }
+    }
+
+    /// Writes the file on the blocking pool. The outer error is a save that did not finish; `task`
+    /// names it there.
+    async fn run(self, task: &str) -> Result<Result<AtomicSaveReport, StorageError>, ServerError> {
+        tokio::task::spawn_blocking(move || {
+            let res = atomic_save_xlsx_for_room(
+                &self.target,
+                Some(&self.data_dir),
+                &self.workbook,
+                &self.formulas,
+                self.xf0_override.as_ref(),
+                &self.limits,
+                self.checkpoint_draft,
+            );
+            if res.is_ok() && self.wal_is_clean {
+                remove_room_checkpoint_if_exists(&self.data_dir, &self.room_id);
+            }
+            res
+        })
+        .await
+        .map_err(|e| ServerError::Io(std::io::Error::other(format!("{task} aborted: {e}"))))
+    }
 }
 
 impl RoomState {
@@ -778,6 +831,15 @@ impl RoomState {
         }
     }
 
+    /// The checkpoint to store next to the `.xlsx`; a clean WAL needs none.
+    fn checkpoint_draft(&self) -> Result<Option<RoomCheckpointDraft>, ServerError> {
+        if self.wal_is_clean_snapshot {
+            return Ok(None);
+        }
+        RoomCheckpointDraft::capture(&self.room_id, &self.data_dir, &self.wb, &self.replica)
+            .map(Some)
+    }
+
     fn build_export_workbook(&self) -> (Workbook, MapFormulaSource) {
         self.build_export_workbook_at(None)
     }
@@ -932,12 +994,6 @@ impl RoomState {
                 }
             }
         }
-
-        let format_rect_a1 = |rect: rspreadsheet_model::VisualRect| -> String {
-            let a = rspreadsheet_model::format_a1(rect.top_row, rect.left_col, false, false);
-            let b = rspreadsheet_model::format_a1(rect.bottom_row, rect.right_col, false, false);
-            if a == b { a } else { format!("{a}:{b}") }
-        };
 
         for (coord, clean, _, meta_da, meta_rect) in resolved_formulas {
             if let Some(&fid) = bound_fids.get(&coord) {
@@ -1539,47 +1595,8 @@ fn encode_cell_style_sidecar(style: &CellStyle) -> Vec<u8> {
     out
 }
 
-struct SidecarReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SidecarReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn read_exact(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.pos.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Some(slice)
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        Some(self.read_exact(1)?[0])
-    }
-
-    fn read_u16_le(&mut self) -> Option<u16> {
-        let b = self.read_exact(2)?;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_u32_le(&mut self) -> Option<u32> {
-        let b = self.read_exact(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64_le(&mut self) -> Option<u64> {
-        let b = self.read_exact(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
+/// Fields of the sidecar that the checkpoint does not have.
+impl SliceCursor<'_> {
     fn read_opt_u32(&mut self) -> Option<Option<u32>> {
         match self.read_u8()? {
             0 => Some(None),
@@ -1625,14 +1642,10 @@ impl<'a> SidecarReader<'a> {
         let color_argb = self.read_opt_u32()?;
         Some(BorderEdge { style, color_argb })
     }
-
-    fn is_eof(&self) -> bool {
-        self.pos == self.buf.len()
-    }
 }
 
 fn decode_cell_style_sidecar(bytes: &[u8]) -> Option<CellStyle> {
-    let mut r = SidecarReader::new(bytes);
+    let mut r = SliceCursor::new(bytes);
     if r.read_exact(SERVER_XF0_STYLE_MAGIC.len())? != SERVER_XF0_STYLE_MAGIC {
         return None;
     }
@@ -1691,7 +1704,7 @@ fn decode_cell_style_sidecar(bytes: &[u8]) -> Option<CellStyle> {
     let indent = r.read_u8()?;
     let num_fmt_id = r.read_u16_le()?;
     let num_fmt_code = r.read_opt_str()?;
-    if !r.is_eof() {
+    if r.remaining() != 0 {
         return None;
     }
     Some(CellStyle {
@@ -1789,7 +1802,7 @@ fn encode_dyn_array_coords_sidecar(coords: &[CellCoord]) -> Vec<u8> {
 }
 
 fn decode_dyn_array_coords_sidecar(bytes: &[u8]) -> Option<Vec<CellCoord>> {
-    let mut r = SidecarReader::new(bytes);
+    let mut r = SliceCursor::new(bytes);
     if r.read_exact(SERVER_DYN_ARRAYS_MAGIC.len())? != SERVER_DYN_ARRAYS_MAGIC {
         return None;
     }
@@ -1808,7 +1821,7 @@ fn decode_dyn_array_coords_sidecar(bytes: &[u8]) -> Option<Vec<CellCoord>> {
         let col = ColId(r.read_u64_le()?);
         coords.push(CellCoord::new(sheet, row, col));
     }
-    if !r.is_eof() {
+    if r.remaining() != 0 {
         return None;
     }
     Some(coords)
@@ -1914,33 +1927,6 @@ fn is_formula_ident_continue(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\')
 }
 
-fn skip_excel_structured_brackets(src: &str, open_idx: usize) -> usize {
-    let bytes = src.as_bytes();
-    let mut i = open_idx + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
-        if bytes[i] == b'\'' && i + 1 < bytes.len() {
-            i += 1;
-            i += src[i..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        match bytes[i] {
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-            }
-            _ => {
-                i += src[i..].chars().next().map_or(1, char::len_utf8);
-            }
-        }
-    }
-    i
-}
-
 fn strip_balanced_outer_parens(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim();
@@ -1954,37 +1940,15 @@ fn strip_balanced_outer_parens(mut s: &str) -> &str {
         while i < bytes.len() {
             match bytes[i] {
                 b'"' => {
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"' {
-                            i += 1;
-                            if i < bytes.len() && bytes[i] == b'"' {
-                                i += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
+                    i = skip_quoted(bytes, i, b'"');
                     continue;
                 }
                 b'\'' => {
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\'' {
-                            i += 1;
-                            if i < bytes.len() && bytes[i] == b'\'' {
-                                i += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
+                    i = skip_quoted(bytes, i, b'\'');
                     continue;
                 }
                 b'[' => {
-                    i = skip_excel_structured_brackets(trimmed, i);
+                    i = skip_structured_ref_brackets(trimmed, i);
                     continue;
                 }
                 b'(' => depth += 1,
@@ -2095,37 +2059,15 @@ fn is_excel365_dynamic_array_formula(raw: &str) -> bool {
             break;
         };
         if ch == '"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += unwrapped[i..].chars().next().map_or(1, char::len_utf8);
-            }
+            i = skip_quoted(bytes, i, b'"');
             continue;
         }
         if ch == '\'' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += unwrapped[i..].chars().next().map_or(1, char::len_utf8);
-            }
+            i = skip_quoted(bytes, i, b'\'');
             continue;
         }
         if ch == '[' {
-            i = skip_excel_structured_brackets(unwrapped, i);
+            i = skip_structured_ref_brackets(unwrapped, i);
             continue;
         }
         if ch == '#' {
@@ -3062,78 +3004,20 @@ impl RoomHandle {
                     );
                 }
 
-                let limits = guard.wal_limits().unwrap_or_default();
-                let target = guard.xlsx_path.clone();
-                let data_dir = guard.data_dir.clone();
-                let room_id = guard.room_id.clone();
-                let wal_is_clean = guard.wal_is_clean_snapshot;
-                let checkpoint_draft = if wal_is_clean {
-                    None
-                } else {
-                    Some(RoomCheckpointDraft::capture(
-                        &guard.room_id,
-                        &guard.data_dir,
-                        &guard.wb,
-                        &guard.replica,
-                    )?)
-                };
-                let gen_at_snap = guard.mutation_gen;
-                let (export_wb, formula_src) = guard.build_export_workbook();
-                let xf0_override = guard.replica.default_style().cloned();
-                Some((
-                    target,
-                    data_dir,
-                    room_id,
-                    wal_is_clean,
-                    checkpoint_draft,
-                    export_wb,
-                    formula_src,
-                    xf0_override,
-                    limits,
-                    gen_at_snap,
-                ))
+                let draft = guard.checkpoint_draft()?;
+                Some((XlsxSaveJob::capture(&guard, draft), guard.mutation_gen))
             }
         };
 
-        let Some((
-            target,
-            data_dir,
-            room_id,
-            wal_is_clean,
-            checkpoint_draft,
-            export_wb,
-            formula_src,
-            xf0_override,
-            limits,
-            gen_at_snap,
-        )) = snapshot_opt
-        else {
+        let Some((job, gen_at_snap)) = snapshot_opt else {
             return Ok(None);
         };
 
-        let target_for_log = target.clone();
-        let save_res = tokio::task::spawn_blocking(move || {
-            let res = atomic_save_xlsx_for_room(
-                &target,
-                Some(&data_dir),
-                &export_wb,
-                &formula_src,
-                xf0_override.as_ref(),
-                &limits,
-                checkpoint_draft,
-            );
-            if res.is_ok() && wal_is_clean {
-                remove_room_checkpoint_if_exists(&data_dir, &room_id);
-            }
-            res
-        })
-        .await
-        .map_err(|e| {
-            ServerError::Io(std::io::Error::other(format!(
-                "blocking atomic_save_xlsx task aborted: {e}"
-            )))
-        })
-        .and_then(|inner| inner.map_err(ServerError::from));
+        let target_for_log = job.target.clone();
+        let save_res = job
+            .run("blocking atomic_save_xlsx task")
+            .await
+            .and_then(|inner| inner.map_err(ServerError::from));
 
         let report = match save_res {
             Ok(rep) => rep,
@@ -3547,45 +3431,10 @@ impl RoomManager {
 
             // 2. Persist dirty state to `.xlsx` before evicting from memory so zero edits are lost.
             if needs_save {
-                let limits = state_guard.wal_limits().unwrap_or_default();
-                let target = state_guard.xlsx_path.clone();
-                let data_dir = state_guard.data_dir.clone();
-                let room_id = state_guard.room_id.clone();
-                let wal_is_clean = state_guard.wal_is_clean_snapshot;
-                let checkpoint_draft = if wal_is_clean {
-                    None
-                } else {
-                    RoomCheckpointDraft::capture(
-                        &state_guard.room_id,
-                        &state_guard.data_dir,
-                        &state_guard.wb,
-                        &state_guard.replica,
-                    )
-                    .ok()
-                };
-                let (export_wb, formula_src) = state_guard.build_export_workbook();
-                let xf0_override = state_guard.replica.default_style().cloned();
-                let save_res = tokio::task::spawn_blocking(move || {
-                    let res = atomic_save_xlsx_for_room(
-                        &target,
-                        Some(&data_dir),
-                        &export_wb,
-                        &formula_src,
-                        xf0_override.as_ref(),
-                        &limits,
-                        checkpoint_draft,
-                    );
-                    if res.is_ok() && wal_is_clean {
-                        remove_room_checkpoint_if_exists(&data_dir, &room_id);
-                    }
-                    res
-                })
-                .await
-                .map_err(|e| {
-                    ServerError::Io(std::io::Error::other(format!(
-                        "blocking eviction .xlsx save aborted: {e}"
-                    )))
-                })?;
+                let draft = state_guard.checkpoint_draft().ok().flatten();
+                let save_res = XlsxSaveJob::capture(&state_guard, draft)
+                    .run("blocking eviction .xlsx save")
+                    .await?;
                 if let Err(save_err) = save_res {
                     eprintln!(
                         "[rspreadsheet-server] Failed to save .xlsx during idle eviction for room {:?}: {save_err}",
@@ -4513,7 +4362,7 @@ mod tests {
         let dir = (*dir_guard).clone();
 
         // Build an .xlsx with a 264 MiB Stored streamed worksheet (> 256 MiB server pin,
-        // even though desktop/WASM allow up to 1.5 GiB streamed).
+        // even though desktop/WASM allow up to 8 GiB streamed).
         let mut opc = OpcWriter::new();
         opc.add_auto(
             "[Content_Types].xml",
@@ -4588,7 +4437,7 @@ mod tests {
             Err(ServerError::Xlsx(rspreadsheet_xlsx::IoError::Zip(
                 rspreadsheet_xlsx::OpcError::DecompressionLimitExceeded { limit_bytes, .. },
             ))) => {
-                assert_eq!(limit_bytes, DEFAULT_MAX_UNCOMPRESSED_BYTES);
+                assert_eq!(limit_bytes, DEFAULT_MAX_UNCOMPRESSED_BYTES as u64);
             }
             Ok(_) => panic!("collab server MUST reject >256 MiB streamed xlsx to bound server RAM"),
             Err(other) => panic!("expected DecompressionLimitExceeded(256 MiB), got {other:?}"),

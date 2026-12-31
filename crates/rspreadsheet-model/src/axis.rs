@@ -595,6 +595,29 @@ impl<Id: StableAxisId> AxisIndex<Id> {
             .or_insert(next.max(1));
     }
 
+    /// `count` new ids for `peer_id`; on failure none of them is taken.
+    fn try_alloc_ids(&mut self, peer_id: u32, count: usize) -> Result<Vec<Id>, AxisError> {
+        let prev_watermark = self.next_seq_by_peer.get(&peer_id).copied();
+        let mut created = Vec::with_capacity(count);
+        for _ in 0..count {
+            match self.try_alloc_next_id(peer_id) {
+                Ok(id) => created.push(id),
+                Err(err) => {
+                    match prev_watermark {
+                        Some(prev) => {
+                            self.next_seq_by_peer.insert(peer_id, prev);
+                        }
+                        None => {
+                            self.next_seq_by_peer.remove(&peer_id);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(created)
+    }
+
     /// Fallibly inserts `count` newly minted IDs for `peer_id` at `visual_idx` (clamped to `0..=len`).
     ///
     /// Rejects `peer_id > MAX_PEER_ID` instead of silently masking high bits into another peer's space,
@@ -616,24 +639,7 @@ impl<Id: StableAxisId> AxisIndex<Id> {
             return Err(AxisError::LengthOverflow { requested: total });
         }
 
-        let prev_watermark = self.next_seq_by_peer.get(&peer_id).copied();
-        let mut created = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            match self.try_alloc_next_id(peer_id) {
-                Ok(id) => created.push(id),
-                Err(err) => {
-                    match prev_watermark {
-                        Some(prev) => {
-                            self.next_seq_by_peer.insert(peer_id, prev);
-                        }
-                        None => {
-                            self.next_seq_by_peer.remove(&peer_id);
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        let created = self.try_alloc_ids(peer_id, count as usize)?;
 
         let idx = (visual_idx as usize).min(self.order.len());
         let shifted_existing = idx < self.order.len();
@@ -680,24 +686,7 @@ impl<Id: StableAxisId> AxisIndex<Id> {
             return Ok(());
         }
         let delta = (min_len - cur) as usize;
-        let prev_watermark = self.next_seq_by_peer.get(&peer_id).copied();
-        let mut created = Vec::with_capacity(delta);
-        for _ in 0..delta {
-            match self.try_alloc_next_id(peer_id) {
-                Ok(id) => created.push(id),
-                Err(err) => {
-                    match prev_watermark {
-                        Some(prev) => {
-                            self.next_seq_by_peer.insert(peer_id, prev);
-                        }
-                        None => {
-                            self.next_seq_by_peer.remove(&peer_id);
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        let created = self.try_alloc_ids(peer_id, delta)?;
         self.order.reserve(delta);
         self.pos_of.reserve(delta);
         for (offset, id) in created.into_iter().enumerate() {
@@ -712,12 +701,6 @@ impl<Id: StableAxisId> AxisIndex<Id> {
     /// Ensures the axis has at least `min_len` entries by appending new IDs for `peer_id = 0` in `O(delta)`.
     pub fn ensure_len(&mut self, min_len: u32) {
         self.try_ensure_len(min_len)
-            .unwrap_or_else(|e| panic!("{e}"));
-    }
-
-    /// Ensures the axis has at least `min_len` entries by appending new IDs for `peer_id` in `O(delta)`.
-    pub fn ensure_len_for_peer(&mut self, min_len: u32, peer_id: u32) {
-        self.try_ensure_len_for_peer(min_len, peer_id)
             .unwrap_or_else(|e| panic!("{e}"));
     }
 }

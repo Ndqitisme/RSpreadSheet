@@ -187,6 +187,49 @@ pub struct DenseNumericRow {
     other_styles: Box<[(u32, StyleId)]>,
 }
 
+/// Finds `col` in a row whose column ids do not count up by one. `visual_start` is the position of
+/// the first of them while the columns are still laid out as when the row was packed.
+fn scattered_offset_of(
+    col_ids: &[ColId],
+    sorted: bool,
+    visual_start: Option<u32>,
+    col: ColId,
+    cols: &AxisIndex<ColId>,
+) -> Option<usize> {
+    if let Some(start) = visual_start {
+        let rel = cols.index_of(col)?.checked_sub(start)? as usize;
+        (col_ids.get(rel) == Some(&col)).then_some(rel)
+    } else if sorted {
+        col_ids.binary_search(&col).ok()
+    } else {
+        col_ids.iter().position(|&c| c == col)
+    }
+}
+
+/// Sets the entry of `offset` in a list sorted by offset.
+fn put_at<T: Copy>(list: &mut Box<[(u32, T)]>, offset: usize, item: T) {
+    let key = offset as u32;
+    match list.binary_search_by_key(&key, |&(at, _)| at) {
+        Ok(idx) => list[idx].1 = item,
+        Err(idx) => {
+            let mut vec = std::mem::take(list).into_vec();
+            vec.insert(idx, (key, item));
+            *list = vec.into_boxed_slice();
+        }
+    }
+}
+
+/// Removes the entry of `offset`, if there is one, from a list sorted by offset.
+fn remove_at<T: Copy>(list: &mut Box<[(u32, T)]>, offset: usize) -> bool {
+    let Ok(idx) = list.binary_search_by_key(&(offset as u32), |&(at, _)| at) else {
+        return false;
+    };
+    let mut vec = std::mem::take(list).into_vec();
+    vec.remove(idx);
+    *list = vec.into_boxed_slice();
+    true
+}
+
 fn boyer_moore_majority_style(styles: impl Iterator<Item = StyleId>) -> StyleId {
     let mut candidate = StyleId::DEFAULT;
     let mut lead = 0i32;
@@ -434,52 +477,25 @@ impl DenseNumericRow {
     }
 
     fn set_style_override_at(&mut self, offset: usize, style: StyleId) {
-        let key = offset as u32;
         if style == self.default_style {
             self.remove_style_override_at(offset);
-            return;
-        }
-        match self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
-            Ok(idx) => self.other_styles[idx].1 = style,
-            Err(idx) => {
-                let mut vec = std::mem::take(&mut self.other_styles).into_vec();
-                vec.insert(idx, (key, style));
-                self.other_styles = vec.into_boxed_slice();
-            }
+        } else {
+            put_at(&mut self.other_styles, offset, style);
         }
     }
 
     fn remove_style_override_at(&mut self, offset: usize) {
-        if self.other_styles.is_empty() {
-            return;
-        }
-        let key = offset as u32;
-        if let Ok(idx) = self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
-            let mut vec = std::mem::take(&mut self.other_styles).into_vec();
-            vec.remove(idx);
-            self.other_styles = vec.into_boxed_slice();
-        }
+        remove_at(&mut self.other_styles, offset);
     }
 
     #[inline]
     fn offset_of(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<usize> {
         if let Some(base) = self.contiguous_base {
-            let diff = col.0.checked_sub(base)?;
-            let rel = usize::try_from(diff).ok()?;
+            let rel = usize::try_from(col.0.checked_sub(base)?).ok()?;
             return (rel < self.col_ids.len()).then_some(rel);
         }
-        if self.cols_epoch == cols.layout_epoch() {
-            let v_col = cols.index_of(col)?;
-            let rel = v_col.checked_sub(self.start_visual_col)? as usize;
-            if rel < self.col_ids.len() && self.col_ids[rel] == col {
-                return Some(rel);
-            }
-            None
-        } else if self.col_ids_sorted {
-            self.col_ids.binary_search(&col).ok()
-        } else {
-            self.col_ids.iter().position(|&c| c == col)
-        }
+        let visual_start = (self.cols_epoch == cols.layout_epoch()).then_some(self.start_visual_col);
+        scattered_offset_of(&self.col_ids, self.col_ids_sorted, visual_start, col, cols)
     }
 
     #[inline]
@@ -970,59 +986,24 @@ impl DenseMixedRow {
     }
 
     fn set_style_override_at(&mut self, offset: usize, style: StyleId) {
-        let key = offset as u32;
         if style == self.default_style {
             self.remove_style_override_at(offset);
-            return;
-        }
-        match self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
-            Ok(idx) => self.other_styles[idx].1 = style,
-            Err(idx) => {
-                let mut vec = std::mem::take(&mut self.other_styles).into_vec();
-                vec.insert(idx, (key, style));
-                self.other_styles = vec.into_boxed_slice();
-            }
+        } else {
+            put_at(&mut self.other_styles, offset, style);
         }
     }
 
     fn remove_style_override_at(&mut self, offset: usize) {
-        if self.other_styles.is_empty() {
-            return;
-        }
-        let key = offset as u32;
-        if let Ok(idx) = self.other_styles.binary_search_by_key(&key, |&(at, _)| at) {
-            let mut vec = std::mem::take(&mut self.other_styles).into_vec();
-            vec.remove(idx);
-            self.other_styles = vec.into_boxed_slice();
-        }
+        remove_at(&mut self.other_styles, offset);
     }
 
     fn set_formula_at(&mut self, offset: usize, fid: FormulaId) {
         assert!(fid.0 != NO_FORMULA_RAW, "FormulaId(u32::MAX) is reserved");
-        let key = offset as u32;
-        match self.formulas.binary_search_by_key(&key, |&(at, _)| at) {
-            Ok(idx) => self.formulas[idx].1 = fid,
-            Err(idx) => {
-                let mut vec = std::mem::take(&mut self.formulas).into_vec();
-                vec.insert(idx, (key, fid));
-                self.formulas = vec.into_boxed_slice();
-            }
-        }
+        put_at(&mut self.formulas, offset, fid);
     }
 
     fn remove_formula_at(&mut self, offset: usize) -> bool {
-        if self.formulas.is_empty() {
-            return false;
-        }
-        let key = offset as u32;
-        if let Ok(idx) = self.formulas.binary_search_by_key(&key, |&(at, _)| at) {
-            let mut vec = std::mem::take(&mut self.formulas).into_vec();
-            vec.remove(idx);
-            self.formulas = vec.into_boxed_slice();
-            true
-        } else {
-            false
-        }
+        remove_at(&mut self.formulas, offset)
     }
 
     #[inline]
@@ -1110,22 +1091,11 @@ impl DenseMixedRow {
     #[inline]
     fn offset_of(&self, col: ColId, cols: &AxisIndex<ColId>) -> Option<usize> {
         if let Some(base) = self.contiguous_base {
-            let diff = col.0.checked_sub(base)?;
-            let rel = usize::try_from(diff).ok()?;
+            let rel = usize::try_from(col.0.checked_sub(base)?).ok()?;
             return (rel < self.col_ids.len()).then_some(rel);
         }
-        if self.cols_epoch == cols.layout_epoch() {
-            let v_col = cols.index_of(col)?;
-            let rel = v_col.checked_sub(self.start_visual_col)? as usize;
-            if rel < self.col_ids.len() && self.col_ids[rel] == col {
-                return Some(rel);
-            }
-            None
-        } else if self.col_ids_sorted {
-            self.col_ids.binary_search(&col).ok()
-        } else {
-            self.col_ids.iter().position(|&c| c == col)
-        }
+        let visual_start = (self.cols_epoch == cols.layout_epoch()).then_some(self.start_visual_col);
+        scattered_offset_of(&self.col_ids, self.col_ids_sorted, visual_start, col, cols)
     }
 
     #[inline]
@@ -1485,6 +1455,32 @@ impl fmt::Debug for UsedBoundsCacheSlot {
     }
 }
 
+#[inline]
+fn read_cell_view(
+    storage: Option<&RowStorage>,
+    col: ColId,
+    cols: &AxisIndex<ColId>,
+    has_extra: bool,
+) -> CellView {
+    let cell = match storage {
+        None | Some(RowStorage::Empty) => None,
+        Some(RowStorage::DenseNumeric(dense)) => dense
+            .get_number_and_style(col, cols)
+            .map(|(n, style)| (CellValue::Number(n), None, style)),
+        Some(RowStorage::DenseMixed(mixed)) => mixed.get_cell_tuple(col, cols),
+        Some(RowStorage::Sparse(sparse)) => {
+            sparse.get(col).map(|c| (c.value.clone(), c.formula(), c.style))
+        }
+    };
+    let (value, formula, style) = cell.unwrap_or((CellValue::Empty, None, StyleId::DEFAULT));
+    CellView {
+        value,
+        formula,
+        style,
+        has_extra,
+    }
+}
+
 /// Borrowed single-row accessor fetched once per row (`O(1)` `row_slots` lookup amortized across
 /// all columns read on that row — used by viewport rendering and multi-column formula scans).
 #[derive(Clone, Copy)]
@@ -1501,57 +1497,7 @@ impl<'a> RowView<'a> {
     #[inline]
     pub fn get_cell(&self, col: ColId) -> CellView {
         let has_extra = self.row_has_extras && self.extras.contains_key(&(self.row, col));
-        match self.storage {
-            None | Some(RowStorage::Empty) => CellView {
-                value: CellValue::Empty,
-                formula: None,
-                style: StyleId::DEFAULT,
-                has_extra,
-            },
-            Some(RowStorage::DenseNumeric(dense)) => match dense.get_number_and_style(col, self.cols)
-            {
-                Some((n, style)) => CellView {
-                    value: CellValue::Number(n),
-                    formula: None,
-                    style,
-                    has_extra,
-                },
-                None => CellView {
-                    value: CellValue::Empty,
-                    formula: None,
-                    style: StyleId::DEFAULT,
-                    has_extra,
-                },
-            },
-            Some(RowStorage::DenseMixed(mixed)) => match mixed.get_cell_tuple(col, self.cols) {
-                Some((value, formula, style)) => CellView {
-                    value,
-                    formula,
-                    style,
-                    has_extra,
-                },
-                None => CellView {
-                    value: CellValue::Empty,
-                    formula: None,
-                    style: StyleId::DEFAULT,
-                    has_extra,
-                },
-            },
-            Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
-                Some(c) => CellView {
-                    value: c.value.clone(),
-                    formula: c.formula(),
-                    style: c.style,
-                    has_extra,
-                },
-                None => CellView {
-                    value: CellValue::Empty,
-                    formula: None,
-                    style: StyleId::DEFAULT,
-                    has_extra,
-                },
-            },
-        }
+        read_cell_view(self.storage, col, self.cols, has_extra)
     }
 
     /// Reads the scalar [`CellValue`] for `col` on this row without re-probing `row_slots`.
@@ -2865,58 +2811,7 @@ impl SheetStore {
     /// Reads a combined [`CellView`] snapshot of `(row, col)`.
     pub fn get_cell(&self, row: RowId, col: ColId) -> CellView {
         let has_extra = !self.extras.is_empty() && self.extras.contains_key(&(row, col));
-        match self.row_storage(row) {
-            None | Some(RowStorage::Empty) => CellView {
-                value: CellValue::Empty,
-                formula: None,
-                style: StyleId::DEFAULT,
-                has_extra,
-            },
-            Some(RowStorage::DenseNumeric(dense)) => {
-                match dense.get_number_and_style(col, &self.cols) {
-                    Some((n, style)) => CellView {
-                        value: CellValue::Number(n),
-                        formula: None,
-                        style,
-                        has_extra,
-                    },
-                    None => CellView {
-                        value: CellValue::Empty,
-                        formula: None,
-                        style: StyleId::DEFAULT,
-                        has_extra,
-                    },
-                }
-            }
-            Some(RowStorage::DenseMixed(mixed)) => match mixed.get_cell_tuple(col, &self.cols) {
-                Some((value, formula, style)) => CellView {
-                    value,
-                    formula,
-                    style,
-                    has_extra,
-                },
-                None => CellView {
-                    value: CellValue::Empty,
-                    formula: None,
-                    style: StyleId::DEFAULT,
-                    has_extra,
-                },
-            },
-            Some(RowStorage::Sparse(sparse)) => match sparse.get(col) {
-                Some(c) => CellView {
-                    value: c.value.clone(),
-                    formula: c.formula(),
-                    style: c.style,
-                    has_extra,
-                },
-                None => CellView {
-                    value: CellValue::Empty,
-                    formula: None,
-                    style: StyleId::DEFAULT,
-                    has_extra,
-                },
-            },
-        }
+        read_cell_view(self.row_storage(row), col, &self.cols, has_extra)
     }
 
     fn mutate_sparse_row<F>(&mut self, row: RowId, f: F)
@@ -4053,32 +3948,6 @@ impl SheetStore {
         moved
     }
 
-    /// Moves `col` to `target_visual_idx` (e.g. during remote CRDT replay), automatically dissolving
-    /// only those merged regions that would otherwise be torn, inverted, or overlapped by the move.
-    pub fn move_col_splitting_merges(&mut self, col: ColId, target_visual_idx: u32) -> bool {
-        let Some(from) = self.cols.index_of(col) else {
-            return false;
-        };
-        let to = target_visual_idx.min(self.cols.len().saturating_sub(1));
-        if from == to {
-            self.sanitize_merges();
-            return true;
-        }
-        let rows = &self.rows;
-        let cols = &self.cols;
-        self.merges.retain(|m| {
-            let Some(rect) = m.resolve_visual(rows, cols) else {
-                return false;
-            };
-            let new_left = map_moved_index(rect.left_col, from, to);
-            let new_right = map_moved_index(rect.right_col, from, to);
-            new_left <= new_right && (new_right - new_left) == (rect.right_col - rect.left_col)
-        });
-        let moved = self.cols.move_id(col, to);
-        self.sanitize_merges();
-        moved
-    }
-
     /// Returns `true` in `O(1)` if `row` currently exists on `self.rows` and holds any populated
     /// cell value, formula, non-default style, or rich attachment (`comment`, `hyperlink`, `checkbox`, `rich_text`).
     #[inline]
@@ -4811,43 +4680,20 @@ impl SheetStore {
         }
         // Include cells that only carry extras (comment/hyperlink/checkbox) without value/style/formula,
         // sorted by visual `(row, col)` so iteration order is 100% deterministic across processes.
-        if !self.extras.is_empty() {
-            let mut extras_only: Vec<(u32, u32, RowId, ColId)> = Vec::new();
-            for &(rid, cid) in self.extras.keys() {
-                let Some(v_row) = self.rows.index_of(rid) else {
-                    continue;
-                };
-                let Some(v_col) = self.cols.index_of(cid) else {
-                    continue;
-                };
-                let already_included = match self.row_storage(rid) {
-                    None | Some(RowStorage::Empty) => false,
-                    Some(RowStorage::DenseNumeric(d)) => d.get_number(cid, &self.cols).is_some(),
-                    Some(RowStorage::DenseMixed(m)) => m.get_cell_tuple(cid, &self.cols).is_some(),
-                    Some(RowStorage::Sparse(s)) => s.get(cid).is_some(),
-                };
-                if !already_included {
-                    extras_only.push((v_row, v_col, rid, cid));
-                }
-            }
-            if extras_only.len() > 1 {
-                extras_only.compact_sort_by_key(|&(vr, vc, _, _)| (vr, vc));
-            }
-            for (v_row, v_col, rid, cid) in extras_only {
-                f(
-                    v_row,
-                    v_col,
-                    rid,
-                    cid,
-                    CellView {
-                        value: CellValue::Empty,
-                        formula: None,
-                        style: StyleId::DEFAULT,
-                        has_extra: true,
-                    },
-                );
-            }
-        }
+        self.for_each_extras_only_cell(|v_row, v_col, rid, cid| {
+            f(
+                v_row,
+                v_col,
+                rid,
+                cid,
+                CellView {
+                    value: CellValue::Empty,
+                    formula: None,
+                    style: StyleId::DEFAULT,
+                    has_extra: true,
+                },
+            );
+        });
     }
 
     /// Iterates over all live cells holding non-default data (`value`, `formula`, `style`, or `extra`)

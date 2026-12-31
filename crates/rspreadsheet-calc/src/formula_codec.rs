@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::ast::walk_from;
+use crate::ast::{rebuild_ast, walk_from};
 use crate::xlfn::strip_openxml_prefix;
 use crate::{
     ArrayLiteralItem, AxisSpanWitness, BinaryOp, BoundAxis, BoundSheet, BuiltinOrLambda, ExprAst,
@@ -60,14 +60,6 @@ pub fn is_encoded_crdt_formula(src: &str) -> bool {
     src.starts_with(CRDT_FORMULA_PREFIX)
 }
 
-enum MapTask<'a> {
-    Visit(&'a ExprAst),
-    BuildUnary(UnaryOp),
-    BuildBinary(BinaryOp),
-    BuildNamedCall(&'a str, usize),
-    BuildCalleeCall(usize),
-}
-
 /// Clones `root` iteratively while detaching any interned `CellValue::Text(StringId)` literals
 /// into self-contained `ExprAst::TextLiteral(Box<str>)` nodes so the retained AST never depends
 /// on a specific `Workbook::strings` table across CRDT rematerializations.
@@ -85,108 +77,28 @@ pub fn detach_ast_for_collab(wb: &Workbook, root: &ExprAst) -> ExprAst {
     detach_ast_strings_inner(wb, root, true)
 }
 
-fn detach_ast_strings_inner(wb: &Workbook, root: &ExprAst, clear_witnesses: bool) -> ExprAst {
-    let mut tasks = walk_from(MapTask::Visit(root));
-    let mut vals: Vec<ExprAst> = Vec::new();
-
-    while let Some(task) = tasks.pop() {
-        match task {
-            MapTask::Visit(node) => match node {
-                ExprAst::Literal(CellValue::Text(sid)) => {
-                    vals.push(ExprAst::TextLiteral(wb.strings.get(*sid).into()));
-                }
-                ExprAst::Literal(v) => vals.push(ExprAst::Literal(v.clone())),
-                ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
-                ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
-                ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                ExprAst::CellRef(cr) => vals.push(ExprAst::CellRef(cr.clone())),
-                ExprAst::RangeRef(rr) => vals.push(ExprAst::RangeRef(Box::new(
-                    crate::ast::RangeRefNode {
-                        sheet: rr.sheet.clone(),
-                        r1: rr.r1.clone(),
-                        c1: rr.c1.clone(),
-                        r2: rr.r2.clone(),
-                        c2: rr.c2.clone(),
-                        row_witness: if clear_witnesses {
-                            AxisSpanWitness::default()
-                        } else {
-                            rr.row_witness.clone()
-                        },
-                        col_witness: if clear_witnesses {
-                            AxisSpanWitness::default()
-                        } else {
-                            rr.col_witness.clone()
-                        },
-                    },
-                ))),
-                ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
-                ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
-                    sheet: sheet.clone(),
-                    name: name.clone(),
-                }),
-                ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
-                ExprAst::UnaryOp { op, expr } => {
-                    tasks.push(MapTask::BuildUnary(*op));
-                    tasks.push(MapTask::Visit(expr));
-                }
-                ExprAst::BinaryOp { op, lhs, rhs } => {
-                    tasks.push(MapTask::BuildBinary(*op));
-                    tasks.push(MapTask::Visit(rhs));
-                    tasks.push(MapTask::Visit(lhs));
-                }
-                ExprAst::FuncCall { func, args } => match func {
-                    BuiltinOrLambda::Named(name) => {
-                        tasks.push(MapTask::BuildNamedCall(name, args.len()));
-                        for arg in args.iter().rev() {
-                            tasks.push(MapTask::Visit(arg));
-                        }
-                    }
-                    BuiltinOrLambda::Callee(callee) => {
-                        tasks.push(MapTask::BuildCalleeCall(args.len()));
-                        for arg in args.iter().rev() {
-                            tasks.push(MapTask::Visit(arg));
-                        }
-                        tasks.push(MapTask::Visit(callee));
-                    }
-                },
-            },
-            MapTask::BuildUnary(op) => {
-                let expr = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                vals.push(ExprAst::UnaryOp {
-                    op,
-                    expr: Box::new(expr),
-                });
-            }
-            MapTask::BuildBinary(op) => {
-                let rhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                let lhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                vals.push(ExprAst::BinaryOp {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                });
-            }
-            MapTask::BuildNamedCall(name, arity) => {
-                let split_at = vals.len().saturating_sub(arity);
-                let args = vals.split_off(split_at);
-                vals.push(ExprAst::FuncCall {
-                    func: BuiltinOrLambda::Named(name.into()),
-                    args,
-                });
-            }
-            MapTask::BuildCalleeCall(arity) => {
-                let split_at = vals.len().saturating_sub(arity);
-                let args = vals.split_off(split_at);
-                let callee = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                vals.push(ExprAst::FuncCall {
-                    func: BuiltinOrLambda::Callee(Box::new(callee)),
-                    args,
-                });
-            }
-        }
+fn detach_leaf(wb: &Workbook, leaf: &ExprAst) -> ExprAst {
+    match leaf {
+        ExprAst::Literal(CellValue::Text(sid)) => ExprAst::TextLiteral(wb.strings.get(*sid).into()),
+        leaf => leaf.clone_leaf(),
     }
+}
 
-    vals.pop().unwrap_or(ExprAst::OmittedArg)
+fn detach_ast_strings_inner(wb: &Workbook, root: &ExprAst, clear_witnesses: bool) -> ExprAst {
+    rebuild_ast(root, &mut |leaf| match leaf {
+        ExprAst::RangeRef(rr) if clear_witnesses => {
+            ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
+                sheet: rr.sheet.clone(),
+                r1: rr.r1.clone(),
+                c1: rr.c1.clone(),
+                r2: rr.r2.clone(),
+                c2: rr.c2.clone(),
+                row_witness: AxisSpanWitness::default(),
+                col_witness: AxisSpanWitness::default(),
+            }))
+        }
+        leaf => detach_leaf(wb, leaf),
+    })
 }
 
 /* ============================================================================
@@ -1064,20 +976,7 @@ pub fn collect_pending_tail_grid_expansion(
                 }
                 record(sid, need_r, need_c);
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => node.push_children(&mut stack),
         }
     }
     out
@@ -1257,20 +1156,7 @@ pub fn upgrade_anchored_ast_pending_tails(
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => node.push_children_mut(&mut stack),
         }
     }
     changed
@@ -1352,20 +1238,7 @@ pub fn find_unregistered_live_axes(
                     }
                 }
             }
-            ExprAst::UnaryOp { expr, .. } => stack.push(expr),
-            ExprAst::BinaryOp { lhs, rhs, .. } => {
-                stack.push(rhs);
-                stack.push(lhs);
-            }
-            ExprAst::FuncCall { func, args } => {
-                if let BuiltinOrLambda::Callee(c) = func {
-                    stack.push(c);
-                }
-                for arg in args {
-                    stack.push(arg);
-                }
-            }
-            _ => {}
+            _ => node.push_children(&mut stack),
         }
     }
     out
@@ -1516,6 +1389,36 @@ fn pin_projected_axis_at<Id: StableAxisId>(
 #[cfg(feature = "collab")]
 type NamedSheetInitialAxesMap = HashMap<SheetId, (Vec<RowId>, Vec<ColId>)>;
 
+/// Rows or columns that `peer` made, in the order it made them.
+#[cfg(feature = "collab")]
+fn axes_minted_by<Id: StableAxisId>(
+    entries: &std::collections::BTreeMap<Id, AxisEntry<Id>>,
+    peer: u32,
+) -> Vec<(u64, Id)> {
+    let mut minted: Vec<(u64, Id)> = entries
+        .keys()
+        .filter_map(|&id| {
+            let (owner, seq32) = axis_owner_peer32(id);
+            (owner == peer).then_some((seq32, id))
+        })
+        .collect();
+    minted.compact_sort_by_key(|&(seq32, _)| seq32);
+    minted
+}
+
+/// The axes a new sheet starts with: when they come before the other axis, up to where that begins.
+#[cfg(feature = "collab")]
+fn initial_axes<Id>(minted: Vec<(u64, Id)>, other_first: Option<u64>, limit: usize) -> Vec<Id> {
+    let own_first = minted.first().map(|&(seq32, _)| seq32);
+    let end = other_first.filter(|&other| own_first.is_some_and(|own| own < other));
+    minted
+        .into_iter()
+        .filter(|&(seq32, _)| !end.is_some_and(|end| seq32 >= end))
+        .take(limit)
+        .map(|(_, id)| id)
+        .collect()
+}
+
 #[cfg(feature = "collab")]
 fn extract_all_named_sheet_initial_axes_from_snap(
     snap: &CompactedState,
@@ -1529,53 +1432,12 @@ fn extract_all_named_sheet_initial_axes_from_snap(
             continue;
         }
 
-        let mut creator_cols: Vec<(u64, ColId)> = sc
-            .cols
-            .keys()
-            .filter_map(|&cid| {
-                let (owner, seq32) = axis_owner_peer32(cid);
-                (owner == creator_peer32).then_some((seq32, cid))
-            })
-            .collect();
-        creator_cols.compact_sort_by_key(|&(seq32, _)| seq32);
-        let first_col_seq32 = creator_cols.first().map(|&(seq32, _)| seq32);
-
-        let mut creator_rows: Vec<(u64, RowId)> = sc
-            .rows
-            .keys()
-            .filter_map(|&rid| {
-                let (owner, seq32) = axis_owner_peer32(rid);
-                (owner == creator_peer32).then_some((seq32, rid))
-            })
-            .collect();
-        creator_rows.compact_sort_by_key(|&(seq32, _)| seq32);
+        let creator_rows = axes_minted_by(&sc.rows, creator_peer32);
+        let creator_cols = axes_minted_by(&sc.cols, creator_peer32);
         let first_row_seq32 = creator_rows.first().map(|&(seq32, _)| seq32);
-
-        let rows_minted_before_cols = match (first_row_seq32, first_col_seq32) {
-            (Some(r0), Some(c0)) => r0 < c0,
-            _ => false,
-        };
-        let cols_minted_before_rows = match (first_col_seq32, first_row_seq32) {
-            (Some(c0), Some(r0)) => c0 < r0,
-            _ => false,
-        };
-
-        let init_rows: Vec<RowId> = creator_rows
-            .into_iter()
-            .filter(|&(seq32, _)| {
-                !rows_minted_before_cols || first_col_seq32.map_or(true, |c0| seq32 < c0)
-            })
-            .take(INITIAL_ADDED_SHEET_ROWS)
-            .map(|(_, rid)| rid)
-            .collect();
-        let init_cols: Vec<ColId> = creator_cols
-            .into_iter()
-            .filter(|&(seq32, _)| {
-                !cols_minted_before_rows || first_row_seq32.map_or(true, |r0| seq32 < r0)
-            })
-            .take(INITIAL_ADDED_SHEET_COLS)
-            .map(|(_, cid)| cid)
-            .collect();
+        let first_col_seq32 = creator_cols.first().map(|&(seq32, _)| seq32);
+        let init_rows = initial_axes(creator_rows, first_col_seq32, INITIAL_ADDED_SHEET_ROWS);
+        let init_cols = initial_axes(creator_cols, first_row_seq32, INITIAL_ADDED_SHEET_COLS);
         map.insert(sid, (init_rows, init_cols));
     }
 
@@ -1676,19 +1538,63 @@ fn is_valid_before_dead_hi<Id: StableAxisId>(
     false
 }
 
+/// Rows or columns, as the sheet and the collaboration state hold them.
+#[cfg(feature = "collab")]
+trait CollabAxis: StableAxisId {
+    const MAX: u32;
+    fn index(store: &SheetStore) -> &rspreadsheet_model::AxisIndex<Self>;
+    fn entries(sheet: &rspreadsheet_collab::SheetCrdt) -> &std::collections::BTreeMap<Self, AxisEntry<Self>>;
+    fn frackey(collab: &CollabReplica, sheet: SheetId, id: Self) -> Option<&rspreadsheet_collab::FracKey>;
+}
+
+#[cfg(feature = "collab")]
+impl CollabAxis for RowId {
+    const MAX: u32 = EXCEL_MAX_ROWS;
+
+    fn index(store: &SheetStore) -> &rspreadsheet_model::AxisIndex<Self> {
+        &store.rows
+    }
+
+    fn entries(sheet: &rspreadsheet_collab::SheetCrdt) -> &std::collections::BTreeMap<Self, AxisEntry<Self>> {
+        &sheet.rows
+    }
+
+    fn frackey(collab: &CollabReplica, sheet: SheetId, id: Self) -> Option<&rspreadsheet_collab::FracKey> {
+        collab.row_frackey(sheet, id)
+    }
+}
+
+#[cfg(feature = "collab")]
+impl CollabAxis for ColId {
+    const MAX: u32 = EXCEL_MAX_COLS;
+
+    fn index(store: &SheetStore) -> &rspreadsheet_model::AxisIndex<Self> {
+        &store.cols
+    }
+
+    fn entries(sheet: &rspreadsheet_collab::SheetCrdt) -> &std::collections::BTreeMap<Self, AxisEntry<Self>> {
+        &sheet.cols
+    }
+
+    fn frackey(collab: &CollabReplica, sheet: SheetId, id: Self) -> Option<&rspreadsheet_collab::FracKey> {
+        collab.col_frackey(sheet, id)
+    }
+}
+
 #[cfg(feature = "collab")]
 #[allow(clippy::too_many_arguments)]
-fn shrink_dead_row_range_via_collab(
+fn shrink_dead_range_via_collab<Id: CollabAxis>(
     collab: &CollabReplica,
     snap: Option<&CompactedState>,
-    init_rows: Option<&[RowId]>,
+    init_axes: Option<&[Id]>,
     st: &SheetStore,
     sheet_id: SheetId,
     reg_live_len: usize,
-    r1: &BoundAxis<RowId>,
-    r2: &BoundAxis<RowId>,
-) -> Option<(BoundAxis<RowId>, BoundAxis<RowId>)> {
-    let slice = st.rows.as_slice();
+    r1: &BoundAxis<Id>,
+    r2: &BoundAxis<Id>,
+) -> Option<(BoundAxis<Id>, BoundAxis<Id>)> {
+    let axis = Id::index(st);
+    let slice = axis.as_slice();
     let prefix = slice.get(..reg_live_len)?;
     let sheet_crdt = snap.and_then(|s| s.sheets.get(&sheet_id));
 
@@ -1702,55 +1608,53 @@ fn shrink_dead_row_range_via_collab(
                 id: id2,
                 absolute: abs2,
             },
-        ) if collab.row_frackey(sheet_id, id1).is_some()
-            && collab.row_frackey(sheet_id, id2).is_some() =>
+        ) if Id::frackey(collab, sheet_id, id1).is_some()
+            && Id::frackey(collab, sheet_id, id2).is_some() =>
         {
-            let k1 = collab.row_frackey(sheet_id, id1)?;
-            let k2 = collab.row_frackey(sheet_id, id2)?;
+            let k1 = Id::frackey(collab, sheet_id, id1)?;
+            let k2 = Id::frackey(collab, sheet_id, id2)?;
             let ((lo_k, lo_id, lo_abs), (hi_k, hi_id, hi_abs)) =
                 if k1.cmp_with_id(id1, k2, id2).is_le() {
                     ((k1, id1, abs1), (k2, id2, abs2))
                 } else {
                     ((k2, id2, abs2), (k1, id1, abs1))
                 };
-            let start = prefix.partition_point(|&rid| {
-                collab
-                    .row_frackey(sheet_id, rid)
-                    .is_some_and(|k| k.cmp_with_id(rid, lo_k, lo_id).is_lt())
+            let start = prefix.partition_point(|&id| {
+                Id::frackey(collab, sheet_id, id)
+                    .is_some_and(|k| k.cmp_with_id(id, lo_k, lo_id).is_lt())
             });
-            let end_excl = prefix.partition_point(|&rid| {
-                collab
-                    .row_frackey(sheet_id, rid)
-                    .is_some_and(|k| k.cmp_with_id(rid, hi_k, hi_id).is_le())
+            let end_excl = prefix.partition_point(|&id| {
+                Id::frackey(collab, sheet_id, id)
+                    .is_some_and(|k| k.cmp_with_id(id, hi_k, hi_id).is_le())
             });
             if start >= end_excl {
                 return Some((BoundAxis::Deleted, BoundAxis::Deleted));
             }
             let candidates = prefix.get(start..end_excl)?;
-            let lo_alive = st.rows.contains(lo_id);
-            let hi_alive = st.rows.contains(hi_id);
-            let lo_entry = sheet_crdt.and_then(|sc| sc.rows.get(&lo_id));
-            let hi_entry = sheet_crdt.and_then(|sc| sc.rows.get(&hi_id));
+            let lo_alive = axis.contains(lo_id);
+            let hi_alive = axis.contains(hi_id);
+            let lo_entry = sheet_crdt.and_then(|sc| Id::entries(sc).get(&lo_id));
+            let hi_entry = sheet_crdt.and_then(|sc| Id::entries(sc).get(&hi_id));
             let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
             let lo_p0_bound = (lo_owner == BOOTSTRAP_PEER_ID).then_some(lo_seq);
             let (hi_owner, hi_seq) = axis_owner_peer32(hi_id);
             let hi_p0_bound = (hi_owner == BOOTSTRAP_PEER_ID).then_some(hi_seq);
-            let lo_init_bound = init_rows.and_then(|axes| axes.iter().position(|&x| x == lo_id));
-            let hi_init_bound = init_rows.and_then(|axes| axes.iter().position(|&x| x == hi_id));
+            let lo_init_bound = init_axes.and_then(|axes| axes.iter().position(|&x| x == lo_id));
+            let hi_init_bound = init_axes.and_then(|axes| axes.iter().position(|&x| x == hi_id));
 
-            let is_valid_survivor = |rid: RowId| -> bool {
-                if (lo_alive && rid == lo_id) || (hi_alive && rid == hi_id) {
+            let is_valid_survivor = |id: Id| -> bool {
+                if (lo_alive && id == lo_id) || (hi_alive && id == hi_id) {
                     return true;
                 }
-                let cand_entry = sheet_crdt.and_then(|sc| sc.rows.get(&rid));
+                let cand_entry = sheet_crdt.and_then(|sc| Id::entries(sc).get(&id));
                 if !lo_alive
                     && !is_valid_after_dead_lo(
-                        rid,
+                        id,
                         cand_entry,
                         lo_id,
                         lo_entry,
                         hi_p0_bound,
-                        init_rows,
+                        init_axes,
                         hi_init_bound,
                     )
                 {
@@ -1758,18 +1662,18 @@ fn shrink_dead_row_range_via_collab(
                 }
                 hi_alive
                     || is_valid_before_dead_hi(
-                        rid,
+                        id,
                         cand_entry,
                         hi_id,
                         hi_entry,
                         lo_p0_bound,
-                        init_rows,
+                        init_axes,
                         lo_init_bound,
                     )
             };
 
-            let first_pos = candidates.iter().position(|&rid| is_valid_survivor(rid));
-            let last_pos = candidates.iter().rposition(|&rid| is_valid_survivor(rid));
+            let first_pos = candidates.iter().position(|&id| is_valid_survivor(id));
+            let last_pos = candidates.iter().rposition(|&id| is_valid_survivor(id));
             match (first_pos, last_pos) {
                 (Some(fp), Some(lp)) if fp <= lp => {
                     let first_id = *candidates.get(fp)?;
@@ -1801,26 +1705,25 @@ fn shrink_dead_row_range_via_collab(
                 id: dead_id,
                 absolute: dead_abs,
             },
-        ) if !st.rows.contains(dead_id) => {
-            let (v_other, other_abs) = other.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS)?;
-            let k_dead = collab.row_frackey(sheet_id, dead_id)?;
-            let start = prefix.partition_point(|&rid| {
-                collab
-                    .row_frackey(sheet_id, rid)
-                    .is_some_and(|k| k.cmp_with_id(rid, k_dead, dead_id).is_lt())
+        ) if !axis.contains(dead_id) => {
+            let (v_other, other_abs) = other.resolve_index(Some(axis), Id::MAX)?;
+            let k_dead = Id::frackey(collab, sheet_id, dead_id)?;
+            let start = prefix.partition_point(|&id| {
+                Id::frackey(collab, sheet_id, id)
+                    .is_some_and(|k| k.cmp_with_id(id, k_dead, dead_id).is_lt())
             });
-            let dead_entry = sheet_crdt.and_then(|sc| sc.rows.get(&dead_id));
+            let dead_entry = sheet_crdt.and_then(|sc| Id::entries(sc).get(&dead_id));
             let mut chosen_idx = reg_live_len;
             if let Some(tail_candidates) = prefix.get(start..) {
-                for (offset, &rid) in tail_candidates.iter().enumerate() {
-                    let cand_entry = sheet_crdt.and_then(|sc| sc.rows.get(&rid));
+                for (offset, &id) in tail_candidates.iter().enumerate() {
+                    let cand_entry = sheet_crdt.and_then(|sc| Id::entries(sc).get(&id));
                     if is_valid_after_dead_lo(
-                        rid,
+                        id,
                         cand_entry,
                         dead_id,
                         dead_entry,
                         Some(u64::MAX),
-                        init_rows,
+                        init_axes,
                         Some(usize::MAX),
                     ) {
                         chosen_idx = start + offset;
@@ -1830,173 +1733,8 @@ fn shrink_dead_row_range_via_collab(
             }
             let start_u32 = u32::try_from(chosen_idx).ok()?;
             if start_u32 <= v_other {
-                let shrunk = pin_projected_axis_at(&st.rows, start_u32, dead_abs, EXCEL_MAX_ROWS);
-                let alive = pin_projected_axis_at(&st.rows, v_other, other_abs, EXCEL_MAX_ROWS);
-                Some((shrunk, alive))
-            } else {
-                Some((BoundAxis::Deleted, BoundAxis::Deleted))
-            }
-        }
-        _ => None,
-    }
-}
-
-#[cfg(feature = "collab")]
-#[allow(clippy::too_many_arguments)]
-fn shrink_dead_col_range_via_collab(
-    collab: &CollabReplica,
-    snap: Option<&CompactedState>,
-    init_cols: Option<&[ColId]>,
-    st: &SheetStore,
-    sheet_id: SheetId,
-    reg_live_len: usize,
-    c1: &BoundAxis<ColId>,
-    c2: &BoundAxis<ColId>,
-) -> Option<(BoundAxis<ColId>, BoundAxis<ColId>)> {
-    let slice = st.cols.as_slice();
-    let prefix = slice.get(..reg_live_len)?;
-    let sheet_crdt = snap.and_then(|s| s.sheets.get(&sheet_id));
-
-    match (c1, c2) {
-        (
-            &BoundAxis::Live {
-                id: id1,
-                absolute: abs1,
-            },
-            &BoundAxis::Live {
-                id: id2,
-                absolute: abs2,
-            },
-        ) if collab.col_frackey(sheet_id, id1).is_some()
-            && collab.col_frackey(sheet_id, id2).is_some() =>
-        {
-            let k1 = collab.col_frackey(sheet_id, id1)?;
-            let k2 = collab.col_frackey(sheet_id, id2)?;
-            let ((lo_k, lo_id, lo_abs), (hi_k, hi_id, hi_abs)) =
-                if k1.cmp_with_id(id1, k2, id2).is_le() {
-                    ((k1, id1, abs1), (k2, id2, abs2))
-                } else {
-                    ((k2, id2, abs2), (k1, id1, abs1))
-                };
-            let start = prefix.partition_point(|&cid| {
-                collab
-                    .col_frackey(sheet_id, cid)
-                    .is_some_and(|k| k.cmp_with_id(cid, lo_k, lo_id).is_lt())
-            });
-            let end_excl = prefix.partition_point(|&cid| {
-                collab
-                    .col_frackey(sheet_id, cid)
-                    .is_some_and(|k| k.cmp_with_id(cid, hi_k, hi_id).is_le())
-            });
-            if start >= end_excl {
-                return Some((BoundAxis::Deleted, BoundAxis::Deleted));
-            }
-            let candidates = prefix.get(start..end_excl)?;
-            let lo_alive = st.cols.contains(lo_id);
-            let hi_alive = st.cols.contains(hi_id);
-            let lo_entry = sheet_crdt.and_then(|sc| sc.cols.get(&lo_id));
-            let hi_entry = sheet_crdt.and_then(|sc| sc.cols.get(&hi_id));
-            let (lo_owner, lo_seq) = axis_owner_peer32(lo_id);
-            let lo_p0_bound = (lo_owner == BOOTSTRAP_PEER_ID).then_some(lo_seq);
-            let (hi_owner, hi_seq) = axis_owner_peer32(hi_id);
-            let hi_p0_bound = (hi_owner == BOOTSTRAP_PEER_ID).then_some(hi_seq);
-            let lo_init_bound = init_cols.and_then(|axes| axes.iter().position(|&x| x == lo_id));
-            let hi_init_bound = init_cols.and_then(|axes| axes.iter().position(|&x| x == hi_id));
-
-            let is_valid_survivor = |cid: ColId| -> bool {
-                if (lo_alive && cid == lo_id) || (hi_alive && cid == hi_id) {
-                    return true;
-                }
-                let cand_entry = sheet_crdt.and_then(|sc| sc.cols.get(&cid));
-                if !lo_alive
-                    && !is_valid_after_dead_lo(
-                        cid,
-                        cand_entry,
-                        lo_id,
-                        lo_entry,
-                        hi_p0_bound,
-                        init_cols,
-                        hi_init_bound,
-                    )
-                {
-                    return false;
-                }
-                hi_alive
-                    || is_valid_before_dead_hi(
-                        cid,
-                        cand_entry,
-                        hi_id,
-                        hi_entry,
-                        lo_p0_bound,
-                        init_cols,
-                        lo_init_bound,
-                    )
-            };
-
-            let first_pos = candidates.iter().position(|&cid| is_valid_survivor(cid));
-            let last_pos = candidates.iter().rposition(|&cid| is_valid_survivor(cid));
-            match (first_pos, last_pos) {
-                (Some(fp), Some(lp)) if fp <= lp => {
-                    let first_id = *candidates.get(fp)?;
-                    let last_id = *candidates.get(lp)?;
-                    Some((
-                        BoundAxis::Live {
-                            id: first_id,
-                            absolute: lo_abs,
-                        },
-                        BoundAxis::Live {
-                            id: last_id,
-                            absolute: hi_abs,
-                        },
-                    ))
-                }
-                _ => Some((BoundAxis::Deleted, BoundAxis::Deleted)),
-            }
-        }
-        (
-            &BoundAxis::Live {
-                id: dead_id,
-                absolute: dead_abs,
-            },
-            other,
-        )
-        | (
-            other,
-            &BoundAxis::Live {
-                id: dead_id,
-                absolute: dead_abs,
-            },
-        ) if !st.cols.contains(dead_id) => {
-            let (v_other, other_abs) = other.resolve_index(Some(&st.cols), EXCEL_MAX_COLS)?;
-            let k_dead = collab.col_frackey(sheet_id, dead_id)?;
-            let start = prefix.partition_point(|&cid| {
-                collab
-                    .col_frackey(sheet_id, cid)
-                    .is_some_and(|k| k.cmp_with_id(cid, k_dead, dead_id).is_lt())
-            });
-            let dead_entry = sheet_crdt.and_then(|sc| sc.cols.get(&dead_id));
-            let mut chosen_idx = reg_live_len;
-            if let Some(tail_candidates) = prefix.get(start..) {
-                for (offset, &cid) in tail_candidates.iter().enumerate() {
-                    let cand_entry = sheet_crdt.and_then(|sc| sc.cols.get(&cid));
-                    if is_valid_after_dead_lo(
-                        cid,
-                        cand_entry,
-                        dead_id,
-                        dead_entry,
-                        Some(u64::MAX),
-                        init_cols,
-                        Some(usize::MAX),
-                    ) {
-                        chosen_idx = start + offset;
-                        break;
-                    }
-                }
-            }
-            let start_u32 = u32::try_from(chosen_idx).ok()?;
-            if start_u32 <= v_other {
-                let shrunk = pin_projected_axis_at(&st.cols, start_u32, dead_abs, EXCEL_MAX_COLS);
-                let alive = pin_projected_axis_at(&st.cols, v_other, other_abs, EXCEL_MAX_COLS);
+                let shrunk = pin_projected_axis_at(axis, start_u32, dead_abs, Id::MAX);
+                let alive = pin_projected_axis_at(axis, v_other, other_abs, Id::MAX);
                 Some((shrunk, alive))
             } else {
                 Some((BoundAxis::Deleted, BoundAxis::Deleted))
@@ -2194,203 +1932,130 @@ impl<'a> CollabProjectionCtx<'a> {
         }
     }
 
+    fn project_leaf(&mut self, owner_sheet: SheetId, leaf: &ExprAst) -> ExprAst {
+        let wb = self.wb;
+        let collab = self.collab;
+        match leaf {
+            ExprAst::CellRef(cr) => {
+                let mut proj_row = cr.row.clone();
+                let mut proj_col = cr.col.clone();
+                if let (Some(rep), Some(target_sid)) =
+                    (collab, resolve_target_sheet_id(wb, owner_sheet, &cr.sheet))
+                {
+                    if let Some(st) = wb.sheet(target_sid) {
+                        let is_named = matches!(cr.sheet, BoundSheet::Named(_));
+                        proj_row =
+                            self.project_row_axis(rep, st, target_sid, is_named, proj_row);
+                        proj_col =
+                            self.project_col_axis(rep, st, target_sid, is_named, proj_col);
+                    }
+                }
+                ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
+                    sheet: cr.sheet.clone(),
+                    row: proj_row,
+                    col: proj_col,
+                    spill_range: cr.spill_range,
+                }))
+            }
+            ExprAst::RangeRef(rr) => {
+                let mut pr1 = rr.r1.clone();
+                let mut pr2 = rr.r2.clone();
+                let mut pc1 = rr.c1.clone();
+                let mut pc2 = rr.c2.clone();
+                if let (Some(rep), Some(target_sid)) =
+                    (collab, resolve_target_sheet_id(wb, owner_sheet, &rr.sheet))
+                {
+                    if let Some(st) = wb.sheet(target_sid) {
+                        let is_named = matches!(rr.sheet, BoundSheet::Named(_));
+                        pr1 = self.project_row_axis(rep, st, target_sid, is_named, pr1);
+                        pr2 = self.project_row_axis(rep, st, target_sid, is_named, pr2);
+                        pc1 = self.project_col_axis(rep, st, target_sid, is_named, pc1);
+                        pc2 = self.project_col_axis(rep, st, target_sid, is_named, pc2);
+
+                        if !pr1.is_whole_axis()
+                            && !pr2.is_whole_axis()
+                            && !pr1.is_deleted()
+                            && !pr2.is_deleted()
+                            && (pr1.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS).is_none()
+                                || pr2
+                                    .resolve_index(Some(&st.rows), EXCEL_MAX_ROWS)
+                                    .is_none())
+                        {
+                            let (reg_r_len, _) = self.sheet_row_meta(rep, st, target_sid);
+                            let _ = self.ensure_named_initial_axes(rep);
+                            let init_rows = self
+                                .named_initial_axes
+                                .as_ref()
+                                .and_then(|m| m.get(&target_sid))
+                                .map(|(r, _)| r.as_slice())
+                                .filter(|s| !s.is_empty());
+                            if let Some((sr1, sr2)) = shrink_dead_range_via_collab(
+                                rep,
+                                self.compacted_state.as_ref(),
+                                init_rows,
+                                st,
+                                target_sid,
+                                reg_r_len,
+                                &pr1,
+                                &pr2,
+                            ) {
+                                pr1 = sr1;
+                                pr2 = sr2;
+                            }
+                        }
+                        if !pc1.is_whole_axis()
+                            && !pc2.is_whole_axis()
+                            && !pc1.is_deleted()
+                            && !pc2.is_deleted()
+                            && (pc1.resolve_index(Some(&st.cols), EXCEL_MAX_COLS).is_none()
+                                || pc2
+                                    .resolve_index(Some(&st.cols), EXCEL_MAX_COLS)
+                                    .is_none())
+                        {
+                            let (reg_c_len, _) = self.sheet_col_meta(rep, st, target_sid);
+                            let _ = self.ensure_named_initial_axes(rep);
+                            let init_cols = self
+                                .named_initial_axes
+                                .as_ref()
+                                .and_then(|m| m.get(&target_sid))
+                                .map(|(_, c)| c.as_slice())
+                                .filter(|s| !s.is_empty());
+                            if let Some((sc1, sc2)) = shrink_dead_range_via_collab(
+                                rep,
+                                self.compacted_state.as_ref(),
+                                init_cols,
+                                st,
+                                target_sid,
+                                reg_c_len,
+                                &pc1,
+                                &pc2,
+                            ) {
+                                pc1 = sc1;
+                                pc2 = sc2;
+                            }
+                        }
+                    }
+                }
+                ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
+                    sheet: rr.sheet.clone(),
+                    r1: pr1,
+                    c1: pc1,
+                    r2: pr2,
+                    c2: pc2,
+                    row_witness: AxisSpanWitness::default(),
+                    col_witness: AxisSpanWitness::default(),
+                }))
+            }
+            leaf => detach_leaf(wb, leaf),
+        }
+    }
+
     /// Deterministically projects `anchored` onto `(self.wb, self.collab)` as an invariant `en-US`
     /// A1 formula string, dependent purely on converged CRDT state.
     #[must_use]
     pub fn project(&mut self, owner_sheet: SheetId, anchored: &ExprAst) -> String {
         let wb = self.wb;
-        let collab = self.collab;
-        let mut tasks = walk_from(MapTask::Visit(anchored));
-        let mut vals: Vec<ExprAst> = Vec::new();
-
-        while let Some(task) = tasks.pop() {
-            match task {
-                MapTask::Visit(node) => match node {
-                    ExprAst::Literal(CellValue::Text(sid)) => {
-                        vals.push(ExprAst::TextLiteral(wb.strings.get(*sid).into()));
-                    }
-                    ExprAst::Literal(v) => vals.push(ExprAst::Literal(v.clone())),
-                    ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
-                    ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
-                    ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                    ExprAst::CellRef(cr) => {
-                        let mut proj_row = cr.row.clone();
-                        let mut proj_col = cr.col.clone();
-                        if let (Some(rep), Some(target_sid)) =
-                            (collab, resolve_target_sheet_id(wb, owner_sheet, &cr.sheet))
-                        {
-                            if let Some(st) = wb.sheet(target_sid) {
-                                let is_named = matches!(cr.sheet, BoundSheet::Named(_));
-                                proj_row =
-                                    self.project_row_axis(rep, st, target_sid, is_named, proj_row);
-                                proj_col =
-                                    self.project_col_axis(rep, st, target_sid, is_named, proj_col);
-                            }
-                        }
-                        vals.push(ExprAst::CellRef(Box::new(crate::ast::CellRefNode {
-                            sheet: cr.sheet.clone(),
-                            row: proj_row,
-                            col: proj_col,
-                            spill_range: cr.spill_range,
-                        })));
-                    }
-                    ExprAst::RangeRef(rr) => {
-                        let mut pr1 = rr.r1.clone();
-                        let mut pr2 = rr.r2.clone();
-                        let mut pc1 = rr.c1.clone();
-                        let mut pc2 = rr.c2.clone();
-                        if let (Some(rep), Some(target_sid)) =
-                            (collab, resolve_target_sheet_id(wb, owner_sheet, &rr.sheet))
-                        {
-                            if let Some(st) = wb.sheet(target_sid) {
-                                let is_named = matches!(rr.sheet, BoundSheet::Named(_));
-                                pr1 = self.project_row_axis(rep, st, target_sid, is_named, pr1);
-                                pr2 = self.project_row_axis(rep, st, target_sid, is_named, pr2);
-                                pc1 = self.project_col_axis(rep, st, target_sid, is_named, pc1);
-                                pc2 = self.project_col_axis(rep, st, target_sid, is_named, pc2);
-
-                                if !pr1.is_whole_axis()
-                                    && !pr2.is_whole_axis()
-                                    && !pr1.is_deleted()
-                                    && !pr2.is_deleted()
-                                    && (pr1.resolve_index(Some(&st.rows), EXCEL_MAX_ROWS).is_none()
-                                        || pr2
-                                            .resolve_index(Some(&st.rows), EXCEL_MAX_ROWS)
-                                            .is_none())
-                                {
-                                    let (reg_r_len, _) = self.sheet_row_meta(rep, st, target_sid);
-                                    let _ = self.ensure_named_initial_axes(rep);
-                                    let init_rows = self
-                                        .named_initial_axes
-                                        .as_ref()
-                                        .and_then(|m| m.get(&target_sid))
-                                        .map(|(r, _)| r.as_slice())
-                                        .filter(|s| !s.is_empty());
-                                    if let Some((sr1, sr2)) = shrink_dead_row_range_via_collab(
-                                        rep,
-                                        self.compacted_state.as_ref(),
-                                        init_rows,
-                                        st,
-                                        target_sid,
-                                        reg_r_len,
-                                        &pr1,
-                                        &pr2,
-                                    ) {
-                                        pr1 = sr1;
-                                        pr2 = sr2;
-                                    }
-                                }
-                                if !pc1.is_whole_axis()
-                                    && !pc2.is_whole_axis()
-                                    && !pc1.is_deleted()
-                                    && !pc2.is_deleted()
-                                    && (pc1.resolve_index(Some(&st.cols), EXCEL_MAX_COLS).is_none()
-                                        || pc2
-                                            .resolve_index(Some(&st.cols), EXCEL_MAX_COLS)
-                                            .is_none())
-                                {
-                                    let (reg_c_len, _) = self.sheet_col_meta(rep, st, target_sid);
-                                    let _ = self.ensure_named_initial_axes(rep);
-                                    let init_cols = self
-                                        .named_initial_axes
-                                        .as_ref()
-                                        .and_then(|m| m.get(&target_sid))
-                                        .map(|(_, c)| c.as_slice())
-                                        .filter(|s| !s.is_empty());
-                                    if let Some((sc1, sc2)) = shrink_dead_col_range_via_collab(
-                                        rep,
-                                        self.compacted_state.as_ref(),
-                                        init_cols,
-                                        st,
-                                        target_sid,
-                                        reg_c_len,
-                                        &pc1,
-                                        &pc2,
-                                    ) {
-                                        pc1 = sc1;
-                                        pc2 = sc2;
-                                    }
-                                }
-                            }
-                        }
-                        vals.push(ExprAst::RangeRef(Box::new(crate::ast::RangeRefNode {
-                            sheet: rr.sheet.clone(),
-                            r1: pr1,
-                            c1: pc1,
-                            r2: pr2,
-                            c2: pc2,
-                            row_witness: AxisSpanWitness::default(),
-                            col_witness: AxisSpanWitness::default(),
-                        })));
-                    }
-                    ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
-                    ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
-                        sheet: sheet.clone(),
-                        name: name.clone(),
-                    }),
-                    ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
-                    ExprAst::UnaryOp { op, expr } => {
-                        tasks.push(MapTask::BuildUnary(*op));
-                        tasks.push(MapTask::Visit(expr));
-                    }
-                    ExprAst::BinaryOp { op, lhs, rhs } => {
-                        tasks.push(MapTask::BuildBinary(*op));
-                        tasks.push(MapTask::Visit(rhs));
-                        tasks.push(MapTask::Visit(lhs));
-                    }
-                    ExprAst::FuncCall { func, args } => match func {
-                        BuiltinOrLambda::Named(name) => {
-                            tasks.push(MapTask::BuildNamedCall(name, args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(MapTask::Visit(arg));
-                            }
-                        }
-                        BuiltinOrLambda::Callee(callee) => {
-                            tasks.push(MapTask::BuildCalleeCall(args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(MapTask::Visit(arg));
-                            }
-                            tasks.push(MapTask::Visit(callee));
-                        }
-                    },
-                },
-                MapTask::BuildUnary(op) => {
-                    let expr = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::UnaryOp {
-                        op,
-                        expr: Box::new(expr),
-                    });
-                }
-                MapTask::BuildBinary(op) => {
-                    let rhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    let lhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::BinaryOp {
-                        op,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    });
-                }
-                MapTask::BuildNamedCall(name, arity) => {
-                    let split_at = vals.len().saturating_sub(arity);
-                    let args = vals.split_off(split_at);
-                    vals.push(ExprAst::FuncCall {
-                        func: BuiltinOrLambda::Named(name.into()),
-                        args,
-                    });
-                }
-                MapTask::BuildCalleeCall(arity) => {
-                    let split_at = vals.len().saturating_sub(arity);
-                    let args = vals.split_off(split_at);
-                    let callee = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::FuncCall {
-                        func: BuiltinOrLambda::Callee(Box::new(callee)),
-                        args,
-                    });
-                }
-            }
-        }
-
-        let projected = vals.pop().unwrap_or(ExprAst::OmittedArg);
+        let projected = rebuild_ast(anchored, &mut |leaf| self.project_leaf(owner_sheet, leaf));
         format_expr_ast(
             wb,
             owner_sheet,
@@ -2502,89 +2167,7 @@ pub fn project_anchored_ast(
 
     #[cfg(not(feature = "collab"))]
     {
-        let mut tasks = walk_from(MapTask::Visit(anchored));
-        let mut vals: Vec<ExprAst> = Vec::new();
-
-        while let Some(task) = tasks.pop() {
-            match task {
-                MapTask::Visit(node) => match node {
-                    ExprAst::Literal(CellValue::Text(sid)) => {
-                        vals.push(ExprAst::TextLiteral(wb.strings.get(*sid).into()));
-                    }
-                    ExprAst::Literal(v) => vals.push(ExprAst::Literal(v.clone())),
-                    ExprAst::TextLiteral(s) => vals.push(ExprAst::TextLiteral(s.clone())),
-                    ExprAst::OmittedArg => vals.push(ExprAst::OmittedArg),
-                    ExprAst::ArrayLiteral(rows) => vals.push(ExprAst::ArrayLiteral(rows.clone())),
-                    ExprAst::CellRef(cr) => vals.push(ExprAst::CellRef(cr.clone())),
-                    ExprAst::RangeRef(rr) => vals.push(ExprAst::RangeRef(rr.clone())),
-                    ExprAst::NameRef(s) => vals.push(ExprAst::NameRef(s.clone())),
-                    ExprAst::ExternalName { sheet, name } => vals.push(ExprAst::ExternalName {
-                        sheet: sheet.clone(),
-                        name: name.clone(),
-                    }),
-                    ExprAst::StructuredRef(sr) => vals.push(ExprAst::StructuredRef(sr.clone())),
-                    ExprAst::UnaryOp { op, expr } => {
-                        tasks.push(MapTask::BuildUnary(*op));
-                        tasks.push(MapTask::Visit(expr));
-                    }
-                    ExprAst::BinaryOp { op, lhs, rhs } => {
-                        tasks.push(MapTask::BuildBinary(*op));
-                        tasks.push(MapTask::Visit(rhs));
-                        tasks.push(MapTask::Visit(lhs));
-                    }
-                    ExprAst::FuncCall { func, args } => match func {
-                        BuiltinOrLambda::Named(name) => {
-                            tasks.push(MapTask::BuildNamedCall(name, args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(MapTask::Visit(arg));
-                            }
-                        }
-                        BuiltinOrLambda::Callee(callee) => {
-                            tasks.push(MapTask::BuildCalleeCall(args.len()));
-                            for arg in args.iter().rev() {
-                                tasks.push(MapTask::Visit(arg));
-                            }
-                            tasks.push(MapTask::Visit(callee));
-                        }
-                    },
-                },
-                MapTask::BuildUnary(op) => {
-                    let expr = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::UnaryOp {
-                        op,
-                        expr: Box::new(expr),
-                    });
-                }
-                MapTask::BuildBinary(op) => {
-                    let rhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    let lhs = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::BinaryOp {
-                        op,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    });
-                }
-                MapTask::BuildNamedCall(name, arity) => {
-                    let split_at = vals.len().saturating_sub(arity);
-                    let args = vals.split_off(split_at);
-                    vals.push(ExprAst::FuncCall {
-                        func: BuiltinOrLambda::Named(name.into()),
-                        args,
-                    });
-                }
-                MapTask::BuildCalleeCall(arity) => {
-                    let split_at = vals.len().saturating_sub(arity);
-                    let args = vals.split_off(split_at);
-                    let callee = vals.pop().unwrap_or(ExprAst::OmittedArg);
-                    vals.push(ExprAst::FuncCall {
-                        func: BuiltinOrLambda::Callee(Box::new(callee)),
-                        args,
-                    });
-                }
-            }
-        }
-
-        let projected = vals.pop().unwrap_or(ExprAst::OmittedArg);
+        let projected = detach_ast_strings(wb, anchored);
         format_expr_ast(
             wb,
             owner_sheet,

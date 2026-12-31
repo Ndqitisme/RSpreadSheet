@@ -287,65 +287,7 @@ impl ColumnTest<'_> {
             };
         };
 
-        let view = store.get_cell(rid, cid);
-        let style = wb.styles.get(view.style);
-        let plain_style = view.style == StyleId::DEFAULT || is_plain_text_display_style(style);
-
-        match (self, &view.value) {
-            (Self::Values { include_blanks, .. }, CellValue::Empty) => {
-                match store.get_extra(rid, cid).and_then(|e| e.rich_text.as_deref()) {
-                    None => *include_blanks,
-                    Some(_) => {
-                        let shown = shown_text(wb, culture, &view, store.get_extra(rid, cid));
-                        self.passes(&view.value, style, &shown, wb.date_system_1904)
-                    }
-                }
-            }
-            (
-                Self::Values {
-                    allowed_sids,
-                    include_blanks,
-                    ..
-                },
-                CellValue::Text(sid),
-            ) if plain_style => {
-                let raw = wb.strings.get(*sid);
-                if raw.is_empty() {
-                    *include_blanks
-                } else {
-                    allowed_sids.contains(sid)
-                }
-            }
-            (
-                Self::Values {
-                    allow_bool_true,
-                    allow_bool_false,
-                    ..
-                },
-                CellValue::Bool(b),
-            ) => {
-                if *b {
-                    *allow_bool_true
-                } else {
-                    *allow_bool_false
-                }
-            }
-            (Self::Values { allowed, .. }, CellValue::Error(err)) => {
-                allowed.contains(err.as_str())
-            }
-            (Self::Custom { tests, any }, CellValue::Text(sid)) if plain_style => {
-                let raw = wb.strings.get(*sid);
-                if *any {
-                    tests.iter().any(|t| t.passes(&view.value, raw))
-                } else {
-                    tests.iter().all(|t| t.passes(&view.value, raw))
-                }
-            }
-            _ => {
-                let shown = shown_text(wb, culture, &view, store.get_extra(rid, cid));
-                self.passes(&view.value, style, &shown, wb.date_system_1904)
-            }
-        }
+        self.passes_view(wb, culture, store, (rid, cid), &store.get_cell(rid, cid), None)
     }
 
     pub(crate) fn passes(

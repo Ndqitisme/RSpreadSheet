@@ -7,10 +7,8 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::hash::CoordHashMap;
+use crate::hash::{CoordHashMap, FX_SEED_MUL, for_each_word};
 use crate::ids::StringId;
-
-const FX_SEED_MUL: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Fast word-at-a-time 64-bit multiply-rotate string hasher seeded per [`StringInterner`] instance
 /// from OS randomness via [`RandomState`] (3–4× faster than SipHash-1-3 while preventing static
@@ -46,21 +44,7 @@ impl Hasher for SeededStrHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in chunks.by_ref() {
-            let arr = [
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ];
-            self.mix(u64::from_ne_bytes(arr));
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= (b as u64) << (i * 8);
-            }
-            self.mix(tail);
-        }
+        for_each_word(bytes, |word| self.mix(word));
     }
 
     #[inline]
@@ -525,12 +509,6 @@ impl StringInterner {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Total UTF-8 payload bytes stored in the contiguous arena.
-    #[inline]
-    pub fn arena_bytes(&self) -> usize {
-        self.bytes.len()
     }
 
     /// Iterates over all `(StringId, &str)` pairs in insertion order.

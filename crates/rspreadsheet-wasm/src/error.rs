@@ -6,11 +6,15 @@ use rspreadsheet_calc::ParseError;
 #[cfg(feature = "collab")]
 use rspreadsheet_collab::CollabError;
 use rspreadsheet_model::{EXCEL_MAX_COLS, EXCEL_MAX_ROWS, GridBoundsError, WorkbookError};
-use rspreadsheet_xlsx::{IoError, OpcError, SpreadsheetFileFormat};
+use rspreadsheet_xlsx::{IoError, MAX_INPUT_FILE_BYTES, OpcError, SpreadsheetFileFormat};
 
-/// Maximum accepted raw input buffer size (`128 MiB`) to protect 32-bit WebAssembly linear memory
+/// Maximum accepted raw input buffer size (`512 MiB`) to protect 32-bit WebAssembly linear memory
 /// against out-of-memory exhaustion from oversized or adversarial external `.xlsx`/`.xls`/`.csv` payloads.
-pub const MAX_WASM_INPUT_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_WASM_INPUT_BYTES: usize = MAX_INPUT_FILE_BYTES;
+
+/// Maximum accepted size (`128 MiB`) of one collaboration state vector or delta.
+#[cfg(feature = "collab")]
+pub(crate) const MAX_COLLAB_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum accepted size (`768 MiB`) for pre-validated internal flat hydrated `RSWB\x01` bundles
 /// delivered by the native 64-bit Desktop host over `SharedBuffer`.
@@ -21,10 +25,10 @@ pub const MAX_RSWB_INPUT_BYTES: usize = 768 * 1024 * 1024;
 pub enum WasmEngineError {
     /// Input byte slice is empty (`0` bytes).
     EmptyInput,
-    /// Input payload exceeds [`MAX_WASM_INPUT_BYTES`] (`128 MiB`).
+    /// Input payload exceeds [`MAX_WASM_INPUT_BYTES`] (`512 MiB`).
     InputTooLarge { size: usize, max: usize },
     /// Unpacked XML or buffered archive size exceeds safe decompression budget.
-    DecompressionLimitExceeded { limit_bytes: usize },
+    DecompressionLimitExceeded { limit_bytes: u64 },
     /// Legacy `.xls` (OLE2 Compound File Binary `D0 CF 11 E0 A1 B1 1A E1`) detected;
     /// callers should delegate to lazy-loaded `@rspreadsheet/wasm-xls`.
     LegacyXlsDetected,
@@ -135,7 +139,8 @@ impl fmt::Display for WasmEngineError {
             ),
             Self::InputTooLarge { size, max } => write!(
                 f,
-                "[{code}] Kích thước tệp ({size} byte) vượt giới hạn bộ nhớ an toàn WASM ({max} byte = 128 MiB) / Input size ({size} bytes) exceeds safe WASM memory limit ({max} bytes)."
+                "[{code}] Kích thước tệp ({size} byte) vượt giới hạn bộ nhớ an toàn WASM ({max} byte = {} MiB) / Input size ({size} bytes) exceeds safe WASM memory limit ({max} bytes).",
+                max / (1024 * 1024)
             ),
             Self::DecompressionLimitExceeded { limit_bytes } => {
                 let limit_mib = (*limit_bytes as f64) / (1024.0 * 1024.0);

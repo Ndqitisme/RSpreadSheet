@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use rspreadsheet_locale::{gregorian_days_in_month, is_gregorian_leap_year};
+use rspreadsheet_locale::{civil_from_days, days_from_civil, gregorian_days_in_month, is_gregorian_leap_year};
 use rspreadsheet_model::CellError;
 
 use crate::eval::EvalSession;
@@ -96,32 +96,6 @@ impl Ord for FinDay {
     fn cmp(&self, other: &Self) -> Ordering {
         self.serial.cmp(&other.serial)
     }
-}
-
-#[inline]
-const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-#[inline]
-const fn civil_from_days(days_since_unix: i64) -> (i32, u32, u32) {
-    let z = days_since_unix + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i32, m as u32, d as u32)
 }
 
 #[inline]
@@ -1751,44 +1725,33 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64
             return Ok(0.0);
         }
         remain *= decay.powf(fast_steps);
-        let mut counted = fast_steps + 1.0;
-        let mut depr = 0.0;
-        let mut cur_rate = depr_r;
-        let rem_iters = (period_int - fast_steps).clamp(0.0, 16.0) as u32;
-        for _ in 0..rem_iters {
-            counted += 1.0;
-            let calc_t = asset_life - counted;
-            let is_penultimate = (calc_t - 2.0).abs() < 0.0001;
-            let tmp = if is_penultimate {
-                cur_rate = 1.0;
-                remain * 0.5
-            } else {
-                cur_rate * remain
-            };
-            depr = if remain < t.salvage {
-                (remain - t.salvage).max(0.0)
-            } else {
-                tmp
-            };
-            remain -= depr;
-        }
-        return Ok(amor_round(depr));
+        let steps = (period_int - fast_steps).clamp(0.0, 16.0) as u64;
+        return Ok(amor_round(declining_depr(&t, asset_life, depr_r, remain, fast_steps + 1.0, steps)));
     }
 
     let steps = period_int as u64;
-    let mut counted = 1.0;
+    Ok(amor_round(declining_depr(&t, asset_life, depr_r, t.cost - first_depr, 1.0, steps)))
+}
+
+/// Depreciation of the last of `steps` periods after `counted` periods left `remain`. The period
+/// before the last one takes half of the rest, and the last one takes all of it.
+fn declining_depr(
+    t: &AmorTerms,
+    asset_life: f64,
+    mut rate: f64,
+    mut remain: f64,
+    mut counted: f64,
+    steps: u64,
+) -> f64 {
     let mut depr = 0.0;
-    let mut cur_rate = depr_r;
-    let mut remain = t.cost - first_depr;
     for _ in 0..steps {
         counted += 1.0;
         let calc_t = asset_life - counted;
-        let is_penultimate = (calc_t - 2.0).abs() < 0.0001;
-        let tmp = if is_penultimate {
-            cur_rate = 1.0;
+        let tmp = if (calc_t - 2.0).abs() < 0.0001 {
+            rate = 1.0;
             remain * 0.5
         } else {
-            cur_rate * remain
+            rate * remain
         };
         depr = if remain < t.salvage {
             (remain - t.salvage).max(0.0)
@@ -1797,5 +1760,5 @@ fn fn_amordegrc(session: &mut EvalSession<'_>, args: &[EvalValue]) -> Result<f64
         };
         remain -= depr;
     }
-    Ok(amor_round(depr))
+    depr
 }

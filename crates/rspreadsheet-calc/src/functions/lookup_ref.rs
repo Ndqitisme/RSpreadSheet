@@ -92,10 +92,7 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         _ => false,
     };
     if !is_multi {
-        let idx = match session.to_scalar(&args[0]).to_i64_trunc(date1904) {
-            Ok(i) => i,
-            Err(e) => return EvalValue::error(e),
-        };
+        let idx = or_error!(session.to_scalar(&args[0]).to_i64_trunc(date1904));
         let Ok(slot) = usize::try_from(idx) else {
             return EvalValue::error(CellError::Value);
         };
@@ -109,10 +106,7 @@ fn fn_choose_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
             chosen
         }
     } else {
-        let idx_arr = match session.to_array(&args[0]) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let idx_arr = or_error!(session.to_array(&args[0]));
         let mut max_r = idx_arr.rows;
         let mut max_c = idx_arr.cols;
         let mut cached: Vec<Option<Array2D>> = vec![None; args.len()];
@@ -687,18 +681,9 @@ fn fn_xmatch(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 4 {
         return EvalValue::error(CellError::Value);
     }
-    let mut keys = match LookupKeys::from_arg(session, &args[1], CellError::Value) {
-        Ok(k) => k,
-        Err(e) => return EvalValue::error(e),
-    };
-    let match_mode = match int_option(session, args.get(2), 0) {
-        Ok(m) => m,
-        Err(e) => return EvalValue::error(e),
-    };
-    let search_mode = match int_option(session, args.get(3), 1) {
-        Ok(m) => m,
-        Err(e) => return EvalValue::error(e),
-    };
+    let mut keys = or_error!(LookupKeys::from_arg(session, &args[1], CellError::Value));
+    let match_mode = or_error!(int_option(session, args.get(2), 0));
+    let search_mode = or_error!(int_option(session, args.get(3), 1));
     if let Err(e) = check_search_modes(match_mode, search_mode) {
         return EvalValue::error(e);
     }
@@ -795,10 +780,7 @@ fn fn_match(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 3 {
         return EvalValue::error(CellError::Value);
     }
-    let mut keys = match LookupKeys::from_arg(session, &args[1], CellError::NA) {
-        Ok(k) => k,
-        Err(e) => return EvalValue::error(e),
-    };
+    let mut keys = or_error!(LookupKeys::from_arg(session, &args[1], CellError::NA));
     // `MATCH(x, r)` searches sorted data; the empty slot of `MATCH(x, r, )` is the number 0.
     let default_type = EvalValue::number(1.0);
     let match_type = args.get(2).unwrap_or(&default_type);
@@ -960,10 +942,7 @@ fn fn_lookup(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             (table.edge_keys(by_row), table, by_row)
         })
     };
-    let (mut keys, results, by_row) = match found {
-        Ok(f) => f,
-        Err(e) => return EvalValue::error(e),
-    };
+    let (mut keys, results, by_row) = or_error!(found);
     lift_args(session, &args[0], &EvalValue::Omitted, |sess, needle, _| {
         match keys.find_classic(sess, needle, 1) {
             Ok(Some(idx)) if by_row && idx < results.rows() => {
@@ -1105,14 +1084,8 @@ fn fn_offset(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let area = &rref.areas[0];
     let date1904 = session.date1904();
 
-    let d_rows = match session.to_scalar(&args[1]).to_i64_trunc(date1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let d_cols = match session.to_scalar(&args[2]).to_i64_trunc(date1904) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
+    let d_rows = or_error!(session.to_scalar(&args[1]).to_i64_trunc(date1904));
+    let d_cols = or_error!(session.to_scalar(&args[2]).to_i64_trunc(date1904));
     // Excel counts part of a row or column as a whole one, and a negative size backwards from the
     // offset cell.
     let mut size = |arg: Option<&EvalValue>, unchanged: u32| -> Result<i64, CellError> {
@@ -1130,14 +1103,8 @@ fn fn_offset(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
     };
-    let height = match size(args.get(3), area.rect.row_span()) {
-        Ok(h) => h,
-        Err(e) => return EvalValue::error(e),
-    };
-    let width = match size(args.get(4), area.rect.col_span()) {
-        Ok(w) => w,
-        Err(e) => return EvalValue::error(e),
-    };
+    let height = or_error!(size(args.get(3), area.rect.row_span()));
+    let width = or_error!(size(args.get(4), area.rect.col_span()));
 
     let extent = |start: u32, delta: i64, size: i64| -> (i64, i64) {
         let at = i64::from(start).saturating_add(delta);
@@ -1180,17 +1147,11 @@ fn fn_indirect(
     if args.is_empty() || args.len() > 2 {
         return EvalValue::error(CellError::Value);
     }
-    let ref_text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s,
-        Err(e) => return EvalValue::error(e),
-    };
+    let ref_text = or_error!(session.to_scalar(&args[0]).to_text(session.culture));
     let a1_style = match args.get(1) {
         None => true,
         // The empty slot of `INDIRECT("R1C1", )` is FALSE.
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     let trimmed = ref_text.trim();
@@ -1538,10 +1499,7 @@ fn fn_transpose(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let mut out = Vec::with_capacity(arr.rows * arr.cols);
     for c in 0..arr.cols {
         for r in 0..arr.rows {

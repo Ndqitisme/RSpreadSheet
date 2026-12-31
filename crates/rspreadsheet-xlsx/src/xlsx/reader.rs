@@ -167,7 +167,7 @@ use rspreadsheet_model::{
     RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
     StableRange, StringId, StyleId, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
     TimePeriod, TotalsRowFunction, ValidationErrorStyle, VisualRect,
-    Workbook, col_letters_to_index, parse_a1_cell, unquote_sheet_name, validate_sheet_name,
+    Workbook, col_letters_to_index, parse_a1_cell, unquote_sheet_name,
 };
 
 use crate::opc::{
@@ -231,13 +231,6 @@ const REL_TYPE_SHEET_METADATA: &str =
 const REL_TYPE_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 
-#[derive(Clone, Debug)]
-pub(super) struct SharedStringEntry {
-    pub(super) plain: String,
-    #[allow(dead_code)]
-    runs: Option<Vec<RichTextRun>>,
-}
-
 /// Pre-interned `xl/sharedStrings.xml` entry: each unique `<si>` is interned into
 /// `Workbook::strings` ONCE during SST streaming so millions of `t="s"` cells perform an `O(1)`
 /// array lookup with zero string hashing and zero duplicate `String` heap allocations.
@@ -286,7 +279,7 @@ pub struct XlsxMetadata {
 
 /// Performs a fast (`<1 ms`) OpenXML header scan over `bytes` without parsing any worksheet XML:
 /// - Verifies ZIP magic, Central Directory, every Local File Header, path safety, encryption, and
-///   split decompression budgets (`256 MiB` buffered / `1.5 GiB` streamed XML + `200x` ratio guard).
+///   split decompression budgets (`256 MiB` buffered / `8 GiB` streamed XML + `200x` ratio guard).
 /// - Inflates and parses ONLY `_rels/.rels`, `xl/workbook.xml`, and `xl/_rels/workbook.xml.rels`.
 /// - Verifies that every referenced worksheet part exists in the ZIP archive and returns the
 ///   real worksheet tab names and active tab index.
@@ -294,11 +287,7 @@ pub fn inspect_xlsx_metadata(bytes: &[u8]) -> Result<XlsxMetadata, IoError> {
     inspect_xlsx_metadata_with_options(bytes, &LoadOptions::default())
 }
 
-/// Variant of [`inspect_xlsx_metadata`] enforcing custom [`LoadOptions`] decompression budgets.
-pub fn inspect_xlsx_metadata_with_options(
-    bytes: &[u8],
-    opts: &LoadOptions,
-) -> Result<XlsxMetadata, IoError> {
+fn require_xlsx(bytes: &[u8]) -> Result<(), IoError> {
     if bytes.is_empty() {
         return Err(IoError::EmptyInput);
     }
@@ -321,21 +310,42 @@ pub fn inspect_xlsx_metadata_with_options(
             });
         }
     }
+    Ok(())
+}
 
-    let pkg = match OpcPackage::open(bytes) {
-        Ok(p) => p,
-        Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
-        Err(other) => return Err(IoError::Zip(other)),
+/// Unpacks a part of `pkg`, or takes it from `cache` when it was needed before.
+fn read_cached_part<B: AsRef<[u8]>>(
+    pkg: &OpcPackage<B>,
+    path: &str,
+    cache: &mut HashMap<String, Vec<u8>>,
+    budget: &mut DecompressionBudget,
+) -> Result<Option<Vec<u8>>, IoError> {
+    let Some(canon) = pkg.resolve_key(path) else {
+        return Ok(None);
     };
+    if let Some(existing) = cache.get(canon) {
+        return Ok(Some(existing.clone()));
+    }
+    let Some(data) = pkg.read_entry_buffered(canon, budget)? else {
+        return Ok(None);
+    };
+    cache.insert(canon.to_string(), data.clone());
+    Ok(Some(data))
+}
+
+/// Variant of [`inspect_xlsx_metadata`] enforcing custom [`LoadOptions`] decompression budgets.
+pub fn inspect_xlsx_metadata_with_options(
+    bytes: &[u8],
+    opts: &LoadOptions,
+) -> Result<XlsxMetadata, IoError> {
+    require_xlsx(bytes)?;
+
+    let pkg = OpcPackage::open(bytes)?;
 
     let (max_buffered, max_streamed, max_combined) = opts.effective_budget_limits();
     let mut header_budget =
         DecompressionBudget::new_split(max_buffered, max_streamed, max_combined);
     let mut buffered_cache: HashMap<String, Vec<u8>> = HashMap::new();
-    let map_opc_err = |err: OpcError| match err {
-        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-        other => IoError::Zip(other),
-    };
 
     let workbook_path =
         find_workbook_part_path_lazy(&pkg, &mut buffered_cache, &mut header_budget)?;
@@ -343,13 +353,11 @@ pub fn inspect_xlsx_metadata_with_options(
     let wb_rels_path = rels_path_for(&workbook_path);
 
     let workbook_xml = pkg
-        .read_entry_buffered(&workbook_path, &mut header_budget)
-        .map_err(map_opc_err)?
+        .read_entry_buffered(&workbook_path, &mut header_budget)?
         .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
 
     let wb_rels: Vec<OpcRelationship> = match pkg
-        .read_entry_buffered(&wb_rels_path, &mut header_budget)
-        .map_err(map_opc_err)?
+        .read_entry_buffered(&wb_rels_path, &mut header_budget)?
     {
         Some(raw) => parse_rels_xml(&raw)?,
         None => Vec::new(),
@@ -388,7 +396,7 @@ pub fn inspect_xlsx_metadata_with_options(
             return Err(IoError::MissingRequiredPart(target_path));
         };
         streamed_keys_lower.insert(actual_key.to_ascii_lowercase());
-        let safe_name = make_unique_valid_sheet_name(&decl.name, &dummy_wb);
+        let safe_name = dummy_wb.unique_sheet_name(&decl.name);
         dummy_wb
             .add_sheet(safe_name.clone())
             .map_err(|e| IoError::Model(e.to_string()))?;
@@ -410,8 +418,7 @@ pub fn inspect_xlsx_metadata_with_options(
         max_streamed,
         max_combined,
         &streamed_keys_lower,
-    )
-    .map_err(map_opc_err)?;
+    )?;
 
     let active_sheet_index = parsed_wb
         .active_tab
@@ -430,72 +437,24 @@ pub fn read_xlsx_bytes(
     bytes: &[u8],
     opts: &LoadOptions,
 ) -> Result<(Workbook, Vec<DeferredFormula>), IoError> {
-    if bytes.is_empty() {
-        return Err(IoError::EmptyInput);
-    }
+    require_xlsx(bytes)?;
 
-    match detect_format_magic(bytes) {
-        SpreadsheetFileFormat::Xlsx => {}
-        SpreadsheetFileFormat::Xls => {
-            if contains_ole2_encrypted_package(bytes) {
-                return Err(IoError::Encrypted);
-            }
-            return Err(IoError::FormatMismatch {
-                expected: "XLSX (OPC ZIP)",
-                detected: SpreadsheetFileFormat::Xls,
-            });
-        }
-        SpreadsheetFileFormat::Csv => {
-            return Err(IoError::FormatMismatch {
-                expected: "XLSX (OPC ZIP)",
-                detected: SpreadsheetFileFormat::Csv,
-            });
-        }
-    }
-
-    let pkg = match OpcPackage::open(bytes) {
-        Ok(p) => p,
-        Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
-        Err(other) => return Err(IoError::Zip(other)),
-    };
+    let pkg = OpcPackage::open(bytes)?;
 
     let (max_buffered, max_streamed, max_combined) = opts.effective_budget_limits();
     let mut budget = DecompressionBudget::new_split(max_buffered, max_streamed, max_combined);
     let mut buffered_cache: HashMap<String, Vec<u8>> = HashMap::new();
-    let map_opc_err = |err: OpcError| match err {
-        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-        other => IoError::Zip(other),
-    };
-    let read_part = |path: &str,
-                     cache: &mut HashMap<String, Vec<u8>>,
-                     budget: &mut DecompressionBudget|
-     -> Result<Option<Vec<u8>>, IoError> {
-        let Some(canon) = pkg.resolve_key(path) else {
-            return Ok(None);
-        };
-        if let Some(existing) = cache.get(canon) {
-            return Ok(Some(existing.clone()));
-        }
-        let Some(data) = pkg
-            .read_entry_buffered(canon, budget)
-            .map_err(map_opc_err)?
-        else {
-            return Ok(None);
-        };
-        cache.insert(canon.to_string(), data.clone());
-        Ok(Some(data))
-    };
 
     // 1. Locate main workbook part via `_rels/.rels` (defaulting to `xl/workbook.xml`).
     let workbook_path = find_workbook_part_path_lazy(&pkg, &mut buffered_cache, &mut budget)?;
     let wb_dir = parent_dir(&workbook_path);
     let wb_rels_path = rels_path_for(&workbook_path);
 
-    let workbook_xml = read_part(&workbook_path, &mut buffered_cache, &mut budget)?
+    let workbook_xml = read_cached_part(&pkg, &workbook_path, &mut buffered_cache, &mut budget)?
         .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
 
     let wb_rels: Vec<OpcRelationship> =
-        match read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+        match read_cached_part(&pkg, &wb_rels_path, &mut buffered_cache, &mut budget)? {
             Some(raw) => parse_rels_xml(&raw)?,
             None => Vec::new(),
         };
@@ -520,11 +479,11 @@ pub fn read_xlsx_bytes(
     let mut wb = Workbook::empty();
 
     // 3. Parse theme + styles.
-    let palette = match read_part(&theme_path, &mut buffered_cache, &mut budget)? {
+    let palette = match read_cached_part(&pkg, &theme_path, &mut buffered_cache, &mut budget)? {
         Some(raw) => ColorPalette::from_theme_xml(&raw),
         None => ColorPalette::default(),
     };
-    let stylesheet = match read_part(&styles_path, &mut buffered_cache, &mut budget)? {
+    let stylesheet = match read_cached_part(&pkg, &styles_path, &mut buffered_cache, &mut budget)? {
         Some(raw) => parse_styles_xml(&raw, palette, &mut wb.styles)?,
         None => ParsedStylesheet {
             palette,
@@ -535,18 +494,17 @@ pub fn read_xlsx_bytes(
     // 4. Stream-parse `sharedStrings.xml` without materializing the full XML in RAM,
     //    interning each `<si>` once directly into `wb.strings` and charging the cumulative budget.
     let sst: Vec<InternedSharedString> = match pkg
-        .stream_entry(&sst_path, &budget)
-        .map_err(map_opc_err)?
+        .stream_entry(&sst_path, &budget)?
     {
         Some(stream) => {
             let (res, mut stream) = with_xml_stream_reader(stream, |reader| {
                 parse_shared_strings_xml_reader(reader, &stylesheet.palette, &mut wb)
             });
             if let Some(opc_err) = stream.take_error() {
-                return Err(map_opc_err(opc_err));
+                return Err(opc_err.into());
             }
             let items = res?;
-            stream.finish().map_err(map_opc_err)?;
+            stream.finish()?;
             let (uncomp, comp) = stream.byte_counts();
             budget.record_streamed(uncomp, comp);
             items
@@ -555,7 +513,7 @@ pub fn read_xlsx_bytes(
     };
 
     // 5. Parse `xl/metadata.xml` (`XLDAPR` dynamic array + `XLRICHVALUE` error indices).
-    let meta_info: ParsedMetadataInfo = match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
+    let meta_info: ParsedMetadataInfo = match read_cached_part(&pkg, &metadata_path, &mut buffered_cache, &mut budget)? {
         Some(raw) => {
             let mut info = parse_metadata_xml(&raw)?;
             let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
@@ -563,8 +521,8 @@ pub fn read_xlsx_bytes(
             let struct_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValueStructure")
                 .unwrap_or_else(|| join_dir(&wb_dir, "richData/rdrichvaluestructure.xml"));
             if let (Some(rv_raw), Some(st_raw)) = (
-                read_part(&rv_path, &mut buffered_cache, &mut budget)?,
-                read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+                read_cached_part(&pkg, &rv_path, &mut buffered_cache, &mut budget)?,
+                read_cached_part(&pkg, &struct_path, &mut buffered_cache, &mut budget)?,
             ) {
                 info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
             }
@@ -578,10 +536,10 @@ pub fn read_xlsx_bytes(
     wb.date_system_1904 = parsed_wb.date1904;
     wb.unknown_parts.workbook_ext_lst = parsed_wb.ext_lst;
 
-    if let Some(ct) = read_part("[Content_Types].xml", &mut buffered_cache, &mut budget)? {
+    if let Some(ct) = read_cached_part(&pkg, "[Content_Types].xml", &mut buffered_cache, &mut budget)? {
         wb.unknown_parts.preserved_content_types = ct;
     }
-    if let Some(wrels) = read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+    if let Some(wrels) = read_cached_part(&pkg, &wb_rels_path, &mut buffered_cache, &mut budget)? {
         wb.unknown_parts.preserved_workbook_rels = wrels;
     }
 
@@ -671,12 +629,12 @@ pub fn read_xlsx_bytes(
         };
 
         let sheet_rels_path = rels_path_for(&target_path);
-        let sheet_rels = match read_part(&sheet_rels_path, &mut buffered_cache, &mut budget)? {
+        let sheet_rels = match read_cached_part(&pkg, &sheet_rels_path, &mut buffered_cache, &mut budget)? {
             Some(raw) => parse_rels_xml(&raw)?,
             None => Vec::new(),
         };
 
-        let safe_name = make_unique_valid_sheet_name(&decl.name, &wb);
+        let safe_name = wb.unique_sheet_name(&decl.name);
         let sid = wb
             .add_sheet(safe_name)
             .map_err(|e| IoError::Model(e.to_string()))?;
@@ -693,8 +651,7 @@ pub fn read_xlsx_bytes(
         });
 
         let Some(sheet_stream) = pkg
-            .stream_entry(&actual_key, &budget)
-            .map_err(map_opc_err)?
+            .stream_entry(&actual_key, &budget)?
         else {
             return Err(IoError::MissingRequiredPart(target_path));
         };
@@ -718,10 +675,10 @@ pub fn read_xlsx_bytes(
             )
         });
         if let Some(opc_err) = sheet_stream.take_error() {
-            return Err(map_opc_err(opc_err));
+            return Err(opc_err.into());
         }
         parse_res?;
-        sheet_stream.finish().map_err(map_opc_err)?;
+        sheet_stream.finish()?;
         let (uncomp, comp) = sheet_stream.byte_counts();
         budget.record_streamed(uncomp, comp);
 
@@ -815,35 +772,12 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
     next_drawing_id: &mut u32,
     preserved_tables: &mut Vec<PreservedTableAnchor>,
 ) -> Result<(), IoError> {
-    let map_opc_err = |err: OpcError| match err {
-        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-        other => IoError::Zip(other),
-    };
-    let read_part = |path: &str,
-                     cache: &mut HashMap<String, Vec<u8>>,
-                     budget: &mut DecompressionBudget|
-     -> Result<Option<Vec<u8>>, IoError> {
-        let Some(canon) = pkg.resolve_key(path) else {
-            return Ok(None);
-        };
-        if let Some(existing) = cache.get(canon) {
-            return Ok(Some(existing.clone()));
-        }
-        let Some(data) = pkg
-            .read_entry_buffered(canon, budget)
-            .map_err(map_opc_err)?
-        else {
-            return Ok(None);
-        };
-        cache.insert(canon.to_string(), data.clone());
-        Ok(Some(data))
-    };
 
     let sheet_dir = parent_dir(target_path);
     for r in sheet_rels {
         if r.rel_type.ends_with("/comments") {
             let cpath = resolve_opc_target(&sheet_dir, &r.target);
-            let _ = read_part(&cpath, buffered_cache, budget)?;
+            let _ = read_cached_part(pkg, &cpath, buffered_cache, budget)?;
         }
     }
     let comments = read_sheet_comments(&sheet_dir, sheet_rels, |path| {
@@ -886,11 +820,11 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
         let Some(canon_dpath) = pkg.resolve_key(&dpath).map(str::to_string) else {
             continue;
         };
-        let Some(dxml) = read_part(&canon_dpath, buffered_cache, budget)? else {
+        let Some(dxml) = read_cached_part(pkg, &canon_dpath, buffered_cache, budget)? else {
             continue;
         };
         let drels_path = rels_path_for(&canon_dpath);
-        let drels = match read_part(&drels_path, buffered_cache, budget)? {
+        let drels = match read_cached_part(pkg, &drels_path, buffered_cache, budget)? {
             Some(raw) => parse_rels_xml(&raw)?,
             None => Vec::new(),
         };
@@ -926,11 +860,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
                         &canon_mpath,
                         LAZY_MEDIA_DEFLATE_THRESHOLD,
                         self.budget,
-                    )
-                    .map_err(|err| match err {
-                        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-                        other => IoError::Zip(other),
-                    })?
+                    )?
                 else {
                     return Ok(None);
                 };
@@ -970,24 +900,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
             }
 
             fn read_part(&mut self, part_path: &str) -> Result<Option<Vec<u8>>, IoError> {
-                let Some(canon) = self.pkg.resolve_key(part_path) else {
-                    return Ok(None);
-                };
-                if let Some(existing) = self.buffered_cache.get(canon) {
-                    return Ok(Some(existing.clone()));
-                }
-                let Some(data) = self
-                    .pkg
-                    .read_entry_buffered(canon, self.budget)
-                    .map_err(|err| match err {
-                        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-                        other => IoError::Zip(other),
-                    })?
-                else {
-                    return Ok(None);
-                };
-                self.buffered_cache.insert(canon.to_string(), data.clone());
-                Ok(Some(data))
+                read_cached_part(self.pkg, part_path, self.buffered_cache, self.budget)
             }
         }
         let mut loader = OpcDrawingLoader {
@@ -1024,7 +937,7 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
         let Some(canon_tpath) = pkg.resolve_key(&tpath).map(str::to_string) else {
             continue;
         };
-        let Some(txml) = read_part(&canon_tpath, buffered_cache, budget)? else {
+        let Some(txml) = read_cached_part(pkg, &canon_tpath, buffered_cache, budget)? else {
             continue;
         };
         if let Some(anchor) = parse_preserved_table_anchor(
@@ -1093,42 +1006,62 @@ fn parse_preserved_table_anchor(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
-            Event::Start(e) => match e.local_name().as_ref() {
+        let event = reader.read_event_into(&mut buf)?;
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            match e.local_name().as_ref() {
                 "table" if initial_ref.is_none() => {
-                    if let Some(id_str) = attr_local(&e, "id")? {
+                    if let Some(id_str) = attr_local(e, "id")? {
                         if let Ok(n) = id_str.trim().parse::<u32>() {
                             table_id = n;
                         }
                     }
-                    if let Some(nm) = attr_local(&e, "name")? {
+                    if let Some(nm) = attr_local(e, "name")? {
                         table_name = nm;
                     }
-                    if let Some(dn) = attr_local(&e, "displayName")? {
+                    if let Some(dn) = attr_local(e, "displayName")? {
                         table_display_name = dn;
                     }
-                    if let Some(r_str) = attr_local(&e, "ref")? {
+                    if let Some(r_str) = attr_local(e, "ref")? {
                         initial_ref = parse_a1_range_or_cell(&r_str);
                     }
-                    if let Some(h_str) = attr_local(&e, "headerRowCount")? {
+                    if let Some(h_str) = attr_local(e, "headerRowCount")? {
                         if let Ok(n) = h_str.trim().parse::<u32>() {
                             header_row_count = n;
                         }
                     }
-                    if let Some(t_str) = attr_local(&e, "totalsRowCount")? {
+                    if let Some(t_str) = attr_local(e, "totalsRowCount")? {
                         if let Ok(n) = t_str.trim().parse::<u32>() {
                             totals_row_count = n;
                         }
                     }
                 }
                 "autoFilter" if initial_autofilter_ref.is_none() => {
-                    if let Some(af_str) = attr_local(&e, "ref")? {
+                    if let Some(af_str) = attr_local(e, "ref")? {
                         initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
                     }
                 }
+                "tableStyleInfo" => {
+                    style_info = TableStyleInfo {
+                        style_name: attr_local(e, "name")?.filter(|s| !s.is_empty()),
+                        show_first_column: attr_local(e, "showFirstColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_last_column: attr_local(e, "showLastColumn")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_row_stripes: attr_local(e, "showRowStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                        show_column_stripes: attr_local(e, "showColumnStripes")?
+                            .as_deref()
+                            .is_some_and(parse_xml_bool),
+                    };
+                }
+                _ => {}
+            }
+        }
+        match event {
+            Event::Start(e) => match e.local_name().as_ref() {
                 // One without criteria is an empty element.
                 "filterColumn" => table_is_filtered = true,
                 "tableColumns" => {
@@ -1168,57 +1101,9 @@ fn parse_preserved_table_anchor(
                         }
                     }
                 }
-                "tableStyleInfo" => {
-                    style_info = TableStyleInfo {
-                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
-                        show_first_column: attr_local(&e, "showFirstColumn")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_last_column: attr_local(&e, "showLastColumn")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_row_stripes: attr_local(&e, "showRowStripes")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_column_stripes: attr_local(&e, "showColumnStripes")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                    };
-                }
                 _ => {}
             },
             Event::Empty(e) => match e.local_name().as_ref() {
-                "table" if initial_ref.is_none() => {
-                    if let Some(id_str) = attr_local(&e, "id")? {
-                        if let Ok(n) = id_str.trim().parse::<u32>() {
-                            table_id = n;
-                        }
-                    }
-                    if let Some(nm) = attr_local(&e, "name")? {
-                        table_name = nm;
-                    }
-                    if let Some(dn) = attr_local(&e, "displayName")? {
-                        table_display_name = dn;
-                    }
-                    if let Some(r_str) = attr_local(&e, "ref")? {
-                        initial_ref = parse_a1_range_or_cell(&r_str);
-                    }
-                    if let Some(h_str) = attr_local(&e, "headerRowCount")? {
-                        if let Ok(n) = h_str.trim().parse::<u32>() {
-                            header_row_count = n;
-                        }
-                    }
-                    if let Some(t_str) = attr_local(&e, "totalsRowCount")? {
-                        if let Ok(n) = t_str.trim().parse::<u32>() {
-                            totals_row_count = n;
-                        }
-                    }
-                }
-                "autoFilter" if initial_autofilter_ref.is_none() => {
-                    if let Some(af_str) = attr_local(&e, "ref")? {
-                        initial_autofilter_ref = parse_a1_range_or_cell(&af_str);
-                    }
-                }
                 "tableColumn" if in_table_columns => {
                     let col_id = attr_local(&e, "id")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
@@ -1236,23 +1121,6 @@ fn parse_preserved_table_anchor(
                         totals_row_function,
                         totals_row_formula: None,
                     });
-                }
-                "tableStyleInfo" => {
-                    style_info = TableStyleInfo {
-                        style_name: attr_local(&e, "name")?.filter(|s| !s.is_empty()),
-                        show_first_column: attr_local(&e, "showFirstColumn")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_last_column: attr_local(&e, "showLastColumn")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_row_stripes: attr_local(&e, "showRowStripes")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                        show_column_stripes: attr_local(&e, "showColumnStripes")?
-                            .as_deref()
-                            .is_some_and(parse_xml_bool),
-                    };
                 }
                 _ => {}
             },
@@ -1403,10 +1271,6 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
     all_formulas: &[DeferredFormula],
     sidecar: &mut RoundtripSidecar,
 ) -> Result<(), IoError> {
-    let map_opc_err = |err: OpcError| match err {
-        OpcError::EncryptedEntry(_) => IoError::Encrypted,
-        other => IoError::Zip(other),
-    };
     if wb.sheets.is_empty() {
         return Err(IoError::InvalidSpreadsheetStructure(
             "workbook contains no valid worksheets".to_string(),
@@ -1456,8 +1320,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
             let entry = if let Some(cached) = buffered_cache.remove(&path) {
                 OpcLazyEntry::Raw(cached)
             } else if let Some(lazy) = pkg
-                .read_entry_lazy_if_large(&path, LAZY_MEDIA_DEFLATE_THRESHOLD, budget)
-                .map_err(map_opc_err)?
+                .read_entry_lazy_if_large(&path, LAZY_MEDIA_DEFLATE_THRESHOLD, budget)?
             {
                 lazy
             } else {
@@ -1492,8 +1355,7 @@ fn finalize_workbook_after_sheets<B: AsRef<[u8]>>(
         let data = if let Some(cached) = buffered_cache.remove(&path) {
             cached
         } else if let Some(unpacked) = pkg
-            .read_entry_buffered(&path, budget)
-            .map_err(map_opc_err)?
+            .read_entry_buffered(&path, budget)?
         {
             unpacked
         } else {
@@ -1675,69 +1537,22 @@ impl XlsxStreamLoader {
     /// Validates headers, opens the ZIP Central Directory, parses workbook metadata/styles, and
     /// prepares incremental streaming of `sharedStrings.xml` and every worksheet part.
     pub fn start(bytes: Vec<u8>, opts: LoadOptions) -> Result<Self, IoError> {
-        if bytes.is_empty() {
-            return Err(IoError::EmptyInput);
-        }
-        match detect_format_magic(&bytes) {
-            SpreadsheetFileFormat::Xlsx => {}
-            SpreadsheetFileFormat::Xls => {
-                if contains_ole2_encrypted_package(&bytes) {
-                    return Err(IoError::Encrypted);
-                }
-                return Err(IoError::FormatMismatch {
-                    expected: "XLSX (OPC ZIP)",
-                    detected: SpreadsheetFileFormat::Xls,
-                });
-            }
-            SpreadsheetFileFormat::Csv => {
-                return Err(IoError::FormatMismatch {
-                    expected: "XLSX (OPC ZIP)",
-                    detected: SpreadsheetFileFormat::Csv,
-                });
-            }
-        }
+        require_xlsx(&bytes)?;
 
-        let pkg = match OpcPackage::open(SharedBytes(Arc::new(bytes))) {
-            Ok(p) => p,
-            Err(OpcError::EncryptedEntry(_)) => return Err(IoError::Encrypted),
-            Err(other) => return Err(IoError::Zip(other)),
-        };
+        let pkg = OpcPackage::open(SharedBytes(Arc::new(bytes)))?;
 
         let (max_buffered, max_streamed, max_combined) = opts.effective_budget_limits();
         let mut budget = DecompressionBudget::new_split(max_buffered, max_streamed, max_combined);
         let mut buffered_cache: HashMap<String, Vec<u8>> = HashMap::new();
-        let map_opc_err = |err: OpcError| match err {
-            OpcError::EncryptedEntry(_) => IoError::Encrypted,
-            other => IoError::Zip(other),
-        };
-        let read_part = |path: &str,
-                         cache: &mut HashMap<String, Vec<u8>>,
-                         budget: &mut DecompressionBudget|
-         -> Result<Option<Vec<u8>>, IoError> {
-            let Some(canon) = pkg.resolve_key(path) else {
-                return Ok(None);
-            };
-            if let Some(existing) = cache.get(canon) {
-                return Ok(Some(existing.clone()));
-            }
-            let Some(data) = pkg
-                .read_entry_buffered(canon, budget)
-                .map_err(map_opc_err)?
-            else {
-                return Ok(None);
-            };
-            cache.insert(canon.to_string(), data.clone());
-            Ok(Some(data))
-        };
 
         let workbook_path = find_workbook_part_path_lazy(&pkg, &mut buffered_cache, &mut budget)?;
         let wb_dir = parent_dir(&workbook_path);
         let wb_rels_path = rels_path_for(&workbook_path);
 
-        let workbook_xml = read_part(&workbook_path, &mut buffered_cache, &mut budget)?
+        let workbook_xml = read_cached_part(&pkg, &workbook_path, &mut buffered_cache, &mut budget)?
             .ok_or_else(|| IoError::MissingRequiredPart(workbook_path.clone()))?;
         let wb_rels: Vec<OpcRelationship> =
-            match read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+            match read_cached_part(&pkg, &wb_rels_path, &mut buffered_cache, &mut budget)? {
                 Some(raw) => parse_rels_xml(&raw)?,
                 None => Vec::new(),
             };
@@ -1761,11 +1576,11 @@ impl XlsxStreamLoader {
             .unwrap_or_else(|| join_dir(&wb_dir, "metadata.xml"));
 
         let mut wb = Workbook::empty();
-        let palette = match read_part(&theme_path, &mut buffered_cache, &mut budget)? {
+        let palette = match read_cached_part(&pkg, &theme_path, &mut buffered_cache, &mut budget)? {
             Some(raw) => ColorPalette::from_theme_xml(&raw),
             None => ColorPalette::default(),
         };
-        let stylesheet = match read_part(&styles_path, &mut buffered_cache, &mut budget)? {
+        let stylesheet = match read_cached_part(&pkg, &styles_path, &mut buffered_cache, &mut budget)? {
             Some(raw) => parse_styles_xml(&raw, palette, &mut wb.styles)?,
             None => ParsedStylesheet {
                 palette,
@@ -1773,7 +1588,7 @@ impl XlsxStreamLoader {
             },
         };
         let meta_info: ParsedMetadataInfo =
-            match read_part(&metadata_path, &mut buffered_cache, &mut budget)? {
+            match read_cached_part(&pkg, &metadata_path, &mut buffered_cache, &mut budget)? {
                 Some(raw) => {
                     let mut info = parse_metadata_xml(&raw)?;
                     let rv_path = find_rel_target_by_suffix(&wb_rels, &wb_dir, "/rdRichValue")
@@ -1784,8 +1599,8 @@ impl XlsxStreamLoader {
                                 join_dir(&wb_dir, "richData/rdrichvaluestructure.xml")
                             });
                     if let (Some(rv_raw), Some(st_raw)) = (
-                        read_part(&rv_path, &mut buffered_cache, &mut budget)?,
-                        read_part(&struct_path, &mut buffered_cache, &mut budget)?,
+                        read_cached_part(&pkg, &rv_path, &mut buffered_cache, &mut budget)?,
+                        read_cached_part(&pkg, &struct_path, &mut buffered_cache, &mut budget)?,
                     ) {
                         info.rich_value_errors = parse_rich_value_errors(&raw, &rv_raw, &st_raw)?;
                     }
@@ -1797,10 +1612,10 @@ impl XlsxStreamLoader {
         wb.date_system_1904 = parsed_wb.date1904;
         wb.unknown_parts.workbook_ext_lst = parsed_wb.ext_lst.clone();
 
-        if let Some(ct) = read_part("[Content_Types].xml", &mut buffered_cache, &mut budget)? {
+        if let Some(ct) = read_cached_part(&pkg, "[Content_Types].xml", &mut buffered_cache, &mut budget)? {
             wb.unknown_parts.preserved_content_types = ct;
         }
-        if let Some(wrels) = read_part(&wb_rels_path, &mut buffered_cache, &mut budget)? {
+        if let Some(wrels) = read_cached_part(&pkg, &wb_rels_path, &mut buffered_cache, &mut budget)? {
             wb.unknown_parts.preserved_workbook_rels = wrels;
         }
 
@@ -1830,8 +1645,7 @@ impl XlsxStreamLoader {
             max_streamed,
             max_combined,
             &streamed_keys_lower,
-        )
-        .map_err(map_opc_err)?;
+        )?;
 
         let mut regenerated_keys_lower: HashSet<String> = HashSet::new();
         if let Some(k) = pkg.resolve_key(&styles_path) {
@@ -1864,7 +1678,7 @@ impl XlsxStreamLoader {
             .filter_map(|d| d.xml_sheet_id.filter(|&id| id > 0))
             .collect();
 
-        let stage = match pkg.stream_entry(&sst_path, &budget).map_err(map_opc_err)? {
+        let stage = match pkg.stream_entry(&sst_path, &budget)? {
             Some(stream) => {
                 let mut reader = Reader::from_reader(XmlSource::part(stream));
                 reader.config_mut().trim_text(false);
@@ -1941,10 +1755,6 @@ impl XlsxStreamLoader {
     /// Returns `Ok(true)` once the workbook is completely parsed and ready for [`Self::finish`].
     pub fn step(&mut self, max_items: usize) -> Result<bool, IoError> {
         let budget_items = max_items.max(1);
-        let map_opc_err = |err: OpcError| match err {
-            OpcError::EncryptedEntry(_) => IoError::Encrypted,
-            other => IoError::Zip(other),
-        };
 
         let mut remaining = budget_items;
         while remaining > 0 {
@@ -1973,9 +1783,7 @@ impl XlsxStreamLoader {
                         st.after_item = false;
                         st.buf.clear();
                         match st
-                            .reader
-                            .read_event_into(&mut st.buf)
-                            .map_err(|e| IoError::Xml(e.to_string()))?
+                            .reader.read_event_into(&mut st.buf)?
                         {
                             Event::Start(e) if e.local_name().as_ref() == "si" => {
                                 let runs = parse_string_item_into(
@@ -2020,16 +1828,16 @@ impl XlsxStreamLoader {
                                 unreachable!("the loader reads package parts");
                             };
                             if let Some(opc_err) = stream.take_error() {
-                                return Err(map_opc_err(opc_err));
+                                return Err(opc_err.into());
                             }
-                            stream.finish().map_err(map_opc_err)?;
+                            stream.finish()?;
                             let (uncomp, comp) = stream.byte_counts();
                             self.budget.record_streamed(uncomp, comp);
                             self.completed_streamed_bytes =
                                 self.completed_streamed_bytes.saturating_add(uncomp);
                         }
                     } else if let Some(opc_err) = st.reader.get_mut().take_part_error() {
-                        return Err(map_opc_err(opc_err));
+                        return Err(opc_err.into());
                     }
                 }
                 StreamLoaderStage::NextSheet => {
@@ -2101,8 +1909,7 @@ impl XlsxStreamLoader {
                             existing.clone()
                         } else if let Some(data) = self
                             .pkg
-                            .read_entry_buffered(canon, &mut self.budget)
-                            .map_err(map_opc_err)?
+                            .read_entry_buffered(canon, &mut self.budget)?
                         {
                             self.buffered_cache.insert(canon.to_string(), data.clone());
                             data
@@ -2123,7 +1930,7 @@ impl XlsxStreamLoader {
                             "loader already finalized".to_string(),
                         ));
                     };
-                    let safe_name = make_unique_valid_sheet_name(&decl.name, wb);
+                    let safe_name = wb.unique_sheet_name(&decl.name);
                     let sid = wb
                         .add_sheet(safe_name)
                         .map_err(|e| IoError::Model(e.to_string()))?;
@@ -2140,8 +1947,7 @@ impl XlsxStreamLoader {
 
                     let Some(sheet_stream) = self
                         .pkg
-                        .stream_entry(&actual_key, &self.budget)
-                        .map_err(map_opc_err)?
+                        .stream_entry(&actual_key, &self.budget)?
                     else {
                         return Err(IoError::MissingRequiredPart(target_path));
                     };
@@ -2182,9 +1988,7 @@ impl XlsxStreamLoader {
                         if st.in_sheet_data {
                             st.scratch.row_buf.clear();
                             match st
-                                .reader
-                                .read_event_into(&mut st.scratch.row_buf)
-                                .map_err(|e| IoError::Xml(e.to_string()))?
+                                .reader.read_event_into(&mut st.scratch.row_buf)?
                             {
                                 Event::Start(e) if e.local_name().as_ref() == "row" => {
                                     let v_row = parse_row_start_and_metrics(
@@ -2247,9 +2051,7 @@ impl XlsxStreamLoader {
                         } else {
                             st.top_buf.clear();
                             match st
-                                .reader
-                                .read_event_into(&mut st.top_buf)
-                                .map_err(|e| IoError::Xml(e.to_string()))?
+                                .reader.read_event_into(&mut st.top_buf)?
                             {
                                 Event::Start(e) => match e.local_name().as_ref() {
                                     "worksheet" => {
@@ -2470,9 +2272,9 @@ impl XlsxStreamLoader {
                                 unreachable!("the loader reads package parts");
                             };
                             if let Some(opc_err) = stream.take_error() {
-                                return Err(map_opc_err(opc_err));
+                                return Err(opc_err.into());
                             }
-                            stream.finish().map_err(map_opc_err)?;
+                            stream.finish()?;
                             let (uncomp, comp) = stream.byte_counts();
                             self.budget.record_streamed(uncomp, comp);
                             self.completed_streamed_bytes =
@@ -2507,7 +2309,7 @@ impl XlsxStreamLoader {
                             self.wb_decl_idx_to_sheet_id.push(Some(st_owned.sheet_id));
                         }
                     } else if let Some(opc_err) = st.reader.get_mut().take_part_error() {
-                        return Err(map_opc_err(opc_err));
+                        return Err(opc_err.into());
                     }
                 }
                 StreamLoaderStage::Finalize => {
@@ -2655,10 +2457,7 @@ fn parse_workbook_xml(bytes: &[u8]) -> Result<ParsedWorkbookXml, IoError> {
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "workbook" => {
                     extract_xmlns_bindings(&e, &mut root_xmlns)?;
@@ -2795,62 +2594,6 @@ fn extract_sheet_decl(e: &BytesStart<'_>) -> Result<Option<WorkbookSheetDecl>, I
     }))
 }
 
-fn make_unique_valid_sheet_name(raw_name: &str, wb: &Workbook) -> String {
-    if validate_sheet_name(raw_name).is_ok() && wb.sheet_by_name(raw_name).is_none() {
-        return raw_name.to_string();
-    }
-
-    let mut cleaned: String = raw_name
-        .chars()
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    cleaned = cleaned.trim_matches('\'').to_string();
-    if cleaned.is_empty() {
-        cleaned = "Sheet".to_string();
-    }
-    // Truncate to at most 31 UTF-16 code units.
-    cleaned = truncate_utf16(&cleaned, 31);
-    cleaned = cleaned.trim_matches('\'').to_string();
-    if cleaned.is_empty() {
-        cleaned = "Sheet".to_string();
-    }
-
-    if validate_sheet_name(&cleaned).is_ok() && wb.sheet_by_name(&cleaned).is_none() {
-        return cleaned;
-    }
-
-    for suffix_num in 2..=65535u32 {
-        let suffix = format!("_{suffix_num}");
-        let max_base = 31usize.saturating_sub(suffix.len());
-        let base = truncate_utf16(&cleaned, max_base);
-        let candidate = format!("{}{suffix}", base.trim_matches('\''));
-        if validate_sheet_name(&candidate).is_ok() && wb.sheet_by_name(&candidate).is_none() {
-            return candidate;
-        }
-    }
-    format!("Sheet{}", wb.sheets.len() + 1)
-}
-
-fn truncate_utf16(s: &str, max_units: usize) -> String {
-    let mut used = 0usize;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let w = ch.len_utf16();
-        if used + w > max_units {
-            break;
-        }
-        used += w;
-        out.push(ch);
-    }
-    out
-}
-
 /// Parses `xl/sharedStrings.xml`:
 /// - Concatenates `<r><t>` runs directly with no synthetic trailing newline.
 /// - Leaves `font_size_pt: None` when `<sz>` is omitted in `<rPr>`.
@@ -2878,10 +2621,7 @@ fn parse_shared_strings_xml_reader(
         }
         after_item = false;
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "si" => {
                 let runs = parse_string_item_into(
                     &mut reader,
@@ -2930,10 +2670,7 @@ fn parse_string_item_into<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "t" => {
                     read_element_text_into(reader, &e, val_buf, raw_t)?;
@@ -2970,12 +2707,12 @@ pub(super) fn parse_string_item<R: BufRead>(
     reader: &mut Reader<R>,
     palette: &ColorPalette,
     end_tag: &str,
-) -> Result<SharedStringEntry, IoError> {
+) -> Result<String, IoError> {
     let mut plain = String::new();
     let mut raw_t = String::new();
     let mut buf = Vec::new();
     let mut val_buf = Vec::new();
-    let runs = parse_string_item_into(
+    parse_string_item_into(
         reader,
         palette,
         end_tag,
@@ -2984,7 +2721,7 @@ pub(super) fn parse_string_item<R: BufRead>(
         &mut plain,
         &mut raw_t,
     )?;
-    Ok(SharedStringEntry { plain, runs })
+    Ok(plain)
 }
 
 fn parse_rich_text_run<R: BufRead>(
@@ -2996,10 +2733,7 @@ fn parse_rich_text_run<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "rPr" => parse_rich_run_props(reader, palette, &mut run)?,
                 "t" => {
@@ -3097,10 +2831,7 @@ fn parse_worksheet_xml_reader(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "worksheet" => {
                     extract_xmlns_bindings(&e, &mut root_xmlns)?;
@@ -3415,10 +3146,7 @@ fn scan_unsupported_worksheet_section<R: BufRead>(
 
     while depth > 0 {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let name = e.local_name();
                 let tag = name.as_ref();
@@ -3566,10 +3294,7 @@ fn parse_sheet_pr<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 apply_sheet_pr_child(&e, wb, sheet_id, palette)?;
                 skip_element(reader, &e)?;
@@ -3629,10 +3354,7 @@ fn parse_sheet_views<R: BufRead>(
     let mut primary_view_applied = false;
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "sheetView" => {
                 if !primary_view_applied {
                     primary_view_applied = apply_sheet_view_attrs(&e, wb, sheet_id)?;
@@ -3738,10 +3460,7 @@ fn parse_cols_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "col" => {
                 apply_col_tag(&e, wb, sheet_id, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
@@ -3988,10 +3707,7 @@ fn drain_v_element_remaining<R: BufRead>(
 ) -> Result<(), IoError> {
     while depth > 0 {
         buf.clear();
-        match reader
-            .read_event_into(buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(buf)? {
             Event::Start(e) => {
                 if e.name() == end_name {
                     depth += 1;
@@ -4040,10 +3756,7 @@ fn read_v_tag_fast<R: BufRead>(
     let end_name = start.name();
     v_text.clear();
     buf1.clear();
-    match reader
-        .read_event_into(buf1)
-        .map_err(|e| IoError::Xml(e.to_string()))?
-    {
+    match reader.read_event_into(buf1)? {
         Event::End(e) if e.name() == end_name => Ok(FastVParsed::BufferedText),
         Event::Text(t) => {
             let raw_str: &str = t.as_ref();
@@ -4057,10 +3770,7 @@ fn read_v_tag_fast<R: BufRead>(
             };
 
             buf2.clear();
-            match reader
-                .read_event_into(buf2)
-                .map_err(|e| IoError::Xml(e.to_string()))?
-            {
+            match reader.read_event_into(buf2)? {
                 Event::End(e2) if e2.name() == end_name => {
                     if let Some(fast) = fast_candidate {
                         return Ok(fast);
@@ -4267,10 +3977,7 @@ fn parse_sheet_data_section<R: BufRead>(
 
     loop {
         scratch.row_buf.clear();
-        match reader
-            .read_event_into(&mut scratch.row_buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut scratch.row_buf)? {
             Event::Start(e) if e.local_name().as_ref() == "row" => {
                 let v_row = parse_row_start_and_metrics(
                     &e,
@@ -4461,36 +4168,14 @@ fn parse_row_cells<R: BufRead>(
         }
         after_tag = true;
         scratch.cell_buf.clear();
-        match reader
-            .read_event_into(&mut scratch.cell_buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
-            Event::Start(e) if e.local_name().as_ref() == "c" => {
+        let event = reader.read_event_into(&mut scratch.cell_buf)?;
+        let is_empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "c" => {
                 let cell = parse_single_cell(
                     reader,
                     &e,
-                    false,
-                    wb,
-                    v_row,
-                    &mut next_auto_col,
-                    sst,
-                    stylesheet,
-                    meta_info,
-                    &mut scratch.val_buf,
-                    &mut scratch.inner_buf,
-                    &mut scratch.is_buf1,
-                    &mut scratch.is_buf2,
-                    &mut scratch.v_text,
-                    &mut scratch.is_plain,
-                    &mut scratch.is_raw_t,
-                )?;
-                scratch.row_cells.push(cell);
-            }
-            Event::Empty(e) if e.local_name().as_ref() == "c" => {
-                let cell = parse_single_cell(
-                    reader,
-                    &e,
-                    true,
+                    is_empty,
                     wb,
                     v_row,
                     &mut next_auto_col,
@@ -4644,10 +4329,7 @@ fn parse_single_cell<R: BufRead>(
 
     loop {
         val_buf.clear();
-        match reader
-            .read_event_into(val_buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(val_buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "v" => {
                     fast_v = read_v_tag_fast(reader, &e, cell_type, inner_buf, is_buf1, v_text)?;
@@ -5257,10 +4939,7 @@ fn parse_merge_cells_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "mergeCell" => {
                 if let Some(r) = attr_local(&e, "ref")? {
                     if let Some(rect) = parse_a1_range_or_cell(&r) {
@@ -5328,10 +5007,7 @@ fn parse_auto_filter_section<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "filterColumn" => {
                     is_filtered = true;
@@ -5416,10 +5092,7 @@ fn parse_filter_column_inner<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "filters" => {
                     saw_filters = true;
@@ -5571,10 +5244,7 @@ fn parse_sort_state_inner<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "sortCondition" => {
                 apply_sort_condition(&e, wb, sheet_id, sort_specs, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
@@ -5635,10 +5305,7 @@ fn parse_data_validations_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "dataValidation" => {
                 parse_single_data_validation(
                     reader,
@@ -5685,19 +5352,14 @@ fn take_ext_data_validations(
     loop {
         buf.clear();
         let start = reader.buffer_position() as usize;
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "ext" => ext_start = start,
             Event::Start(e) if e.local_name().as_ref() == "dataValidations" => {
                 parse_data_validations_section(&mut reader, wb, sheet_id, max_total_axis_slots)?;
                 rest.extend_from_slice(&raw[kept_from..ext_start]);
                 // The rest of this `<ext>` holds nothing but its end tag.
                 while !matches!(
-                    reader
-                        .read_event_into(&mut end)
-                        .map_err(|e| IoError::Xml(e.to_string()))?,
+                    reader.read_event_into(&mut end)?,
                     Event::End(_) | Event::Eof
                 ) {}
                 kept_from = reader.buffer_position() as usize;
@@ -5705,9 +5367,7 @@ fn take_ext_data_validations(
             Event::Empty(e) if e.local_name().as_ref() == "dataValidations" => {
                 rest.extend_from_slice(&raw[kept_from..ext_start]);
                 while !matches!(
-                    reader
-                        .read_event_into(&mut end)
-                        .map_err(|e| IoError::Xml(e.to_string()))?,
+                    reader.read_event_into(&mut end)?,
                     Event::End(_) | Event::Eof
                 ) {}
                 kept_from = reader.buffer_position() as usize;
@@ -5772,10 +5432,7 @@ fn parse_single_data_validation<R: BufRead>(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader
-                .read_event_into(&mut buf)
-                .map_err(|err| IoError::Xml(err.to_string()))?
-            {
+            match reader.read_event_into(&mut buf)? {
                 Event::Start(inner) => match inner.local_name().as_ref() {
                     "formula1" => {
                         formula1 = strip_openxml_formula_prefixes(&read_element_text(reader, &inner)?);
@@ -5882,10 +5539,7 @@ fn parse_conditional_formatting_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "cfRule" => {
                 let sh = sheet_mut_or_err(wb, sheet_id)?;
                 parse_cf_rule(reader, &e, false, &ranges, stylesheet, sh)?;
@@ -5940,10 +5594,7 @@ fn parse_cf_rule<R: BufRead>(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader
-                .read_event_into(&mut buf)
-                .map_err(|err| IoError::Xml(err.to_string()))?
-            {
+            match reader.read_event_into(&mut buf)? {
                 Event::Start(inner) => match inner.local_name().as_ref() {
                     "formula" => {
                         let f = strip_openxml_formula_prefixes(&read_element_text(reader, &inner)?);
@@ -6101,10 +5752,7 @@ fn parse_color_scale_inner<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "cfvo" => {
                     cfvos.push(parse_cfvo_tag(&e)?.0);
@@ -6159,10 +5807,7 @@ fn parse_data_bar_inner<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "cfvo" => {
                     cfvos.push(parse_cfvo_tag(&e)?.0);
@@ -6234,10 +5879,7 @@ fn parse_icon_set_inner<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "cfvo" => {
                 thresholds.push(parse_cfvo_tag(&e)?);
                 skip_element(reader, &e)?;
@@ -6269,10 +5911,7 @@ fn parse_hyperlinks_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "hyperlink" => {
                 apply_hyperlink_tag(&e, wb, sheet_id, hyperlink_targets, max_total_axis_slots)?;
                 skip_element(reader, &e)?;
@@ -6466,10 +6105,7 @@ fn parse_header_footer_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "oddHeader" => odd_header = Some(read_element_text(reader, &e)?),
                 "oddFooter" => odd_footer = Some(read_element_text(reader, &e)?),
@@ -6505,10 +6141,7 @@ fn parse_breaks_section<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "brk" => {
                 if let Some(id_1b) = attr_local(&e, "id")?.and_then(|s| s.trim().parse::<u32>().ok())
                 {

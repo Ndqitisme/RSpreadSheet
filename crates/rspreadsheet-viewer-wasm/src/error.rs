@@ -4,8 +4,8 @@ use std::fmt;
 
 use rspreadsheet_xlsx::{IoError, OpcError, SpreadsheetFileFormat};
 
-/// Maximum accepted raw input buffer size (`128 MiB`) guarding 32-bit WASM linear memory.
-pub const MAX_VIEWER_INPUT_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum accepted raw input buffer size (`512 MiB`) guarding 32-bit WASM linear memory.
+pub const MAX_VIEWER_INPUT_BYTES: usize = rspreadsheet_xlsx::MAX_INPUT_FILE_BYTES;
 
 /// Structured error returned by [`crate::ViewerEngine::load_xlsx_native`].
 #[derive(Clone, PartialEq, Eq, Debug)]

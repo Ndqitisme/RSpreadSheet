@@ -13,12 +13,13 @@ use calamine::{
     open_workbook_from_rs,
 };
 use rspreadsheet_locale::parse_date_input;
+use rspreadsheet_model::formula_refs::skip_quoted;
 use rspreadsheet_model::utf8::strip_ascii_prefix_ignore_case;
+use rspreadsheet_model::xlfn::strip_openxml_formula_prefixes;
 use rspreadsheet_model::{
     CellCoord, CellError, CellValue, DefinedName, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId,
     MergedRegion, SheetId, SheetVisibility, StyleId, Workbook, col_letters_to_index,
     excel_names_eq_ignore_case, parse_a1_cell, quote_sheet_name, unquote_sheet_name,
-    validate_sheet_name,
 };
 
 /// Magic bytes of an OLE2 Compound File Binary (`D0 CF 11 E0 A1 B1 1A E1`).
@@ -261,7 +262,7 @@ pub fn read_xls_bytes_with_axis_budget(
             .merge_cells_by_sheet_name(&meta.name)
             .unwrap_or_default();
 
-        let safe_name = make_unique_valid_sheet_name(&meta.name, &wb);
+        let safe_name = wb.unique_sheet_name(&meta.name);
         let sid = wb
             .add_sheet(safe_name.clone())
             .map_err(|e| XlsError::Model(e.to_string()))?;
@@ -289,7 +290,7 @@ pub fn read_xls_bytes_with_axis_budget(
                 let abs_r = f_start_row.saturating_add(rel_r as u32);
                 let abs_c = f_start_col.saturating_add(rel_c as u32);
                 if abs_r < EXCEL_MAX_ROWS && abs_c < EXCEL_MAX_COLS {
-                    let cleaned = strip_xlfn_prefixes(f_str);
+                    let cleaned = strip_openxml_formula_prefixes(f_str);
                     if !cleaned.trim().is_empty() && !is_calamine_diagnostic_formula(&cleaned) {
                         formula_rows.insert(abs_r);
                         sheet_formulas.push((abs_r, abs_c, cleaned));
@@ -628,162 +629,6 @@ fn map_cell_error(err: &CellErrorType) -> CellError {
     }
 }
 
-fn strip_xlfn_prefixes(raw: &str) -> String {
-    let s = raw.strip_prefix('=').unwrap_or(raw);
-    if !s
-        .as_bytes()
-        .windows(3)
-        .any(|w| w.eq_ignore_ascii_case(b"_xl"))
-    {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let Some(ch) = s[i..].chars().next() else {
-            break;
-        };
-        if ch == '"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += s[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if ch == '\'' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += s[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if ch == '[' {
-            let start = i;
-            i += 1;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'\'' && i + 1 < bytes.len() {
-                    i += 1;
-                    i += s[i..].chars().next().map_or(1, char::len_utf8);
-                    continue;
-                }
-                match bytes[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += s[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            out.push_str(&s[start..i]);
-            continue;
-        }
-        if ch.is_alphabetic() || ch == '_' || ch == '\\' {
-            let start = i;
-            i += ch.len_utf8();
-            while i < bytes.len() {
-                let Some(c2) = s[i..].chars().next() else {
-                    break;
-                };
-                if c2.is_alphanumeric()
-                    || c2 == '_'
-                    || c2 == '\\'
-                    || (c2 == '.' && bytes.get(i + 1) != Some(&b':'))
-                {
-                    i += c2.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let mut ident = &s[start..i];
-            while let Some(rest) = strip_ascii_prefix_ignore_case(ident, "_xleta.")
-                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlfn."))
-                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlws."))
-                .or_else(|| strip_ascii_prefix_ignore_case(ident, "_xlpm."))
-                .filter(|r| !r.is_empty())
-            {
-                ident = rest;
-            }
-            out.push_str(ident);
-            continue;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn make_unique_valid_sheet_name(raw_name: &str, wb: &Workbook) -> String {
-    if validate_sheet_name(raw_name).is_ok() && wb.sheet_by_name(raw_name).is_none() {
-        return raw_name.to_string();
-    }
-    let mut cleaned: String = raw_name
-        .chars()
-        .map(|ch| {
-            if ch.is_control() || matches!(ch, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    cleaned = cleaned.trim_matches('\'').to_string();
-    if cleaned.is_empty() {
-        cleaned = "Sheet".to_string();
-    }
-    cleaned = truncate_utf16(&cleaned, 31).trim_matches('\'').to_string();
-    if cleaned.is_empty() {
-        cleaned = "Sheet".to_string();
-    }
-    if validate_sheet_name(&cleaned).is_ok() && wb.sheet_by_name(&cleaned).is_none() {
-        return cleaned;
-    }
-    for n in 2..=65535u32 {
-        let suffix = format!("_{n}");
-        let base = truncate_utf16(&cleaned, 31usize.saturating_sub(suffix.len()));
-        let cand = format!("{}{suffix}", base.trim_matches('\''));
-        if validate_sheet_name(&cand).is_ok() && wb.sheet_by_name(&cand).is_none() {
-            return cand;
-        }
-    }
-    let _ = SheetId::default();
-    format!("Sheet{}", wb.sheets.len() + 1)
-}
-
-fn truncate_utf16(s: &str, max_units: usize) -> String {
-    let mut used = 0usize;
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        let w = ch.len_utf16();
-        if used + w > max_units {
-            break;
-        }
-        used += w;
-        out.push(ch);
-    }
-    out
-}
-
 #[derive(Clone, Debug)]
 struct XlsSheetMapping {
     raw_name: String,
@@ -891,7 +736,7 @@ fn resolve_and_quote_xls_defined_name_ref(
     raw_formula: &str,
     mappings: &[XlsSheetMapping],
 ) -> Option<(SheetId, String)> {
-    let cleaned = strip_xlfn_prefixes(raw_formula);
+    let cleaned = strip_openxml_formula_prefixes(raw_formula);
     let trimmed = cleaned.trim().strip_prefix('=').unwrap_or(cleaned.trim()).trim();
     if trimmed.is_empty() || is_calamine_diagnostic_formula(trimmed) || trimmed.contains("#REF") {
         return None;
@@ -1023,36 +868,14 @@ fn quote_unquoted_xls_sheet_refs_in_formula(
         };
         if ch == '"' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += formula[i..].chars().next().map_or(1, char::len_utf8);
-            }
+            i = skip_quoted(bytes, i, b'"');
             out.push_str(&formula[start..i]);
             prev_ch = Some('"');
             continue;
         }
         if ch == '\'' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += formula[i..].chars().next().map_or(1, char::len_utf8);
-            }
+            i = skip_quoted(bytes, i, b'\'');
             out.push_str(&formula[start..i]);
             prev_ch = out.chars().next_back();
             continue;
@@ -1111,7 +934,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_xlfn_prefixes_never_panics_on_multibyte_utf8_identifiers() {
+    fn strip_openxml_formula_prefixes_never_panics_on_multibyte_utf8_identifiers() {
         let samples = [
             "中文名称测试",
             "表格区域",
@@ -1135,11 +958,11 @@ mod tests {
                 // Previously panicked on `&ident[..6]` when `ident` was multi-byte UTF-8 > 6 bytes.
                 let formula = format!("=_xlfn.XLOOKUP({ident}, 表格区域, Đơn_hàng)");
                 assert_eq!(
-                    strip_xlfn_prefixes(&formula),
+                    strip_openxml_formula_prefixes(&formula),
                     format!("XLOOKUP({ident}, 表格区域, Đơn_hàng)")
                 );
                 let mixed = format!("=_XlFn.{ident}(A1)");
-                let stripped = strip_xlfn_prefixes(&mixed);
+                let stripped = strip_openxml_formula_prefixes(&mixed);
                 if ident.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') {
                     assert_eq!(stripped, format!("{ident}(A1)"));
                 } else {

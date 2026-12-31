@@ -63,7 +63,7 @@ impl fmt::Display for XlsWasmError {
         match self {
             Self::EmptyInput => write!(
                 f,
-                "[{}] Tệp .xls rỗng (0 byte); vui lòng chọn tệp Excel .xls hợp lệ / XLS file is empty (0 bytes).",
+                "[{}] Tệp .xls rỗng (0 byte); chọn tệp Excel .xls hợp lệ / XLS file is empty (0 bytes).",
                 self.code()
             ),
             Self::InputTooLarge { size, max } => write!(
@@ -73,7 +73,7 @@ impl fmt::Display for XlsWasmError {
             ),
             Self::NotOle2 { is_zip: true, .. } => write!(
                 f,
-                "[{}] Phát hiện chữ ký ZIP/OpenXML (.xlsx) thay vì OLE2 (.xls); hãy mở trực tiếp dưới dạng .xlsx / Detected ZIP (.xlsx) header instead of legacy OLE2 (.xls).",
+                "[{}] Phát hiện chữ ký ZIP/OpenXML (.xlsx) thay vì OLE2 (.xls); mở trực tiếp dưới dạng .xlsx / Detected ZIP (.xlsx) header instead of legacy OLE2 (.xls).",
                 self.code()
             ),
             Self::NotOle2 {
@@ -86,7 +86,7 @@ impl fmt::Display for XlsWasmError {
             ),
             Self::Encrypted => write!(
                 f,
-                "[{}] Tệp .xls đang được bảo vệ bằng mật khẩu; hãy mở khóa và lưu bản không mã hóa trong Excel / XLS workbook is password-protected; please unlock and save an unencrypted copy in Excel.",
+                "[{}] Tệp .xls đang được bảo vệ bằng mật khẩu; mở khóa và lưu bản không mã hóa trong Excel / XLS workbook is password-protected; unlock and save an unencrypted copy in Excel.",
                 self.code()
             ),
             Self::CellLimitExceeded { requested, max } => write!(

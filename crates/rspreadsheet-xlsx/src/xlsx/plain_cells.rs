@@ -5,6 +5,8 @@
 //! of opening a file, so these functions read that shape directly from the buffered bytes. Anything
 //! else (other attributes, rich text, comments, a cell cut by the end of the buffer, malformed text)
 //! is left where it is for the XML reader, which stays the only place that decides what it means.
+//! Files written with the Open XML SDK put a namespace prefix on every tag (`<x:c r="B7">`); a run of
+//! cells or strings is read with the prefix of its first tag.
 
 use std::borrow::Cow;
 use std::io::BufRead;
@@ -33,8 +35,9 @@ pub(super) fn take_plain_cells<R: BufRead>(
     let bytes = source
         .fill_buf()
         .map_err(|e| IoError::Xml(quick_xml::Error::from(e).to_string()))?;
+    let ns = namespace_prefix(bytes);
     let mut rest = bytes;
-    while let Some(after) = plain_cell(rest, wb, sst, xf_to_style_id, next_auto_col, row_cells)? {
+    while let Some(after) = plain_cell(rest, ns, wb, sst, xf_to_style_id, next_auto_col, row_cells)? {
         rest = after;
     }
     let used = bytes.len() - rest.len();
@@ -54,10 +57,11 @@ pub(super) fn take_plain_shared_strings<R: BufRead>(
     let bytes = source
         .fill_buf()
         .map_err(|e| IoError::Xml(quick_xml::Error::from(e).to_string()))?;
+    let ns = namespace_prefix(bytes);
     let mut rest = bytes;
     let mut count = 0;
     while count < limit {
-        let Some((text, after)) = plain_shared_string(rest) else {
+        let Some((text, after)) = plain_shared_string(rest, ns) else {
             break;
         };
         let sid = wb
@@ -73,13 +77,39 @@ pub(super) fn take_plain_shared_strings<R: BufRead>(
     Ok(count)
 }
 
-fn plain_shared_string(bytes: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
-    let rest = bytes.strip_prefix(b"<si><t")?;
+/// The prefix of the first tag with its colon (`x:`), empty when the tag has none.
+fn namespace_prefix(bytes: &[u8]) -> &[u8] {
+    let name = bytes.strip_prefix(b"<").unwrap_or_default();
+    match name.iter().position(|b| !b.is_ascii_alphanumeric()) {
+        Some(end) if name[end] == b':' => &name[..=end],
+        _ => b"",
+    }
+}
+
+/// What follows `lead`, the prefix and `name`: `<x:v>` is `("<", "x:", "v>")`. Runs four times a cell;
+/// the size-optimized WASM build would call it, `strip_prefix` and `memcmp` each time.
+#[inline(always)]
+fn strip_tag<'a>(bytes: &'a [u8], lead: &[u8], ns: &[u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut at = 0;
+    for part in [lead, ns, name] {
+        for b in part {
+            if bytes.get(at) != Some(b) {
+                return None;
+            }
+            at += 1;
+        }
+    }
+    bytes.get(at..)
+}
+
+fn plain_shared_string<'a>(bytes: &'a [u8], ns: &[u8]) -> Option<(Cow<'a, str>, &'a [u8])> {
+    let rest = strip_tag(strip_tag(bytes, b"<", ns, b"si>")?, b"<", ns, b"t")?;
     let rest = rest
         .strip_prefix(b">")
         .or_else(|| rest.strip_prefix(b" xml:space=\"preserve\">"))?;
     let (text, rest) = plain_text(rest)?;
-    Some((text, rest.strip_prefix(b"</t></si>")?))
+    let rest = strip_tag(rest, b"</", ns, b"t>")?;
+    Some((text, strip_tag(rest, b"</", ns, b"si>")?))
 }
 
 /// Text up to the next tag, with the five named entities resolved. `None` when it needs the XML
@@ -128,13 +158,14 @@ fn plain_text(bytes: &[u8]) -> Option<(Cow<'_, str>, &[u8])> {
 /// Reads one plain cell into `row_cells` and returns what follows it, or `None` with nothing changed.
 fn plain_cell<'a>(
     bytes: &'a [u8],
+    ns: &[u8],
     wb: &mut Workbook,
     sst: &[InternedSharedString],
     xf_to_style_id: &[StyleId],
     next_auto_col: &mut u32,
     row_cells: &mut Vec<ParsedRowCell>,
 ) -> Result<Option<&'a [u8]>, IoError> {
-    let Some(tag) = plain_cell_tag(bytes, xf_to_style_id) else {
+    let Some(tag) = plain_cell_tag(bytes, ns, xf_to_style_id) else {
         return Ok(None);
     };
     let v_col = tag.v_col.unwrap_or(*next_auto_col);
@@ -154,18 +185,18 @@ fn plain_cell<'a>(
     };
     let mut rest = tag.rest;
     if !tag.is_empty {
-        if rest.starts_with(b"<f") {
-            let Some((formula, after)) = plain_formula(rest) else {
+        if strip_tag(rest, b"<", ns, b"f").is_some() {
+            let Some((formula, after)) = plain_formula(rest, ns) else {
                 return Ok(None);
             };
             cell.formula = Some(formula);
             rest = after;
         }
-        if let Some(value) = rest.strip_prefix(b"<v>") {
+        if let Some(value) = strip_tag(rest, b"<", ns, b"v>") {
             let Some((text, after)) = plain_text(value) else {
                 return Ok(None);
             };
-            let Some(after) = after.strip_prefix(b"</v>") else {
+            let Some(after) = strip_tag(after, b"</", ns, b"v>") else {
                 return Ok(None);
             };
             match tag.cell_type {
@@ -186,7 +217,7 @@ fn plain_cell<'a>(
                 CellTypeAttr::Bool if !text.trim().is_empty() => {
                     cell.value = CellValue::Bool(parse_xml_bool(&text));
                 }
-                CellTypeAttr::Str if after.starts_with(b"</c>") => {
+                CellTypeAttr::Str if strip_tag(after, b"</", ns, b"c>").is_some() => {
                     let sid = wb
                         .strings
                         .try_intern(&unescape_openxml_xstring(&text))
@@ -198,7 +229,7 @@ fn plain_cell<'a>(
             cell.had_cached_value = true;
             rest = after;
         }
-        let Some(after) = rest.strip_prefix(b"</c>") else {
+        let Some(after) = strip_tag(rest, b"</", ns, b"c>") else {
             return Ok(None);
         };
         rest = after;
@@ -216,8 +247,12 @@ struct PlainCellTag<'a> {
     rest: &'a [u8],
 }
 
-fn plain_cell_tag<'a>(bytes: &'a [u8], xf_to_style_id: &[StyleId]) -> Option<PlainCellTag<'a>> {
-    let mut rest = bytes.strip_prefix(b"<c")?;
+fn plain_cell_tag<'a>(
+    bytes: &'a [u8],
+    ns: &[u8],
+    xf_to_style_id: &[StyleId],
+) -> Option<PlainCellTag<'a>> {
+    let mut rest = strip_tag(bytes, b"<", ns, b"c")?;
     let default_style = xf_to_style_id.first().copied().unwrap_or(StyleId::DEFAULT);
     let mut tag = PlainCellTag {
         v_col: None,
@@ -267,15 +302,15 @@ fn plain_cell_tag<'a>(bytes: &'a [u8], xf_to_style_id: &[StyleId]) -> Option<Pla
 }
 
 /// `<f>text</f>`, or `<f t="shared" si="4"/>` for a cell that repeats a shared formula.
-fn plain_formula(bytes: &[u8]) -> Option<(ParsedCellFormula, &[u8])> {
-    if let Some(shared) = bytes.strip_prefix(b"<f t=\"shared\" si=\"") {
+fn plain_formula<'a>(bytes: &'a [u8], ns: &[u8]) -> Option<(ParsedCellFormula, &'a [u8])> {
+    if let Some(shared) = strip_tag(bytes, b"<", ns, b"f t=\"shared\" si=\"") {
         let end = shared.iter().position(|&b| b == b'"')?;
         let si = parse_ascii_u32(&shared[..end])?;
         let rest = shared[end..].strip_prefix(b"\"/>")?;
         return Some((ParsedCellFormula::SharedSlave { si }, rest));
     }
-    let (text, rest) = plain_text(bytes.strip_prefix(b"<f>")?)?;
-    let rest = rest.strip_prefix(b"</f>")?;
+    let (text, rest) = plain_text(strip_tag(bytes, b"<", ns, b"f>")?)?;
+    let rest = strip_tag(rest, b"</", ns, b"f>")?;
     if text.trim().is_empty() {
         return None;
     }

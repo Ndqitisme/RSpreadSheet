@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::axis::AxisIndex;
+use crate::formula_refs::skip_quoted;
 use crate::ids::{ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, RowId, StableRange, VisualRect};
 use crate::sheet::SheetStore;
 use crate::style::{CellBorders, UnderlineStyle};
@@ -1250,35 +1251,13 @@ pub fn rewrite_table_name_in_formula(formula: &str, old_name: &str, new_name: &s
     while i < bytes.len() {
         if bytes[i] == b'"' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'"' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_quoted(bytes, i, b'"');
             out.push_str(&formula[start..i]);
             continue;
         }
         if bytes[i] == b'\'' {
             let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    i += 1;
-                    if i < bytes.len() && bytes[i] == b'\'' {
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_quoted(bytes, i, b'\'');
             out.push_str(&formula[start..i]);
             continue;
         }

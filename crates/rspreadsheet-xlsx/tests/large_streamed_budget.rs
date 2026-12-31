@@ -5,8 +5,8 @@ use std::io::Write;
 use rspreadsheet_model::CellValue;
 use rspreadsheet_xlsx::{
     DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES, DEFAULT_MAX_UNCOMPRESSED_BYTES, IoError, LoadOptions,
-    OpcError, OpcWriter, XlsxLoadPhase, XlsxStreamLoader, ZipCompression, inspect_xlsx_metadata,
-    inspect_xlsx_metadata_with_options, read_xlsx_bytes,
+    MAX_INPUT_FILE_BYTES, OpcError, OpcWriter, XlsxLoadPhase, XlsxStreamLoader, ZipCompression,
+    inspect_xlsx_metadata, inspect_xlsx_metadata_with_options, read_xlsx_bytes,
 };
 
 fn make_varied_chunk(seed: &mut u64, len: usize) -> String {
@@ -127,15 +127,10 @@ fn build_large_streamed_sheet_xlsx(
 
 #[test]
 fn bug5_streamed_worksheet_exceeding_256mib_opens_in_inspect_and_read() {
-    // Streamed cap must stay safely below i32::MAX (2 GiB - 1) for wasm32 linear-memory safety.
     const {
         assert!(
-            DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES > DEFAULT_MAX_UNCOMPRESSED_BYTES,
-            "streamed budget must exceed 256 MiB buffered budget"
-        );
-        assert!(
-            DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES < i32::MAX as usize,
-            "streamed budget must fit within signed 32-bit limits on wasm32"
+            DEFAULT_MAX_STREAMED_UNCOMPRESSED_BYTES >= 16 * MAX_INPUT_FILE_BYTES as u64,
+            "worksheets of the largest file expand 10 times and more"
         );
     }
 
@@ -188,7 +183,7 @@ fn bug5_buffered_non_streamed_part_still_enforces_256mib_limit() {
         matches!(
             inspect_err,
             IoError::Zip(OpcError::DecompressionLimitExceeded { ref entry, limit_bytes })
-                if entry == "xl/customXml/item1.xml" && limit_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES
+                if entry == "xl/customXml/item1.xml" && limit_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES as u64
         ),
         "buffered >256 MiB unknown part must fail inspect_xlsx_metadata at 256 MiB, got {inspect_err:?}"
     );
@@ -198,7 +193,7 @@ fn bug5_buffered_non_streamed_part_still_enforces_256mib_limit() {
         matches!(
             read_err,
             IoError::Zip(OpcError::DecompressionLimitExceeded { ref entry, limit_bytes })
-                if entry == "xl/customXml/item1.xml" && limit_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES
+                if entry == "xl/customXml/item1.xml" && limit_bytes == DEFAULT_MAX_UNCOMPRESSED_BYTES as u64
         ),
         "buffered >256 MiB unknown part must fail read_xlsx_bytes at 256 MiB, got {read_err:?}"
     );

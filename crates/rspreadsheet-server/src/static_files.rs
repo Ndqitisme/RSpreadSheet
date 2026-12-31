@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use data_encoding::BASE64;
 use sha2::{Digest, Sha256};
 
+use crate::auth::hex_nibble;
 use crate::error::ServerError;
 use crate::storage::validate_room_id;
 
@@ -384,7 +385,8 @@ fn sanitize_relative_web_path(decoded: &str) -> Option<PathBuf> {
     }
 }
 
-fn percent_decode_utf8(input: &str) -> Option<String> {
+/// Decodes `%XX` in a URL path. `None` when it is cut short, not hexadecimal or not UTF-8.
+pub fn percent_decode_utf8(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -393,8 +395,8 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
             if i + 2 >= bytes.len() {
                 return None;
             }
-            let hi = hex_val(bytes[i + 1])?;
-            let lo = hex_val(bytes[i + 2])?;
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
             out.push((hi << 4) | lo);
             i += 3;
         } else {
@@ -403,16 +405,6 @@ fn percent_decode_utf8(input: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-#[inline]
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn content_type_for_path(path: &Path) -> &'static str {

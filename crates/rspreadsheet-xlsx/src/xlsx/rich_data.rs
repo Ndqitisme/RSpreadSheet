@@ -135,10 +135,7 @@ fn parse_metadata_vm_to_rv_indices(bytes: &[u8]) -> Result<Vec<Option<usize>>, I
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -273,10 +270,7 @@ fn parse_error_structure_key_positions(bytes: &[u8]) -> Result<Vec<Option<usize>
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -348,10 +342,7 @@ fn parse_rv_error_codes(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -531,18 +522,12 @@ fn ensure_error_structure_xml(
 ) -> Result<(usize, Option<Vec<u8>>), IoError> {
     let Some(raw) = existing.filter(|b| !b.is_empty()) else {
         let mut writer = Writer::new(Vec::with_capacity(256));
-        writer
-            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
         let mut root = BytesStart::new("rvStructures");
         root.extend_attributes([("xmlns", XLRD_NAMESPACE), ("count", "1")]);
-        writer
-            .write_event(Event::Start(root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(root))?;
         write_error_structure_elem(&mut writer)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("rvStructures")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("rvStructures")))?;
         return Ok((0, Some(writer.into_inner())));
     };
 
@@ -559,10 +544,7 @@ fn ensure_error_structure_xml(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -615,88 +597,74 @@ fn ensure_error_structure_xml(
     // Append new `_error` structure right before `</rvStructures>` and update `count`.
     let new_idx = struct_count;
     let new_count = (struct_count + 1) as u32;
+    let updated = append_to_counted_list(raw, "rvStructures", new_count, write_error_structure_elem)?;
+    Ok((new_idx, Some(updated)))
+}
+
+/// Copies `raw` with `count` set on its `root` element and new items written at the end of it.
+fn append_to_counted_list(
+    raw: &[u8],
+    root: &str,
+    new_count: u32,
+    write_items: impl Fn(&mut Writer<Vec<u8>>) -> Result<(), IoError>,
+) -> Result<Vec<u8>, IoError> {
     let mut reader = Reader::from_reader(raw);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(raw.len() + 128));
-    buf.clear();
-    depth = 0;
+    let mut buf = Vec::new();
+    let mut depth = 0usize;
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
         match &ev {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
-                if elem_depth == 0 && e.local_name().as_ref() == "rvStructures" {
+                if elem_depth == 0 && e.local_name().as_ref() == root {
                     let updated = rewrite_count_attr(e, new_count)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated))?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Empty(e) => {
-                if depth == 0 && e.local_name().as_ref() == "rvStructures" {
+                if depth == 0 && e.local_name().as_ref() == root {
                     let updated = rewrite_count_attr(e, new_count)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    write_error_structure_elem(&mut writer)?;
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated.borrow()))?;
+                    write_items(&mut writer)?;
+                    writer.write_event(Event::End(updated.to_end()))?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::End(e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 && e.local_name().as_ref() == "rvStructures" {
-                    write_error_structure_elem(&mut writer)?;
+                if depth == 0 && e.local_name().as_ref() == root {
+                    write_items(&mut writer)?;
                 }
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }
-
-    Ok((new_idx, Some(writer.into_inner())))
+    Ok(writer.into_inner())
 }
 
 fn write_error_structure_elem(writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
     let mut s = BytesStart::new("s");
     s.push_attribute(("t", "_error"));
-    writer
-        .write_event(Event::Start(s))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(s))?;
     let mut k1 = BytesStart::new("k");
     k1.extend_attributes([("n", "errorType"), ("t", "i")]);
-    writer
-        .write_event(Event::Empty(k1))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(k1))?;
     let mut k2 = BytesStart::new("k");
     k2.extend_attributes([("n", "subType"), ("t", "i")]);
-    writer
-        .write_event(Event::Empty(k2))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("s")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(k2))?;
+    writer.write_event(Event::End(BytesEnd::new("s")))?;
     Ok(())
 }
 
@@ -709,21 +677,15 @@ fn append_error_rich_values_xml(
 ) -> Result<(Vec<u8>, Vec<usize>), IoError> {
     let Some(raw) = existing.filter(|b| !b.is_empty()) else {
         let mut writer = Writer::new(Vec::with_capacity(256));
-        writer
-            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
         let count_str = error_codes.len().to_string();
         let mut root = BytesStart::new("rvData");
         root.extend_attributes([("xmlns", XLRD_NAMESPACE), ("count", count_str.as_str())]);
-        writer
-            .write_event(Event::Start(root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(root))?;
         for &code in error_codes {
             write_error_rv_elem(&mut writer, struct_idx, code)?;
         }
-        writer
-            .write_event(Event::End(BytesEnd::new("rvData")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("rvData")))?;
         let indices: Vec<usize> = (0..error_codes.len()).collect();
         return Ok((writer.into_inner(), indices));
     };
@@ -736,10 +698,7 @@ fn append_error_rich_values_xml(
     let mut existing_count = 0usize;
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if depth == 1 && e.local_name().as_ref() == "rv" {
                     existing_count += 1;
@@ -760,71 +719,12 @@ fn append_error_rich_values_xml(
     let new_count = (existing_count + error_codes.len()) as u32;
     let new_indices: Vec<usize> = (existing_count..existing_count + error_codes.len()).collect();
 
-    let mut reader = Reader::from_reader(raw);
-    reader.config_mut().trim_text(false);
-    let mut writer = Writer::new(Vec::with_capacity(raw.len() + 128));
-    buf.clear();
-    depth = 0;
-
-    loop {
-        buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
-        match &ev {
-            Event::Start(e) => {
-                let elem_depth = depth;
-                depth += 1;
-                if elem_depth == 0 && e.local_name().as_ref() == "rvData" {
-                    let updated = rewrite_count_attr(e, new_count)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                }
-            }
-            Event::Empty(e) => {
-                if depth == 0 && e.local_name().as_ref() == "rvData" {
-                    let updated = rewrite_count_attr(e, new_count)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    for &code in error_codes {
-                        write_error_rv_elem(&mut writer, struct_idx, code)?;
-                    }
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                }
-            }
-            Event::End(e) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && e.local_name().as_ref() == "rvData" {
-                    for &code in error_codes {
-                        write_error_rv_elem(&mut writer, struct_idx, code)?;
-                    }
-                }
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-            }
-            Event::Eof => break,
-            _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
-            }
-        }
-    }
-
-    Ok((writer.into_inner(), new_indices))
+    let updated = append_to_counted_list(raw, "rvData", new_count, |writer| {
+        error_codes
+            .iter()
+            .try_for_each(|&code| write_error_rv_elem(writer, struct_idx, code))
+    })?;
+    Ok((updated, new_indices))
 }
 
 fn write_error_rv_elem(
@@ -835,34 +735,18 @@ fn write_error_rv_elem(
     let s_str = struct_idx.to_string();
     let mut rv = BytesStart::new("rv");
     rv.push_attribute(("s", s_str.as_str()));
-    writer
-        .write_event(Event::Start(rv))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(rv))?;
 
     let code_str = error_code.to_string();
-    writer
-        .write_event(Event::Start(BytesStart::new("v")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Text(BytesText::new(&code_str)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("v")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("v")))?;
+    writer.write_event(Event::Text(BytesText::new(&code_str)))?;
+    writer.write_event(Event::End(BytesEnd::new("v")))?;
 
-    writer
-        .write_event(Event::Start(BytesStart::new("v")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Text(BytesText::new("0")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("v")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("v")))?;
+    writer.write_event(Event::Text(BytesText::new("0")))?;
+    writer.write_event(Event::End(BytesEnd::new("v")))?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("rv")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("rv")))?;
     Ok(())
 }
 
@@ -887,10 +771,7 @@ fn scan_rich_metadata_stats(raw: &[u8]) -> Result<RichMetadataStats, IoError> {
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let elem_depth = depth;
                 depth += 1;
@@ -968,6 +849,42 @@ fn scan_rich_metadata_stats(raw: &[u8]) -> Result<RichMetadataStats, IoError> {
     Ok(stats)
 }
 
+/// Sections of `metadata.xml` that the file lacks, written where the schema wants them.
+struct MissingSections<'a> {
+    types: bool,
+    future: bool,
+    value_meta: bool,
+    type_idx: u32,
+    base_future: u32,
+    rv_indices: &'a [usize],
+}
+
+impl MissingSections<'_> {
+    fn write_types(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        if std::mem::take(&mut self.types) {
+            write_xlrichvalue_types_section(writer)?;
+        }
+        Ok(())
+    }
+
+    fn write_future(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        self.write_types(writer)?;
+        if std::mem::take(&mut self.future) {
+            write_xlrichvalue_future_section(writer, self.rv_indices)?;
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
+        self.write_future(writer)?;
+        if std::mem::take(&mut self.value_meta) {
+            let added = self.rv_indices.len() as u32;
+            write_value_metadata_section(writer, self.type_idx, self.base_future, added)?;
+        }
+        Ok(())
+    }
+}
+
 /// Non-destructively merges `XLRICHVALUE` metadata records for `new_rv_indices` into
 /// `xl/metadata.xml` (respecting strict ECMA-376 `CT_Metadata` child ordering at `elem_depth == 1`
 /// and leaving all existing `cm` and `vm` indices unchanged).
@@ -977,9 +894,7 @@ fn merge_xlrichvalue_into_metadata_xml(
 ) -> Result<(Vec<u8>, Vec<u32>), IoError> {
     let Some(raw) = existing_xml.filter(|b| !b.is_empty()) else {
         let mut writer = Writer::new(Vec::with_capacity(768));
-        writer
-            .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
         let mut root = BytesStart::new("metadata");
         root.extend_attributes([
             (
@@ -988,15 +903,11 @@ fn merge_xlrichvalue_into_metadata_xml(
             ),
             ("xmlns:xlrd", XLRD_NAMESPACE),
         ]);
-        writer
-            .write_event(Event::Start(root))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Start(root))?;
         write_xlrichvalue_types_section(&mut writer)?;
         write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
         write_value_metadata_section(&mut writer, 1, 0, new_rv_indices.len() as u32)?;
-        writer
-            .write_event(Event::End(BytesEnd::new("metadata")))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::End(BytesEnd::new("metadata")))?;
         let vms: Vec<u32> = (1..=new_rv_indices.len() as u32).collect();
         return Ok((writer.into_inner(), vms));
     };
@@ -1017,16 +928,19 @@ fn merge_xlrichvalue_into_metadata_xml(
     let mut buf = Vec::new();
     let mut depth = 0usize;
 
-    let mut wrote_types = !need_add_type;
-    let mut wrote_future = false;
-    let mut wrote_value_meta = false;
+    let mut missing = MissingSections {
+        types: need_add_type,
+        future: true,
+        value_meta: true,
+        type_idx: target_type_idx,
+        base_future: base_future_v,
+        rv_indices: new_rv_indices,
+    };
     let mut in_target_future = false;
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
 
         match &ev {
             Event::Start(e) => {
@@ -1045,92 +959,42 @@ fn merge_xlrichvalue_into_metadata_xml(
                     if !has_xlrd {
                         root.push_attribute(("xmlns:xlrd", XLRD_NAMESPACE));
                     }
-                    writer
-                        .write_event(Event::Start(root))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(root))?;
                 } else if elem_depth == 1 && local == "metadataTypes" && need_add_type {
                     let updated = rewrite_count_attr(e, stats.metadata_type_count + 1)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated))?;
                 } else if elem_depth == 1 && matches!(local, "metadataStrings" | "mdxMetadata") {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_types(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else if elem_depth == 1 && local == "futureMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
+                    missing.write_types(&mut writer)?;
                     let is_rich = attr_local(e, "name")?
                         .is_some_and(|n| n.eq_ignore_ascii_case(XLRICHVALUE_METADATA_NAME));
-                    if is_rich && !wrote_future {
+                    if is_rich && missing.future {
                         in_target_future = true;
                         let updated =
                             rewrite_count_attr(e, stats.xlrichvalue_future_bk_count + add_n)?;
-                        writer
-                            .write_event(Event::Start(updated))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Start(updated))?;
                     } else {
-                        writer
-                            .write_event(ev.borrow())
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(ev.borrow())?;
                     }
                 } else if elem_depth == 1 && local == "cellMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future && !stats.has_xlrichvalue_future {
+                    missing.write_types(&mut writer)?;
+                    if missing.future && !stats.has_xlrichvalue_future {
                         write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
+                        missing.future = false;
                     }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 } else if elem_depth == 1 && local == "valueMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
+                    missing.write_future(&mut writer)?;
                     let updated =
                         rewrite_count_attr(e, stats.value_metadata_count + add_n)?;
-                    writer
-                        .write_event(Event::Start(updated))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated))?;
                 } else if elem_depth == 1 && local == "extLst" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_value_meta {
-                        write_value_metadata_section(
-                            &mut writer,
-                            target_type_idx,
-                            base_future_v,
-                            add_n,
-                        )?;
-                        wrote_value_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Empty(e) => {
@@ -1148,120 +1012,51 @@ fn merge_xlrichvalue_into_metadata_xml(
                     if !has_xlrd {
                         root.push_attribute(("xmlns:xlrd", XLRD_NAMESPACE));
                     }
-                    writer
-                        .write_event(Event::Start(root.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_value_meta {
-                        write_value_metadata_section(
-                            &mut writer,
-                            target_type_idx,
-                            base_future_v,
-                            add_n,
-                        )?;
-                        wrote_value_meta = true;
-                    }
-                    writer
-                        .write_event(Event::End(root.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(root.borrow()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(Event::End(root.to_end()))?;
                 } else if elem_depth == 1 && local == "metadataTypes" && need_add_type {
                     let updated = rewrite_count_attr(e, 1)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated.borrow()))?;
                     write_xlrichvalue_metadata_type(&mut writer)?;
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_types = true;
+                    writer.write_event(Event::End(updated.to_end()))?;
+                    missing.types = false;
                 } else if elem_depth == 1 && local == "futureMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
+                    missing.write_types(&mut writer)?;
                     let is_rich = attr_local(e, "name")?
                         .is_some_and(|n| n.eq_ignore_ascii_case(XLRICHVALUE_METADATA_NAME));
-                    if is_rich && !wrote_future {
+                    if is_rich && missing.future {
                         let updated = rewrite_count_attr(e, add_n)?;
-                        writer
-                            .write_event(Event::Start(updated.borrow()))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(Event::Start(updated.borrow()))?;
                         for &rv_idx in new_rv_indices {
                             write_xlrichvalue_future_bk(&mut writer, rv_idx)?;
                         }
-                        writer
-                            .write_event(Event::End(updated.to_end()))
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
-                        wrote_future = true;
+                        writer.write_event(Event::End(updated.to_end()))?;
+                        missing.future = false;
                     } else {
-                        writer
-                            .write_event(ev.borrow())
-                            .map_err(|err| IoError::Xml(err.to_string()))?;
+                        writer.write_event(ev.borrow())?;
                     }
                 } else if elem_depth == 1 && local == "cellMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future && !stats.has_xlrichvalue_future {
+                    missing.write_types(&mut writer)?;
+                    if missing.future && !stats.has_xlrichvalue_future {
                         write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
+                        missing.future = false;
                     }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 } else if elem_depth == 1 && local == "valueMetadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
+                    missing.write_future(&mut writer)?;
                     let updated = rewrite_count_attr(e, add_n)?;
-                    writer
-                        .write_event(Event::Start(updated.borrow()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(Event::Start(updated.borrow()))?;
                     for i in 0..add_n {
                         write_value_metadata_bk(&mut writer, target_type_idx, base_future_v + i)?;
                     }
-                    writer
-                        .write_event(Event::End(updated.to_end()))
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_value_meta = true;
+                    writer.write_event(Event::End(updated.to_end()))?;
+                    missing.value_meta = false;
                 } else if elem_depth == 1 && local == "extLst" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_value_meta {
-                        write_value_metadata_section(
-                            &mut writer,
-                            target_type_idx,
-                            base_future_v,
-                            add_n,
-                        )?;
-                        wrote_value_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::End(e) => {
@@ -1270,79 +1065,46 @@ fn merge_xlrichvalue_into_metadata_xml(
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
 
-                if elem_depth == 1 && local == "metadataTypes" && !wrote_types {
+                if elem_depth == 1 && local == "metadataTypes" && missing.types {
                     write_xlrichvalue_metadata_type(&mut writer)?;
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_types = true;
+                    writer.write_event(ev.borrow())?;
+                    missing.types = false;
                 } else if elem_depth == 1 && local == "futureMetadata" && in_target_future {
                     for &rv_idx in new_rv_indices {
                         write_xlrichvalue_future_bk(&mut writer, rv_idx)?;
                     }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                     in_target_future = false;
-                    wrote_future = true;
-                } else if elem_depth == 1 && local == "valueMetadata" && !wrote_value_meta {
+                    missing.future = false;
+                } else if elem_depth == 1 && local == "valueMetadata" && missing.value_meta {
                     for i in 0..add_n {
                         write_value_metadata_bk(&mut writer, target_type_idx, base_future_v + i)?;
                     }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
-                    wrote_value_meta = true;
+                    writer.write_event(ev.borrow())?;
+                    missing.value_meta = false;
                 } else if elem_depth == 0 && local == "metadata" {
-                    if !wrote_types {
-                        write_xlrichvalue_types_section(&mut writer)?;
-                        wrote_types = true;
-                    }
-                    if !wrote_future {
-                        write_xlrichvalue_future_section(&mut writer, new_rv_indices)?;
-                        wrote_future = true;
-                    }
-                    if !wrote_value_meta {
-                        write_value_metadata_section(
-                            &mut writer,
-                            target_type_idx,
-                            base_future_v,
-                            add_n,
-                        )?;
-                        wrote_value_meta = true;
-                    }
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    missing.write_all(&mut writer)?;
+                    writer.write_event(ev.borrow())?;
                 } else {
-                    writer
-                        .write_event(ev.borrow())
-                        .map_err(|err| IoError::Xml(err.to_string()))?;
+                    writer.write_event(ev.borrow())?;
                 }
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }
 
-    let _ = (wrote_types, wrote_future, wrote_value_meta);
     Ok((writer.into_inner(), assigned_vms))
 }
 
 fn write_xlrichvalue_types_section(writer: &mut Writer<Vec<u8>>) -> Result<(), IoError> {
     let mut mt = BytesStart::new("metadataTypes");
     mt.push_attribute(("count", "1"));
-    writer
-        .write_event(Event::Start(mt))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(mt))?;
     write_xlrichvalue_metadata_type(writer)?;
-    writer
-        .write_event(Event::End(BytesEnd::new("metadataTypes")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("metadataTypes")))?;
     Ok(())
 }
 
@@ -1377,45 +1139,27 @@ fn write_xlrichvalue_future_section(
         ("name", XLRICHVALUE_METADATA_NAME),
         ("count", count_str.as_str()),
     ]);
-    writer
-        .write_event(Event::Start(fm))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(fm))?;
     for &rv_idx in rv_indices {
         write_xlrichvalue_future_bk(writer, rv_idx)?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("futureMetadata")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("futureMetadata")))?;
     Ok(())
 }
 
 fn write_xlrichvalue_future_bk(writer: &mut Writer<Vec<u8>>, rv_idx: usize) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Start(BytesStart::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("bk")))?;
+    writer.write_event(Event::Start(BytesStart::new("extLst")))?;
     let mut ext = BytesStart::new("ext");
     ext.push_attribute(("uri", XLRICHVALUE_EXT_URI));
-    writer
-        .write_event(Event::Start(ext))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(ext))?;
     let i_str = rv_idx.to_string();
     let mut rvb = BytesStart::new("xlrd:rvb");
     rvb.push_attribute(("i", i_str.as_str()));
-    writer
-        .write_event(Event::Empty(rvb))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("ext")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(rvb))?;
+    writer.write_event(Event::End(BytesEnd::new("ext")))?;
+    writer.write_event(Event::End(BytesEnd::new("extLst")))?;
+    writer.write_event(Event::End(BytesEnd::new("bk")))?;
     Ok(())
 }
 
@@ -1428,15 +1172,11 @@ fn write_value_metadata_section(
     let count_str = count.to_string();
     let mut vm = BytesStart::new("valueMetadata");
     vm.push_attribute(("count", count_str.as_str()));
-    writer
-        .write_event(Event::Start(vm))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(vm))?;
     for i in 0..count {
         write_value_metadata_bk(writer, type_1based_idx, base_v + i)?;
     }
-    writer
-        .write_event(Event::End(BytesEnd::new("valueMetadata")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("valueMetadata")))?;
     Ok(())
 }
 
@@ -1445,18 +1185,12 @@ fn write_value_metadata_bk(
     type_1based_idx: u32,
     v_0based: u32,
 ) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("bk")))?;
     let t_str = type_1based_idx.to_string();
     let v_str = v_0based.to_string();
     let mut rc = BytesStart::new("rc");
     rc.extend_attributes([("t", t_str.as_str()), ("v", v_str.as_str())]);
-    writer
-        .write_event(Event::Empty(rc))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("bk")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Empty(rc))?;
+    writer.write_event(Event::End(BytesEnd::new("bk")))?;
     Ok(())
 }

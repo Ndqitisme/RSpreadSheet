@@ -6,6 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+/// The value of a `Result<_, CellError>`; the calling function returns the error as the cell's result.
+macro_rules! or_error {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => return $crate::value::EvalValue::error(error),
+        }
+    };
+}
+
 pub mod ast;
 mod column_index;
 pub mod criteria;
@@ -16,6 +26,7 @@ pub mod functions;
 pub mod graph;
 pub mod parser;
 pub mod typed_format;
+pub mod typed_input;
 pub mod value;
 mod watchers;
 pub mod xlfn;

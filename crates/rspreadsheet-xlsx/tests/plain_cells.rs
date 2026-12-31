@@ -106,6 +106,31 @@ fn ordinary_cells_read_the_same_directly_and_through_the_xml_reader() {
     assert_eq!(contents(&whole), slow);
 }
 
+/// The Open XML SDK writes `<x:c r="A1"><x:v>`.
+#[test]
+fn tags_with_a_namespace_prefix_read_the_same() {
+    let prefixed = |xml: &str| {
+        let mut out = String::new();
+        for (i, part) in xml.split('<').enumerate() {
+            let (slash, name) = part.strip_prefix('/').map_or(("", part), |name| ("/", name));
+            let is_tag = name.starts_with(|c: char| c.is_ascii_alphabetic());
+            out.push_str(if i == 0 { "" } else { "<" });
+            out.push_str(slash);
+            out.push_str(if i > 0 && is_tag { "x:" } else { "" });
+            out.push_str(name);
+        }
+        out
+    };
+    let expected = contents(&stream(&xlsx(ROWS, SST), 8192));
+    let bytes = xlsx(&prefixed(ROWS), &prefixed(SST));
+    for step in [1, 8192] {
+        assert_eq!(contents(&stream(&bytes, step)), expected, "step {step}");
+    }
+    // Tags of different prefixes do not make a plain cell together.
+    let mixed = xlsx(r#"<row r="1"><x:c r="A1"><v>1</v></x:c><c r="B1"><x:v>2</x:v></c></row>"#, SST);
+    assert_eq!(contents(&stream(&mixed, 8192)).len(), 2);
+}
+
 #[test]
 fn a_cell_cut_by_the_read_buffer_is_read_whole() {
     let mut rows = String::new();

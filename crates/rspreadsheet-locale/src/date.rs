@@ -32,7 +32,7 @@ pub const fn gregorian_days_in_month(year: i32, month: u32) -> Option<u32> {
 
 /// Howard Hinnant's `days_from_civil`: proleptic Gregorian days relative to `1970-01-01` (`0`).
 #[inline]
-const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+pub const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let y = year as i64 - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -44,7 +44,7 @@ const fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 
 /// Howard Hinnant's `civil_from_days`: converts days since `1970-01-01` back to `(year, month, day)`.
 #[inline]
-const fn civil_from_days(days_since_unix: i64) -> (i32, u32, u32) {
+pub const fn civil_from_days(days_since_unix: i64) -> (i32, u32, u32) {
     let z = days_since_unix + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -207,6 +207,40 @@ pub fn serial_to_ymdhms(serial: f64, date1904: bool) -> Option<(i32, u32, u32, u
     Some((year, month, day, hour, minute, second))
 }
 
+/// Reads the seconds of a typed time: `5`, `05` or `05.25`, below 60.
+pub fn parse_seconds(sec_part: &str) -> Option<f64> {
+    if sec_part.is_empty() {
+        return None;
+    }
+    let (whole_s, frac_s) = match sec_part.split_once('.') {
+        Some((w, f)) => {
+            if w.is_empty()
+                || w.len() > 2
+                || f.is_empty()
+                || !w.bytes().all(|b| b.is_ascii_digit())
+                || !f.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            (w, Some(f))
+        }
+        None => {
+            if sec_part.len() > 2 || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (sec_part, None)
+        }
+    };
+    let sec_int: u32 = whole_s.parse().ok()?;
+    if sec_int >= 60 {
+        return None;
+    }
+    match frac_s {
+        None => Some(f64::from(sec_int)),
+        Some(_) => sec_part.parse().ok(),
+    }
+}
+
 fn parse_time_part(s: &str) -> Option<f64> {
     let mut parts = s.split(':');
     let h_str = parts.next()?;
@@ -230,41 +264,7 @@ fn parse_time_part(s: &str) -> Option<f64> {
         return None;
     }
 
-    let seconds_f64 = match s_opt {
-        None => 0.0,
-        Some(sec_part) => {
-            if sec_part.is_empty() {
-                return None;
-            }
-            let (whole_s, frac_s) = match sec_part.split_once('.') {
-                Some((w, f)) => {
-                    if w.is_empty()
-                        || w.len() > 2
-                        || f.is_empty()
-                        || !w.bytes().all(|b| b.is_ascii_digit())
-                        || !f.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        return None;
-                    }
-                    (w, Some(f))
-                }
-                None => {
-                    if sec_part.len() > 2 || !sec_part.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
-                    (sec_part, None)
-                }
-            };
-            let sec_int: u32 = whole_s.parse().ok()?;
-            if sec_int >= 60 {
-                return None;
-            }
-            match frac_s {
-                None => sec_int as f64,
-                Some(_) => sec_part.parse::<f64>().ok()?,
-            }
-        }
-    };
+    let seconds_f64 = s_opt.map_or(Some(0.0), parse_seconds)?;
 
     Some(((hour * 3600 + minute * 60) as f64 + seconds_f64) / SECONDS_PER_DAY)
 }

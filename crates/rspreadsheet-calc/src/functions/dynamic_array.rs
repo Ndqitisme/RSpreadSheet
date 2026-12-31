@@ -49,14 +49,8 @@ fn fn_filter(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() < 2 || args.len() > 3 {
         return EvalValue::error(CellError::Value);
     }
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
-    let inc = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
+    let inc = or_error!(session.to_array(&args[1]));
 
     // Propagate any error inside `include` first (Excel rule)
     for sc in &inc.values {
@@ -127,16 +121,10 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let by_col = match args.get(3) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     let key_limit = if by_col { arr.rows } else { arr.cols };
@@ -145,19 +133,13 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let sort_indices: Vec<usize> = match args.get(1) {
         None | Some(EvalValue::Omitted) => vec![0],
         Some(v) => {
-            let idx_arr = match session.to_array(v) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let idx_arr = or_error!(session.to_array(v));
             if idx_arr.rows > 1 && idx_arr.cols > 1 {
                 return EvalValue::error(CellError::Value);
             }
             let mut out = Vec::with_capacity(idx_arr.values.len());
             for sc in &idx_arr.values {
-                let k = match sc.to_i64_trunc(date1904) {
-                    Ok(i) => i,
-                    Err(e) => return EvalValue::error(e),
-                };
+                let k = or_error!(sc.to_i64_trunc(date1904));
                 let Ok(k_u) = usize::try_from(k) else {
                     return EvalValue::error(CellError::Value);
                 };
@@ -174,10 +156,7 @@ fn fn_sort(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let sort_orders: Vec<bool> = match args.get(2) {
         None | Some(EvalValue::Omitted) => vec![true; sort_indices.len()],
         Some(v) => {
-            let ord_arr = match session.to_array(v) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let ord_arr = or_error!(session.to_array(v));
             if ord_arr.rows > 1 && ord_arr.cols > 1 {
                 return EvalValue::error(CellError::Value);
             }
@@ -243,15 +222,9 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
 
-    let first_by = match session.to_array(&args[1]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let first_by = or_error!(session.to_array(&args[1]));
 
     // Determine orientation from `by_array1`
     let by_rows = if first_by.cols == 1 && first_by.rows == arr.rows {
@@ -266,10 +239,7 @@ fn fn_sortby(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let mut keys: Vec<(Vec<EvalScalar>, bool)> = Vec::new();
     let mut i = 1usize;
     while i < args.len() {
-        let by_arr = match session.to_array(&args[i]) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let by_arr = or_error!(session.to_array(&args[i]));
         let valid_shape = if by_rows {
             by_arr.cols == 1 && by_arr.rows == target_len
         } else {
@@ -337,23 +307,14 @@ fn fn_unique(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() || args.len() > 3 {
         return EvalValue::error(CellError::Value);
     }
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let by_col = match args.get(1) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
     let exactly_once = match args.get(2) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     if !by_col {
@@ -444,17 +405,11 @@ fn fn_sequence(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     let date1904 = session.date1904();
     let rows = match &args[0] {
         EvalValue::Omitted => 1i64,
-        v => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(r) => r,
-            Err(e) => return EvalValue::error(e),
-        },
+        v => or_error!(session.to_scalar(v).to_i64_trunc(date1904)),
     };
     let cols = match args.get(1) {
         None | Some(EvalValue::Omitted) => 1i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) => c,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_i64_trunc(date1904)),
     };
     if !(0..=i64::from(EXCEL_MAX_ROWS)).contains(&rows) || !(0..=i64::from(EXCEL_MAX_COLS)).contains(&cols) {
         return EvalValue::error(CellError::Value);
@@ -471,17 +426,11 @@ fn fn_sequence(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
 
     let start = match args.get(2) {
         None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match session.to_scalar(v).to_number(date1904) {
-            Ok(s) => s,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_number(date1904)),
     };
     let step = match args.get(3) {
         None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match session.to_scalar(v).to_number(date1904) {
-            Ok(s) => s,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_number(date1904)),
     };
 
     let mut out = Vec::with_capacity(total);
@@ -498,17 +447,11 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     let date1904 = session.date1904();
     let rows = match args.first() {
         None | Some(EvalValue::Omitted) => 1i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(r) => r,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_i64_trunc(date1904)),
     };
     let cols = match args.get(1) {
         None | Some(EvalValue::Omitted) => 1i64,
-        Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
-            Ok(c) => c,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_i64_trunc(date1904)),
     };
     if !(0..=i64::from(EXCEL_MAX_ROWS)).contains(&rows) || !(0..=i64::from(EXCEL_MAX_COLS)).contains(&cols) {
         return EvalValue::error(CellError::Value);
@@ -519,17 +462,11 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
 
     let min_v = match args.get(2) {
         None | Some(EvalValue::Omitted) => 0.0,
-        Some(v) => match session.to_scalar(v).to_number(date1904) {
-            Ok(m) => m,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_number(date1904)),
     };
     let max_v = match args.get(3) {
         None | Some(EvalValue::Omitted) => 1.0,
-        Some(v) => match session.to_scalar(v).to_number(date1904) {
-            Ok(m) => m,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_number(date1904)),
     };
     if min_v > max_v {
         return EvalValue::error(CellError::Value);
@@ -537,10 +474,7 @@ fn fn_randarray(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
 
     let whole = match args.get(4) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     if whole && (min_v.fract() != 0.0 || max_v.fract() != 0.0) {
@@ -586,10 +520,7 @@ fn fn_vstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         if arg.is_omitted() {
             continue;
         }
-        let arr = match session.to_array(arg) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let arr = or_error!(session.to_array(arg));
         total_rows += arr.rows;
         max_cols = max_cols.max(arr.cols);
         blocks.push(arr);
@@ -628,10 +559,7 @@ fn fn_hstack(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         if arg.is_omitted() {
             continue;
         }
-        let arr = match session.to_array(arg) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let arr = or_error!(session.to_array(arg));
         max_rows = max_rows.max(arr.rows);
         total_cols += arr.cols;
         blocks.push(arr);
@@ -664,10 +592,7 @@ fn fn_tocol_or_torow(
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let ignore = match args.get(1) {
         None | Some(EvalValue::Omitted) => 0i64,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -678,10 +603,7 @@ fn fn_tocol_or_torow(
     };
     let scan_by_col = match args.get(2) {
         None | Some(EvalValue::Omitted) => false,
-        Some(v) => match session.to_scalar(v).to_bool() {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        },
+        Some(v) => or_error!(session.to_scalar(v).to_bool()),
     };
 
     let ignore_blanks = ignore == 1 || ignore == 3;
@@ -728,10 +650,7 @@ fn fn_wrap(session: &mut EvalSession<'_>, args: &[EvalValue], wrap_rows: bool) -
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     if arr.rows > 1 && arr.cols > 1 {
         return EvalValue::error(CellError::Value);
     }
@@ -767,10 +686,7 @@ fn fn_take_or_drop(session: &mut EvalSession<'_>, args: &[EvalValue], is_take: b
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let r_arg = match args.get(1) {
         None | Some(EvalValue::Omitted) => None,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -842,10 +758,7 @@ fn fn_choose_rows_or_cols(
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let axis_len = if choose_rows { arr.rows } else { arr.cols } as i64;
     let mut picked: Vec<usize> = Vec::new();
 
@@ -853,15 +766,9 @@ fn fn_choose_rows_or_cols(
         if arg.is_omitted() {
             return EvalValue::error(CellError::Value);
         }
-        let idx_arr = match session.to_array(arg) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let idx_arr = or_error!(session.to_array(arg));
         for sc in &idx_arr.values {
-            let k = match sc.to_i64_trunc(date1904) {
-                Ok(i) => i,
-                Err(e) => return EvalValue::error(e),
-            };
+            let k = or_error!(sc.to_i64_trunc(date1904));
             if k == 0 || k.unsigned_abs() > (axis_len as u64) {
                 return EvalValue::error(CellError::Value);
             }
@@ -902,10 +809,7 @@ fn fn_expand(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let target_rows = match &args[1] {
         EvalValue::Omitted => arr.rows,
         v => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -1093,10 +997,7 @@ fn fn_trimrange(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     }
 
     // In-memory `Array2D` path
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
 
     let mut r_start = 0usize;
     let mut r_end = arr.rows;
@@ -1201,10 +1102,7 @@ fn fn_flatten(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                     {
                         return EvalValue::error(CellError::Num);
                     }
-                    let arr = match session.materialize_area(area) {
-                        Ok(a) => a,
-                        Err(e) => return EvalValue::error(e),
-                    };
+                    let arr = or_error!(session.materialize_area(area));
                     out.extend(arr.values);
                 }
             }
@@ -1252,10 +1150,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
         return EvalValue::error(CellError::Value);
     }
     let date1904 = session.date1904();
-    let arr = match session.to_array(&args[0]) {
-        Ok(a) => a,
-        Err(e) => return EvalValue::error(e),
-    };
+    let arr = or_error!(session.to_array(&args[0]));
     let n: usize = match args.get(1) {
         None | Some(EvalValue::Omitted) => 1,
         Some(v) => match session.to_scalar(v).to_i64_trunc(date1904) {
@@ -1284,10 +1179,7 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             let asc = if asc_arg.is_omitted() {
                 true
             } else {
-                match session.to_scalar(asc_arg).to_bool() {
-                    Ok(b) => b,
-                    Err(e) => return EvalValue::error(e),
-                }
+                or_error!(session.to_scalar(asc_arg).to_bool())
             };
             let is_multi_key = match col_arg {
                 EvalValue::Array(a) => !a.is_single(),
@@ -1297,19 +1189,13 @@ fn fn_sortn(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 _ => false,
             };
             if is_multi_key {
-                let key_arr = match session.to_array(col_arg) {
-                    Ok(a) => a,
-                    Err(e) => return EvalValue::error(e),
-                };
+                let key_arr = or_error!(session.to_array(col_arg));
                 if key_arr.cols != 1 || key_arr.rows != arr.rows {
                     return EvalValue::error(CellError::Value);
                 }
                 specs.push((SortNKey::External(key_arr.values), asc));
             } else {
-                let col_i64 = match session.to_scalar(col_arg).to_i64_trunc(date1904) {
-                    Ok(c) => c,
-                    Err(e) => return EvalValue::error(e),
-                };
+                let col_i64 = or_error!(session.to_scalar(col_arg).to_i64_trunc(date1904));
                 let Ok(col_u) = usize::try_from(col_i64) else {
                     return EvalValue::error(CellError::Value);
                 };

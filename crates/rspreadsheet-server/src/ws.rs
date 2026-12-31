@@ -245,6 +245,17 @@ async fn handle_health(
     (StatusCode::OK, security_headers(), Json(body)).into_response()
 }
 
+fn refuse_bad_room_id(room_id: &str) -> Option<Response> {
+    validate_room_id(room_id).is_err().then(|| {
+        json_error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_ROOM_ID",
+            rsws_error_code::INVALID_PROTOCOL,
+            format!("Invalid room identifier {room_id:?}: must match [a-zA-Z0-9_-]{{1,64}}."),
+        )
+    })
+}
+
 async fn handle_room_info(
     State(state): State<AppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -252,13 +263,8 @@ async fn handle_room_info(
     headers: HeaderMap,
     Query(query): Query<AuthQueryParams>,
 ) -> Response {
-    if validate_room_id(&room_id).is_err() {
-        return json_error_response(
-            StatusCode::BAD_REQUEST,
-            "INVALID_ROOM_ID",
-            rsws_error_code::INVALID_PROTOCOL,
-            format!("Invalid room identifier {room_id:?}: must match [a-zA-Z0-9_-]{{1,64}}."),
-        );
+    if let Some(refused) = refuse_bad_room_id(&room_id) {
+        return refused;
     }
 
     let now_ms = unix_now_ms();
@@ -301,13 +307,8 @@ async fn handle_room_export_xlsx(
     headers: HeaderMap,
     Query(query): Query<AuthQueryParams>,
 ) -> Response {
-    if validate_room_id(&room_id).is_err() {
-        return json_error_response(
-            StatusCode::BAD_REQUEST,
-            "INVALID_ROOM_ID",
-            rsws_error_code::INVALID_PROTOCOL,
-            format!("Invalid room identifier {room_id:?}: must match [a-zA-Z0-9_-]{{1,64}}."),
-        );
+    if let Some(refused) = refuse_bad_room_id(&room_id) {
+        return refused;
     }
 
     let now_ms = unix_now_ms();
@@ -363,13 +364,8 @@ async fn handle_ws_with_path_room(
     Query(query): Query<AuthQueryParams>,
     request: Request<Body>,
 ) -> Response {
-    if validate_room_id(&room_id).is_err() {
-        return json_error_response(
-            StatusCode::BAD_REQUEST,
-            "INVALID_ROOM_ID",
-            rsws_error_code::INVALID_PROTOCOL,
-            format!("Invalid room identifier {room_id:?}: must match [a-zA-Z0-9_-]{{1,64}}."),
-        );
+    if let Some(refused) = refuse_bad_room_id(&room_id) {
+        return refused;
     }
     upgrade_rsws_websocket(state, peer_addr, Some(room_id), query, request)
 }
@@ -1247,26 +1243,16 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
         let room = match open_res {
             Ok(r) => r,
-            Err(ServerError::RoomNotFound(missing)) => {
-                let _ = send_error_and_close(
-                    &mut socket,
-                    rsws_error_code::ROOM_NOT_FOUND,
-                    format!("Collaboration room {missing:?} was not found."),
-                )
-                .await;
-                return;
-            }
-            Err(ServerError::CapacityExceeded(msg)) => {
-                let _ = send_error_and_close(&mut socket, rsws_error_code::SERVER_BUSY, msg).await;
-                return;
-            }
             Err(err) => {
-                let _ = send_error_and_close(
-                    &mut socket,
-                    rsws_error_code::INTERNAL_ERROR,
-                    err.to_string(),
-                )
-                .await;
+                let (code, message) = match err {
+                    ServerError::RoomNotFound(missing) => (
+                        rsws_error_code::ROOM_NOT_FOUND,
+                        format!("Collaboration room {missing:?} was not found."),
+                    ),
+                    ServerError::CapacityExceeded(msg) => (rsws_error_code::SERVER_BUSY, msg),
+                    err => (rsws_error_code::INTERNAL_ERROR, err.to_string()),
+                };
+                let _ = send_error_and_close(&mut socket, code, message).await;
                 return;
             }
         };
@@ -1287,31 +1273,17 @@ async fn run_rsws_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // Room was concurrently evicted while idle; loop once to re-open cleanly from disk.
                 continue;
             }
-            Err(ServerError::Collab(err)) => {
-                let _ = send_error_and_close(
-                    &mut socket,
-                    rsws_error_code::MALFORMED_FRAME,
-                    format!("Invalid CLIENT_HELLO stateVector: {err}"),
-                )
-                .await;
-                return;
-            }
-            Err(ServerError::Protocol(err)) => {
-                let code = map_protocol_err_code(err.kind);
-                let _ = send_error_and_close(&mut socket, code, err.message).await;
-                return;
-            }
-            Err(ServerError::CapacityExceeded(msg)) => {
-                let _ = send_error_and_close(&mut socket, rsws_error_code::SERVER_BUSY, msg).await;
-                return;
-            }
             Err(err) => {
-                let _ = send_error_and_close(
-                    &mut socket,
-                    rsws_error_code::INTERNAL_ERROR,
-                    err.to_string(),
-                )
-                .await;
+                let (code, message) = match err {
+                    ServerError::Collab(err) => (
+                        rsws_error_code::MALFORMED_FRAME,
+                        format!("Invalid CLIENT_HELLO stateVector: {err}"),
+                    ),
+                    ServerError::Protocol(err) => (map_protocol_err_code(err.kind), err.message),
+                    ServerError::CapacityExceeded(msg) => (rsws_error_code::SERVER_BUSY, msg),
+                    err => (rsws_error_code::INTERNAL_ERROR, err.to_string()),
+                };
+                let _ = send_error_and_close(&mut socket, code, message).await;
                 return;
             }
         }

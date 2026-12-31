@@ -45,10 +45,7 @@ pub fn parse_cf_rule_ext_x14_id<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 if e.local_name().as_ref() == "id" && found.is_none() {
                     let txt = read_element_text(reader, &e)?;
@@ -97,10 +94,7 @@ fn parse_x14_cfvo<R: BufRead>(
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match reader
-                .read_event_into(&mut buf)
-                .map_err(|e| IoError::Xml(e.to_string()))?
-            {
+            match reader.read_event_into(&mut buf)? {
                 Event::Start(e) => {
                     if e.local_name().as_ref() == "f" {
                         formula_text = Some(read_element_text(reader, &e)?);
@@ -195,10 +189,7 @@ fn parse_x14_data_bar_element<R: BufRead>(
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) => match e.local_name().as_ref() {
                 "cfvo" => cfvos.push(parse_x14_cfvo(reader, &e, false)?),
                 "borderColor" => {
@@ -289,10 +280,7 @@ fn parse_x14_cf_block(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "cfRule" => {
                 if attr_local(&e, "type")?.as_deref() != Some("dataBar") {
                     return Ok(None);
@@ -304,10 +292,7 @@ fn parse_x14_cf_block(
                 let mut db_found: Option<ParsedX14DataBar> = None;
                 loop {
                     inner_buf.clear();
-                    match reader
-                        .read_event_into(&mut inner_buf)
-                        .map_err(|err| IoError::Xml(err.to_string()))?
-                    {
+                    match reader.read_event_into(&mut inner_buf)? {
                         Event::Start(child) if child.local_name().as_ref() == "dataBar" => {
                             db_found = Some(parse_x14_data_bar_element(
                                 &mut reader,
@@ -429,10 +414,7 @@ pub fn take_ext_conditional_formattings(
     loop {
         buf.clear();
         let pos = reader.buffer_position() as usize;
-        match reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(&mut buf)? {
             Event::Start(e) if e.local_name().as_ref() == "ext" => {
                 ext_start = pos;
             }
@@ -447,10 +429,7 @@ pub fn take_ext_conditional_formattings(
                 loop {
                     cf_buf.clear();
                     let cf_pos = reader.buffer_position() as usize;
-                    match reader
-                        .read_event_into(&mut cf_buf)
-                        .map_err(|err| IoError::Xml(err.to_string()))?
-                    {
+                    match reader.read_event_into(&mut cf_buf)? {
                         Event::Start(cf_e)
                             if cf_e.local_name().as_ref() == "conditionalFormatting" =>
                         {
@@ -600,34 +579,20 @@ pub fn write_cf_rule_x14_id_ext<W: Write>(
     writer: &mut Writer<W>,
     guid: &str,
 ) -> Result<(), IoError> {
-    writer
-        .write_event(Event::Start(BytesStart::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("extLst")))?;
 
     let mut ext_elem = BytesStart::new("ext");
     ext_elem.push_attribute(("uri", X14_CFRULE_ID_EXT_URI));
     ext_elem.push_attribute(("xmlns:x14", X14_NS));
-    writer
-        .write_event(Event::Start(ext_elem))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(ext_elem))?;
 
-    writer
-        .write_event(Event::Start(BytesStart::new("x14:id")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("x14:id")))?;
     let clean_guid = strip_illegal_xml10_chars(guid);
-    writer
-        .write_event(Event::Text(BytesText::new(clean_guid.as_ref())))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("x14:id")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Text(BytesText::new(clean_guid.as_ref())))?;
+    writer.write_event(Event::End(BytesEnd::new("x14:id")))?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("ext")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("extLst")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("ext")))?;
+    writer.write_event(Event::End(BytesEnd::new("extLst")))?;
     Ok(())
 }
 
@@ -640,9 +605,7 @@ fn write_x14_cfvo<W: Write>(
     let mut el = BytesStart::new("x14:cfvo");
     if is_auto {
         el.push_attribute(("type", if is_max { "autoMax" } else { "autoMin" }));
-        writer
-            .write_event(Event::Empty(el))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        writer.write_event(Event::Empty(el))?;
         return Ok(());
     }
 
@@ -660,27 +623,15 @@ fn write_x14_cfvo<W: Write>(
     el.push_attribute(("type", kind));
     match val_opt {
         None => {
-            writer
-                .write_event(Event::Empty(el))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Empty(el))?;
         }
         Some(val) => {
-            writer
-                .write_event(Event::Start(el))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::Start(BytesStart::new("xm:f")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Start(el))?;
+            writer.write_event(Event::Start(BytesStart::new("xm:f")))?;
             let clean_val = strip_illegal_xml10_chars(&val);
-            writer
-                .write_event(Event::Text(BytesText::new(clean_val.as_ref())))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("xm:f")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
-            writer
-                .write_event(Event::End(BytesEnd::new("x14:cfvo")))
-                .map_err(|e| IoError::Xml(e.to_string()))?;
+            writer.write_event(Event::Text(BytesText::new(clean_val.as_ref())))?;
+            writer.write_event(Event::End(BytesEnd::new("xm:f")))?;
+            writer.write_event(Event::End(BytesEnd::new("x14:cfvo")))?;
         }
     }
     Ok(())
@@ -713,17 +664,13 @@ pub fn build_x14_databar_fragment(
 
     let mut cf = BytesStart::new("x14:conditionalFormatting");
     cf.push_attribute(("xmlns:xm", XM_NS));
-    writer
-        .write_event(Event::Start(cf))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(cf))?;
 
     let mut rule = BytesStart::new("x14:cfRule");
     rule.push_attribute(("type", "dataBar"));
     let clean_guid = strip_illegal_xml10_chars(guid);
     rule.push_attribute(("id", clean_guid.as_ref()));
-    writer
-        .write_event(Event::Start(rule))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(rule))?;
 
     let mut db = BytesStart::new("x14:dataBar");
     let min_len_s = ext.min_length.min(100).to_string();
@@ -752,9 +699,7 @@ pub fn build_x14_databar_fragment(
         DataBarDirection::LeftToRight => db.push_attribute(("direction", "leftToRight")),
         DataBarDirection::RightToLeft => db.push_attribute(("direction", "rightToLeft")),
     }
-    writer
-        .write_event(Event::Start(db))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(db))?;
 
     write_x14_cfvo(&mut writer, min, ext.auto_min, false)?;
     write_x14_cfvo(&mut writer, max, ext.auto_max, true)?;
@@ -774,26 +719,14 @@ pub fn build_x14_databar_fragment(
         write_x14_rgb_tag(&mut writer, "x14:axisColor", argb)?;
     }
 
-    writer
-        .write_event(Event::End(BytesEnd::new("x14:dataBar")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("x14:cfRule")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("x14:dataBar")))?;
+    writer.write_event(Event::End(BytesEnd::new("x14:cfRule")))?;
 
-    writer
-        .write_event(Event::Start(BytesStart::new("xm:sqref")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::Text(BytesText::new(sqref)))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
-    writer
-        .write_event(Event::End(BytesEnd::new("xm:sqref")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::Start(BytesStart::new("xm:sqref")))?;
+    writer.write_event(Event::Text(BytesText::new(sqref)))?;
+    writer.write_event(Event::End(BytesEnd::new("xm:sqref")))?;
 
-    writer
-        .write_event(Event::End(BytesEnd::new("x14:conditionalFormatting")))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    writer.write_event(Event::End(BytesEnd::new("x14:conditionalFormatting")))?;
 
     String::from_utf8(writer.into_inner()).map_err(|e| IoError::Xml(e.to_string()))
 }

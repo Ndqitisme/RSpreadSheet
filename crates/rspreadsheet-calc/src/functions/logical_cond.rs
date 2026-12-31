@@ -112,10 +112,7 @@ fn fn_if_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
             }
         }
     } else {
-        let cond_arr = match session.to_array(&args[0]) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let cond_arr = or_error!(session.to_array(&args[0]));
         let t_val = coerce_omitted_zero(args[1].clone());
         let f_val = if args.len() == 3 {
             coerce_omitted_zero(args[2].clone())
@@ -224,10 +221,7 @@ fn fn_ifs_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue 
     let mut i = 0usize;
     while i < args.len() {
         if is_multi_eval_value(&args[i]) {
-            let first_cond = match session.to_array(&args[i]) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let first_cond = or_error!(session.to_array(&args[i]));
             let tail: Vec<EvalValue> = args[i + 1..]
                 .iter()
                 .enumerate()
@@ -261,10 +255,7 @@ fn fn_switch_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
         args.len()
     };
     if is_multi_eval_value(&args[0]) {
-        let target_arr = match session.to_array(&args[0]) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
+        let target_arr = or_error!(session.to_array(&args[0]));
         let tail: Vec<EvalValue> = args[1..]
             .iter()
             .enumerate()
@@ -289,10 +280,7 @@ fn fn_switch_eager(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalVal
     let mut idx = 1usize;
     while idx < pairs_end {
         if is_multi_eval_value(&args[idx]) {
-            let case_arr = match session.to_array(&args[idx]) {
-                Ok(a) => a,
-                Err(e) => return EvalValue::error(e),
-            };
+            let case_arr = or_error!(session.to_array(&args[idx]));
             let tail: Vec<EvalValue> = args[idx + 1..]
                 .iter()
                 .enumerate()
@@ -683,10 +671,7 @@ fn fn_cell(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.is_empty() || args.len() > 2 {
         return EvalValue::error(CellError::Value);
     }
-    let info_type = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s.trim().to_ascii_uppercase(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let info_type = or_error!(session.to_scalar(&args[0]).to_text(session.culture)).trim().to_ascii_uppercase();
 
     let (target, vr, vc) = match args.get(1) {
         None | Some(EvalValue::Omitted) => {
@@ -959,10 +944,7 @@ fn fn_info(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
     if args.len() != 1 {
         return EvalValue::error(CellError::Value);
     }
-    let type_text = match session.to_scalar(&args[0]).to_text(session.culture) {
-        Ok(s) => s.trim().to_ascii_uppercase(),
-        Err(e) => return EvalValue::error(e),
-    };
+    let type_text = or_error!(session.to_scalar(&args[0]).to_text(session.culture)).trim().to_ascii_uppercase();
     match type_text.as_str() {
         "NUMFILE" => EvalValue::number(session.wb.sheets.len() as f64),
         "RECALC" => EvalValue::text("Automatic"),

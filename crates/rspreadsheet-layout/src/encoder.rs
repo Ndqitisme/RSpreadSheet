@@ -1062,8 +1062,9 @@ impl FrameEncoder {
                 });
             }
             if !item.borders.is_empty() {
-                Self::push_cell_borders_light(
+                Self::push_cell_borders(
                     &mut self.borders_scratch,
+                    |argb| argb,
                     PaneId::Main.as_u8(),
                     item.x_px,
                     item.y_px,
@@ -1707,7 +1708,7 @@ impl FrameEncoder {
                             if !effective_borders.is_empty() {
                                 Self::push_cell_borders(
                                     &mut self.borders_scratch,
-                                    &mut self.ink_map,
+                                    |argb| self.ink_map.resolve_border_argb(argb),
                                     pane_u8,
                                     x_px,
                                     y_px,
@@ -2070,10 +2071,11 @@ impl FrameEncoder {
         )
     }
 
+    /// Adds the four edges of a cell. `ink` maps the color of an edge to the one drawn; printing keeps it.
     #[allow(clippy::too_many_arguments)]
     fn push_cell_borders(
         borders: &mut Vec<BorderSegCmd>,
-        ink_map: &mut CellInkMap,
+        mut ink: impl FnMut(u32) -> u32,
         pane: u8,
         x: f32,
         y: f32,
@@ -2090,7 +2092,7 @@ impl FrameEncoder {
                 return;
             }
             let raw_color = edge.color_argb.unwrap_or(ThemePalette::LIGHT.cell_text);
-            let resolved_color = ink_map.resolve_border_argb(raw_color);
+            let resolved_color = ink(raw_color);
             borders.push(BorderSegCmd::new(
                 x1,
                 y1,
@@ -2100,37 +2102,6 @@ impl FrameEncoder {
                 line_style,
                 pane,
                 width_q8,
-            ));
-        };
-
-        emit_edge(spec.top, x, y, x + w, y);
-        emit_edge(spec.right, x + w, y, x + w, y + h);
-        emit_edge(spec.bottom, x, y + h, x + w, y + h);
-        emit_edge(spec.left, x, y, x, y + h);
-    }
-
-    /// Emits Light-Mode cell border segments directly without Dark Mode [`CellInkMap`] lifting
-    /// (used by [`Self::encode_print_page_frame`]).
-    fn push_cell_borders_light(
-        borders: &mut Vec<BorderSegCmd>,
-        pane: u8,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        spec: &CellBorders,
-    ) {
-        let mut emit_edge = |edge: BorderEdge, x1: f32, y1: f32, x2: f32, y2: f32| {
-            if edge.is_none() {
-                return;
-            }
-            let (line_style, width_q8) = Rsf1BorderLineStyle::from_model_style(edge.style);
-            if matches!(line_style, Rsf1BorderLineStyle::None) {
-                return;
-            }
-            let raw_color = edge.color_argb.unwrap_or(ThemePalette::LIGHT.cell_text);
-            borders.push(BorderSegCmd::new(
-                x1, y1, x2, y2, raw_color, line_style, pane, width_q8,
             ));
         };
 

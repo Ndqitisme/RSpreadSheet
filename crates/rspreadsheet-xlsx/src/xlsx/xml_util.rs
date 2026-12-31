@@ -272,10 +272,7 @@ pub fn read_element_text_into<R: BufRead>(
 
     loop {
         buf.clear();
-        match reader
-            .read_event_into(buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?
-        {
+        match reader.read_event_into(buf)? {
             Event::Start(e) => {
                 if e.name() == end_name {
                     depth += 1;
@@ -362,17 +359,13 @@ pub fn capture_raw_element_with_ns<R: BufRead>(
 ) -> Result<Vec<u8>, IoError> {
     let mut raw_writer = Writer::new(Vec::new());
     if is_empty {
-        raw_writer
-            .write_event(Event::Empty(start.borrow()))
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        raw_writer.write_event(Event::Empty(start.borrow()))?;
         let captured = raw_writer.into_inner();
         let clean = sanitize_raw_xml10_bytes(&captured);
         return ensure_ext_lst_namespaces(&clean, ancestor_ns, &[]);
     }
 
-    raw_writer
-        .write_event(Event::Start(start.borrow()))
-        .map_err(|e| IoError::Xml(e.to_string()))?;
+    raw_writer.write_event(Event::Start(start.borrow()))?;
 
     let target_name = start.name();
     let mut depth = 1usize;
@@ -380,22 +373,16 @@ pub fn capture_raw_element_with_ns<R: BufRead>(
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
         match &ev {
             Event::Start(e) => {
                 if e.name() == target_name {
                     depth += 1;
                 }
-                raw_writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                raw_writer.write_event(ev.borrow())?;
             }
             Event::End(e) => {
-                raw_writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                raw_writer.write_event(ev.borrow())?;
                 if e.name() == target_name {
                     depth -= 1;
                     if depth == 0 {
@@ -410,9 +397,7 @@ pub fn capture_raw_element_with_ns<R: BufRead>(
                 )));
             }
             _ => {
-                raw_writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                raw_writer.write_event(ev.borrow())?;
             }
         }
     }
@@ -445,9 +430,7 @@ pub fn ensure_ext_lst_namespaces(
 
     loop {
         buf.clear();
-        let ev = reader
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader.read_event_into(&mut buf)?;
         match ev {
             Event::Start(e) => {
                 let mut local_decls = Vec::new();
@@ -485,31 +468,23 @@ pub fn ensure_ext_lst_namespaces(
 
     loop {
         buf.clear();
-        let ev = reader2
-            .read_event_into(&mut buf)
-            .map_err(|e| IoError::Xml(e.to_string()))?;
+        let ev = reader2.read_event_into(&mut buf)?;
         match &ev {
             Event::Start(e) if !patched_root => {
                 patched_root = true;
                 let mut root = e.to_owned();
                 append_missing_xmlns_attrs(&mut root, &missing_prefixes, available_ancestor_ns);
-                writer
-                    .write_event(Event::Start(root))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Start(root))?;
             }
             Event::Empty(e) if !patched_root => {
                 patched_root = true;
                 let mut root = e.to_owned();
                 append_missing_xmlns_attrs(&mut root, &missing_prefixes, available_ancestor_ns);
-                writer
-                    .write_event(Event::Empty(root))
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(Event::Empty(root))?;
             }
             Event::Eof => break,
             _ => {
-                writer
-                    .write_event(ev.borrow())
-                    .map_err(|err| IoError::Xml(err.to_string()))?;
+                writer.write_event(ev.borrow())?;
             }
         }
     }

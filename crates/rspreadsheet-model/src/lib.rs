@@ -48,8 +48,8 @@ pub use hash::{CoordBuildHasher, CoordHashMap, CoordHashSet, CoordHasher};
 pub use ids::{
     CellCoord, ColId, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FormulaId, MAX_PEER_ID, MAX_SEQ, RowId,
     SEQ_BITS, SheetId, StableAxisId, StableRange, StringId, StyleId, VisualRect,
-    col_index_to_letters, col_letters_to_index, format_a1, parse_a1_cell, quote_sheet_name,
-    unquote_sheet_name,
+    col_index_to_letters, col_letters_to_index, format_a1, format_rect_a1, parse_a1_cell,
+    quote_sheet_name, unquote_sheet_name,
 };
 pub use intern::{StringInterner, StringInternerError};
 pub use outline::{
@@ -72,7 +72,7 @@ pub use style::{
 pub use value::{CellError, CellValue};
 pub use workbook::{
     DefinedName, MAX_SHEET_NAME_CHARS, UnknownPartsStore, Workbook, WorkbookError,
-    excel_names_eq_ignore_case, validate_sheet_name,
+    excel_names_eq_ignore_case, truncate_utf16, validate_sheet_name,
 };
 
 /// Resolves external or cross-workbook sheet names during formula evaluation.

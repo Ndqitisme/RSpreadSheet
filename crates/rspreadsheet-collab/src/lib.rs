@@ -1,6 +1,6 @@
 //! `rspreadsheet-collab` — Pure-`std` 2D spreadsheet CRDT featuring Hybrid Logical Clocks (HLC),
 //! base-256 fractional indexing with automatic window rebalancing, tombstones, compact `RSOP v1`
-//! binary op-log, per-peer undo/redo, time-travel checkout, `RSSN v1` snapshot compaction, and
+//! binary op-log, per-peer undo/redo, time-travel checkout, `RSSN v2` snapshot compaction, and
 //! `RSWS v1` binary WebSocket wire frame codec (100% byte-compatible with `@rspreadsheet/collab`).
 
 #![forbid(unsafe_code)]

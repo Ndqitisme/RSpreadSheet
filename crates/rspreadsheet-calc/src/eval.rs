@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rspreadsheet_locale::{
+    civil_from_days,
     NumberCulture, excel_float_cmp, excel_float_eq, excel_snap_add, excel_snap_sub,
     round_15_significant, ymdhms_to_serial,
 };
@@ -739,6 +740,98 @@ impl<'a> EvalSession<'a> {
         }
     }
 
+    /// Calls `visit` with the offset and value of each cell in use of a one-row or one-column
+    /// `rect`, in order. Returns whether a formula or a spill takes part, and a cycle met on the way.
+    fn for_each_line_value(
+        &self,
+        sheet: &rspreadsheet_model::SheetStore,
+        rect: VisualRect,
+        is_vertical: bool,
+        flags: AreaScanFlags,
+        mut visit: impl FnMut(u32, EvalScalar),
+    ) -> (bool, Option<CellCoord>) {
+        let sid = sheet.id;
+        let strings = &self.wb.strings;
+        let has_unattached = self.graph.has_unattached_formulas();
+        let has_spills = self.graph.has_any_spills();
+        let offset = |vr: u32, vc: u32| {
+            if is_vertical {
+                vr - rect.top_row
+            } else {
+                vc - rect.left_col
+            }
+        };
+        let mut has_formula_or_spill = false;
+        let mut cycle_hit = None;
+        if self.graph.has_any_circular_spills() {
+            self.graph
+                .for_each_circular_spill_in_rect(sheet, rect, |_gc, _owner| {
+                    has_formula_or_spill = true;
+                });
+        }
+
+        let mut overrides: CoordHashMap<u32, EvalScalar> = CoordHashMap::default();
+        if flags.check_overlay {
+            self.for_each_overlay_in_rect(sid, sheet, rect, |_coord, vr, vc, ov| {
+                overrides.insert(offset(vr, vc), ov.clone());
+            });
+            has_formula_or_spill |= !overrides.is_empty();
+        }
+        // Values that formulas have now but the sheet does not hold yet are put in between.
+        let mut items: Vec<(u32, EvalScalar)> = Vec::new();
+        let flags = AreaScanFlags {
+            check_overlay: false,
+            ..flags
+        };
+        self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
+            if !has_formula_or_spill {
+                let coord = CellCoord::new(sid, rid, cid);
+                has_formula_or_spill = view.formula.is_some()
+                    || (has_unattached && self.graph.has_formula_coord(coord))
+                    || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some());
+            }
+            let off = offset(vr, vc);
+            if overrides.is_empty() {
+                let sc =
+                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
+                visit(off, sc);
+            } else if !overrides.contains_key(&off) {
+                let sc =
+                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
+                items.push((off, sc));
+            }
+        });
+        items.extend(overrides);
+        items.compact_sort_by_key(|&(off, _)| off);
+        for (off, sc) in items {
+            visit(off, sc);
+        }
+        (has_formula_or_spill, cycle_hit)
+    }
+
+    fn eval_structured_ref(&self, sr: &crate::ast::StructuredRefNode) -> EvalValue {
+        match crate::ast::resolve_structured_ref_rect(
+            self.wb,
+            self.caller,
+            &sr.table_name,
+            sr.table_sheet,
+            sr.table_id,
+            sr.item_spec,
+            sr.col_start_name.as_deref(),
+            sr.col_start_id,
+            sr.col_end_name.as_deref(),
+            sr.col_end_id,
+        ) {
+            Ok((sid, rect)) => EvalValue::Reference(ResolvedRef::single(
+                SheetTarget::Local(sid),
+                rect,
+                false,
+                false,
+            )),
+            Err(err) => EvalValue::error(err),
+        }
+    }
+
     /// Attempts an `O(1)` per-recalc-pass exact-match lookup on a 1D local reference `key_rect`
     /// (`is_vertical == true` requires `left_col == right_col`; `false` requires `top_row == bottom_row`).
     /// Returns `None` if caching is unavailable or unsafe (external sheet, active cycle in range,
@@ -805,56 +898,24 @@ impl<'a> EvalSession<'a> {
         } else {
             key_rect.col_span() as usize
         };
-        let strings = &self.wb.strings;
-        let has_unattached = self.graph.has_unattached_formulas();
-        let has_spills = self.graph.has_any_spills();
-
         let mut first_idx: CoordHashMap<ScalarKey, usize> = CoordHashMap::default();
         let mut last_idx: CoordHashMap<ScalarKey, usize> = CoordHashMap::default();
-        let mut has_formula_or_spill = false;
-        if self.graph.has_any_circular_spills() {
-            self.graph
-                .for_each_circular_spill_in_rect(sheet, key_rect, |_gc, _owner| {
-                    has_formula_or_spill = true;
-                });
-        }
         let mut first_empty: Option<usize> = None;
         let mut last_empty: Option<usize> = None;
         let mut expected_next: usize = 0;
 
-        if !flags.check_overlay {
-            let mut cycle_hit = None;
-            self.for_each_sheet_cell_in_rect(sheet, key_rect, |vr, vc, rid, cid, view| {
-                if !has_formula_or_spill {
-                    let coord = CellCoord::new(sid, rid, cid);
-                    if view.formula.is_some()
-                        || (has_unattached && self.graph.has_formula_coord(coord))
-                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                    {
-                        has_formula_or_spill = true;
-                    }
-                }
-                let idx = if is_vertical {
-                    (vr - key_rect.top_row) as usize
-                } else {
-                    (vc - key_rect.left_col) as usize
-                };
+        let (has_formula_or_spill, _) =
+            self.for_each_line_value(sheet, key_rect, is_vertical, flags, |off, sc| {
+                let idx = off as usize;
                 if idx > expected_next {
-                    if first_empty.is_none() {
-                        first_empty = Some(expected_next);
-                    }
+                    first_empty.get_or_insert(expected_next);
                     last_empty = Some(idx - 1);
                 }
                 expected_next = idx + 1;
-
-                let sc =
-                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
                 match sc {
                     EvalScalar::Error(_) => {}
                     EvalScalar::Empty => {
-                        if first_empty.is_none() {
-                            first_empty = Some(idx);
-                        }
+                        first_empty.get_or_insert(idx);
                         last_empty = Some(idx);
                     }
                     _ => {
@@ -864,98 +925,9 @@ impl<'a> EvalSession<'a> {
                     }
                 }
             });
-            if expected_next < len {
-                if first_empty.is_none() {
-                    first_empty = Some(expected_next);
-                }
-                last_empty = Some(len - 1);
-            }
-        } else {
-            // Overlay intersects `key_rect`: collect `(idx, EvalScalar)` overrides cleanly so empty
-            // tracking and duplicate ordering stay 100% exact.
-            let mut overrides: CoordHashMap<usize, EvalScalar> = CoordHashMap::default();
-            self.for_each_overlay_in_rect(sid, sheet, key_rect, |_coord, vr, vc, ov| {
-                let idx = if is_vertical {
-                    (vr - key_rect.top_row) as usize
-                } else {
-                    (vc - key_rect.left_col) as usize
-                };
-                overrides.insert(idx, ov.clone());
-            });
-            if !overrides.is_empty() {
-                has_formula_or_spill = true;
-            }
-            let mut visited: Vec<(usize, EvalScalar)> = Vec::new();
-            let mut seen_idx: CoordHashSet<usize> = CoordHashSet::default();
-            let mut cycle_hit = None;
-            self.for_each_sheet_cell_in_rect(sheet, key_rect, |vr, vc, rid, cid, view| {
-                if !has_formula_or_spill {
-                    let coord = CellCoord::new(sid, rid, cid);
-                    if view.formula.is_some()
-                        || (has_unattached && self.graph.has_formula_coord(coord))
-                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                    {
-                        has_formula_or_spill = true;
-                    }
-                }
-                let idx = if is_vertical {
-                    (vr - key_rect.top_row) as usize
-                } else {
-                    (vc - key_rect.left_col) as usize
-                };
-                seen_idx.insert(idx);
-                let sc = if let Some(ov) = overrides.get(&idx) {
-                    ov.clone()
-                } else {
-                    self.resolve_visited_value(
-                        AreaScanFlags {
-                            check_overlay: false,
-                            ..flags
-                        },
-                        rid,
-                        cid,
-                        &view.value,
-                        strings,
-                        &mut cycle_hit,
-                    )
-                };
-                visited.push((idx, sc));
-            });
-            for (idx, ov) in overrides {
-                if seen_idx.insert(idx) {
-                    visited.push((idx, ov));
-                }
-            }
-            visited.compact_sort_by_key(|&(i, _)| i);
-            for (idx, sc) in visited {
-                if idx > expected_next {
-                    if first_empty.is_none() {
-                        first_empty = Some(expected_next);
-                    }
-                    last_empty = Some(idx - 1);
-                }
-                expected_next = idx + 1;
-                match sc {
-                    EvalScalar::Error(_) => {}
-                    EvalScalar::Empty => {
-                        if first_empty.is_none() {
-                            first_empty = Some(idx);
-                        }
-                        last_empty = Some(idx);
-                    }
-                    _ => {
-                        let sk = ScalarKey::from_scalar(&sc);
-                        first_idx.entry(sk.clone()).or_insert(idx);
-                        last_idx.insert(sk, idx);
-                    }
-                }
-            }
-            if expected_next < len {
-                if first_empty.is_none() {
-                    first_empty = Some(expected_next);
-                }
-                last_empty = Some(len - 1);
-            }
+        if expected_next < len {
+            first_empty.get_or_insert(expected_next);
+            last_empty = Some(len - 1);
         }
 
         let hit = match needle {
@@ -1099,21 +1071,10 @@ impl<'a> EvalSession<'a> {
             }
         }
 
-        let strings = &self.wb.strings;
-        let has_unattached = self.graph.has_unattached_formulas();
-        let has_spills = self.graph.has_any_spills();
-
         let mut text_map: CoordHashMap<String, Vec<u32>> = CoordHashMap::default();
         let mut num_map: CoordHashMap<u64, Vec<u32>> = CoordHashMap::default();
         let mut bool_vecs: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         let mut err_map: CoordHashMap<CellError, Vec<u32>> = CoordHashMap::default();
-        let mut has_formula_or_spill = false;
-        if self.graph.has_any_circular_spills() {
-            self.graph
-                .for_each_circular_spill_in_rect(sheet, rect, |_gc, _owner| {
-                    has_formula_or_spill = true;
-                });
-        }
 
         let mut push_cell = |off: u32, sc: EvalScalar| match sc {
             EvalScalar::Empty => {}
@@ -1141,86 +1102,8 @@ impl<'a> EvalSession<'a> {
             }
         };
 
-        if !flags.check_overlay {
-            let mut cycle_hit = None;
-            self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
-                if !has_formula_or_spill {
-                    let coord = CellCoord::new(sid, rid, cid);
-                    if view.formula.is_some()
-                        || (has_unattached && self.graph.has_formula_coord(coord))
-                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                    {
-                        has_formula_or_spill = true;
-                    }
-                }
-                let off = if is_vertical {
-                    vr - rect.top_row
-                } else {
-                    vc - rect.left_col
-                };
-                let sc =
-                    self.resolve_visited_value(flags, rid, cid, &view.value, strings, &mut cycle_hit);
-                push_cell(off, sc);
-            });
-        } else {
-            let mut overrides: CoordHashMap<u32, EvalScalar> = CoordHashMap::default();
-            self.for_each_overlay_in_rect(sid, sheet, rect, |_coord, vr, vc, ov| {
-                let off = if is_vertical {
-                    vr - rect.top_row
-                } else {
-                    vc - rect.left_col
-                };
-                overrides.insert(off, ov.clone());
-            });
-            if !overrides.is_empty() {
-                has_formula_or_spill = true;
-            }
-            let mut items: Vec<(u32, EvalScalar)> = Vec::new();
-            let mut seen: CoordHashSet<u32> = CoordHashSet::default();
-            let mut cycle_hit = None;
-            self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
-                if !has_formula_or_spill {
-                    let coord = CellCoord::new(sid, rid, cid);
-                    if view.formula.is_some()
-                        || (has_unattached && self.graph.has_formula_coord(coord))
-                        || (has_spills && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                    {
-                        has_formula_or_spill = true;
-                    }
-                }
-                let off = if is_vertical {
-                    vr - rect.top_row
-                } else {
-                    vc - rect.left_col
-                };
-                seen.insert(off);
-                let sc = if let Some(ov) = overrides.get(&off) {
-                    ov.clone()
-                } else {
-                    self.resolve_visited_value(
-                        AreaScanFlags {
-                            check_overlay: false,
-                            ..flags
-                        },
-                        rid,
-                        cid,
-                        &view.value,
-                        strings,
-                        &mut cycle_hit,
-                    )
-                };
-                items.push((off, sc));
-            });
-            for (off, ov) in overrides {
-                if seen.insert(off) {
-                    items.push((off, ov));
-                }
-            }
-            items.compact_sort_by_key(|&(o, _)| o);
-            for (off, sc) in items {
-                push_cell(off, sc);
-            }
-        }
+        let (has_formula_or_spill, _) =
+            self.for_each_line_value(sheet, rect, is_vertical, flags, &mut push_cell);
 
         let built = CachedCriteriaIndex {
             write_gen,
@@ -1527,153 +1410,27 @@ impl<'a> EvalSession<'a> {
         }
 
         // Build once for this `(crit_rect, target_rect)` pair.
-        let strings = &self.wb.strings;
-        let has_unattached = self.graph.has_unattached_formulas();
-        let has_spills = self.graph.has_any_spills();
         let mut has_formula_or_spill = false;
-        if self.graph.has_any_circular_spills() {
-            self.graph
-                .for_each_circular_spill_in_rect(crit_sheet, crit_rect, |_, _| {
-                    has_formula_or_spill = true;
-                });
-            self.graph
-                .for_each_circular_spill_in_rect(target_sheet, target_rect, |_, _| {
-                    has_formula_or_spill = true;
-                });
-        }
-
-        let collect_num_map = |sid: SheetId,
-                               sheet: &rspreadsheet_model::SheetStore,
-                               rect: VisualRect,
-                               flags: AreaScanFlags,
-                               has_fs: &mut bool,
-                               has_err: &mut bool|
-         -> CoordHashMap<u32, f64> {
+        let mut collect_num_map = |sheet, rect, flags, has_err: &mut bool| {
             let mut map: CoordHashMap<u32, f64> = CoordHashMap::default();
-            let mut cycle_hit = None;
-            if !flags.check_overlay {
-                self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
-                    if !*has_fs {
-                        let coord = CellCoord::new(sid, rid, cid);
-                        if view.formula.is_some()
-                            || (has_unattached && self.graph.has_formula_coord(coord))
-                            || (has_spills
-                                && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                        {
-                            *has_fs = true;
-                        }
+            let (has_formula, cycle_hit) =
+                self.for_each_line_value(sheet, rect, is_vertical, flags, |off, sc| match sc {
+                    EvalScalar::Number(n) => {
+                        map.insert(off, if n == 0.0 { 0.0 } else { n });
                     }
-                    match self.resolve_visited_value(
-                        flags,
-                        rid,
-                        cid,
-                        &view.value,
-                        strings,
-                        &mut cycle_hit,
-                    ) {
-                        EvalScalar::Number(n) => {
-                            let off = if is_vertical {
-                                vr - rect.top_row
-                            } else {
-                                vc - rect.left_col
-                            };
-                            map.insert(off, if n == 0.0 { 0.0 } else { n });
-                        }
-                        EvalScalar::Error(_) => *has_err = true,
-                        _ => {}
-                    }
+                    EvalScalar::Error(_) => *has_err = true,
+                    _ => {}
                 });
-            } else {
-                let mut overrides: CoordHashMap<u32, EvalScalar> = CoordHashMap::default();
-                self.for_each_overlay_in_rect(sid, sheet, rect, |_coord, vr, vc, ov| {
-                    let off = if is_vertical {
-                        vr - rect.top_row
-                    } else {
-                        vc - rect.left_col
-                    };
-                    overrides.insert(off, ov.clone());
-                });
-                if !overrides.is_empty() {
-                    *has_fs = true;
-                }
-                let mut seen: CoordHashSet<u32> = CoordHashSet::default();
-                self.for_each_sheet_cell_in_rect(sheet, rect, |vr, vc, rid, cid, view| {
-                    if !*has_fs {
-                        let coord = CellCoord::new(sid, rid, cid);
-                        if view.formula.is_some()
-                            || (has_unattached && self.graph.has_formula_coord(coord))
-                            || (has_spills
-                                && self.graph.effective_spill_owner_coord(self.wb, coord).is_some())
-                        {
-                            *has_fs = true;
-                        }
-                    }
-                    let off = if is_vertical {
-                        vr - rect.top_row
-                    } else {
-                        vc - rect.left_col
-                    };
-                    seen.insert(off);
-                    let sc = if let Some(ov) = overrides.get(&off) {
-                        ov.clone()
-                    } else {
-                        self.resolve_visited_value(
-                            AreaScanFlags {
-                                check_overlay: false,
-                                ..flags
-                            },
-                            rid,
-                            cid,
-                            &view.value,
-                            strings,
-                            &mut cycle_hit,
-                        )
-                    };
-                    match sc {
-                        EvalScalar::Number(n) => {
-                            map.insert(off, if n == 0.0 { 0.0 } else { n });
-                        }
-                        EvalScalar::Error(_) => *has_err = true,
-                        _ => {}
-                    }
-                });
-                for (off, ov) in overrides {
-                    if seen.insert(off) {
-                        match ov {
-                            EvalScalar::Number(n) => {
-                                map.insert(off, if n == 0.0 { 0.0 } else { n });
-                            }
-                            EvalScalar::Error(_) => *has_err = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            has_formula_or_spill |= has_formula;
             if let Some(ch) = cycle_hit {
                 self.record_cycle_hit(ch);
             }
             map
         };
 
-        let mut crit_has_err = false;
         let mut target_has_err = false;
-        let crit_nums = collect_num_map(
-            crit_sid,
-            crit_sheet,
-            crit_rect,
-            c_flags,
-            &mut has_formula_or_spill,
-            &mut crit_has_err,
-        );
-        let target_nums = collect_num_map(
-            target_sid,
-            target_sheet,
-            target_rect,
-            t_flags,
-            &mut has_formula_or_spill,
-            &mut target_has_err,
-        );
-        let _ = crit_has_err;
+        let crit_nums = collect_num_map(crit_sheet, crit_rect, c_flags, &mut false);
+        let target_nums = collect_num_map(target_sheet, target_rect, t_flags, &mut target_has_err);
         if target_has_err {
             return None;
         }
@@ -1986,7 +1743,7 @@ impl<'a> EvalSession<'a> {
         let total_secs = (local_ms / 1000.0).floor() as i64;
         let days_since_1970 = total_secs.div_euclid(86_400);
         let sec_of_day = total_secs.rem_euclid(86_400) as u32;
-        let (y, m, d) = civil_from_unix_days(days_since_1970);
+        let (y, m, d) = civil_from_days(days_since_1970);
         let h = sec_of_day / 3600;
         let min = (sec_of_day % 3600) / 60;
         let s = sec_of_day % 60;
@@ -2216,47 +1973,6 @@ impl<'a> EvalSession<'a> {
             }
         }
         EvalScalar::from_cell_value(raw_value, strings)
-    }
-
-    /// Returns `true` if the cell at `(visual_row, visual_col)` on `target` is genuinely empty
-    /// (no value AND no formula — used by `ISBLANK` and `TRIMRANGE`).
-    pub fn is_cell_truly_blank(
-        &mut self,
-        target: &SheetTarget,
-        visual_row: u32,
-        visual_col: u32,
-    ) -> bool {
-        let Some((sheet, _)) = self.resolve_target_sheet(target) else {
-            return false;
-        };
-        let Some((rid, cid)) = sheet.cell_ids_at(visual_row, visual_col) else {
-            return true;
-        };
-        if let SheetTarget::Local(sid) = *target {
-            let coord = CellCoord::new(sid, rid, cid);
-            if let Some(hit) = self.active_cycle_owner_of(coord) {
-                self.record_cycle_hit(hit);
-                return false;
-            }
-            if sheet.get_formula(rid, cid).is_some() || self.graph.has_formula_coord(coord) {
-                self.record_unevaluated_formula_read(coord);
-            } else if let Some(owner) = self.graph.effective_spill_owner_coord(self.wb, coord) {
-                self.record_unevaluated_formula_read(owner);
-            }
-            if !self.overlay_values.is_empty() {
-                if let Some(ov) = self.overlay_values.get(&coord) {
-                    return ov.is_empty()
-                        && sheet.get_formula(rid, cid).is_none()
-                        && self.graph.formula_id_at((sid, rid, cid)).is_none();
-                }
-            }
-            let view = sheet.get_cell(rid, cid);
-            return view.value.is_empty()
-                && view.formula.is_none()
-                && self.graph.formula_id_at((sid, rid, cid)).is_none();
-        }
-        let view = sheet.get_cell(rid, cid);
-        view.value.is_empty() && view.formula.is_none()
     }
 
     /// Looks up the [`FormulaId`] attached to `(visual_row, visual_col)` on a local worksheet.
@@ -2667,28 +2383,7 @@ impl<'a> EvalSession<'a> {
                     &rr.col_witness,
                 );
             }
-            ExprAst::StructuredRef(sr) => {
-                return match crate::ast::resolve_structured_ref_rect(
-                    self.wb,
-                    self.caller,
-                    &sr.table_name,
-                    sr.table_sheet,
-                    sr.table_id,
-                    sr.item_spec,
-                    sr.col_start_name.as_deref(),
-                    sr.col_start_id,
-                    sr.col_end_name.as_deref(),
-                    sr.col_end_id,
-                ) {
-                    Ok((sid, rect)) => EvalValue::Reference(ResolvedRef::single(
-                        SheetTarget::Local(sid),
-                        rect,
-                        false,
-                        false,
-                    )),
-                    Err(err) => EvalValue::error(err),
-                };
-            }
+            ExprAst::StructuredRef(sr) => return self.eval_structured_ref(sr),
             _ => {}
         }
 
@@ -3366,26 +3061,7 @@ impl<'a> EvalSession<'a> {
                         vm.vals.push(v);
                     }
                     ExprAst::StructuredRef(sr) => {
-                        let v = match crate::ast::resolve_structured_ref_rect(
-                            self.wb,
-                            self.caller,
-                            &sr.table_name,
-                            sr.table_sheet,
-                            sr.table_id,
-                            sr.item_spec,
-                            sr.col_start_name.as_deref(),
-                            sr.col_start_id,
-                            sr.col_end_name.as_deref(),
-                            sr.col_end_id,
-                        ) {
-                            Ok((sid, rect)) => EvalValue::Reference(ResolvedRef::single(
-                                SheetTarget::Local(sid),
-                                rect,
-                                false,
-                                false,
-                            )),
-                            Err(err) => EvalValue::error(err),
-                        };
+                        let v = self.eval_structured_ref(sr);
                         vm.vals.push(v);
                     }
                     ExprAst::ExternalName {
@@ -4774,14 +4450,8 @@ impl<'a> EvalSession<'a> {
             ));
         }
 
-        let arr_a = match self.to_array(&lhs) {
-            Ok(a) => a,
-            Err(e) => return EvalValue::error(e),
-        };
-        let arr_b = match self.to_array(&rhs) {
-            Ok(b) => b,
-            Err(e) => return EvalValue::error(e),
-        };
+        let arr_a = or_error!(self.to_array(&lhs));
+        let arr_b = or_error!(self.to_array(&rhs));
         let (out_rows, out_cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let date1904 = self.date1904();
         let culture = *self.culture;
@@ -5006,14 +4676,8 @@ impl<'a> EvalSession<'a> {
         ) {
             return EvalValue::Scalar(f(&sa, &sb));
         }
-        let arr_a = match self.to_array(a) {
-            Ok(v) => v,
-            Err(e) => return EvalValue::error(e),
-        };
-        let arr_b = match self.to_array(b) {
-            Ok(v) => v,
-            Err(e) => return EvalValue::error(e),
-        };
+        let arr_a = or_error!(self.to_array(a));
+        let arr_b = or_error!(self.to_array(b));
         let (rows, cols) = Array2D::broadcast_shape(&[&arr_a, &arr_b]);
         let mut values = Vec::with_capacity(rows * cols);
         for r in 0..rows {
@@ -5382,21 +5046,7 @@ fn default_platform_unix_ms() -> f64 {
 pub(crate) fn local_calendar_year(now_unix_ms: Option<f64>, tz_offset_minutes: i32) -> i32 {
     let unix_ms = now_unix_ms.unwrap_or_else(default_platform_unix_ms);
     let local_ms = unix_ms + f64::from(tz_offset_minutes) * 60_000.0;
-    civil_from_unix_days((local_ms / 86_400_000.0).floor() as i64).0
-}
-
-const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
-    let z = days_since_unix + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i32, m as u32, d as u32)
+    civil_from_days((local_ms / 86_400_000.0).floor() as i64).0
 }
 
 /// Ascending. One function, so the sort is compiled once instead of at every caller.

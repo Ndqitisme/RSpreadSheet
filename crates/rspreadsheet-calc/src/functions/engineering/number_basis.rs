@@ -178,14 +178,8 @@ fn eval_radix_to_radix(
     if !(1..=2).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let val = match parse_radix_arg(session, &args[0], src) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let places = match parse_places_opt(session, args.get(1)) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
+    let val = or_error!(parse_radix_arg(session, &args[0], src));
+    let places = or_error!(parse_places_opt(session, args.get(1)));
     match format_radix(val, dst, places) {
         Ok(s) => EvalValue::text(s),
         Err(e) => EvalValue::error(e),
@@ -200,14 +194,8 @@ fn eval_dec_to_radix(
     if !(1..=2).contains(&args.len()) {
         return EvalValue::error(CellError::Value);
     }
-    let raw = match arg_num_no_bool(session, &args[0]) {
-        Ok(v) => v,
-        Err(e) => return EvalValue::error(e),
-    };
-    let places = match parse_places_opt(session, args.get(1)) {
-        Ok(p) => p,
-        Err(e) => return EvalValue::error(e),
-    };
+    let raw = or_error!(arg_num_no_bool(session, &args[0]));
+    let places = or_error!(parse_places_opt(session, args.get(1)));
     if !raw.is_finite() {
         return EvalValue::error(CellError::Num);
     }

@@ -46,7 +46,7 @@ pub use room::{
     FixedRoomConfig, JoinedPeerSession, MAX_DISPLAY_NAME_BYTES, OpDeltaReject, RoomHandle,
     RoomInfoSnapshot, RoomManager, RoomManagerConfig, sanitize_display_name, unix_now_ms,
 };
-pub use static_files::{StaticAssetLookup, StaticDirServer};
+pub use static_files::{StaticAssetLookup, StaticDirServer, percent_decode_utf8};
 use static_files::StaticFiles;
 pub use storage::{
     AtomicSaveReport, DEFAULT_MAX_DATA_DIR_BYTES, DEFAULT_MAX_WAL_FILE_BYTES,
@@ -402,22 +402,10 @@ impl RunningServer {
         self.auth.pin()
     }
 
-    /// Shared [`AuthManager`] reference.
-    #[inline]
-    pub fn auth_manager(&self) -> &Arc<AuthManager> {
-        &self.auth
-    }
-
     /// Shared [`RoomManager`] reference.
     #[inline]
     pub fn room_manager(&self) -> &Arc<RoomManager> {
         &self.rooms
-    }
-
-    /// [`CancellationToken`] controlling graceful server shutdown.
-    #[inline]
-    pub fn cancellation_token(&self) -> CancellationToken {
-        self.shutdown_token.clone()
     }
 
     /// Formats WebSocket (`ws://...`) and browser share (`http://.../s/<room>`) URLs reachable
