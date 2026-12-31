@@ -294,6 +294,8 @@ export function showDialog(
   dialog.className = 'rs-dialog';
   dialog.style.width = `min(${spec.widthPx ?? 420}px, 100%)`;
   dialog.setAttribute('role', 'dialog');
+  // Safari gives no focus to a clicked checkbox or button: it goes to the dialog, where Enter and Escape are heard.
+  dialog.tabIndex = -1;
   dialog.setAttribute('aria-modal', spec.dock === 'right' ? 'false' : 'true');
   // A menu label ends in … because it opens a dialog; the dialog's own title does not.
   const heading = spec.literalTitle ? spec.title : spec.title.replace(/…$/, '');
@@ -370,7 +372,7 @@ export function showDialog(
     if (event.key === 'Escape') {
       event.preventDefault();
       cancel();
-    } else if (event.key === 'Enter' && !event.isComposing && (event.target as Element).matches('input, select')) {
+    } else if (event.key === 'Enter' && !event.isComposing && (event.target === dialog || (event.target as Element).matches('input, select'))) {
       event.preventDefault();
       void submit();
     } else if (event.key === 'Tab') {
@@ -378,7 +380,7 @@ export function showDialog(
         (el) => !(el as HTMLButtonElement).disabled && el.offsetParent !== null,
       );
       const edge = event.shiftKey ? stops[0] : stops.at(-1);
-      if (event.target === edge) {
+      if (event.target === edge || (event.shiftKey && event.target === dialog)) {
         event.preventDefault();
         (event.shiftKey ? stops[atEdgeIdx(stops, !event.shiftKey)] : stops[0])?.focus();
       }

@@ -51,6 +51,20 @@ test('Ctrl+Shift+* selects the block around the active cell', async (t) => {
   assert.equal(await s.host.locator('.rs-name-box').inputValue(), 'A1:E6');
 });
 
+test('Enter and Escape work in a dialog after a click beside its fields', async (t) => {
+  const s = await orders(t);
+  const title = dialogOf(s).locator('.rs-dialog-head span');
+  await openData(s, /^Sắp xếp tùy chỉnh/);
+  await title.click();
+  await s.keys.press('Escape');
+  await dialogOf(s).waitFor({ state: 'detached' });
+  await openData(s, /^Sắp xếp tùy chỉnh/);
+  await title.click();
+  await s.keys.press('Enter');
+  await dialogOf(s).waitFor({ state: 'detached' });
+  assert.deepEqual(await column(s, 0, 1, 5), ['003', '005', '002', '004', '001']);
+});
+
 test('one selected cell is enough for the filter and the sort buttons', async (t) => {
   const s = await orders(t);
   await s.tool('Sắp xếp A').click();

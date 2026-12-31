@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { after } from 'node:test';
-import { chromium } from 'playwright-core';
+import { chromium, webkit } from 'playwright-core';
 import { Sheet } from './sheet.mjs';
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
@@ -27,9 +27,10 @@ export async function serve(root = DIST, headers = {}) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-/** Set `E2E_BROWSER` to a Playwright channel, or to `chromium` for the downloaded build. */
+/** Set `E2E_BROWSER` to a Playwright channel, or to `chromium` or `webkit` for a downloaded build. */
 const channel = process.env.E2E_BROWSER ?? (process.platform === 'win32' ? 'msedge' : 'chrome');
-export const browser = await chromium.launch(channel === 'chromium' ? {} : { channel });
+const onWebKit = channel === 'webkit';
+export const browser = await (onWebKit ? webkit.launch() : chromium.launch(channel === 'chromium' ? {} : { channel }));
 after(() => browser.close());
 const origin = await serve();
 
@@ -65,8 +66,9 @@ function recordDrawing() {
         const dw = args.length >= 8 ? args[6] : args.length >= 4 ? args[2] : (image.width ?? 0);
         const dh = args.length >= 8 ? args[7] : args.length >= 4 ? args[3] : (image.height ?? 0);
         const srcCtx = typeof image.getContext === 'function' ? image.getContext('2d') : null;
+        // WebKit leaves `alpha` out.
         const opaque =
-          srcCtx && typeof srcCtx.getContextAttributes === 'function' && srcCtx.getContextAttributes()?.alpha === false;
+          srcCtx && typeof srcCtx.getContextAttributes === 'function' && !srcCtx.getContextAttributes()?.alpha;
         if (opaque && coversCanvas(this, dw, dh)) {
           this.canvas.drawn = [];
         }
@@ -88,7 +90,7 @@ export async function open(t, { url = origin, path = '/', grid = {}, context = {
   const ctx = await browser.newContext({
     viewport: { width: 1100, height: 720 },
     locale: 'vi-VN',
-    permissions: ['clipboard-read', 'clipboard-write'],
+    permissions: onWebKit ? [] : ['clipboard-read', 'clipboard-write'],
     ...context,
   });
   ctx.setDefaultTimeout(10_000);

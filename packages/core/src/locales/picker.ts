@@ -70,6 +70,7 @@ export function createLocalePickerPopover(opts: LocalePickerOptions): {
   const menu = document.createElement('div');
   menu.className = 'rs-context-menu rs-menu-popup rs-locale-popover';
   menu.setAttribute('role', 'dialog');
+  menu.tabIndex = -1;
   menu.setAttribute('aria-label', opts.messages.language);
 
   const searchInput = document.createElement('input');

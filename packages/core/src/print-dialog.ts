@@ -329,6 +329,7 @@ function mountDialogModalShell(
   const dialog = doc.createElement('div');
   dialog.className = 'rs-dialog rs-dialog-print';
   dialog.setAttribute('role', 'dialog');
+  dialog.tabIndex = -1;
   dialog.setAttribute('aria-modal', 'true');
   dialog.setAttribute('aria-label', msg.printTitle);
 

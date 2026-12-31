@@ -2352,6 +2352,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const dialog = document.createElement('div');
       dialog.className = 'rs-dialog rs-save-warning-dialog';
       dialog.setAttribute('role', 'alertdialog');
+      dialog.tabIndex = -1;
       dialog.setAttribute('aria-modal', 'true');
       dialog.setAttribute('aria-label', msg.saveWarningTitle);
 
@@ -7136,7 +7137,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const first = stops[0]!;
     const last = stops[stops.length - 1]!;
     if (e.shiftKey) {
-      if (active === first || !active || !container.contains(active)) {
+      if (active === first || active === container || !active || !container.contains(active)) {
         e.preventDefault();
         last.focus({ preventScroll: true });
       }
@@ -7158,6 +7159,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const popup = document.createElement('div');
     popup.className = 'rs-filter-popup';
+    popup.tabIndex = -1;
     popup.setAttribute('role', 'dialog');
     popup.setAttribute('aria-modal', 'true');
     popup.setAttribute('aria-label', msg.filterDialogLabel);
@@ -9283,6 +9285,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     const pop = document.createElement('div');
     pop.className = 'rs-swatch-popover';
     pop.setAttribute('role', 'dialog');
+    pop.tabIndex = -1;
     pop.setAttribute(
       'aria-label',
       kind === 'tab' ? msg.tileTabColor : kind === 'fill' ? msg.fillColor : msg.textColor,
