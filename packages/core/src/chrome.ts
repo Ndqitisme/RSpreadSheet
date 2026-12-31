@@ -2353,11 +2353,11 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-/* The room a tab leaves over goes around the lines, the same to each, up to the width that still reads as one bar. */
+/* Every tab keeps the same moderate gap between its groups. What is left over goes to the two ends of the card. */
 .rs-rb-sep {
   height: 56px;
   min-width: 11px;
-  max-width: 240px;
+  max-width: 44px;
   background: linear-gradient(var(--rs-line), var(--rs-line)) center / 1px 100% no-repeat;
   flex: 1 1 11px;
   align-self: center;
