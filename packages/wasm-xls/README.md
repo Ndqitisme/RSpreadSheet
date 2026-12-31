@@ -1,6 +1,6 @@
 # `@rspreadsheet/wasm-xls`
 
-Lazy-loaded WebAssembly chunk (`~915 KB` raw / `~446 KB` gzip-9) for decoding legacy Excel `.xls` (BIFF8/BIFF5 OLE2 Compound File Binary) workbooks in **RSpreadsheet**.
+Lazy-loaded WebAssembly chunk (`~1,033 KiB` raw / `~487 KiB` gzip-9) for decoding legacy Excel `.xls` (BIFF8/BIFF5 OLE2 Compound File Binary) workbooks in **RSpreadsheet**.
 
 Isolates `calamine::Xls` and legacy codepage tables (`encoding_rs`) out of both `@rspreadsheet/wasm` and `@rspreadsheet/viewer` so web applications incur **0 KB** overhead until a user actually opens an `.xls` file (`D0 CF 11 E0 A1 B1 1A E1`).
 

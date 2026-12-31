@@ -16,13 +16,13 @@ Built with `scripts/build-embed.mjs` (excluding `StandaloneLightBackend` via `Em
 
 | File | Raw Size | Gzip-9 Size | Loaded When |
 |---|---:|---:|---|
-| `rspreadsheet-editor.iife.js` | 793.9 KiB (812,949 B) | 231.8 KiB (237,397 B) | Editor page startup |
-| `rspreadsheet_wasm_bg.<hash>.wasm.gz` | 1,273.7 KiB (1,304,288 B) | 1,273.7 KiB (1,304,288 B) | Editor page startup (via `DecompressionStream`) |
-| `rspreadsheet-viewer.iife.js` | 72.0 KiB (73,734 B) | 25.2 KiB (25,760 B) | Preview page startup |
-| `rspreadsheet_viewer_bg.<hash>.wasm.gz` | 336.7 KiB (344,783 B) | 336.7 KiB (344,783 B) | Preview page startup |
-| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 6.3 KiB + 464.6 KiB | 2.6 KiB + 464.6 KiB | Only when opening legacy `.xls` (`0 B` on `.xlsx` startup) |
-| `rspreadsheet-editor-extras.<hash>.js` | 110.8 KiB | — | When the editor opens a data dialog or shows a chart |
-| `rspreadsheet-charts.<hash>.js` | 35.9 KiB | — | When the preview page opens a file with a chart |
+| `rspreadsheet-editor.iife.js` | 797.5 KiB (816,654 B) | 271.8 KiB (278,339 B) | Editor page startup |
+| `rspreadsheet_wasm_bg.<hash>.wasm.gz` | 1,396.0 KiB (1,429,524 B) | 1,396.0 KiB (1,429,524 B) | Editor page startup (via `DecompressionStream`) |
+| `rspreadsheet-viewer.iife.js` | 89.3 KiB (91,471 B) | 30.7 KiB (31,485 B) | Preview page startup |
+| `rspreadsheet_viewer_bg.<hash>.wasm.gz` | 333.9 KiB (341,877 B) | 333.9 KiB (341,877 B) | Preview page startup |
+| `rspreadsheet-xls-loader.<hash>.js` + `rspreadsheet_xls_bg.<hash>.wasm.gz` | 6.4 KiB + 470.8 KiB | 2.7 KiB + 470.8 KiB | Only when opening legacy `.xls` (`0 B` on `.xlsx` startup) |
+| `rspreadsheet-editor-extras.<hash>.js` | 201.5 KiB | — | When the editor opens a data dialog or shows a chart |
+| `rspreadsheet-charts.<hash>.js` | 36.3 KiB | — | When the preview page opens a file with a chart |
 
 ## Quick Start
 

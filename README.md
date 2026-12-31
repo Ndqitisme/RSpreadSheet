@@ -104,8 +104,8 @@ Install [`@rspreadsheet/embed`](packages/embed) instead for a page without a bun
 | Package | Description |
 |---|---|
 | [`rspreadsheet`](packages/rspreadsheet) (npm) | Editor, React component, viewer, and headless SDK in one package without dependencies |
-| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~409 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~362 KiB` gzip-9) |
-| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~794 KiB` IIFE + `~1.24 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
+| [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~441 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~382 KiB` gzip-9) |
+| [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~798 KiB` IIFE + `~1.36 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
 | [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
 | [`@rspreadsheet/react`](packages/react) | React 18 and 19 component and hooks |
 | [`@rspreadsheet/sdk`](packages/sdk) | High-level headless TypeScript/JavaScript SDK over `@rspreadsheet/wasm` (A1 addressing, typed values, `fromRows`/`toObjects`, zero DOM dependency) |

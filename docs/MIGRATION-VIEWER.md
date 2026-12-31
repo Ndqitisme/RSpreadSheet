@@ -10,16 +10,16 @@ Copy the built files from `packages/viewer/dist/` into your static assets direct
 
 | File | Required? | Raw Size | Gzip-9 Size | Purpose |
 |---|---|---:|---:|---|
-| `rspreadsheet-viewer.iife.js` | **Required (startup)** | 72.7 KiB (74,464 B) | 25.3 KiB (25,880 B) | Single `<script>` entry exposing `window.RSpreadsheetViewer` & `window.RSpreadsheetViewerVue2` (includes CSS, Canvas renderer, drawing layer, HTTP clipboard, i18n, WASM glue) |
-| `rspreadsheet_viewer_bg.wasm.gz` | **Required (startup)** | 317.4 KiB (325,063 B) | 317.4 KiB (325,063 B) | Pre-compressed viewer WASM inflated in-browser via native `DecompressionStream('gzip')` |
-| `rspreadsheet_viewer_bg.wasm` | Recommended fallback | 734.2 KiB (751,771 B) | 317.4 KiB (325,063 B) | Automatic fallback for older browsers without `DecompressionStream` |
-| `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz` | Optional (lazy) | 6.6 KiB + 435.7 KiB | 2.7 KiB + 435.7 KiB | Downloaded **only** when a legacy `.xls` (OLE2) workbook is opened (`0 B` on `.xlsx` startup) |
-| `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` | Optional (lazy) | 39.7 KiB + 1,158.5 KiB | 9.2 KiB + 1,158.5 KiB | Downloaded **only** when an `.xlsx` contains uncached formulas missing `<v>` values (`0 B` for normal workbooks) |
+| `rspreadsheet-viewer.iife.js` | **Required (startup)** | 89.7 KiB (91,876 B) | 30.8 KiB (31,548 B) | Single `<script>` entry exposing `window.RSpreadsheetViewer` & `window.RSpreadsheetViewerVue2` (includes CSS, Canvas renderer, drawing layer, HTTP clipboard, i18n, WASM glue) |
+| `rspreadsheet_viewer_bg.wasm.gz` | **Required (startup)** | 351.1 KiB (359,559 B) | 351.1 KiB (359,559 B) | Pre-compressed viewer WASM inflated in-browser via native `DecompressionStream('gzip')` |
+| `rspreadsheet_viewer_bg.wasm` | Recommended fallback | 803.2 KiB (822,516 B) | 351.1 KiB (359,559 B) | Automatic fallback for older browsers without `DecompressionStream` |
+| `rspreadsheet-xls-loader.js` + `rspreadsheet_xls_bg.wasm.gz` | Optional (lazy) | 6.9 KiB + 490.6 KiB | 2.8 KiB + 490.6 KiB | Downloaded **only** when a legacy `.xls` (OLE2) workbook is opened (`0 B` on `.xlsx` startup) |
+| `rspreadsheet-full-loader.js` + `rspreadsheet_wasm_bg.wasm.gz` | Optional (lazy) | 44.7 KiB + 1,722.0 KiB | 10.0 KiB + 1,722.0 KiB | Downloaded **only** when an `.xlsx` contains uncached formulas missing `<v>` values (`0 B` for normal workbooks) |
 
 **Total initial startup transfer (every byte until the first cell renders):**
-- **Uncompressed static HTTP server** (`IIFE + .wasm.gz` via `DecompressionStream`): **390.2 KiB (399,527 B)**
-- **Uncompressed HTTP fallback** (`IIFE + raw .wasm`): **806.9 KiB (826,235 B)**
-- **Gzip-enabled HTTP server** (`gz9(IIFE) + .wasm.gz`): **342.7 KiB (350,943 B)**
+- **Uncompressed static HTTP server** (`IIFE + .wasm.gz` via `DecompressionStream`): **440.9 KiB (451,435 B)**
+- **Uncompressed HTTP fallback** (`IIFE + raw .wasm`): **893.0 KiB (914,392 B)**
+- **Gzip-enabled HTTP server** (`gz9(IIFE) + .wasm.gz`): **381.9 KiB (391,107 B)**
 
 > **Server MIME tip:** Serve `.wasm` as `application/wasm` and `.wasm.gz` as `application/octet-stream` without adding an extra `Content-Encoding: gzip` header (or, if your server sets `Content-Encoding: gzip` automatically, `@rspreadsheet/viewer` sniffs the WASM magic bytes `\0asm` vs gzip `1f 8b` and handles both transparently).
 
