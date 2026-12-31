@@ -2082,6 +2082,10 @@ fn fn_dollar(session: &mut EvalSession<'_>, args: &[EvalValue]) -> EvalValue {
                 LocaleId::EnUs => format!("${amount};(${amount})"),
                 LocaleId::ViVn => format!("{amount} \"₫\";-{amount} \"₫\""),
                 LocaleId::ZhCn => format!("¥{amount};¥-{amount}"),
+                other => {
+                    let sym = other.currency_symbol();
+                    format!("\"{sym}\"{amount};-\"{sym}\"{amount}")
+                }
             };
             let rounded = round_half_away_from_zero(number, decimals);
             Ok(format_excel_value(rounded, &format, &culture, date1904).text)

@@ -5,6 +5,9 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
+import { getLoadedLocalePack } from './locales/loader.js';
+import { normalizeSupportedLocale } from './locales/registry.js';
+
 export type EngineErrorLocale = 'vi' | 'en' | 'zh';
 type LocalizedTriple = Readonly<Record<EngineErrorLocale, string>>;
 type DynamicFormatter = (lang: EngineErrorLocale, enPart: string) => string;
@@ -402,13 +405,16 @@ const DYNAMIC_WASM_ERRORS: Readonly<Record<string, DynamicFormatter>> = {
  * cleanly in `vi-VN`, `en-US`, or `zh-CN` from a single structured code lookup.
  */
 export function localizeWasmEngineErrorMessage(message: string, locale: string): string {
-  const lang = resolveErrorLocale(locale);
+  const canonical = normalizeSupportedLocale(locale);
+  const lang = resolveErrorLocale(canonical);
   const parts = /^\[([A-Z0-9_]+)\]\s*(.+?)\s+\/\s+(.+)$/s.exec(message);
   const code = parts?.[1] ?? /^\[([A-Z0-9_]+)\]/.exec(message)?.[1] ?? '';
   const viPart = parts?.[2] ?? message;
   const enPart = parts?.[3] ?? message;
 
   if (code) {
+    const packErr = getLoadedLocalePack(canonical)?.errors?.[code];
+    if (packErr) return packErr;
     const staticEntry = STATIC_WASM_ERRORS[code];
     if (staticEntry) {
       return staticEntry[lang];

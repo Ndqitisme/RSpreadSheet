@@ -1,5 +1,18 @@
 # @rspreadsheet/core
 
+## 0.1.2
+
+### Patch Changes
+
+- Add 32 world languages (including Vietnamese `vi-VN`, English `en-US`, Simplified/Traditional Chinese, Japanese, Korean, European, South/Southeast Asian, and RTL Arabic/Hebrew/Persian/Urdu) with automatic initial locale detection: explicit `locale` on init wins, otherwise web detects browser language (`navigator.languages` / `navigator.language`) and Desktop detects OS language (`GetUserDefaultLocaleName` / `GetUserDefaultUILanguage`), falling back to `en-US`. Reorder the Ribbon right cluster to place the searchable globe language switcher (`[Globe + Current Language]`) left of `[Share]` and move the Ribbon collapse toggle (`^`) to the far right, with lazy per-locale packs keeping startup bundle size within budget.
+- Updated dependencies
+- Updated dependencies [2fe2d77]
+  - @rspreadsheet/wasm@0.1.2
+  - @rspreadsheet/theme@0.1.2
+  - @rspreadsheet/collab@0.1.2
+  - @rspreadsheet/plugin-sdk@0.1.2
+  - @rspreadsheet/wasm-xls@0.1.2
+
 ## 0.1.1
 
 ### Patch Changes

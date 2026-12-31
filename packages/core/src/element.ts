@@ -41,11 +41,21 @@ import {
   EXCEL_MAX_COLS,
   EXCEL_MAX_ROWS,
   colIndexToLetters,
+  detectBrowserLocale,
   formatNumberForLocale,
   normalizeRange,
+  normalizeSupportedLocale,
+  resolveInitialLocale,
   type ClipboardSerializedPayload,
+  type SupportedLocaleCode,
   type SupportedLocaleId,
 } from './clipboard.js';
+import {
+  getLoadedLocalePack,
+  isLocalePackLoaded,
+  loadLocalePack,
+} from './locales/loader.js';
+import { createLocalePickerPopover } from './locales/picker.js';
 import {
   EMPTY_UNSUPPORTED_CONTENT_REPORT,
   PASTE_ALL,
@@ -77,6 +87,7 @@ import {
   type Feature,
   type FeatureHost,
   type FeatureMenu,
+  type Localized,
 } from './features/index.js';
 import type { HyperlinkTarget } from './rules.js';
 import {
@@ -281,7 +292,7 @@ export class RSpreadsheetController {
   private readonly onCollabError?: (err: SyncErrorPayload) => void;
 
   constructor(options: RSpreadsheetControllerOptions = {}) {
-    this._locale = options.locale ?? 'vi-VN';
+    this._locale = resolveInitialLocale(options.locale);
     this._printSetup = { ...DEFAULT_PRINT_PAGE_SETUP };
     const isViewer = Boolean(options.viewer) || options.mode === 'viewer';
     this._mode = options.mode === 'table' ? 'table' : 'sheet';
@@ -485,8 +496,9 @@ export class RSpreadsheetController {
   }
 
   setLocale(localeId: SupportedLocaleId): void {
-    this._locale = localeId;
-    this._backend.setLocale(localeId);
+    const normalized = normalizeSupportedLocale(localeId);
+    this._locale = normalized;
+    this._backend.setLocale(normalized);
     this.onUiInvalidate?.();
   }
 
@@ -1870,8 +1882,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         break;
       }
       case 'locale': {
-        const loc: SupportedLocaleId = newValue && newValue.trim().length > 0 ? newValue.trim() : 'vi-VN';
+        const loc: SupportedLocaleId = resolveInitialLocale(newValue);
         this.controller.setLocale(loc);
+        this.ensureLocalePackLoaded(loc);
         this.syncLocaleLabels();
         this.rebuildToolbarDom();
         this.syncToolbarActiveStates();
@@ -3797,11 +3810,33 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private get isVietnamese(): boolean {
-    return this.controller.locale.toLowerCase().startsWith('vi');
+    return normalizeSupportedLocale(this.controller.locale) === 'vi-VN';
   }
 
   private get isChinese(): boolean {
-    return this.controller.locale.toLowerCase().startsWith('zh');
+    return normalizeSupportedLocale(this.controller.locale) === 'zh-CN';
+  }
+
+  private sayLocalized(text: Localized): string {
+    const code = normalizeSupportedLocale(this.controller.locale);
+    if (code === 'vi-VN') return text.vi;
+    if (code === 'zh-CN') return text.zh ?? text.en;
+    if (code === 'en-US') return text.en;
+    return getLoadedLocalePack(code)?.features?.[text.en] ?? text.en;
+  }
+
+  private ensureLocalePackLoaded(locale: SupportedLocaleId): void {
+    const code = normalizeSupportedLocale(locale);
+    if (isLocalePackLoaded(code)) return;
+    void loadLocalePack(code).then((pack) => {
+      if (!pack) return;
+      if (normalizeSupportedLocale(this.controller.locale) !== pack.code) return;
+      this.syncLocaleLabels();
+      this.rebuildToolbarDom();
+      this.syncToolbarActiveStates();
+      this.syncDomChrome();
+      this.renderer?.renderNow();
+    });
   }
 
   private showCollabUnsyncedBanner(count: number): void {
@@ -4454,9 +4489,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.controller.setMode(modeAttr === 'table' ? 'table' : 'sheet');
     }
     const locAttr = this.getAttribute('locale');
-    if (locAttr) {
-      this.controller.setLocale(locAttr);
-    }
+    const resolvedLoc = locAttr && locAttr.trim().length > 0
+      ? resolveInitialLocale(locAttr)
+      : detectBrowserLocale();
+    this.controller.setLocale(resolvedLoc);
+    this.ensureLocalePackLoaded(resolvedLoc);
     if (this.rootEl) {
       this.rootEl.dataset['compact'] = this.hasAttribute('compact-toolbar') ? 'true' : 'false';
       this.rootEl.dataset['viewer'] = this.isViewerMode ? 'true' : 'false';
@@ -4578,6 +4615,58 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     } else if (action === 'share-lan') {
       if (!this.readOnly) this.showLanShareDialog(triggerBtn);
     }
+  }
+
+  private showLocalePickerMenu(anchorEl: HTMLElement): void {
+    if (!this.overlayLayerEl || !this.rootEl) return;
+    const wasOpen = anchorEl.getAttribute('aria-expanded') === 'true';
+    this.closeFloatingMenus();
+    if (wasOpen) return;
+
+    const activeCode = normalizeSupportedLocale(this.controller.locale);
+    anchorEl.setAttribute('aria-expanded', 'true');
+
+    const { menu, searchInput } = createLocalePickerPopover({
+      activeCode,
+      messages: this.controller.messages,
+      getActiveElement: () => this.shadowRoot?.activeElement ?? null,
+      onSelect: (code: SupportedLocaleCode) => {
+        anchorEl.setAttribute('aria-expanded', 'false');
+        this.closeFloatingMenus();
+        if (
+          normalizeSupportedLocale(this.controller.locale) !== code ||
+          this.getAttribute('locale') !== code
+        ) {
+          this.setAttribute('locale', code);
+        }
+        this.dispatchEvent(
+          new CustomEvent('rs-locale-change', {
+            bubbles: true,
+            composed: true,
+            detail: { locale: code },
+          }),
+        );
+        this.toolbarEl?.querySelector<HTMLElement>('[data-cmd="change-locale"]')?.focus({ preventScroll: true });
+      },
+      onClose: () => {
+        anchorEl.setAttribute('aria-expanded', 'false');
+        this.closeFloatingMenus();
+        anchorEl.focus({ preventScroll: true });
+      },
+    });
+
+    this.overlayLayerEl.appendChild(menu);
+    this.lastPopupTrigger = anchorEl;
+
+    const root = this.rootEl.getBoundingClientRect();
+    const anchor = anchorEl.getBoundingClientRect();
+    const menuW = menu.offsetWidth || 248;
+    const left = Math.max(8, Math.min(this.rootEl.clientWidth - menuW - 8, anchor.right - root.left - menuW));
+    const top = Math.max(8, anchor.bottom - root.top + 4);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.style.setProperty('--rs-origin', `${Math.round(anchor.right - root.left - left)}px 0px`);
+    searchInput.focus({ preventScroll: true });
   }
 
   private showRibbonFileMenu(anchorBtn: HTMLButtonElement): void {
@@ -4926,6 +5015,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.ribbonOverflowHandle = renderSpreadsheetRibbon({
       toolbarEl: this.toolbarEl,
       backend: this.backend,
+      locale: this.controller.locale,
       messages: msg,
       readOnly: this.readOnly,
       compact,
@@ -5057,6 +5147,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         this.syncToolbarActiveStates();
       },
       onOpenFind: (replaceMode) => this.showFindReplaceBar(replaceMode),
+      onOpenLocaleMenu: (anchorEl) => this.showLocalePickerMenu(anchorEl),
       onToggleTheme: () => {
         const next = this.controller.effectiveThemeMode === 'dark' ? 'light' : 'dark';
         this.setTheme(next);
@@ -6751,6 +6842,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
     if (this.overlayLayerEl) {
       this.overlayLayerEl.innerHTML = '';
+    }
+    if (this.lastPopupTrigger?.getAttribute('aria-expanded') === 'true') {
+      this.lastPopupTrigger.setAttribute('aria-expanded', 'false');
     }
     this.lastPopupTrigger = null;
     if (restoreFocus) {
@@ -8781,8 +8875,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       get userName() {
         return element.controller.localDisplayName;
       },
-      say: (text) =>
-        element.isVietnamese ? text.vi : element.isChinese ? (text.zh ?? text.en) : text.en,
+      say: (text) => element.sayLocalized(text),
       edit: (change) => {
         const done = element.edit((b) => {
           let result: ReturnType<typeof change> | undefined;

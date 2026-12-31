@@ -6,7 +6,7 @@
 
 import type { RSpreadsheetElement, UnsupportedContentReport } from '@rspreadsheet/core';
 
-export type EditorLocale = 'vi-VN' | 'en-US' | 'zh-CN' | (string & {});
+export type EditorLocale = string;
 
 export type EditorTheme = 'light' | 'dark' | 'auto';
 
@@ -89,7 +89,7 @@ export interface EditorEventMap {
 }
 
 export interface EditorOptions {
-  /** UI and number/date formatting locale (default: `'vi-VN'`). */
+  /** UI and number/date formatting locale (defaults to browser language, falling back to `'en-US'`). */
   readonly locale?: EditorLocale;
   /** Light, Dark, or Auto theme (default: `'light'`). */
   readonly theme?: EditorTheme;

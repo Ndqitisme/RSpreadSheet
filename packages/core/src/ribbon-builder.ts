@@ -9,6 +9,7 @@
 
 import { renderIconSvg } from '@rspreadsheet/theme';
 import { safeRenderIcon, type ChromeMessages } from './chrome.js';
+import { getLocaleNativeName } from './locales/registry.js';
 import { featuresFor } from './features/index.js';
 import {
   RIBBON_TAB_ORDER,
@@ -237,6 +238,42 @@ function buildRibbonCategoryTabs(ctx: RibbonRenderContext, h: RibbonDomHelpers):
   return { shell, viewport: tablist, prevBtn, nextBtn };
 }
 
+function makeLocaleSwitcherNode(ctx: RibbonRenderContext): HTMLDivElement {
+  const msg = ctx.messages;
+  const nativeName = getLocaleNativeName(ctx.locale);
+  const btn = document.createElement('div');
+  btn.className = 'rs-btn rs-ribbon-locale-btn';
+  btn.setAttribute('role', 'button');
+  btn.tabIndex = 0;
+  btn.dataset['cmd'] = 'change-locale';
+  btn.dataset['locale'] = ctx.locale;
+  const aria = `${msg.language}: ${nativeName}`;
+  btn.title = aria;
+  btn.setAttribute('aria-label', aria);
+  btn.setAttribute('aria-haspopup', 'menu');
+  btn.setAttribute('aria-expanded', 'false');
+
+  const iconWrap = document.createElement('span');
+  iconWrap.className = 'rs-ribbon-locale-icon';
+  iconWrap.setAttribute('aria-hidden', 'true');
+  iconWrap.innerHTML = renderIconSvg('globe', { size: 15, strokeWidth: 1.5 });
+
+  const label = document.createElement('span');
+  label.className = 'rs-ribbon-locale-label';
+  label.textContent = nativeName;
+
+  btn.append(iconWrap, label);
+  const trigger = (): void => ctx.onOpenLocaleMenu(btn);
+  btn.addEventListener('click', trigger);
+  btn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      trigger();
+    }
+  });
+  return btn;
+}
+
 function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
   const msg = ctx.messages;
   const right = document.createElement('div');
@@ -249,9 +286,8 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
     right.appendChild(themeBtn);
   }
 
-  right.appendChild(
-    makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next)),
-  );
+  right.appendChild(makeLocaleSwitcherNode(ctx));
+
   if (!ctx.hideAppActions || ctx.hostActions) {
     const share = h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan', 'rs-ribbon-share'));
     const label = document.createElement('span');
@@ -259,6 +295,10 @@ function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers):
     share.append(label);
     right.append(share);
   }
+
+  right.appendChild(
+    makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next)),
+  );
   return right;
 }
 
@@ -347,6 +387,7 @@ function appendCompactAppGroup(
     h.edits(h.iconBtn('upload', msg.importFile, (btn) => ctx.onHostOrFallbackAction('open-file', btn))),
     h.iconBtn('download', msg.exportXlsx, (btn) => ctx.onHostOrFallbackAction('save-as', btn)),
     h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn)),
+    makeLocaleSwitcherNode(ctx),
     h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn))),
     themeBtn,
   );

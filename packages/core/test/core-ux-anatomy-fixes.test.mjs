@@ -36,6 +36,7 @@ test('BUG-1: Formula Bar blur draft sync, hasUncommittedEditChanges(), and stric
   const dom = installMiniDom();
   const backend = await createWasmBackend('vi-VN');
   const el = dom.makeEl(backend);
+  el.setAttribute('locale', 'vi-VN');
 
   try {
     el.connectedCallback();
@@ -65,6 +66,7 @@ test('BUG-1: Formula Bar blur draft sync, hasUncommittedEditChanges(), and stric
     // 2. Invalid formula syntax blocks commitActiveEdit() and causes saveXlsx / saveCsv / exportRswb / openPrintPreview / requestPrint to throw!
     const light = new StandaloneLightBackend({ localeId: 'vi-VN' });
     const el2 = dom.makeEl(light);
+    el2.setAttribute('locale', 'vi-VN');
     el2.connectedCallback();
     light.setCellInput(0, 0, 0, '42');
     el2.inputController.selectCell(0, 0);
@@ -158,6 +160,7 @@ test('Hạng mục 1 & BUG-4b, BUG-4c, BUG-6: Empty default Header/Footer 100% f
   const dom = installMiniDom();
   const backend = await createWasmBackend('vi-VN');
   const el = dom.makeEl(backend);
+  el.setAttribute('locale', 'vi-VN');
 
   try {
     el.hideAppActions = true;
@@ -402,6 +405,7 @@ test('P0/P1/P2 UX Dissection: cell cursor, 6px Ghost Move & overwrite confirm, M
 
   const dom = installMiniDom();
   const el = dom.makeEl(light);
+  el.setAttribute('locale', 'vi-VN');
   try {
     el.connectedCallback();
 

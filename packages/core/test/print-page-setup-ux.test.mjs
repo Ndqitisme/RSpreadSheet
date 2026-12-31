@@ -243,6 +243,7 @@ test('Ribbon Bố cục trang Vùng in / Ngắt trang menu and Web Core Lazy Per
   const backend = new WasmBackendAdapter({ localeId: 'vi-VN' });
   await backend.whenReady();
   const el = dom.makeEl(backend);
+  el.setAttribute('locale', 'vi-VN');
 
   try {
     el.connectedCallback();

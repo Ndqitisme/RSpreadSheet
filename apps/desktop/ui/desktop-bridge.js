@@ -12,23 +12,122 @@
 
 import {
   EmptyPlaceholderBackend,
+  SUPPORTED_LOCALES,
   WORKBOOK_TEMPLATES,
   WasmBackendAdapter,
   applyWorkbookTemplate,
   defineSpreadsheetElement,
+  detectBrowserLocale,
   formatCollabProtocolMismatchError,
   getChromeMessages,
+  normalizeSupportedLocale,
   pickLocalizedTemplateText,
 } from '@rspreadsheet/core';
 import { LanCollabClient } from '@rspreadsheet/collab';
 
 const DESKTOP_LOCALE_STORAGE_KEY = 'rs-desktop-locale';
+const BUILTIN_DESKTOP_LOCALES = new Set(['vi-VN', 'en-US', 'zh-CN']);
+const inflightDesktopLocaleLoads = new Map();
+const DESKTOP_PRIMARY_LOCALE_MAP = Object.freeze({
+  en: 'en-US',
+  vi: 'vi-VN',
+  hi: 'hi-IN',
+  es: 'es-ES',
+  fr: 'fr-FR',
+  ar: 'ar-SA',
+  bn: 'bn-BD',
+  pt: 'pt-BR',
+  ru: 'ru-RU',
+  ur: 'ur-PK',
+  id: 'id-ID',
+  in: 'id-ID',
+  de: 'de-DE',
+  ja: 'ja-JP',
+  tr: 'tr-TR',
+  ko: 'ko-KR',
+  it: 'it-IT',
+  th: 'th-TH',
+  fa: 'fa-IR',
+  pl: 'pl-PL',
+  uk: 'uk-UA',
+  nl: 'nl-NL',
+  ms: 'ms-MY',
+  fil: 'fil-PH',
+  tl: 'fil-PH',
+  ro: 'ro-RO',
+  cs: 'cs-CZ',
+  el: 'el-GR',
+  sv: 'sv-SE',
+  hu: 'hu-HU',
+  he: 'he-IL',
+  iw: 'he-IL',
+  da: 'da-DK',
+});
+
+function matchDesktopLocaleTag(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  const parts = trimmed.toLowerCase().replace(/_/g, '-').split('-');
+  const primary = parts[0] || '';
+  if (primary === 'zh') {
+    const s = parts[1] || '';
+    const t = parts[2] || '';
+    return s === 'tw' || s === 'hk' || s === 'mo' || s === 'hant' || t === 'tw' || t === 'hk' || t === 'mo'
+      ? 'zh-TW'
+      : 'zh-CN';
+  }
+  return DESKTOP_PRIMARY_LOCALE_MAP[primary] || null;
+}
 
 function normalizeDesktopLocale(raw) {
-  const value = String(raw || '').trim().toLowerCase();
-  if (value.startsWith('zh')) return 'zh-CN';
-  if (value.startsWith('en')) return 'en-US';
-  return 'vi-VN';
+  if (typeof normalizeSupportedLocale === 'function') {
+    return normalizeSupportedLocale(raw);
+  }
+  return matchDesktopLocaleTag(raw) || 'en-US';
+}
+
+function detectDesktopBrowserLocale() {
+  if (typeof detectBrowserLocale === 'function') {
+    return detectBrowserLocale();
+  }
+  if (typeof navigator !== 'undefined') {
+    if (Array.isArray(navigator.languages)) {
+      for (const candidate of navigator.languages) {
+        const matched = matchDesktopLocaleTag(candidate);
+        if (matched) return matched;
+      }
+    }
+    if (typeof navigator.language === 'string') {
+      const matched = matchDesktopLocaleTag(navigator.language);
+      if (matched) return matched;
+    }
+  }
+  return 'en-US';
+}
+
+async function loadDesktopLocalePack(localeCode) {
+  const code = normalizeDesktopLocale(localeCode);
+  if (BUILTIN_DESKTOP_LOCALES.has(code) || DESKTOP_MESSAGES[code]) {
+    return DESKTOP_MESSAGES[code] || DESKTOP_MESSAGES['en-US'];
+  }
+  const existing = inflightDesktopLocaleLoads.get(code);
+  if (existing) return existing;
+  const pending = import(`./locales/${code.toLowerCase()}.js`)
+    .then((mod) => {
+      inflightDesktopLocaleLoads.delete(code);
+      const pack = mod?.default ?? mod?.DESKTOP_LOCALE_PACK ?? null;
+      if (pack && typeof pack === 'object') {
+        DESKTOP_MESSAGES[code] = { ...DESKTOP_MESSAGES['en-US'], ...pack };
+      }
+      return DESKTOP_MESSAGES[code] || DESKTOP_MESSAGES['en-US'];
+    })
+    .catch(() => {
+      inflightDesktopLocaleLoads.delete(code);
+      return DESKTOP_MESSAGES['en-US'];
+    });
+  inflightDesktopLocaleLoads.set(code, pending);
+  return pending;
 }
 
 function normalizeDesktopDisplayPath(raw) {
@@ -867,7 +966,7 @@ function tryDesktopProbe(probe, fallback = null) {
   }
 }
 
-function detectInitialDesktopLocale(hostEl) {
+function detectInitialDesktopLocaleInfo(hostEl) {
   const param = tryDesktopProbe(() => {
     if (typeof URLSearchParams === 'function' && typeof window.location?.search === 'string') {
       return new URLSearchParams(window.location.search).get('locale');
@@ -875,13 +974,21 @@ function detectInitialDesktopLocale(hostEl) {
     return null;
   });
   if (param && param.trim().length > 0) {
-    return normalizeDesktopLocale(param);
+    return { locale: normalizeDesktopLocale(param), explicit: true };
   }
   const saved = tryDesktopProbe(() => window.localStorage?.getItem(DESKTOP_LOCALE_STORAGE_KEY));
   if (saved && saved.trim().length > 0) {
-    return normalizeDesktopLocale(saved);
+    return { locale: normalizeDesktopLocale(saved), explicit: true };
   }
-  return normalizeDesktopLocale(hostEl?.getAttribute?.('locale') || 'vi-VN');
+  const hostAttr = hostEl?.getAttribute?.('locale');
+  if (hostAttr && hostAttr.trim().length > 0) {
+    return { locale: normalizeDesktopLocale(hostAttr), explicit: true };
+  }
+  return { locale: detectDesktopBrowserLocale(), explicit: false };
+}
+
+function detectInitialDesktopLocale(hostEl) {
+  return detectInitialDesktopLocaleInfo(hostEl).locale;
 }
 
 const nativeIpc = window.ipc ?? null;
@@ -1101,8 +1208,29 @@ async function bootstrap() {
   const donateDialog = document.getElementById('rs-donate-dialog');
   const donateQrBox = document.getElementById('donate-vietqr-box');
 
-  let currentLocale = detectInitialDesktopLocale(el);
-  const l10n = () => DESKTOP_MESSAGES[currentLocale] || DESKTOP_MESSAGES['vi-VN'];
+  const initialLocaleInfo = detectInitialDesktopLocaleInfo(el);
+  let currentLocale = initialLocaleInfo.locale;
+  const hasExplicitInitialLocale = initialLocaleInfo.explicit;
+  const l10n = () => DESKTOP_MESSAGES[currentLocale] || DESKTOP_MESSAGES['en-US'];
+
+  const supportedLocaleList =
+    typeof SUPPORTED_LOCALES !== 'undefined' && Array.isArray(SUPPORTED_LOCALES)
+      ? SUPPORTED_LOCALES
+      : null;
+  if (localeSelectEl && typeof document.createElement === 'function' && supportedLocaleList) {
+    const existingValues = new Set(
+      Array.from(localeSelectEl.options ?? []).map((opt) => opt.value),
+    );
+    if (existingValues.size < supportedLocaleList.length) {
+      localeSelectEl.innerHTML = '';
+      for (const entry of supportedLocaleList) {
+        const opt = document.createElement('option');
+        opt.value = entry.code;
+        opt.textContent = entry.nativeName;
+        localeSelectEl.appendChild(opt);
+      }
+    }
+  }
 
   let currentTheme = 'light';
   let activeCustomPaperMm = null;
@@ -1935,6 +2063,14 @@ async function bootstrap() {
 
   function applyLocale(nextLocale, persist = true, notifyHost = true) {
     currentLocale = normalizeDesktopLocale(nextLocale);
+    if (!BUILTIN_DESKTOP_LOCALES.has(currentLocale) && !DESKTOP_MESSAGES[currentLocale]) {
+      const targetLocale = currentLocale;
+      void loadDesktopLocalePack(targetLocale).then(() => {
+        if (currentLocale === targetLocale && DESKTOP_MESSAGES[targetLocale]) {
+          applyLocale(targetLocale, false, false);
+        }
+      });
+    }
     const m = l10n();
     if (el && el.getAttribute?.('locale') !== currentLocale) {
       el.setAttribute('locale', currentLocale);
@@ -5499,6 +5635,12 @@ async function bootstrap() {
     localeSelectEl?.blur?.();
     focusMountedSpreadsheetGrid();
   });
+  el?.addEventListener?.('rs-locale-change', (ev) => {
+    const next = ev?.detail?.locale;
+    if (next && normalizeDesktopLocale(next) !== currentLocale) {
+      applyLocale(next, true, true);
+    }
+  });
 
   for (const modalEl of [
     lanDialog,
@@ -5968,7 +6110,17 @@ async function bootstrap() {
     ) {
       donateQrBox.innerHTML = envInfo.donateVietQrSvg;
     }
-    if (typeof envInfo.locale === 'string' && envInfo.locale.trim().length > 0) {
+    const hostLocale =
+      typeof envInfo.systemLocale === 'string' && envInfo.systemLocale.trim().length > 0
+        ? envInfo.systemLocale
+        : typeof envInfo.locale === 'string' && envInfo.locale.trim().length > 0
+          ? envInfo.locale
+          : null;
+    if (!hasExplicitInitialLocale && hostLocale) {
+      applyLocale(hostLocale, false, false);
+    } else if (hasExplicitInitialLocale) {
+      void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
+    } else if (typeof envInfo.locale === 'string' && envInfo.locale.trim().length > 0) {
       applyLocale(envInfo.locale, false, false);
     } else {
       void callHostRpc('app.setLocale', { locale: currentLocale }, 0).catch(() => {});
@@ -6091,7 +6243,7 @@ bootstrap().catch((err) => {
   const toastEl = document.getElementById('rs-toast');
   if (toastEl) {
     const loc = detectInitialDesktopLocale(document.getElementById('rs-host'));
-    const fallback = DESKTOP_MESSAGES[loc] || DESKTOP_MESSAGES['vi-VN'];
+    const fallback = DESKTOP_MESSAGES[loc] || DESKTOP_MESSAGES['en-US'];
     toastEl.textContent = fallback.errBootstrap(err instanceof Error ? err.message : String(err));
     toastEl.dataset.tone = 'error';
     toastEl.hidden = false;

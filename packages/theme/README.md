@@ -1,6 +1,6 @@
 # `@rspreadsheet/theme`
 
-Design tokens, Warm Stone Light/Dark WCAG 2.1 color palettes, ARGB `u32` conversion helpers, peer presence colors, self-hosted Lucide SVG icons, and the single-source-of-truth Rust-"R" brand emblem (`BRAND_LOGO_SVG`) for **RSpreadsheet**.
+Design tokens, Warm Stone Light/Dark WCAG 2.1 color palettes, ARGB `u32` conversion helpers, peer presence colors, self-hosted Lucide SVG icons, and the brand logo (`BRAND_LOGO_SVG`, plus `BRAND_LOGO_SMALL_SVG` for sizes below 32px) for **RSpreadsheet**.
 
 ```bash
 npm install @rspreadsheet/theme
@@ -37,10 +37,10 @@ const brand = renderBrandLogoSvg(28, { ariaLabel: 'RSpreadsheet' });
 
 | Subpath | Contents |
 | --- | --- |
-| `@rspreadsheet/theme` | Full palette, WCAG/ARGB utilities, icon helpers, and brand emblem |
+| `@rspreadsheet/theme` | Full palette, WCAG/ARGB utilities, icon helpers, and brand logo |
 | `@rspreadsheet/theme/tokens.css` | CSS custom properties for Light and Dark themes |
 | `@rspreadsheet/theme/palette` | `LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE`, `resolveThemeTokens`, `toRustThemeArgs`, `hexToArgb`, `argbToHex`, `argbToRgba`, `cssColorToArgb`, `wcagContrastRatio`, `meetsWcagAA` |
-| `@rspreadsheet/theme/icons` | `ICONS`, `ICON_NAMES`, `getIconPath`, `hasIcon`, `renderIconSvg`, `BRAND_LOGO_SVG`, `renderBrandLogoSvg`, `RenderBrandLogoOptions` |
+| `@rspreadsheet/theme/icons` | `ICONS`, `ICON_NAMES`, `getIconPath`, `hasIcon`, `renderIconSvg`, `BRAND_LOGO_SVG`, `BRAND_LOGO_SMALL_SVG`, `renderBrandLogoSvg`, `RenderBrandLogoOptions` |
 
 ## License
 

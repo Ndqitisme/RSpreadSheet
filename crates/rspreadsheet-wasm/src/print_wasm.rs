@@ -1143,9 +1143,8 @@ fn push_u32_array(out: &mut String, list: &[u32]) {
 
 fn html_lang_for_locale(locale: &str) -> &'static str {
     match LocaleId::from_locale_tag_lossy(locale) {
-        LocaleId::ZhCn => "zh-CN",
-        LocaleId::EnUs => "en-US",
         LocaleId::ViVn => "vi",
+        other => other.tag(),
     }
 }
 

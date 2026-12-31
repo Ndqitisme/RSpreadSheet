@@ -583,15 +583,10 @@ fn set_number_format(style: &mut CellStyle, name: &str, locale: LocaleId) {
     let (id, code) = match name {
         "number" => (4, None),
         "percent" => (10, None),
-        "currency" => match locale {
-            LocaleId::ViVn => (164, Some("#,##0\\ \"₫\"")),
-            LocaleId::ZhCn => (164, Some("\"¥\"#,##0.00")),
-            LocaleId::EnUs => (164, Some("\"$\"#,##0.00")),
-        },
+        "currency" => (164, Some(locale.currency_format())),
         "date" => match locale {
             LocaleId::ViVn => (14, None),
-            LocaleId::ZhCn => (164, Some("yyyy/m/d")),
-            LocaleId::EnUs => (164, Some("mm/dd/yyyy")),
+            other => (164, Some(other.short_date_format())),
         },
         "text" => (49, Some("@")),
         "general" | "" => (0, None),

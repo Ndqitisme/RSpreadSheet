@@ -7,9 +7,10 @@ use std::fmt;
 
 use crate::math::round_15_significant;
 
-/// Built-in spreadsheet locale profile controlling separators, currency, and date/weekday names.
+/// Built-in spreadsheet locale profile controlling separators, currency, and date/weekday names
+/// across the 32 supported global languages (including Vietnamese `vi-VN`).
 ///
-/// The default locale is [`LocaleId::ViVn`] (`"vi-VN"`).
+/// The default locale for pure-Rust `LocaleId::default()` remains [`LocaleId::ViVn`] (`"vi-VN"`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum LocaleId {
     /// Vietnamese (`vi-VN`, LCID `0x042A`): decimal `','`, thousands `'.'`, list `';'`, currency `'₫'`, date `dd/mm/yyyy`.
@@ -19,29 +20,157 @@ pub enum LocaleId {
     EnUs,
     /// Simplified Chinese (`zh-CN`, LCID `0x0804`): decimal `'.'`, thousands `','`, list `','`, currency `'¥'`, date `yyyy/m/d`.
     ZhCn,
+    /// Traditional Chinese (`zh-TW`, LCID `0x0404`): decimal `'.'`, thousands `','`, list `','`, currency `'NT$'`, date `yyyy/m/d`.
+    ZhTw,
+    /// Spanish (`es-ES`, LCID `0x0C0A`): decimal `','`, thousands `'.'`, list `';'`, currency `'€'`, date `dd/mm/yyyy`.
+    EsEs,
+    /// Hindi (`hi-IN`, LCID `0x0439`): decimal `'.'`, thousands `','`, list `','`, currency `'₹'`, date `dd/mm/yyyy`.
+    HiIn,
+    /// Arabic (`ar-SA`, LCID `0x0401`, RTL): decimal `'.'`, thousands `','`, list `','`, currency `'﷼'`, date `dd/mm/yyyy`.
+    ArSa,
+    /// French (`fr-FR`, LCID `0x040C`): decimal `','`, thousands `' '`, list `';'`, currency `'€'`, date `dd/mm/yyyy`.
+    FrFr,
+    /// Bengali (`bn-BD`, LCID `0x0845`): decimal `'.'`, thousands `','`, list `','`, currency `'৳'`, date `dd/mm/yyyy`.
+    BnBd,
+    /// Portuguese (Brazil) (`pt-BR`, LCID `0x0416`): decimal `','`, thousands `'.'`, list `';'`, currency `'R$'`, date `dd/mm/yyyy`.
+    PtBr,
+    /// Russian (`ru-RU`, LCID `0x0419`): decimal `','`, thousands `' '`, list `';'`, currency `'₽'`, date `dd.mm.yyyy`.
+    RuRu,
+    /// Urdu (`ur-PK`, LCID `0x0420`, RTL): decimal `'.'`, thousands `','`, list `','`, currency `'Rs'`, date `dd/mm/yyyy`.
+    UrPk,
+    /// Indonesian (`id-ID`, LCID `0x0421`): decimal `','`, thousands `'.'`, list `';'`, currency `'Rp'`, date `dd/mm/yyyy`.
+    IdId,
+    /// German (`de-DE`, LCID `0x0407`): decimal `','`, thousands `'.'`, list `';'`, currency `'€'`, date `dd.mm.yyyy`.
+    DeDe,
+    /// Japanese (`ja-JP`, LCID `0x0411`): decimal `'.'`, thousands `','`, list `','`, currency `'¥'`, date `yyyy/mm/dd`.
+    JaJp,
+    /// Turkish (`tr-TR`, LCID `0x041F`): decimal `','`, thousands `'.'`, list `';'`, currency `'₺'`, date `dd.mm.yyyy`.
+    TrTr,
+    /// Korean (`ko-KR`, LCID `0x0412`): decimal `'.'`, thousands `','`, list `','`, currency `'₩'`, date `yyyy-mm-dd`.
+    KoKr,
+    /// Italian (`it-IT`, LCID `0x0410`): decimal `','`, thousands `'.'`, list `';'`, currency `'€'`, date `dd/mm/yyyy`.
+    ItIt,
+    /// Thai (`th-TH`, LCID `0x041E`): decimal `'.'`, thousands `','`, list `','`, currency `'฿'`, date `dd/mm/yyyy`.
+    ThTh,
+    /// Persian (`fa-IR`, LCID `0x0429`, RTL): decimal `'.'`, thousands `','`, list `','`, currency `'﷼'`, date `yyyy/mm/dd`.
+    FaIr,
+    /// Polish (`pl-PL`, LCID `0x0415`): decimal `','`, thousands `' '`, list `';'`, currency `'zł'`, date `dd.mm.yyyy`.
+    PlPl,
+    /// Ukrainian (`uk-UA`, LCID `0x0422`): decimal `','`, thousands `' '`, list `';'`, currency `'₴'`, date `dd.mm.yyyy`.
+    UkUa,
+    /// Dutch (`nl-NL`, LCID `0x0413`): decimal `','`, thousands `'.'`, list `';'`, currency `'€'`, date `dd-mm-yyyy`.
+    NlNl,
+    /// Malay (`ms-MY`, LCID `0x043E`): decimal `'.'`, thousands `','`, list `','`, currency `'RM'`, date `dd/mm/yyyy`.
+    MsMy,
+    /// Filipino / Tagalog (`fil-PH`, LCID `0x0464`): decimal `'.'`, thousands `','`, list `','`, currency `'₱'`, date `mm/dd/yyyy`.
+    FilPh,
+    /// Romanian (`ro-RO`, LCID `0x0418`): decimal `','`, thousands `'.'`, list `';'`, currency `'lei'`, date `dd.mm.yyyy`.
+    RoRo,
+    /// Czech (`cs-CZ`, LCID `0x0405`): decimal `','`, thousands `' '`, list `';'`, currency `'Kč'`, date `dd.mm.yyyy`.
+    CsCz,
+    /// Greek (`el-GR`, LCID `0x0408`): decimal `','`, thousands `'.'`, list `';'`, currency `'€'`, date `dd/mm/yyyy`.
+    ElGr,
+    /// Swedish (`sv-SE`, LCID `0x041D`): decimal `','`, thousands `' '`, list `';'`, currency `'kr'`, date `yyyy-mm-dd`.
+    SvSe,
+    /// Hungarian (`hu-HU`, LCID `0x040E`): decimal `','`, thousands `' '`, list `';'`, currency `'Ft'`, date `yyyy.mm.dd`.
+    HuHu,
+    /// Hebrew (`he-IL`, LCID `0x040D`, RTL): decimal `'.'`, thousands `','`, list `','`, currency `'₪'`, date `dd/mm/yyyy`.
+    HeIl,
+    /// Danish (`da-DK`, LCID `0x0406`): decimal `','`, thousands `'.'`, list `';'`, currency `'kr'`, date `dd-mm-yyyy`.
+    DaDk,
 }
 
 impl LocaleId {
-    /// Parses a BCP-47 locale tag (`"vi-VN"`, `"en-US"`, `"zh-CN"`, `"zh-Hans"`, `"zh"`, etc.)
-    /// into a built-in [`LocaleId`], returning `None` for unrecognized tags.
+    /// All 32 built-in locales in canonical registry order.
+    pub const ALL: &'static [Self] = &[
+        Self::EnUs,
+        Self::ZhCn,
+        Self::HiIn,
+        Self::EsEs,
+        Self::FrFr,
+        Self::ArSa,
+        Self::BnBd,
+        Self::PtBr,
+        Self::RuRu,
+        Self::UrPk,
+        Self::IdId,
+        Self::DeDe,
+        Self::JaJp,
+        Self::ViVn,
+        Self::TrTr,
+        Self::KoKr,
+        Self::ZhTw,
+        Self::ItIt,
+        Self::ThTh,
+        Self::FaIr,
+        Self::PlPl,
+        Self::UkUa,
+        Self::NlNl,
+        Self::MsMy,
+        Self::FilPh,
+        Self::RoRo,
+        Self::CsCz,
+        Self::ElGr,
+        Self::SvSe,
+        Self::HuHu,
+        Self::HeIl,
+        Self::DaDk,
+    ];
+
+    /// Parses a BCP-47 locale tag (`"vi-VN"`, `"en-US"`, `"zh-CN"`, `"zh-TW"`, `"ja-JP"`, `"fil-PH"`, etc.)
+    /// into one of the 32 built-in [`LocaleId`]s, returning `None` for unrecognized tags.
     pub fn from_locale_tag(tag: &str) -> Option<Self> {
         let trimmed = tag.trim();
-        let bytes = trimmed.as_bytes();
-        if bytes.len() < 2 {
+        if trimmed.len() < 2 || !trimmed.is_ascii() {
             return None;
         }
-        let boundary_ok = bytes.len() == 2 || matches!(bytes[2], b'-' | b'_');
-        if !boundary_ok {
-            return None;
-        }
-        if bytes[..2].eq_ignore_ascii_case(b"vi") {
-            Some(Self::ViVn)
-        } else if bytes[..2].eq_ignore_ascii_case(b"zh") {
-            Some(Self::ZhCn)
-        } else if bytes[..2].eq_ignore_ascii_case(b"en") {
-            Some(Self::EnUs)
-        } else {
-            None
+        let lower = trimmed.to_ascii_lowercase().replace('_', "-");
+        let mut parts = lower.split('-');
+        let primary = parts.next()?;
+        let second = parts.next().unwrap_or("");
+        let third = parts.next().unwrap_or("");
+
+        match primary {
+            "vi" => Some(Self::ViVn),
+            "en" => Some(Self::EnUs),
+            "zh" => {
+                if matches!(second, "tw" | "hk" | "mo" | "hant")
+                    || matches!(third, "tw" | "hk" | "mo")
+                {
+                    Some(Self::ZhTw)
+                } else {
+                    Some(Self::ZhCn)
+                }
+            }
+            "es" => Some(Self::EsEs),
+            "hi" => Some(Self::HiIn),
+            "ar" => Some(Self::ArSa),
+            "fr" => Some(Self::FrFr),
+            "bn" => Some(Self::BnBd),
+            "pt" => Some(Self::PtBr),
+            "ru" => Some(Self::RuRu),
+            "ur" => Some(Self::UrPk),
+            "id" | "in" => Some(Self::IdId),
+            "de" => Some(Self::DeDe),
+            "ja" => Some(Self::JaJp),
+            "tr" => Some(Self::TrTr),
+            "ko" => Some(Self::KoKr),
+            "it" => Some(Self::ItIt),
+            "th" => Some(Self::ThTh),
+            "fa" => Some(Self::FaIr),
+            "pl" => Some(Self::PlPl),
+            "uk" => Some(Self::UkUa),
+            "nl" => Some(Self::NlNl),
+            "ms" => Some(Self::MsMy),
+            "fil" | "tl" => Some(Self::FilPh),
+            "ro" => Some(Self::RoRo),
+            "cs" => Some(Self::CsCz),
+            "el" => Some(Self::ElGr),
+            "sv" => Some(Self::SvSe),
+            "hu" => Some(Self::HuHu),
+            "he" | "iw" => Some(Self::HeIl),
+            "da" => Some(Self::DaDk),
+            _ => None,
         }
     }
 
@@ -59,18 +188,76 @@ impl LocaleId {
     pub const fn from_lcid(lcid: u16) -> Option<Self> {
         match lcid {
             0x042A => Some(Self::ViVn),
-            0x0409 | 0x0809 | 0x0C09 | 0x1009 => Some(Self::EnUs),
-            0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x1404 => Some(Self::ZhCn),
+            0x0409 | 0x0809 | 0x0C09 | 0x1009 | 0x1409 | 0x1809 | 0x4009 => Some(Self::EnUs),
+            0x0804 | 0x1004 => Some(Self::ZhCn),
+            0x0404 | 0x0C04 | 0x1404 => Some(Self::ZhTw),
+            0x040A | 0x080A | 0x0C0A | 0x2C0A | 0x240A => Some(Self::EsEs),
+            0x0439 => Some(Self::HiIn),
+            0x0401 | 0x0801 | 0x0C01 | 0x3801 => Some(Self::ArSa),
+            0x040C | 0x080C | 0x0C0C | 0x100C => Some(Self::FrFr),
+            0x0445 | 0x0845 => Some(Self::BnBd),
+            0x0416 | 0x0816 => Some(Self::PtBr),
+            0x0419 => Some(Self::RuRu),
+            0x0420 | 0x0820 => Some(Self::UrPk),
+            0x0421 => Some(Self::IdId),
+            0x0407 | 0x0807 | 0x0C07 => Some(Self::DeDe),
+            0x0411 => Some(Self::JaJp),
+            0x041F => Some(Self::TrTr),
+            0x0412 => Some(Self::KoKr),
+            0x0410 | 0x0810 => Some(Self::ItIt),
+            0x041E => Some(Self::ThTh),
+            0x0429 => Some(Self::FaIr),
+            0x0415 => Some(Self::PlPl),
+            0x0422 => Some(Self::UkUa),
+            0x0413 | 0x0813 => Some(Self::NlNl),
+            0x043E | 0x083E => Some(Self::MsMy),
+            0x0464 => Some(Self::FilPh),
+            0x0418 => Some(Self::RoRo),
+            0x0405 => Some(Self::CsCz),
+            0x0408 => Some(Self::ElGr),
+            0x041D | 0x081D => Some(Self::SvSe),
+            0x040E => Some(Self::HuHu),
+            0x040D => Some(Self::HeIl),
+            0x0406 => Some(Self::DaDk),
             _ => None,
         }
     }
 
-    /// Canonical BCP-47 tag (`"vi-VN"`, `"en-US"`, or `"zh-CN"`).
+    /// Canonical BCP-47 tag (e.g. `"en-US"`, `"vi-VN"`, `"zh-CN"`, `"ja-JP"`).
     pub const fn tag(self) -> &'static str {
         match self {
             Self::ViVn => "vi-VN",
             Self::EnUs => "en-US",
             Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::EsEs => "es-ES",
+            Self::HiIn => "hi-IN",
+            Self::ArSa => "ar-SA",
+            Self::FrFr => "fr-FR",
+            Self::BnBd => "bn-BD",
+            Self::PtBr => "pt-BR",
+            Self::RuRu => "ru-RU",
+            Self::UrPk => "ur-PK",
+            Self::IdId => "id-ID",
+            Self::DeDe => "de-DE",
+            Self::JaJp => "ja-JP",
+            Self::TrTr => "tr-TR",
+            Self::KoKr => "ko-KR",
+            Self::ItIt => "it-IT",
+            Self::ThTh => "th-TH",
+            Self::FaIr => "fa-IR",
+            Self::PlPl => "pl-PL",
+            Self::UkUa => "uk-UA",
+            Self::NlNl => "nl-NL",
+            Self::MsMy => "ms-MY",
+            Self::FilPh => "fil-PH",
+            Self::RoRo => "ro-RO",
+            Self::CsCz => "cs-CZ",
+            Self::ElGr => "el-GR",
+            Self::SvSe => "sv-SE",
+            Self::HuHu => "hu-HU",
+            Self::HeIl => "he-IL",
+            Self::DaDk => "da-DK",
         }
     }
 
@@ -80,7 +267,54 @@ impl LocaleId {
             Self::ViVn => 0x042A,
             Self::EnUs => 0x0409,
             Self::ZhCn => 0x0804,
+            Self::ZhTw => 0x0404,
+            Self::EsEs => 0x0C0A,
+            Self::HiIn => 0x0439,
+            Self::ArSa => 0x0401,
+            Self::FrFr => 0x040C,
+            Self::BnBd => 0x0845,
+            Self::PtBr => 0x0416,
+            Self::RuRu => 0x0419,
+            Self::UrPk => 0x0420,
+            Self::IdId => 0x0421,
+            Self::DeDe => 0x0407,
+            Self::JaJp => 0x0411,
+            Self::TrTr => 0x041F,
+            Self::KoKr => 0x0412,
+            Self::ItIt => 0x0410,
+            Self::ThTh => 0x041E,
+            Self::FaIr => 0x0429,
+            Self::PlPl => 0x0415,
+            Self::UkUa => 0x0422,
+            Self::NlNl => 0x0413,
+            Self::MsMy => 0x043E,
+            Self::FilPh => 0x0464,
+            Self::RoRo => 0x0418,
+            Self::CsCz => 0x0405,
+            Self::ElGr => 0x0408,
+            Self::SvSe => 0x041D,
+            Self::HuHu => 0x040E,
+            Self::HeIl => 0x040D,
+            Self::DaDk => 0x0406,
         }
+    }
+
+    /// Whether this locale uses right-to-left script direction.
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::ArSa | Self::UrPk | Self::FaIr | Self::HeIl)
+    }
+
+    /// Whether this locale prefers year-first date order (`yyyy/m/d` or `yyyy-mm-dd`).
+    pub const fn is_ymd_date(self) -> bool {
+        matches!(
+            self,
+            Self::ZhCn | Self::ZhTw | Self::JaJp | Self::KoKr | Self::FaIr | Self::SvSe | Self::HuHu
+        )
+    }
+
+    /// Whether this locale prefers day-first date order (`dd/mm/yyyy` or `dd.mm.yyyy`).
+    pub const fn is_dmy_date(self) -> bool {
+        !self.is_ymd_date() && !matches!(self, Self::EnUs | Self::FilPh)
     }
 
     /// Number separator culture for this locale.
@@ -89,15 +323,80 @@ impl LocaleId {
             Self::ViVn => NumberCulture::VI_VN_PINNED,
             Self::EnUs => NumberCulture::EN_US,
             Self::ZhCn => NumberCulture::ZH_CN,
+            Self::EsEs
+            | Self::PtBr
+            | Self::IdId
+            | Self::DeDe
+            | Self::TrTr
+            | Self::ItIt
+            | Self::NlNl
+            | Self::RoRo
+            | Self::ElGr
+            | Self::DaDk => NumberCulture {
+                decimal_sep: ',',
+                group_sep: '.',
+                list_sep: ';',
+                locale: self,
+            },
+            Self::FrFr
+            | Self::RuRu
+            | Self::PlPl
+            | Self::UkUa
+            | Self::CsCz
+            | Self::SvSe
+            | Self::HuHu => NumberCulture {
+                decimal_sep: ',',
+                group_sep: ' ',
+                list_sep: ';',
+                locale: self,
+            },
+            Self::ZhTw
+            | Self::HiIn
+            | Self::ArSa
+            | Self::BnBd
+            | Self::UrPk
+            | Self::JaJp
+            | Self::KoKr
+            | Self::ThTh
+            | Self::FaIr
+            | Self::MsMy
+            | Self::FilPh
+            | Self::HeIl => NumberCulture {
+                decimal_sep: '.',
+                group_sep: ',',
+                list_sep: ',',
+                locale: self,
+            },
         }
     }
 
-    /// Default currency symbol (`"₫"`, `"$"`, or `"¥"`).
+    /// Default currency symbol.
     pub const fn currency_symbol(self) -> &'static str {
         match self {
             Self::ViVn => "₫",
             Self::EnUs => "$",
-            Self::ZhCn => "¥",
+            Self::ZhCn | Self::JaJp => "¥",
+            Self::ZhTw => "NT$",
+            Self::EsEs | Self::FrFr | Self::DeDe | Self::ItIt | Self::NlNl | Self::ElGr => "€",
+            Self::HiIn => "₹",
+            Self::ArSa | Self::FaIr => "﷼",
+            Self::BnBd => "৳",
+            Self::PtBr => "R$",
+            Self::RuRu => "₽",
+            Self::UrPk => "Rs",
+            Self::IdId => "Rp",
+            Self::TrTr => "₺",
+            Self::KoKr => "₩",
+            Self::ThTh => "฿",
+            Self::PlPl => "zł",
+            Self::UkUa => "₴",
+            Self::MsMy => "RM",
+            Self::FilPh => "₱",
+            Self::RoRo => "lei",
+            Self::CsCz => "Kč",
+            Self::SvSe | Self::DaDk => "kr",
+            Self::HuHu => "Ft",
+            Self::HeIl => "₪",
         }
     }
 
@@ -107,33 +406,99 @@ impl LocaleId {
             Self::ViVn => "#,##0\\ \"₫\"",
             Self::EnUs => "\"$\"#,##0.00",
             Self::ZhCn => "\"¥\"#,##0.00",
+            Self::ZhTw => "\"NT$\"#,##0",
+            Self::JaJp => "\"¥\"#,##0",
+            Self::KoKr => "\"₩\"#,##0",
+            Self::HiIn => "\"₹\"#,##0.00",
+            Self::BnBd => "\"৳\"#,##0.00",
+            Self::PtBr => "\"R$\"#,##0.00",
+            Self::IdId => "\"Rp\"#,##0",
+            Self::ThTh => "\"฿\"#,##0.00",
+            Self::MsMy => "\"RM\"#,##0.00",
+            Self::FilPh => "\"₱\"#,##0.00",
+            Self::HeIl => "\"₪\"#,##0.00",
+            Self::UrPk => "\"Rs\"#,##0.00",
+            Self::ArSa | Self::FaIr => "#,##0.00\\ \"﷼\"",
+            Self::EsEs | Self::FrFr | Self::DeDe | Self::ItIt | Self::NlNl | Self::ElGr => {
+                "#,##0.00\\ \"€\""
+            }
+            Self::RuRu => "#,##0.00\\ \"₽\"",
+            Self::TrTr => "\"₺\"#,##0.00",
+            Self::PlPl => "#,##0.00\\ \"zł\"",
+            Self::UkUa => "#,##0.00\\ \"₴\"",
+            Self::RoRo => "#,##0.00\\ \"lei\"",
+            Self::CsCz => "#,##0.00\\ \"Kč\"",
+            Self::SvSe | Self::DaDk => "#,##0.00\\ \"kr\"",
+            Self::HuHu => "#,##0\\ \"Ft\"",
         }
     }
 
     /// Default Excel short date SSF format string.
     pub const fn short_date_format(self) -> &'static str {
         match self {
-            Self::ViVn => "dd/mm/yyyy",
-            Self::EnUs => "mm/dd/yyyy",
-            Self::ZhCn => "yyyy/m/d",
+            Self::EnUs | Self::FilPh => "mm/dd/yyyy",
+            Self::ZhCn | Self::ZhTw | Self::JaJp | Self::FaIr => "yyyy/m/d",
+            Self::KoKr | Self::SvSe => "yyyy-mm-dd",
+            Self::HuHu => "yyyy.mm.dd",
+            Self::RuRu | Self::DeDe | Self::TrTr | Self::PlPl | Self::UkUa | Self::RoRo
+            | Self::CsCz => "dd.mm.yyyy",
+            Self::NlNl | Self::DaDk => "dd-mm-yyyy",
+            Self::ViVn | Self::EsEs | Self::HiIn | Self::ArSa | Self::FrFr | Self::BnBd
+            | Self::PtBr | Self::UrPk | Self::IdId | Self::ItIt | Self::ThTh | Self::MsMy
+            | Self::ElGr | Self::HeIl => "dd/mm/yyyy",
         }
     }
 
     /// Default Excel short date + time SSF format string.
     pub const fn short_datetime_format(self) -> &'static str {
         match self {
-            Self::ViVn => "dd/mm/yyyy h:mm",
-            Self::EnUs => "mm/dd/yyyy h:mm",
-            Self::ZhCn => "yyyy/m/d h:mm",
+            Self::EnUs | Self::FilPh => "mm/dd/yyyy h:mm",
+            Self::ZhCn | Self::ZhTw | Self::JaJp | Self::FaIr => "yyyy/m/d h:mm",
+            Self::KoKr | Self::SvSe => "yyyy-mm-dd h:mm",
+            Self::HuHu => "yyyy.mm.dd h:mm",
+            Self::RuRu | Self::DeDe | Self::TrTr | Self::PlPl | Self::UkUa | Self::RoRo
+            | Self::CsCz => "dd.mm.yyyy h:mm",
+            Self::NlNl | Self::DaDk => "dd-mm-yyyy h:mm",
+            Self::ViVn | Self::EsEs | Self::HiIn | Self::ArSa | Self::FrFr | Self::BnBd
+            | Self::PtBr | Self::UrPk | Self::IdId | Self::ItIt | Self::ThTh | Self::MsMy
+            | Self::ElGr | Self::HeIl => "dd/mm/yyyy h:mm",
         }
     }
 
-    /// Prefix used when generating default worksheet names (`"Trang tính "`, `"Sheet"`, `"工作表"`).
+    /// Prefix used when generating default worksheet names.
     pub const fn default_sheet_prefix(self) -> &'static str {
         match self {
             Self::ViVn => "Trang tính ",
-            Self::EnUs => "Sheet",
+            Self::EnUs | Self::FilPh => "Sheet",
             Self::ZhCn => "工作表",
+            Self::ZhTw => "工作表",
+            Self::EsEs => "Hoja",
+            Self::HiIn => "शीट",
+            Self::ArSa => "ورقة",
+            Self::FrFr => "Feuille",
+            Self::BnBd => "শিট",
+            Self::PtBr => "Planilha",
+            Self::RuRu => "Лист",
+            Self::UrPk => "شیٹ",
+            Self::IdId => "Lembar",
+            Self::DeDe => "Blatt",
+            Self::JaJp => "シート",
+            Self::TrTr => "Sayfa",
+            Self::KoKr => "시트",
+            Self::ItIt => "Foglio",
+            Self::ThTh => "แผ่นงาน",
+            Self::FaIr => "برگه",
+            Self::PlPl => "Arkusz",
+            Self::UkUa => "Аркуш",
+            Self::NlNl => "Blad",
+            Self::MsMy => "Helaian",
+            Self::RoRo => "Foaie",
+            Self::CsCz => "List",
+            Self::ElGr => "Φύλλο",
+            Self::SvSe => "Blad",
+            Self::HuHu => "Munka",
+            Self::HeIl => "גיליון",
+            Self::DaDk => "Ark",
         }
     }
 }

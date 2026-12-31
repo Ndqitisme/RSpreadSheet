@@ -173,6 +173,7 @@ test('C1, C2, C3: Decimal stepping preserves Date/Currency/Accounting, Font Size
   let el = null;
   try {
     el = dom.makeEl(backend);
+    el.setAttribute('locale', 'vi-VN');
     el.connectedCallback();
     const toolbar = el.shadowRoot.querySelector('.rs-toolbar');
 

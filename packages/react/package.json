@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/react",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "React 18/19 SSR-safe wrapper component (<RSpreadsheet />) and hooks for the <r-spreadsheet> Web Component.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

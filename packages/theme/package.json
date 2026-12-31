@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/theme",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Design tokens, WCAG 2.1 warm-stone palettes, ARGB u32 converters, peer presence colors, and self-hosted Lucide SVG icons for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

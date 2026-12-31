@@ -484,12 +484,8 @@ fn culture_for_locale_id(locale_id: &str) -> NumberCulture {
 }
 
 #[inline]
-fn default_first_sheet_name(locale_id: &str) -> &'static str {
-    match LocaleId::from_locale_tag_lossy(locale_id) {
-        LocaleId::ViVn => "Trang tính 1",
-        LocaleId::ZhCn => "工作表1",
-        LocaleId::EnUs => "Sheet1",
-    }
+fn default_first_sheet_name(locale_id: &str) -> String {
+    format!("{}1", LocaleId::from_locale_tag_lossy(locale_id).default_sheet_prefix())
 }
 
 #[inline]

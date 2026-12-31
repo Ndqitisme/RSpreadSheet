@@ -19,6 +19,8 @@ import {
   type IconName,
 } from '@rspreadsheet/theme';
 import type { SupportedLocaleId } from './clipboard.js';
+import { getLoadedLocalePack } from './locales/loader.js';
+import { normalizeSupportedLocale } from './locales/registry.js';
 import {
   BUILTIN_FORMULA_CATALOG,
   extractFormulaFunctionPrefix,
@@ -106,6 +108,9 @@ export interface ChromeMessages {
   readonly btnFillRight: string;
   readonly btnHideSheet: string;
   readonly shareShort: string;
+  readonly language: string;
+  readonly languageSearchPlaceholder: string;
+  readonly noLanguageMatch: string;
   readonly toggleTheme: string;
   readonly nameBoxLabel: string;
   readonly cellEditorLabel: string;
@@ -489,6 +494,9 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   btnFillRight: 'Điền sang phải',
   btnHideSheet: 'Ẩn trang',
   shareShort: 'Chia sẻ',
+  language: 'Ngôn ngữ',
+  languageSearchPlaceholder: 'Tìm ngôn ngữ...',
+  noLanguageMatch: 'Không tìm thấy ngôn ngữ phù hợp',
   toggleTheme: 'Chuyển giao diện Sáng / Tối',
   nameBoxLabel: 'Địa chỉ vùng chọn',
   cellEditorLabel: 'Trình chỉnh sửa ô bảng tính',
@@ -908,6 +916,9 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   btnFillRight: 'Fill Right',
   btnHideSheet: 'Hide Sheet',
   shareShort: 'Share',
+  language: 'Language',
+  languageSearchPlaceholder: 'Search language...',
+  noLanguageMatch: 'No matching language',
   toggleTheme: 'Switch Light / Dark Theme',
   nameBoxLabel: 'Selection Address',
   cellEditorLabel: 'Spreadsheet Cell Editor',
@@ -1328,6 +1339,9 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   btnFillRight: '向右填充',
   btnHideSheet: '隐藏工作表',
   shareShort: '共享',
+  language: '语言',
+  languageSearchPlaceholder: '搜索语言...',
+  noLanguageMatch: '未找到匹配的语言',
   toggleTheme: '切换浅色 / 深色主题',
   nameBoxLabel: '选区地址',
   cellEditorLabel: '电子表格单元格编辑器',
@@ -1736,11 +1750,21 @@ export function formatUnsupportedContentItems(
   return items;
 }
 
+const MERGED_CHROME_MESSAGES_CACHE = new WeakMap<object, ChromeMessages>();
+
 export function getChromeMessages(localeId: SupportedLocaleId): ChromeMessages {
-  const low = localeId.toLowerCase();
-  if (low.startsWith('vi')) return VI_VN_MESSAGES;
-  if (low.startsWith('zh')) return ZH_CN_MESSAGES;
-  return EN_US_MESSAGES;
+  const code = normalizeSupportedLocale(localeId);
+  if (code === 'vi-VN') return VI_VN_MESSAGES;
+  if (code === 'zh-CN') return ZH_CN_MESSAGES;
+  if (code === 'en-US') return EN_US_MESSAGES;
+  const pack = getLoadedLocalePack(code);
+  if (!pack) return EN_US_MESSAGES;
+  let merged = MERGED_CHROME_MESSAGES_CACHE.get(pack);
+  if (!merged) {
+    merged = Object.freeze({ ...EN_US_MESSAGES, ...pack.messages });
+    MERGED_CHROME_MESSAGES_CACHE.set(pack, merged);
+  }
+  return merged;
 }
 
 /**
@@ -2116,9 +2140,9 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-ribbon-bar {
-  /* The side columns share what the tabs leave, so the tabs sit in the middle of the window. */
+  /* Side columns hold QAT and right cluster without wrapping while keeping tabs centered on wide windows. */
   display: grid;
-  grid-template-columns: 1fr minmax(0, auto) 1fr;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
   align-items: center;
   gap: 12px;
   height: 38px;
@@ -2160,6 +2184,8 @@ export function buildSpreadsheetShadowCss(): string {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--rs-text-primary);
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .rs-qat-sep {
@@ -2264,6 +2290,141 @@ export function buildSpreadsheetShadowCss(): string {
   justify-self: end;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.rs-btn.rs-ribbon-locale-btn {
+  height: 28px;
+  padding: 0 9px 0 8px;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--rs-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  flex: 0 0 auto;
+}
+
+.rs-ribbon-locale-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rs-text-secondary);
+  flex: 0 0 auto;
+}
+
+.rs-btn.rs-ribbon-locale-btn:hover .rs-ribbon-locale-icon,
+.rs-btn.rs-ribbon-locale-btn[aria-expanded="true"] .rs-ribbon-locale-icon {
+  color: var(--rs-accent-text);
+}
+
+.rs-ribbon-locale-label {
+  display: inline-block;
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-locale-popover {
+  width: 248px;
+  max-width: calc(100vw - 16px);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rs-locale-search {
+  width: 100%;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.rs-locale-list {
+  max-height: min(320px, 56vh);
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  scrollbar-width: thin;
+}
+
+.rs-locale-item {
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--rs-radius-sm, 6px);
+  background: transparent;
+  color: var(--rs-text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rs-locale-item:hover,
+.rs-locale-item:focus-visible {
+  background: var(--rs-bg-hover);
+  outline: none;
+}
+
+.rs-locale-item[aria-checked="true"] {
+  background: var(--rs-accent-soft);
+  color: var(--rs-accent-text);
+  font-weight: 600;
+}
+
+.rs-locale-item-names {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rs-locale-native {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-locale-en {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--rs-text-secondary);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.rs-locale-item[aria-checked="true"] .rs-locale-en {
+  color: var(--rs-accent-text);
+  opacity: 0.85;
+}
+
+.rs-locale-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: var(--rs-accent-text);
+}
+
+.rs-locale-empty {
+  padding: 12px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--rs-text-secondary);
 }
 
 .rs-btn.rs-ribbon-share {
@@ -2638,6 +2799,15 @@ export function buildSpreadsheetShadowCss(): string {
 .rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-tab::after {
   left: 10px;
   right: 10px;
+}
+
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-locale-btn {
+  padding: 0 7px 0 6px;
+  gap: 4px;
+}
+
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-locale-label {
+  max-width: 82px;
 }
 
 .rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-share {

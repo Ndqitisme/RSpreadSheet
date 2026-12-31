@@ -17,6 +17,7 @@ async function withSheet(localeId, cells, use) {
   const backend = new WasmBackendAdapter({ localeId, wasmModule: await wasmModule });
   await backend.init();
   const el = dom.makeEl(backend);
+  el.setAttribute('locale', localeId);
   try {
     el.connectedCallback();
     cells.forEach((row, r) => row.forEach((text, c) => backend.setCellInput(0, r, c, text)));

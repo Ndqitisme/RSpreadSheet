@@ -137,7 +137,7 @@ export type WasmBinaryInput =
   | WebAssembly.Module;
 
 export interface ViewerOptions {
-  /** UI and number/date formatting locale (default: `'vi-VN'`). */
+  /** UI and number/date formatting locale (defaults to browser language, falling back to `'en-US'`). */
   readonly locale?: ViewerLocale;
   /** Light or Dark color theme (default: `'light'`). */
   readonly theme?: ViewerTheme;
@@ -179,7 +179,7 @@ export interface ViewerInstance {
   load(source: ViewerSource): Promise<ViewerReadyPayload>;
   /** Alias of `load(source)` for drop-in `jsPreviewExcel.init(el).preview(src)` compatibility. */
   preview(source: ViewerSource): Promise<ViewerReadyPayload>;
-  /** Switches UI and number/date display locale (`'vi-VN'`, `'en-US'`, `'zh-CN'`). */
+  /** Switches UI and number/date display locale across the 32 supported locales. */
   setLocale(locale: ViewerLocale): void;
   /** Switches between `'light'` and `'dark'` themes. */
   setTheme(theme: ViewerTheme): void;

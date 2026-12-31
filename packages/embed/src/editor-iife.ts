@@ -7,7 +7,7 @@
  */
 
 import * as wasmPkg from '../../wasm/dist/pkg/rspreadsheet_wasm.js';
-import { setExtrasLoader, type Extras } from '@rspreadsheet/core';
+import { setExtrasLoader, setLocaleLoader, type Extras, type LocalePack } from '@rspreadsheet/core';
 import { captureCurrentScriptBaseUrl, dynamicImportRuntime } from '@rspreadsheet/viewer/wasm-utils';
 import {
   initEditorWasm,
@@ -25,7 +25,17 @@ setDefaultEditorAssetBaseUrl(captureCurrentScriptBaseUrl(/rspreadsheet[-_]?edito
 registerEditorPkgLoader(() => Promise.resolve(wasmPkg));
 
 declare const __RS_EXTRAS_JS__: string;
+declare const __RS_LOCALE_FILES__: Readonly<Record<string, string>>;
 setExtrasLoader(() => dynamicImportRuntime([resolveEditorAssetBaseUrl(), __RS_EXTRAS_JS__]) as Promise<Extras>);
+setLocaleLoader(async (code) => {
+  const relFile = __RS_LOCALE_FILES__[code];
+  if (!relFile) return null;
+  const mod = (await dynamicImportRuntime([resolveEditorAssetBaseUrl(), relFile])) as {
+    readonly default?: LocalePack;
+    readonly LOCALE_PACK?: LocalePack;
+  };
+  return mod.default ?? mod.LOCALE_PACK ?? null;
+});
 
 const api = {
   init,

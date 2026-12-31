@@ -443,6 +443,13 @@ function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = nul
           args.kind === 'dynamic-import' ? { path: '@rspreadsheet/extras', namespace: 'rs-iife-no-extras' } : null,
         );
         build.onLoad({ filter: /.*/, namespace: 'rs-iife-no-extras' }, () => ({ contents: 'export {}', loader: 'js' }));
+        // The 29 extra locale packs load on demand via `setLocaleLoader` in `editor-iife.ts` so startup stays <= 2.2 MiB.
+        build.onLoad({ filter: /[\\/]packages[\\/]core[\\/]dist[\\/]locales[\\/]loader\.js$/ }, (args) => {
+          const src = fs
+            .readFileSync(args.path, 'utf8')
+            .replace(/import\(`\.\/packs\/\$\{code\.toLowerCase\(\)\}\.js`\)/g, 'Promise.resolve({})');
+          return { contents: src, loader: 'js' };
+        });
         build.onResolve({ filter: /^\.\/smart-data-ops\.js$/ }, (args) => {
           if (args.importer && /[\\/]packages[\\/]core[\\/](src|dist)[\\/]/.test(args.importer)) {
             return { path: args.path, namespace: 'rs-iife-wasm-smart-stub' };
@@ -718,6 +725,32 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
   const extrasName = `rspreadsheet-editor-extras.${shortHash(extrasBuf)}.js`;
   fs.writeFileSync(path.join(EMBED_DIST_DIR, extrasName), extrasBuf);
 
+  const localeFilesMap = {};
+  const localeRuntimeFiles = [];
+  const packsDir = path.join(REPO_ROOT, 'packages', 'core', 'dist', 'locales', 'packs');
+  if (fs.existsSync(packsDir)) {
+    const outLocalesDir = path.join(EMBED_DIST_DIR, 'locales');
+    fs.mkdirSync(outLocalesDir, { recursive: true });
+    for (const file of fs.readdirSync(packsDir).filter((f) => f.endsWith('.js')).sort()) {
+      const packBuilt = await esbuild.build({
+        ...common,
+        entryPoints: [path.join(packsDir, file)],
+        write: false,
+        format: 'esm',
+        platform: 'browser',
+      });
+      const packBuf = Buffer.from(packBuilt.outputFiles[0].contents);
+      const base = file.replace(/\.js$/, '');
+      const packName = `locales/rspreadsheet-locale-${base}.${shortHash(packBuf)}.js`;
+      fs.writeFileSync(path.join(EMBED_DIST_DIR, packName), packBuf);
+      const codeMatch = packBuf.toString('utf8').match(/code:"([^"]+)"/);
+      if (codeMatch) {
+        localeFilesMap[codeMatch[1]] = packName;
+      }
+      localeRuntimeFiles.push(packName);
+    }
+  }
+
   const editorIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-editor.iife.js');
   await esbuild.build({
     ...common,
@@ -732,6 +765,7 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
       __RS_EDITOR_WASM_RAW__: JSON.stringify(editorWasm.rawName),
       __RS_XLS_LOADER_JS__: JSON.stringify(xlsLoaderName),
       __RS_EXTRAS_JS__: JSON.stringify(extrasName),
+      __RS_LOCALE_FILES__: JSON.stringify(localeFilesMap),
     },
     plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
   });
@@ -746,12 +780,24 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
     }
   }
 
-  return { xlsLoaderBuf, xlsLoaderName, fullLoaderName, chartsBuf, chartsName, extrasBuf, extrasName, viewerIifePath, editorIifePath };
+  return {
+    xlsLoaderBuf,
+    xlsLoaderName,
+    fullLoaderName,
+    chartsBuf,
+    chartsName,
+    extrasBuf,
+    extrasName,
+    localeFilesMap,
+    localeRuntimeFiles,
+    viewerIifePath,
+    editorIifePath,
+  };
 }
 
 function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
   const { viewerWasm, editorWasm, xlsWasm } = wasms;
-  const { xlsLoaderName, fullLoaderName, chartsName, extrasName } = loaders;
+  const { xlsLoaderName, fullLoaderName, chartsName, extrasName, localeRuntimeFiles = [] } = loaders;
   const runtimeFiles = [
     'rspreadsheet-viewer.iife.js',
     'rspreadsheet-editor.iife.js',
@@ -765,6 +811,7 @@ function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
     fullLoaderName,
     chartsName,
     extrasName,
+    ...localeRuntimeFiles,
   ];
 
   for (const lic of ['LICENSE-MIT', 'LICENSE-APACHE']) {
@@ -869,7 +916,9 @@ function mirrorDeploymentArtifact(buildResult) {
   fs.rmSync(ARTIFACT_OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(ARTIFACT_OUT_DIR, { recursive: true });
   for (const name of buildResult.runtimeFiles) {
-    fs.copyFileSync(path.join(EMBED_DIST_DIR, name), path.join(ARTIFACT_OUT_DIR, name));
+    const dest = path.join(ARTIFACT_OUT_DIR, name);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(path.join(EMBED_DIST_DIR, name), dest);
   }
   assertNoMapFiles(ARTIFACT_OUT_DIR);
 

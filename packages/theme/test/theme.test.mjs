@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  BRAND_LOGO_SMALL_SVG,
   BRAND_LOGO_SVG,
   DARK_CANVAS_TOKENS,
   ICONS,
@@ -331,6 +332,7 @@ test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG
     'download',
     'upload',
     'share-lan',
+    'globe',
     'sun',
     'moon',
     'plus',
@@ -395,8 +397,8 @@ test('All 52 required Lucide SVG icons exist with valid path syntax and safe SVG
     'border-top-double-bottom',
   ];
 
-  assert.equal(requiredIcons.length, 93);
-  assert.equal(ICON_NAMES.length, 93);
+  assert.equal(requiredIcons.length, 94);
+  assert.equal(ICON_NAMES.length, 94);
 
   for (const name of requiredIcons) {
     assert.equal(hasIcon(name), true, `Missing required icon "${name}"`);
@@ -518,27 +520,34 @@ test('Regression #7 & #10: @rspreadsheet/theme package metadata, licenses, sideE
   );
 });
 
-test('BRAND_LOGO_SVG and renderBrandLogoSvg export self-contained Rust-R spreadsheet emblem', () => {
-  assert.ok(BRAND_LOGO_SVG.startsWith('<svg ') && BRAND_LOGO_SVG.endsWith('</svg>'));
-  assert.ok(BRAND_LOGO_SVG.includes('viewBox="0 0 64 64"'));
-  assert.ok(BRAND_LOGO_SVG.includes('#C2410C'), 'Brand emblem must use Warm Rust primary accent');
-  assert.ok(BRAND_LOGO_SVG.includes('#FFFDFB'), 'Brand emblem must render high-contrast geometric R');
-  assert.ok(
-    wcagContrastRatio('#FFFDFB', '#C2410C') >= 4.5,
-    'Brand emblem R ink contrast on Warm Rust primary must be >= 4.5:1',
-  );
-  assert.ok(
-    wcagContrastRatio('#C2410C', LIGHT_CANVAS_TOKENS.headerBg) >= 3.0,
-    'Brand emblem must maintain >= 3:1 contrast on Light header',
-  );
-  assert.ok(
-    wcagContrastRatio('#E25D2E', DARK_CANVAS_TOKENS.headerBg) >= 3.0,
-    'Brand emblem must maintain >= 3:1 contrast on Dark header',
-  );
+test('the brand logo is self-contained, readable on light and dark, and the same in every copy', () => {
+  for (const svg of [BRAND_LOGO_SVG, BRAND_LOGO_SMALL_SVG]) {
+    assert.ok(svg.startsWith('<svg ') && svg.endsWith('</svg>'));
+    assert.ok(svg.includes('viewBox="0 0 1024 1024"'));
+    assert.ok(!svg.includes(' id="'), 'no ids: a page can hold the logo several times');
+    assert.ok(svg.length < 2400, 'the logo stays small enough to inline');
+    for (const color of ['#E74722', '#FE7430', '#07B1D0', '#162133', '#0F1629', '#fff']) {
+      assert.ok(svg.includes(`"${color}"`), `the logo keeps its ${color}`);
+    }
+  }
+  assert.ok(wcagContrastRatio('#FFFFFF', '#0F1629') >= 4.5, 'the R on its outline');
+  assert.ok(wcagContrastRatio('#162133', LIGHT_CANVAS_TOKENS.headerBg) >= 3.0, 'the sheet on a light header');
+  assert.ok(wcagContrastRatio('#E74722', DARK_CANVAS_TOKENS.headerBg) >= 3.0, 'the red on a dark header');
+  assert.ok(wcagContrastRatio('#07B1D0', DARK_CANVAS_TOKENS.headerBg) >= 3.0, 'the cyan on a dark header');
+
+  const desktopUi = path.join(pkgRoot, '../../apps/desktop/ui');
+  assert.equal(fs.readFileSync(path.join(desktopUi, 'favicon.svg'), 'utf8').trim(), BRAND_LOGO_SMALL_SVG);
+  const paths = (svg) => [...svg.matchAll(/ d="([^"]+)"/g)].map((m) => m[1]);
+  const html = fs.readFileSync(path.join(desktopUi, 'index.html'), 'utf8');
+  for (const d of paths(BRAND_LOGO_SMALL_SVG)) {
+    assert.equal(html.split(d).length - 1, 2, 'the desktop top bar and About dialog show this logo');
+  }
 
   const defaultSvg = renderBrandLogoSvg();
   assert.ok(defaultSvg.includes('width="28" height="28"'));
   assert.ok(defaultSvg.includes('aria-hidden="true"'));
+  assert.deepEqual(paths(renderBrandLogoSvg(31)), paths(BRAND_LOGO_SMALL_SVG));
+  assert.deepEqual(paths(renderBrandLogoSvg(32)), paths(BRAND_LOGO_SVG));
 
   const sizedSvg = renderBrandLogoSvg(32, {
     className: 'rs-logo "brand"',

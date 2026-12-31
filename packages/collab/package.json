@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/collab",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Local-First LAN WebSocket collaboration client, RSWS v1 binary protocol codec, and IndexedDB/Memory offline op store for RSpreadsheet.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

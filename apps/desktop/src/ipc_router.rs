@@ -724,7 +724,7 @@ impl IpcRouter {
             docs,
             lan: DesktopLanShare::new(),
             ui_theme: ActiveUiTheme::Light,
-            ui_locale: "vi-VN".to_string(),
+            ui_locale: crate::win_webview2::detect_system_locale().to_string(),
             lan_ui,
             use_shared_buffer_transport,
             async_file_open: false,
@@ -1192,6 +1192,8 @@ impl IpcRouter {
                         "webview2UserDataDir": self.docs.webview2_user_data_dir().to_string_lossy(),
                         "recoveryDir": self.docs.recovery_dir().to_string_lossy(),
                         "theme": self.ui_theme,
+                        "locale": self.ui_locale,
+                        "systemLocale": crate::win_webview2::detect_system_locale(),
                         "sharedBufferEnabled": self.use_shared_buffer_transport,
                         "ipcToken": self.ipc_token,
                         "tabs": self.docs.list_tabs(),
@@ -1211,15 +1213,14 @@ impl IpcRouter {
                     .params
                     .get("locale")
                     .and_then(Value::as_str)
-                    .unwrap_or("vi-VN")
-                    .trim()
-                    .to_ascii_lowercase();
-                let normalized = if raw.starts_with("zh") {
-                    "zh-CN"
-                } else if raw.starts_with("en") {
-                    "en-US"
+                    .unwrap_or("")
+                    .trim();
+                let normalized = if raw.is_empty() {
+                    crate::win_webview2::detect_system_locale()
                 } else {
-                    "vi-VN"
+                    rspreadsheet_locale::LocaleId::from_locale_tag(raw)
+                        .unwrap_or(rspreadsheet_locale::LocaleId::EnUs)
+                        .tag()
                 };
                 self.ui_locale = normalized.to_string();
                 IpcDispatchOutcome::respond(IpcResponse::ok(

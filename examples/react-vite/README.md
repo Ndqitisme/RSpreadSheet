@@ -33,7 +33,7 @@ pnpm --filter rspreadsheet-example-react-vite run bundle
 
 ### Dùng độc lập ngoài monorepo
 
-Chép thư mục này ra ngoài, thay các mục `"workspace:*"` trong `package.json` bằng `"^0.1.1"`, sau đó chạy:
+Chép thư mục này ra ngoài, thay các mục `"workspace:*"` trong `package.json` bằng `"^0.1.2"`, sau đó chạy:
 
 ```bash
 npm install

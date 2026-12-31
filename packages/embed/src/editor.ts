@@ -17,7 +17,9 @@ import {
   getChromeMessages,
   isOle2MagicBytes,
   isZipMagicBytes,
+  normalizeSupportedLocale,
   normalizeUnsupportedContentReport,
+  resolveInitialLocale,
   type SupportedLocaleId,
   type UnsupportedContentReport,
 } from '@rspreadsheet/core';
@@ -77,10 +79,7 @@ export function isSaveCancelled(err: unknown): err is SaveCancelledError {
 }
 
 function normalizeLocaleId(raw?: EditorLocale): SupportedLocaleId {
-  const s = String(raw || 'vi-VN').trim().toLowerCase();
-  if (s.startsWith('zh')) return 'zh-CN';
-  if (s.startsWith('en')) return 'en-US';
-  return 'vi-VN';
+  return resolveInitialLocale(raw);
 }
 
 function normalizeTheme(raw?: EditorTheme): EditorTheme {
@@ -507,6 +506,15 @@ export function init(
 
   el.backend = backend;
 
+  const onLocaleChange = (ev: Event): void => {
+    if (destroyed) return;
+    const detail = (ev as CustomEvent<{ locale?: string } | undefined>).detail;
+    if (detail?.locale) {
+      locale = normalizeSupportedLocale(detail.locale);
+    }
+  };
+  el.addEventListener('rs-locale-change', onLocaleChange);
+
   const onCellChange = (ev: Event): void => {
     if (destroyed) return;
     const detail = (
@@ -890,7 +898,7 @@ export function init(
         ? EMPTY_UNSUPPORTED_CONTENT_REPORT
         : (el.getUnsupportedContent?.() ?? EMPTY_UNSUPPORTED_CONTENT_REPORT),
     setLocale: (next: EditorLocale) => {
-      locale = normalizeLocaleId(next);
+      locale = normalizeSupportedLocale(next);
       if (!destroyed) {
         el.setAttribute('locale', locale);
       }
@@ -928,6 +936,7 @@ export function init(
         resolveDestroy();
       }
       destroyWaiters.clear();
+      el.removeEventListener('rs-locale-change', onLocaleChange);
       el.removeEventListener('rs-cell-change', onCellChange);
       el.removeEventListener('rs-sheet-change', onSheetChange);
       el.removeEventListener('rs-view-change', onViewChange);

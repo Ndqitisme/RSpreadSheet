@@ -3173,7 +3173,7 @@ test('P1/P2 DOM: updateStatusBar preserves Zoom <select> node, renderSheetTabs d
     // Construct controller + internal fields cleanly via a minimal subclass bound to MiniHost methods
     const el = new (class TestEl extends RSpreadsheetElement {})();
     el.ownerDocument = globalThis.document;
-    el.attrs = new Map();
+    el.attrs = new Map([['locale', 'vi-VN']]);
     el.listeners = new Map();
     el.shadowRoot = null;
     el.attachShadow = MiniHost.prototype.attachShadow;
@@ -3741,7 +3741,7 @@ test('R2 P1 #26-1, #26-4, #24-8 & #26-2 DOM: hide-app-actions, flat, cancelable 
   function makeEl() {
     const el = new (class TestEl extends RSpreadsheetElement {})();
     el.ownerDocument = globalThis.document;
-    el.attrs = new Map();
+    el.attrs = new Map([['locale', 'vi-VN']]);
     el.listeners = new Map();
     el.shadowRoot = null;
     el.attachShadow = MiniHost.prototype.attachShadow;
@@ -4834,7 +4834,7 @@ test('R3 #49: <r-spreadsheet> Name Box & Formula Bar sync immediately on pre-pop
   try {
     const el = new (class TestEl extends RSpreadsheetElement {})();
     el.ownerDocument = globalThis.document;
-    el.attrs = new Map();
+    el.attrs = new Map([['locale', 'vi-VN']]);
     el.listeners = new Map();
     el.shadowRoot = null;
     el.attachShadow = MiniHost.prototype.attachShadow;
@@ -5303,7 +5303,7 @@ function installPhase2DomMock(options = {}) {
   const mountElement = (setup) => {
     const el = new (class TestPhase2El extends RSpreadsheetElement {})();
     el.ownerDocument = globalThis.document;
-    el.attrs = new Map();
+    el.attrs = new Map([['locale', 'vi-VN']]);
     el.listeners = new Map();
     el.shadowRoot = null;
     el.attachShadow = Phase2Host.prototype.attachShadow;
@@ -7188,10 +7188,10 @@ test('Phase 4 Part D1: Viewer-only mode (<r-spreadsheet viewer> & mode="viewer")
   }
 });
 
-test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggregates, 506 formulas, clipboard, ARIA & features (default remains vi-VN)', () => {
-  // 1. Default locale MUST remain vi-VN
+test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggregates, 506 formulas, clipboard, ARIA & features (default falls back to en-US)', () => {
+  // 1. Default locale without browser navigator MUST fall back to en-US
   const defaultCtrl = new RSpreadsheetController();
-  assert.equal(defaultCtrl.locale, 'vi-VN');
+  assert.equal(defaultCtrl.locale, 'en-US');
   assert.equal(getChromeMessages('vi-VN'), VI_VN_MESSAGES);
   assert.equal(getChromeMessages('zh-CN'), ZH_CN_MESSAGES);
   assert.equal(getChromeMessages('zh-Hans'), ZH_CN_MESSAGES);

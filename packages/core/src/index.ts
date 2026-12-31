@@ -383,3 +383,25 @@ export {
   type WorkbookTemplateSpec,
 } from './templates.js';
 export { setExtrasLoader, type Extras } from './lazy-extras.js';
+export {
+  DEFAULT_FALLBACK_LOCALE,
+  SUPPORTED_LOCALES,
+  detectBrowserLocale,
+  getLocaleMetadata,
+  getLocaleNativeName,
+  isRtlLocale,
+  matchSupportedLocale,
+  normalizeSupportedLocale,
+  resolveInitialLocale,
+  type LocaleMetadata,
+  type SupportedLocaleCode,
+} from './locales/registry.js';
+export {
+  getLoadedLocalePack,
+  isLocalePackLoaded,
+  loadLocalePack,
+  registerLocalePack,
+  setLocaleLoader,
+  type LocalePack,
+  type LocalePackLoader,
+} from './locales/loader.js';

@@ -1,6 +1,6 @@
 {
   "name": "@rspreadsheet/sdk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "High-level headless TypeScript/JavaScript spreadsheet SDK for Node.js and browsers built on @rspreadsheet/wasm.",
   "license": "MIT OR Apache-2.0",
   "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",

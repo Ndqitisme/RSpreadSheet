@@ -17,21 +17,21 @@ internal static class RSpreadsheetLocalizedStrings
     {
         if (string.IsNullOrWhiteSpace(culture))
         {
-            return UiLocale.Vi;
+            return UiLocale.En;
         }
 
         string lower = culture.Trim().ToLowerInvariant();
+        if (lower.StartsWith("vi", StringComparison.Ordinal))
+        {
+            return UiLocale.Vi;
+        }
+
         if (lower.StartsWith("zh", StringComparison.Ordinal))
         {
             return UiLocale.Zh;
         }
 
-        if (lower.StartsWith("en", StringComparison.Ordinal))
-        {
-            return UiLocale.En;
-        }
-
-        return UiLocale.Vi;
+        return UiLocale.En;
     }
 
     internal static string GetSaveFileDialogFilter(string? culture, string format)

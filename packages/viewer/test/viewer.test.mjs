@@ -459,18 +459,26 @@ describe('Format sniffing, source normalization & localization', () => {
     );
   });
 
-  test('provides complete vi-VN, en-US, and zh-CN UI strings with zero leaked copy', () => {
-    assert.equal(resolveViewerLocale(undefined), 'vi-VN');
+  test('provides complete 32-language UI strings with zero leaked copy and browser auto-detect fallback to en-US', () => {
+    assert.equal(resolveViewerLocale(undefined), 'en-US');
+    assert.equal(resolveViewerLocale('vi-VN'), 'vi-VN');
     assert.equal(resolveViewerLocale('en-GB'), 'en-US');
     assert.equal(resolveViewerLocale('zh-Hans-CN'), 'zh-CN');
+    assert.equal(resolveViewerLocale('zh-Hant-TW'), 'zh-TW');
+    assert.equal(resolveViewerLocale('ja-JP'), 'ja-JP');
+    assert.equal(resolveViewerLocale('xx-UNKNOWN'), 'en-US');
 
     const vi = getViewerStrings('vi-VN');
     const en = getViewerStrings('en-US');
     const zh = getViewerStrings('zh-CN');
+    const ja = getViewerStrings('ja-JP');
+    const ar = getViewerStrings('ar-SA');
 
     assert.equal(zh.copy, '复制');
     assert.equal(zh.find, '查找');
     assert.equal(zh.chartLabel, '图表');
+    assert.ok(ja.copy.length > 0 && ja.copy !== en.copy);
+    assert.ok(ar.copy.length > 0 && ar.copy !== en.copy);
     for (const code of Object.keys(vi.errors)) {
       assert.ok(vi.errors[code].length > 0, `vi-VN missing error ${code}`);
       assert.ok(en.errors[code].length > 0, `en-US missing error ${code}`);

@@ -7,6 +7,8 @@
 
 import type { CellStylePatch } from './backend.js';
 import type { SupportedLocaleId } from './clipboard.js';
+import { getLoadedLocalePack } from './locales/loader.js';
+import { normalizeSupportedLocale } from './locales/registry.js';
 import type { ConditionalFormatRule } from './rules.js';
 
 export type WorkbookTemplateId =
@@ -91,10 +93,8 @@ export const loc = (vi: string, en: string, zh: string): LocalizedTemplateText =
 });
 
 export function normalizeTemplateLocale(raw?: string): SupportedLocaleId {
-  const clean = String(raw ?? 'vi-VN').trim().toLowerCase();
-  if (clean.startsWith('zh')) return 'zh-CN';
-  if (clean.startsWith('en')) return 'en-US';
-  return 'vi-VN';
+  if (!raw || raw.trim().length === 0) return 'en-US';
+  return normalizeSupportedLocale(raw);
 }
 
 export function pickLocalizedTemplateText(
@@ -103,9 +103,10 @@ export function pickLocalizedTemplateText(
 ): string {
   if (typeof copy === 'string') return copy;
   const norm = normalizeTemplateLocale(localeId);
+  if (norm === 'vi-VN') return copy.vi;
   if (norm === 'zh-CN') return copy.zh;
   if (norm === 'en-US') return copy.en;
-  return copy.vi;
+  return getLoadedLocalePack(norm)?.features?.[copy.en] ?? copy.en;
 }
 
 const BORDER_THIN = { style: 'thin', color: '#D0D5DD' } as const;

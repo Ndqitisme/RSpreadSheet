@@ -367,6 +367,7 @@ test('PR #112 HIGH #2 & R5 Grouped Ribbon: window.blur + lostpointercapture clea
   const dom = installMiniDom();
   try {
     const el = dom.makeEl();
+    el.setAttribute('locale', 'vi-VN');
     el.setAttribute('hide-app-actions', '');
     el.setAttribute('flat', '');
     el.connectedCallback();

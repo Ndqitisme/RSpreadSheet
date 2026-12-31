@@ -576,8 +576,8 @@ fn r2_26_desktop_ui_html_css_copy_and_bridge_regressions() {
     // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions host-actions flat>`
     //    with 0 duplicate Save/Open/Print/LAN buttons inside `#rs-desktop-topbar`.
     assert!(
-        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" locale="vi-VN" mode="sheet" hide-app-actions host-actions flat>"#),
-        "apps/desktop/ui/index.html must set hide-app-actions host-actions flat on <r-spreadsheet id=\"rs-host\">"
+        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" mode="sheet" hide-app-actions host-actions flat>"#),
+        "apps/desktop/ui/index.html must set hide-app-actions host-actions flat on <r-spreadsheet id=\"rs-host\"> without hardcoding locale"
     );
     for removed_dup in ["btn-open-file", "btn-save-file", "btn-save-as", "btn-print-pdf", "btn-share-lan"] {
         assert!(

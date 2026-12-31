@@ -10,6 +10,7 @@
 import { renderIconSvg, type IconName, type ThemeMode } from '@rspreadsheet/theme';
 import type { CellStylePatch, SheetBackend } from './backend.js';
 import type { ChromeMessages } from './chrome.js';
+import type { SupportedLocaleId } from './clipboard.js';
 import type { FeatureMenu } from './features/index.js';
 import type { SpreadsheetViewMode } from './element.js';
 import { EXCEL_FONT_SIZE_STEPS } from './number-format-step.js';
@@ -72,6 +73,7 @@ export const FONT_SIZE_STEPS = EXCEL_FONT_SIZE_STEPS;
 export interface RibbonRenderContext {
   readonly toolbarEl: HTMLDivElement;
   readonly backend: SheetBackend;
+  readonly locale: SupportedLocaleId;
   readonly messages: ChromeMessages;
   readonly readOnly: boolean;
   readonly compact: boolean;
@@ -134,6 +136,7 @@ export interface RibbonRenderContext {
   onSetViewMode(mode: SpreadsheetViewMode): void;
   onTogglePrintGridlines(): void;
   onOpenFind(replaceMode: boolean): void;
+  onOpenLocaleMenu(anchorEl: HTMLElement): void;
   onToggleTheme(): void;
 }
 

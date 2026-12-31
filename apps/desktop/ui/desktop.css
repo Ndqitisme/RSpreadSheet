@@ -436,6 +436,7 @@ body {
 .rs-locale-select {
   height: 28px;
   min-height: 28px;
+  max-width: 148px;
   padding: 0 7px;
   border-radius: var(--rs-radius-sm, 6px);
   border: 1px solid var(--rs-border-strong);
@@ -446,6 +447,10 @@ body {
   line-height: 18px;
   font-weight: 600;
   cursor: pointer;
+}
+
+#rs-desktop-topbar[data-has-tabs="true"] .rs-locale-select {
+  display: none;
 }
 
 .rs-locale-select:hover {

@@ -214,16 +214,43 @@ const DEFAULT_FOOTER_VI: &str = "Trang &P / &N";
 const DEFAULT_FOOTER_EN: &str = "Page &P / &N";
 const DEFAULT_FOOTER_ZH: &str = "第 &P / &N 页";
 
-/// Returns the localized page-number footer template for `locale` (`vi-VN`, `en-US`, `zh-CN`).
+/// Returns the localized page-number footer template for any of the 32 supported locales.
 #[must_use]
 pub fn default_footer_template_for_locale(locale: &str) -> &'static str {
-    let lower = locale.trim().to_ascii_lowercase();
-    if lower.starts_with("zh") {
-        DEFAULT_FOOTER_ZH
-    } else if lower.starts_with("en") {
-        DEFAULT_FOOTER_EN
-    } else {
-        DEFAULT_FOOTER_VI
+    use rspreadsheet_locale::LocaleId;
+    match LocaleId::from_locale_tag(locale).unwrap_or(LocaleId::EnUs) {
+        LocaleId::ViVn => DEFAULT_FOOTER_VI,
+        LocaleId::ZhCn => DEFAULT_FOOTER_ZH,
+        LocaleId::ZhTw => "第 &P / &N 頁",
+        LocaleId::JaJp => "&P / &N ページ",
+        LocaleId::KoKr => "&P / &N 페이지",
+        LocaleId::EsEs => "Página &P / &N",
+        LocaleId::FrFr => "Page &P / &N",
+        LocaleId::DeDe => "Seite &P / &N",
+        LocaleId::PtBr => "Página &P / &N",
+        LocaleId::RuRu => "Стр. &P / &N",
+        LocaleId::ItIt => "Pagina &P / &N",
+        LocaleId::ArSa => "صفحة &P / &N",
+        LocaleId::HiIn => "पृष्ठ &P / &N",
+        LocaleId::IdId => "Halaman &P / &N",
+        LocaleId::TrTr => "Sayfa &P / &N",
+        LocaleId::ThTh => "หน้า &P / &N",
+        LocaleId::PlPl => "Strona &P / &N",
+        LocaleId::UkUa => "Стор. &P / &N",
+        LocaleId::NlNl => "Pagina &P / &N",
+        LocaleId::BnBd => "পৃষ্ঠা &P / &N",
+        LocaleId::UrPk => "صفحہ &P / &N",
+        LocaleId::FaIr => "صفحه &P / &N",
+        LocaleId::MsMy => "Halaman &P / &N",
+        LocaleId::FilPh => "Pahina &P / &N",
+        LocaleId::RoRo => "Pagina &P / &N",
+        LocaleId::CsCz => "Strana &P / &N",
+        LocaleId::ElGr => "Σελίδα &P / &N",
+        LocaleId::SvSe => "Sida &P / &N",
+        LocaleId::HuHu => "&P / &N. oldal",
+        LocaleId::HeIl => "עמוד &P / &N",
+        LocaleId::DaDk => "Side &P / &N",
+        LocaleId::EnUs => DEFAULT_FOOTER_EN,
     }
 }
 
@@ -292,16 +319,11 @@ impl DesktopPrintSetup {
     #[must_use]
     fn resolved_html_lang(&self) -> &'static str {
         match self.locale.as_deref() {
-            Some(loc) => {
-                let lower = loc.trim().to_ascii_lowercase();
-                if lower.starts_with("zh") {
-                    "zh-CN"
-                } else if lower.starts_with("en") {
-                    "en"
-                } else {
-                    "vi"
-                }
-            }
+            Some(loc) => match rspreadsheet_locale::LocaleId::from_locale_tag(loc) {
+                Some(rspreadsheet_locale::LocaleId::ViVn) => "vi",
+                Some(rspreadsheet_locale::LocaleId::EnUs) | None => "en",
+                Some(other) => other.tag(),
+            },
             None => "vi",
         }
     }

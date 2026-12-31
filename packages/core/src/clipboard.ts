@@ -15,6 +15,26 @@
 import { argbToHex, cssColorToArgb } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 import { escapeHtml } from './html-escape.js';
+import {
+  getLocaleMetadata,
+  normalizeSupportedLocale,
+  type SupportedLocaleId,
+} from './locales/registry.js';
+
+export {
+  DEFAULT_FALLBACK_LOCALE,
+  SUPPORTED_LOCALES,
+  detectBrowserLocale,
+  getLocaleMetadata,
+  getLocaleNativeName,
+  isRtlLocale,
+  matchSupportedLocale,
+  normalizeSupportedLocale,
+  resolveInitialLocale,
+  type LocaleMetadata,
+  type SupportedLocaleCode,
+  type SupportedLocaleId,
+} from './locales/registry.js';
 
 
 export const EXCEL_MAX_ROWS = 1_048_576;
@@ -262,12 +282,10 @@ export function rangesIntersect(a: CellRange, b: CellRange): boolean {
 }
 
 
-export type SupportedLocaleId = 'vi-VN' | 'en-US' | 'zh-CN' | (string & {});
-
 export interface NumberCultureSpec {
   readonly localeId: string;
   readonly decimalSep: '.' | ',';
-  readonly groupSep: ',' | '.';
+  readonly groupSep: ',' | '.' | ' ';
   readonly listSep: ',' | ';';
 }
 
@@ -292,11 +310,25 @@ export const ZH_CN_NUMBER_CULTURE: NumberCultureSpec = Object.freeze({
   listSep: ',',
 });
 
+const NUMBER_CULTURE_CACHE = new Map<string, NumberCultureSpec>([
+  ['vi-VN', VI_VN_NUMBER_CULTURE],
+  ['en-US', EN_US_NUMBER_CULTURE],
+  ['zh-CN', ZH_CN_NUMBER_CULTURE],
+]);
+
 export function getNumberCulture(localeId: string): NumberCultureSpec {
-  const low = localeId.toLowerCase();
-  if (low.startsWith('vi')) return VI_VN_NUMBER_CULTURE;
-  if (low.startsWith('zh')) return ZH_CN_NUMBER_CULTURE;
-  return EN_US_NUMBER_CULTURE;
+  const code = normalizeSupportedLocale(localeId);
+  const cached = NUMBER_CULTURE_CACHE.get(code);
+  if (cached) return cached;
+  const meta = getLocaleMetadata(code);
+  const spec: NumberCultureSpec = Object.freeze({
+    localeId: meta.code,
+    decimalSep: meta.decimalSep,
+    groupSep: meta.groupSep,
+    listSep: meta.listSep,
+  });
+  NUMBER_CULTURE_CACHE.set(code, spec);
+  return spec;
 }
 
 /** Rounds an IEEE 754 float to 15 significant digits matching Excel arithmetic. */
@@ -377,7 +409,7 @@ function tryReadMantissa(m: string, dec: string, grp: string): string | null {
 export function tryReadStrictNumber(
   raw: string,
   dec: '.' | ',',
-  grp: ',' | '.',
+  grp: ',' | '.' | ' ',
 ): number | null {
   const s = raw.trim();
   if (s.length === 0 || dec === grp) return null;

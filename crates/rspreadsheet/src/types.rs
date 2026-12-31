@@ -386,8 +386,7 @@ impl StylePatch {
             "currency" => (164, Some(locale.currency_format().to_string())),
             "date" => match locale {
                 LocaleId::ViVn => (14, None),
-                LocaleId::EnUs => (164, Some("mm/dd/yyyy".to_string())),
-                LocaleId::ZhCn => (164, Some("yyyy/m/d".to_string())),
+                other => (164, Some(other.short_date_format().to_string())),
             },
             "text" => (49, Some("@".to_string())),
             _ => (164, Some(trimmed.to_string())),

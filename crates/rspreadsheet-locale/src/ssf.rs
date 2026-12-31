@@ -106,11 +106,15 @@ pub const fn builtin_num_fmt_code_for_locale(
     num_fmt_id: u16,
     locale: LocaleId,
 ) -> Option<&'static str> {
-    match (num_fmt_id, locale) {
-        (14, LocaleId::ZhCn) => Some("yyyy/m/d"),
-        (22, LocaleId::ZhCn) => Some("yyyy/m/d h:mm"),
-        (14, LocaleId::EnUs) => Some("m/d/yyyy"),
-        (22, LocaleId::EnUs) => Some("m/d/yyyy h:mm"),
+    match num_fmt_id {
+        14 => Some(match locale {
+            LocaleId::EnUs | LocaleId::FilPh => "m/d/yyyy",
+            _ => locale.short_date_format(),
+        }),
+        22 => Some(match locale {
+            LocaleId::EnUs | LocaleId::FilPh => "m/d/yyyy h:mm",
+            _ => locale.short_datetime_format(),
+        }),
         _ => builtin_num_fmt_code(num_fmt_id),
     }
 }

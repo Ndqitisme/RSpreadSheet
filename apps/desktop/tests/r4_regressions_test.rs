@@ -458,7 +458,7 @@ fn l4_5_async_open_tracker_and_background_commit_prevent_stale_focus_steal() {
 // ============================================================================
 #[test]
 fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
-    assert_eq!(default_footer_template_for_locale(""), "Trang &P / &N");
+    assert_eq!(default_footer_template_for_locale(""), "Page &P / &N");
     assert_eq!(
         default_footer_template_for_locale("vi-VN"),
         "Trang &P / &N"
@@ -470,6 +470,14 @@ fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
     assert_eq!(
         default_footer_template_for_locale("zh-CN"),
         "第 &P / &N 页"
+    );
+    assert_eq!(
+        default_footer_template_for_locale("ja-JP"),
+        "&P / &N ページ"
+    );
+    assert_eq!(
+        default_footer_template_for_locale("de-DE"),
+        "Seite &P / &N"
     );
 
     let workspace = PersistentTestDir::new("l4-7-print-locale");

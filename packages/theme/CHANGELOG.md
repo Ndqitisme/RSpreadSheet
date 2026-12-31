@@ -1,5 +1,12 @@
 # @rspreadsheet/theme
 
+## 0.1.2
+
+### Patch Changes
+
+- Add 32 world languages (including Vietnamese `vi-VN`, English `en-US`, Simplified/Traditional Chinese, Japanese, Korean, European, South/Southeast Asian, and RTL Arabic/Hebrew/Persian/Urdu) with automatic initial locale detection: explicit `locale` on init wins, otherwise web detects browser language (`navigator.languages` / `navigator.language`) and Desktop detects OS language (`GetUserDefaultLocaleName` / `GetUserDefaultUILanguage`), falling back to `en-US`. Reorder the Ribbon right cluster to place the searchable globe language switcher (`[Globe + Current Language]`) left of `[Share]` and move the Ribbon collapse toggle (`^`) to the far right, with lazy per-locale packs keeping startup bundle size within budget.
+- 2fe2d77: New logo: a white slab "R" over a slanted sheet that turns into a flying arrow, on a transparent background. `BRAND_LOGO_SVG` holds the new drawing (its `viewBox` is now `0 0 1024 1024`), `BRAND_LOGO_SMALL_SVG` is a version with a larger "R", and `renderBrandLogoSvg` picks it for sizes below 32px. The desktop app's icons, top bar and About dialog, the WinForms page and the examples show it too.
+
 ## 0.1.1
 
 ## 0.1.0

@@ -548,10 +548,10 @@ fn parse_calendar_date(
                 return None;
             }
             let year_first = a.is_four_digit_year()
-                || (locale == LocaleId::ZhCn && !c.is_four_digit_year());
+                || (locale.is_ymd_date() && !c.is_four_digit_year());
             if year_first {
                 (a.year()?, b, c)
-            } else if locale == LocaleId::ViVn {
+            } else if locale.is_dmy_date() {
                 (c.year()?, b, a)
             } else {
                 (c.year()?, a, b)
@@ -584,7 +584,8 @@ fn parse_calendar_date(
             if !named && (!numeric || current_year.is_none()) {
                 return None;
             }
-            let day_first = matches!(b, DatePart::Month(_)) || (!named && locale == LocaleId::ViVn);
+            let day_first =
+                matches!(b, DatePart::Month(_)) || (!named && locale.is_dmy_date());
             if a.is_four_digit_year() {
                 (a.year()?, b, first)
             } else if b.is_four_digit_year() {

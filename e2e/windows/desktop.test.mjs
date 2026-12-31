@@ -284,11 +284,18 @@ test('closing an unsaved tab or the window asks inside the app, and every way ou
     assert.equal(await s.show(0, 0), 'chưa lưu');
   }
 
+  const activeLang = await s.page.evaluate(() => document.documentElement.lang);
+  const expectedCloseTabTitle = activeLang === 'vi-VN' ? 'Đóng thẻ' : 'Close Tab';
+  const expectedCloseAppTitle = activeLang === 'vi-VN' ? 'Đóng ứng dụng' : 'Close App';
+
   await s.keys.press('Control+w');
   await dialog.waitFor();
-  assert.equal(await title.textContent(), 'Đóng thẻ');
+  assert.equal(await title.textContent(), expectedCloseTabTitle);
   await closeWindow();
-  await s.page.waitForFunction(() => document.getElementById('confirm-dialog-title').textContent === 'Đóng ứng dụng');
+  await s.page.waitForFunction(
+    (expected) => document.getElementById('confirm-dialog-title')?.textContent === expected,
+    expectedCloseAppTitle,
+  );
   assert.ok(await dialog.isVisible(), 'closing the window replaces the question about the tab');
   // Without a prior key or click Chromium closes the dialog without a `cancel` event.
   await dialog.evaluate((el) => el.close());
@@ -404,7 +411,10 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
       Boolean(document.querySelector('r-spreadsheet')?.backend?.engine),
   );
   assert.equal(await s.page.locator('#rs-doc-tabs .rs-doc-tab').count(), 1);
-  assert.match(await s.show(2, 5), /10\.494,18/, 'Loan Amortization F3 must evaluate live PMT = 10.494,18');
+  const isViLocale = (await s.page.evaluate(() => document.documentElement.lang)) === 'vi-VN';
+  const expectedPmtRe = isViLocale ? /10\.494,18/ : /10,494\.18/;
+  const expectedSalesTotal = isViLocale ? '382.000,00' : '382,000.00';
+  assert.match(await s.show(2, 5), expectedPmtRe, 'Loan Amortization F3 must evaluate live PMT');
 
   // 3. Open `#btn-template-gallery` overlay while Tab 1 is open, test Esc dismiss, then create "Sales Report" Tab 2
   await s.page.locator('#btn-template-gallery').click();
@@ -421,7 +431,7 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
       document.getElementById('rs-start-screen')?.hidden === true &&
       document.querySelectorAll('#rs-doc-tabs .rs-doc-tab').length === 2,
   );
-  assert.equal(await s.show(10, 8), '382.000,00', 'Sales Report I11 SUBTOTAL(109) must evaluate to 382.000,00');
+  assert.equal(await s.show(10, 8), expectedSalesTotal, 'Sales Report I11 SUBTOTAL(109) must evaluate accurately');
 
   // 4. Save Tab 2 to disk (`file.saveAs` with explicit path) so `recent-files.json` persists it
   const didSave = await s.page.evaluate(
@@ -464,7 +474,7 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
       document.querySelectorAll('#rs-doc-tabs .rs-doc-tab').length === 1 &&
       Boolean(document.querySelector('r-spreadsheet')?.backend?.engine),
   );
-  assert.equal(await s.show(10, 8), '382.000,00', 'reopened Recent workbook preserves calculated values');
+  assert.equal(await s.show(10, 8), expectedSalesTotal, 'reopened Recent workbook preserves calculated values');
   await s.stop();
 
   // 7. Launching `rspreadsheet.exe <path>` from CLI bypasses Start Screen directly into Tab 1
@@ -479,5 +489,83 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
     null,
     { timeout: 30_000 },
   );
-  assert.equal(await cliApp.show(10, 8), '382.000,00');
+  assert.equal(await cliApp.show(10, 8), expectedSalesTotal);
+});
+
+test('desktop auto-detects OS locale on fresh launch, places [Globe + Language] left of [Share] and [Collapse ^] far right, and syncs all 32 languages', async (t) => {
+  const data = dataDir('desktop-i18n-32-ribbon');
+  const s = await startApp(t, `"${exe}"`, data, { stayOnStartScreen: true });
+
+  const startState = await s.page.evaluate(() => {
+    const sel = document.getElementById('rs-locale-select');
+    return {
+      lang: document.documentElement.lang,
+      optionCount: sel ? sel.options.length : 0,
+      selectVisibleOnStart: sel ? getComputedStyle(sel).display !== 'none' : false,
+      selectValue: sel?.value ?? '',
+    };
+  });
+  assert.equal(startState.optionCount, 32, 'Start Screen locale selector must list all 32 supported languages');
+  assert.equal(startState.selectVisibleOnStart, true, 'Start Screen locale selector is visible when 0 tabs are open');
+  assert.equal(startState.lang, startState.selectValue, 'Initial document lang must match auto-detected OS locale');
+
+  // Open a blank workbook tab and verify Ribbon right cluster order: [Globe + Lang] -> [Share] -> [Collapse ^]
+  await s.page.locator('#btn-new-tab').click();
+  await s.page.waitForFunction(() => document.querySelectorAll('.rs-doc-tab').length === 1);
+  await tabMounted(s.page);
+
+  const ribbonState = await s.page.evaluate(() => {
+    const sel = document.getElementById('rs-locale-select');
+    const root = document.querySelector('r-spreadsheet')?.shadowRoot;
+    const locEl = root?.querySelector('[data-cmd="change-locale"]');
+    const shareEl = root?.querySelector('[data-cmd="share-lan"]');
+    const collapseEl = root?.querySelector('[data-cmd="toggle-ribbon-collapse"]');
+    return {
+      selectHiddenWithTab: sel ? getComputedStyle(sel).display === 'none' : false,
+      hasGlobeSvg: Boolean(locEl?.querySelector('svg')),
+      label: locEl?.querySelector('.rs-ribbon-locale-label')?.textContent?.trim() ?? '',
+      loc: locEl?.getBoundingClientRect().toJSON() ?? null,
+      share: shareEl?.getBoundingClientRect().toJSON() ?? null,
+      collapse: collapseEl?.getBoundingClientRect().toJSON() ?? null,
+    };
+  });
+  assert.equal(ribbonState.selectHiddenWithTab, true, 'Topbar #rs-locale-select hides when a tab is open so Ribbon switcher is unique');
+  assert.equal(ribbonState.hasGlobeSvg, true, 'Ribbon locale button must display the globe icon');
+  assert.ok(ribbonState.label.length > 0, 'Ribbon locale button must display current language name');
+  assert.ok(ribbonState.loc && ribbonState.share && ribbonState.collapse, 'All 3 Ribbon right-cluster buttons must render');
+  assert.ok(ribbonState.loc.right <= ribbonState.share.left + 1, 'Locale button must be immediately left of Share');
+  assert.ok(ribbonState.share.right <= ribbonState.collapse.left + 1, 'Share must be left of Collapse (^)');
+
+  // Open 32-language picker on Ribbon, switch to Vietnamese (`vi-VN`), verify 2-way sync with Desktop shell & persistence
+  await s.host.locator('[data-cmd="change-locale"]').click();
+  await s.host.locator('.rs-locale-popover').waitFor({ state: 'visible' });
+  assert.equal(await s.host.locator('.rs-locale-item').count(), 32);
+  await s.host.locator('.rs-locale-search').fill('Tiếng Việt');
+  assert.equal(await s.host.locator('.rs-locale-item').count(), 1);
+  await s.host.locator('[data-locale-option="vi-VN"]').click();
+
+  await s.page.waitForFunction(() => document.documentElement.lang === 'vi-VN');
+  const viState = await s.page.evaluate(() => {
+    const el = document.querySelector('r-spreadsheet');
+    const root = el?.shadowRoot;
+    return {
+      lang: document.documentElement.lang,
+      stored: localStorage.getItem('rs-desktop-locale'),
+      ribbonLabel: root?.querySelector('[data-cmd="change-locale"] .rs-ribbon-locale-label')?.textContent?.trim(),
+      shareLabel: root?.querySelector('.rs-ribbon-share')?.textContent?.trim(),
+    };
+  });
+  assert.equal(viState.lang, 'vi-VN');
+  assert.equal(viState.stored, 'vi-VN');
+  assert.equal(viState.ribbonLabel, 'Tiếng Việt');
+  assert.equal(viState.shareLabel, 'Chia sẻ');
+
+  // Switch live to Japanese (`ja-JP`) via Ribbon picker
+  await s.host.locator('[data-cmd="change-locale"]').click();
+  await s.host.locator('.rs-locale-popover').waitFor({ state: 'visible' });
+  await s.host.locator('.rs-locale-search').fill('Japanese');
+  await s.host.locator('[data-locale-option="ja-JP"]').click();
+  await s.page.waitForFunction(() => document.documentElement.lang === 'ja-JP');
+  const jaLabel = await s.host.locator('[data-cmd="change-locale"] .rs-ribbon-locale-label').textContent();
+  assert.equal(jaLabel?.trim(), '日本語');
 });

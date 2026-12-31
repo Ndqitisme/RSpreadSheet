@@ -83,6 +83,7 @@ function recordDrawing() {
 export async function open(t, { url = origin, path = '/', grid = {}, context = {}, allow = /$^/ } = {}) {
   const ctx = await browser.newContext({
     viewport: { width: 1100, height: 720 },
+    locale: 'vi-VN',
     permissions: ['clipboard-read', 'clipboard-write'],
     ...context,
   });

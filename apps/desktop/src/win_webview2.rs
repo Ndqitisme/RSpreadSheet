@@ -635,7 +635,46 @@ pub fn open_address(address: &str) {
     }
 }
 
-/// Localized titles and file filters for native Windows COM file dialogs (`vi-VN`, `en-US`, `zh-CN`).
+/// Detects the operating system's current user locale and maps it to one of the 32 supported
+/// RSpreadsheet locales, falling back to `"en-US"` when the OS locale cannot be recognized.
+pub fn detect_system_locale() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{GetUserDefaultLocaleName, GetUserDefaultUILanguage};
+
+        let mut buf = [0u16; 85];
+        // SAFETY: `buf` is a writable stack buffer of length 85 (`LOCALE_NAME_MAX_LENGTH`).
+        let written = unsafe { GetUserDefaultLocaleName(&mut buf) };
+        if written > 1 {
+            let slice = &buf[..(written as usize - 1)];
+            if let Ok(tag) = String::from_utf16(slice) {
+                if let Some(locale) = rspreadsheet_locale::LocaleId::from_locale_tag(&tag) {
+                    return locale.tag();
+                }
+            }
+        }
+        // SAFETY: takes no arguments.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if let Some(locale) = rspreadsheet_locale::LocaleId::from_lcid(lang_id) {
+            return locale.tag();
+        }
+        "en-US"
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(raw) = std::env::var(key) {
+                let tag = raw.split('.').next().unwrap_or("").split('@').next().unwrap_or("");
+                if let Some(locale) = rspreadsheet_locale::LocaleId::from_locale_tag(tag) {
+                    return locale.tag();
+                }
+            }
+        }
+        "en-US"
+    }
+}
+
+/// Localized titles and file filters for native Windows COM file dialogs across all 32 supported locales.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogLocaleStrings {
     pub open_title: &'static str,
@@ -653,37 +692,10 @@ pub struct DialogLocaleStrings {
 
 /// Resolves native COM file dialog titles and filter labels for the active Desktop UI locale.
 pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
-    let norm = locale.trim().to_ascii_lowercase();
-    if norm.starts_with("zh") {
-        DialogLocaleStrings {
-            open_title: "打开工作簿 — RSpreadsheet",
-            save_title: "保存工作簿 — RSpreadsheet",
-            export_pdf_title: "导出矢量 PDF — RSpreadsheet",
-            filter_spreadsheets: "电子表格 (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
-            filter_xlsx: "Excel OpenXML (*.xlsx)",
-            filter_xls: "Excel 97-2003 (*.xls)",
-            filter_csv: "CSV UTF-8 (*.csv)",
-            filter_tsv: "TSV 制表符分隔 (*.tsv)",
-            filter_txt: "分隔文本 (*.txt)",
-            filter_all: "所有文件 (*.*)",
-            filter_pdf: "矢量 PDF 文档 (*.pdf)",
-        }
-    } else if norm.starts_with("en") {
-        DialogLocaleStrings {
-            open_title: "Open Spreadsheet — RSpreadsheet",
-            save_title: "Save Spreadsheet — RSpreadsheet",
-            export_pdf_title: "Export Vector PDF — RSpreadsheet",
-            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
-            filter_xlsx: "Excel OpenXML (*.xlsx)",
-            filter_xls: "Excel 97-2003 (*.xls)",
-            filter_csv: "CSV UTF-8 (*.csv)",
-            filter_tsv: "TSV Tab-Delimited (*.tsv)",
-            filter_txt: "Delimited Text (*.txt)",
-            filter_all: "All Files (*.*)",
-            filter_pdf: "Vector PDF Document (*.pdf)",
-        }
-    } else {
-        DialogLocaleStrings {
+    use rspreadsheet_locale::LocaleId;
+
+    match LocaleId::from_locale_tag(locale).unwrap_or(LocaleId::EnUs) {
+        LocaleId::ViVn => DialogLocaleStrings {
             open_title: "Mở bảng tính — RSpreadsheet",
             save_title: "Lưu bảng tính — RSpreadsheet",
             export_pdf_title: "Xuất PDF Vector — RSpreadsheet",
@@ -695,7 +707,410 @@ pub fn dialog_strings_for_locale(locale: &str) -> DialogLocaleStrings {
             filter_txt: "Văn bản phân tách cột (*.txt)",
             filter_all: "Tất cả tệp (*.*)",
             filter_pdf: "Tài liệu PDF Vector (*.pdf)",
-        }
+        },
+        LocaleId::ZhCn => DialogLocaleStrings {
+            open_title: "打开工作簿 — RSpreadsheet",
+            save_title: "保存工作簿 — RSpreadsheet",
+            export_pdf_title: "导出矢量 PDF — RSpreadsheet",
+            filter_spreadsheets: "电子表格 (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV 制表符分隔 (*.tsv)",
+            filter_txt: "分隔文本 (*.txt)",
+            filter_all: "所有文件 (*.*)",
+            filter_pdf: "矢量 PDF 文档 (*.pdf)",
+        },
+        LocaleId::ZhTw => DialogLocaleStrings {
+            open_title: "開啟活頁簿 — RSpreadsheet",
+            save_title: "儲存活頁簿 — RSpreadsheet",
+            export_pdf_title: "匯出向量 PDF — RSpreadsheet",
+            filter_spreadsheets: "試算表 (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV 定位點分隔 (*.tsv)",
+            filter_txt: "分隔文字 (*.txt)",
+            filter_all: "所有檔案 (*.*)",
+            filter_pdf: "向量 PDF 文件 (*.pdf)",
+        },
+        LocaleId::JaJp => DialogLocaleStrings {
+            open_title: "スプレッドシートを開く — RSpreadsheet",
+            save_title: "スプレッドシートを保存 — RSpreadsheet",
+            export_pdf_title: "ベクター PDF に書き出す — RSpreadsheet",
+            filter_spreadsheets: "スプレッドシート (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV タブ区切り (*.tsv)",
+            filter_txt: "区切りテキスト (*.txt)",
+            filter_all: "すべてのファイル (*.*)",
+            filter_pdf: "ベクター PDF 文書 (*.pdf)",
+        },
+        LocaleId::KoKr => DialogLocaleStrings {
+            open_title: "스프레드시트 열기 — RSpreadsheet",
+            save_title: "스프레드시트 저장 — RSpreadsheet",
+            export_pdf_title: "벡터 PDF 내보내기 — RSpreadsheet",
+            filter_spreadsheets: "스프레드시트 (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV 탭으로 구분 (*.tsv)",
+            filter_txt: "구분된 텍스트 (*.txt)",
+            filter_all: "모든 파일 (*.*)",
+            filter_pdf: "벡터 PDF 문서 (*.pdf)",
+        },
+        LocaleId::EsEs => DialogLocaleStrings {
+            open_title: "Abrir hoja de cálculo — RSpreadsheet",
+            save_title: "Guardar hoja de cálculo — RSpreadsheet",
+            export_pdf_title: "Exportar PDF vectorial — RSpreadsheet",
+            filter_spreadsheets: "Hojas de cálculo (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV delimitado por tabulaciones (*.tsv)",
+            filter_txt: "Texto delimitado (*.txt)",
+            filter_all: "Todos los archivos (*.*)",
+            filter_pdf: "Documento PDF vectorial (*.pdf)",
+        },
+        LocaleId::FrFr => DialogLocaleStrings {
+            open_title: "Ouvrir une feuille de calcul — RSpreadsheet",
+            save_title: "Enregistrer la feuille de calcul — RSpreadsheet",
+            export_pdf_title: "Exporter en PDF vectoriel — RSpreadsheet",
+            filter_spreadsheets: "Feuilles de calcul (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV séparé par tabulations (*.tsv)",
+            filter_txt: "Texte délimité (*.txt)",
+            filter_all: "Tous les fichiers (*.*)",
+            filter_pdf: "Document PDF vectoriel (*.pdf)",
+        },
+        LocaleId::DeDe => DialogLocaleStrings {
+            open_title: "Tabelle öffnen — RSpreadsheet",
+            save_title: "Tabelle speichern — RSpreadsheet",
+            export_pdf_title: "Vektor-PDF exportieren — RSpreadsheet",
+            filter_spreadsheets: "Tabellen (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV tabulatorgetrennt (*.tsv)",
+            filter_txt: "Getrennter Text (*.txt)",
+            filter_all: "Alle Dateien (*.*)",
+            filter_pdf: "Vektor-PDF-Dokument (*.pdf)",
+        },
+        LocaleId::PtBr => DialogLocaleStrings {
+            open_title: "Abrir planilha — RSpreadsheet",
+            save_title: "Salvar planilha — RSpreadsheet",
+            export_pdf_title: "Exportar PDF vetorial — RSpreadsheet",
+            filter_spreadsheets: "Planilhas (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV separado por tabulação (*.tsv)",
+            filter_txt: "Texto delimitado (*.txt)",
+            filter_all: "Todos os arquivos (*.*)",
+            filter_pdf: "Documento PDF vetorial (*.pdf)",
+        },
+        LocaleId::RuRu => DialogLocaleStrings {
+            open_title: "Открыть таблицу — RSpreadsheet",
+            save_title: "Сохранить таблицу — RSpreadsheet",
+            export_pdf_title: "Экспорт векторного PDF — RSpreadsheet",
+            filter_spreadsheets: "Электронные таблицы (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV с разделителями-табуляциями (*.tsv)",
+            filter_txt: "Текст с разделителями (*.txt)",
+            filter_all: "Все файлы (*.*)",
+            filter_pdf: "Векторный документ PDF (*.pdf)",
+        },
+        LocaleId::ItIt => DialogLocaleStrings {
+            open_title: "Apri foglio di calcolo — RSpreadsheet",
+            save_title: "Salva foglio di calcolo — RSpreadsheet",
+            export_pdf_title: "Esporta PDF vettoriale — RSpreadsheet",
+            filter_spreadsheets: "Fogli di calcolo (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV delimitato da tabulazioni (*.tsv)",
+            filter_txt: "Testo delimitato (*.txt)",
+            filter_all: "Tutti i file (*.*)",
+            filter_pdf: "Documento PDF vettoriale (*.pdf)",
+        },
+        LocaleId::ArSa => DialogLocaleStrings {
+            open_title: "فتح جدول البيانات — RSpreadsheet",
+            save_title: "حفظ جدول البيانات — RSpreadsheet",
+            export_pdf_title: "تصدير PDF متجهي — RSpreadsheet",
+            filter_spreadsheets: "جداول البيانات (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV مفصول بعلامات جدولة (*.tsv)",
+            filter_txt: "نص مفصول (*.txt)",
+            filter_all: "جميع الملفات (*.*)",
+            filter_pdf: "مستند PDF متجهي (*.pdf)",
+        },
+        LocaleId::HiIn => DialogLocaleStrings {
+            open_title: "स्प्रेडशीट खोलें — RSpreadsheet",
+            save_title: "स्प्रेडशीट सहेजें — RSpreadsheet",
+            export_pdf_title: "वेक्टर PDF निर्यात करें — RSpreadsheet",
+            filter_spreadsheets: "स्प्रेडशीट (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV टैब-सीमांकित (*.tsv)",
+            filter_txt: "सीमांकित पाठ (*.txt)",
+            filter_all: "सभी फ़ाइलें (*.*)",
+            filter_pdf: "वेक्टर PDF दस्तावेज़ (*.pdf)",
+        },
+        LocaleId::IdId => DialogLocaleStrings {
+            open_title: "Buka Spreadsheet — RSpreadsheet",
+            save_title: "Simpan Spreadsheet — RSpreadsheet",
+            export_pdf_title: "Ekspor PDF Vektor — RSpreadsheet",
+            filter_spreadsheets: "Spreadsheet (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV dipisahkan Tab (*.tsv)",
+            filter_txt: "Teks berbatas (*.txt)",
+            filter_all: "Semua File (*.*)",
+            filter_pdf: "Dokumen PDF Vektor (*.pdf)",
+        },
+        LocaleId::TrTr => DialogLocaleStrings {
+            open_title: "Elektronik Tablo Aç — RSpreadsheet",
+            save_title: "Elektronik Tabloyu Kaydet — RSpreadsheet",
+            export_pdf_title: "Vektör PDF Dışa Aktar — RSpreadsheet",
+            filter_spreadsheets: "Elektronik Tablolar (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV Sekmeyle Ayrılmış (*.tsv)",
+            filter_txt: "Ayrılmış Metin (*.txt)",
+            filter_all: "Tüm Dosyalar (*.*)",
+            filter_pdf: "Vektör PDF Belgesi (*.pdf)",
+        },
+        LocaleId::ThTh => DialogLocaleStrings {
+            open_title: "เปิดสเปรดชีต — RSpreadsheet",
+            save_title: "บันทึกสเปรดชีต — RSpreadsheet",
+            export_pdf_title: "ส่งออก PDF เวกเตอร์ — RSpreadsheet",
+            filter_spreadsheets: "สเปรดชีต (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV คั่นด้วยแท็บ (*.tsv)",
+            filter_txt: "ข้อความคั่นคอลัมน์ (*.txt)",
+            filter_all: "ไฟล์ทั้งหมด (*.*)",
+            filter_pdf: "เอกสาร PDF เวกเตอร์ (*.pdf)",
+        },
+        LocaleId::PlPl => DialogLocaleStrings {
+            open_title: "Otwórz arkusz kalkulacyjny — RSpreadsheet",
+            save_title: "Zapisz arkusz kalkulacyjny — RSpreadsheet",
+            export_pdf_title: "Eksportuj wektorowy PDF — RSpreadsheet",
+            filter_spreadsheets: "Arkusze kalkulacyjne (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV rozdzielany tabulatorami (*.tsv)",
+            filter_txt: "Tekst rozdzielany (*.txt)",
+            filter_all: "Wszystkie pliki (*.*)",
+            filter_pdf: "Dokument PDF wektorowy (*.pdf)",
+        },
+        LocaleId::UkUa => DialogLocaleStrings {
+            open_title: "Відкрити таблицю — RSpreadsheet",
+            save_title: "Зберегти таблицю — RSpreadsheet",
+            export_pdf_title: "Експорт векторного PDF — RSpreadsheet",
+            filter_spreadsheets: "Електронні таблиці (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV з розділювачем табуляції (*.tsv)",
+            filter_txt: "Текст з розділювачами (*.txt)",
+            filter_all: "Усі файли (*.*)",
+            filter_pdf: "Векторний документ PDF (*.pdf)",
+        },
+        LocaleId::NlNl => DialogLocaleStrings {
+            open_title: "Spreadsheet openen — RSpreadsheet",
+            save_title: "Spreadsheet opslaan — RSpreadsheet",
+            export_pdf_title: "Vector-PDF exporteren — RSpreadsheet",
+            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV tabgescheiden (*.tsv)",
+            filter_txt: "Gescheiden tekst (*.txt)",
+            filter_all: "Alle bestanden (*.*)",
+            filter_pdf: "Vector-PDF-document (*.pdf)",
+        },
+        LocaleId::BnBd => DialogLocaleStrings {
+            open_title: "স্প্রেডশিট খুলুন — RSpreadsheet",
+            save_title: "স্প্রেডশিট সংরক্ষণ করুন — RSpreadsheet",
+            export_pdf_title: "ভেক্টর PDF রপ্তানি করুন — RSpreadsheet",
+            filter_spreadsheets: "স্প্রেডশিট (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV ট্যাব-বিভক্ত (*.tsv)",
+            filter_txt: "বিভক্ত পাঠ্য (*.txt)",
+            filter_all: "সব ফাইল (*.*)",
+            filter_pdf: "ভেক্টর PDF নথি (*.pdf)",
+        },
+        LocaleId::UrPk => DialogLocaleStrings {
+            open_title: "اسپریڈشیٹ کھولیں — RSpreadsheet",
+            save_title: "اسپریڈشیٹ محفوظ کریں — RSpreadsheet",
+            export_pdf_title: "ویکٹر PDF برآمد کریں — RSpreadsheet",
+            filter_spreadsheets: "اسپریڈشیٹس (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV ٹیب سے جدا (*.tsv)",
+            filter_txt: "جدا شدہ متن (*.txt)",
+            filter_all: "تمام فائلیں (*.*)",
+            filter_pdf: "ویکٹر PDF دستاویز (*.pdf)",
+        },
+        LocaleId::FaIr => DialogLocaleStrings {
+            open_title: "باز کردن صفحه‌گسترده — RSpreadsheet",
+            save_title: "ذخیره صفحه‌گسترده — RSpreadsheet",
+            export_pdf_title: "خروجی PDF برداری — RSpreadsheet",
+            filter_spreadsheets: "صفحه‌گسترده‌ها (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV جداشده با تب (*.tsv)",
+            filter_txt: "متن جداشده (*.txt)",
+            filter_all: "همه فایل‌ها (*.*)",
+            filter_pdf: "سند PDF برداری (*.pdf)",
+        },
+        LocaleId::MsMy => DialogLocaleStrings {
+            open_title: "Buka Hamparan — RSpreadsheet",
+            save_title: "Simpan Hamparan — RSpreadsheet",
+            export_pdf_title: "Eksport PDF Vektor — RSpreadsheet",
+            filter_spreadsheets: "Hamparan (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV Dipisahkan Tab (*.tsv)",
+            filter_txt: "Teks Terbatas (*.txt)",
+            filter_all: "Semua Fail (*.*)",
+            filter_pdf: "Dokumen PDF Vektor (*.pdf)",
+        },
+        LocaleId::FilPh => DialogLocaleStrings {
+            open_title: "Buksan ang Spreadsheet — RSpreadsheet",
+            save_title: "I-save ang Spreadsheet — RSpreadsheet",
+            export_pdf_title: "I-export ang Vector PDF — RSpreadsheet",
+            filter_spreadsheets: "Mga Spreadsheet (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV Tab-Delimited (*.tsv)",
+            filter_txt: "Delimited Text (*.txt)",
+            filter_all: "Lahat ng File (*.*)",
+            filter_pdf: "Vector PDF Document (*.pdf)",
+        },
+        LocaleId::RoRo => DialogLocaleStrings {
+            open_title: "Deschide foaie de calcul — RSpreadsheet",
+            save_title: "Salvează foaie de calcul — RSpreadsheet",
+            export_pdf_title: "Exportă PDF vectorial — RSpreadsheet",
+            filter_spreadsheets: "Foi de calcul (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV delimitat prin tab (*.tsv)",
+            filter_txt: "Text delimitat (*.txt)",
+            filter_all: "Toate fișierele (*.*)",
+            filter_pdf: "Document PDF vectorial (*.pdf)",
+        },
+        LocaleId::CsCz => DialogLocaleStrings {
+            open_title: "Otevřít tabulku — RSpreadsheet",
+            save_title: "Uložit tabulku — RSpreadsheet",
+            export_pdf_title: "Exportovat vektorové PDF — RSpreadsheet",
+            filter_spreadsheets: "Tabulky (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV oddělené tabulátory (*.tsv)",
+            filter_txt: "Oddělený text (*.txt)",
+            filter_all: "Všechny soubory (*.*)",
+            filter_pdf: "Vektorový dokument PDF (*.pdf)",
+        },
+        LocaleId::ElGr => DialogLocaleStrings {
+            open_title: "Άνοιγμα υπολογιστικού φύλλου — RSpreadsheet",
+            save_title: "Αποθήκευση υπολογιστικού φύλλου — RSpreadsheet",
+            export_pdf_title: "Εξαγωγή διανυσματικού PDF — RSpreadsheet",
+            filter_spreadsheets: "Υπολογιστικά φύλλα (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV διαχωρισμένο με στηλοθέτη (*.tsv)",
+            filter_txt: "Οριοθετημένο κείμενο (*.txt)",
+            filter_all: "Όλα τα αρχεία (*.*)",
+            filter_pdf: "Διανυσματικό έγγραφο PDF (*.pdf)",
+        },
+        LocaleId::SvSe => DialogLocaleStrings {
+            open_title: "Öppna kalkylblad — RSpreadsheet",
+            save_title: "Spara kalkylblad — RSpreadsheet",
+            export_pdf_title: "Exportera vektor-PDF — RSpreadsheet",
+            filter_spreadsheets: "Kalkylblad (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV tabbavgränsad (*.tsv)",
+            filter_txt: "Avgränsad text (*.txt)",
+            filter_all: "Alla filer (*.*)",
+            filter_pdf: "Vektor-PDF-dokument (*.pdf)",
+        },
+        LocaleId::HuHu => DialogLocaleStrings {
+            open_title: "Munkafüzet megnyitása — RSpreadsheet",
+            save_title: "Munkafüzet mentése — RSpreadsheet",
+            export_pdf_title: "Vektoros PDF exportálása — RSpreadsheet",
+            filter_spreadsheets: "Táblázatok (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV tabulátorral tagolt (*.tsv)",
+            filter_txt: "Tagolt szöveg (*.txt)",
+            filter_all: "Minden fájl (*.*)",
+            filter_pdf: "Vektoros PDF-dokumentum (*.pdf)",
+        },
+        LocaleId::HeIl => DialogLocaleStrings {
+            open_title: "פתח גיליון אלקטרוני — RSpreadsheet",
+            save_title: "שמור גיליון אלקטרוני — RSpreadsheet",
+            export_pdf_title: "ייצא PDF וקטורי — RSpreadsheet",
+            filter_spreadsheets: "גיליונות אלקטרוניים (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV מופרד בטאב (*.tsv)",
+            filter_txt: "טקסט מופרד (*.txt)",
+            filter_all: "כל הקבצים (*.*)",
+            filter_pdf: "מסמך PDF וקטורי (*.pdf)",
+        },
+        LocaleId::DaDk => DialogLocaleStrings {
+            open_title: "Åbn regneark — RSpreadsheet",
+            save_title: "Gem regneark — RSpreadsheet",
+            export_pdf_title: "Eksporter vektor-PDF — RSpreadsheet",
+            filter_spreadsheets: "Regneark (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV tabulatorsepareret (*.tsv)",
+            filter_txt: "Afgrænset tekst (*.txt)",
+            filter_all: "Alle filer (*.*)",
+            filter_pdf: "Vektor-PDF-dokument (*.pdf)",
+        },
+        LocaleId::EnUs => DialogLocaleStrings {
+            open_title: "Open Spreadsheet — RSpreadsheet",
+            save_title: "Save Spreadsheet — RSpreadsheet",
+            export_pdf_title: "Export Vector PDF — RSpreadsheet",
+            filter_spreadsheets: "Spreadsheets (*.xlsx;*.xls;*.csv;*.tsv;*.txt)",
+            filter_xlsx: "Excel OpenXML (*.xlsx)",
+            filter_xls: "Excel 97-2003 (*.xls)",
+            filter_csv: "CSV UTF-8 (*.csv)",
+            filter_tsv: "TSV Tab-Delimited (*.tsv)",
+            filter_txt: "Delimited Text (*.txt)",
+            filter_all: "All Files (*.*)",
+            filter_pdf: "Vector PDF Document (*.pdf)",
+        },
     }
 }
 
