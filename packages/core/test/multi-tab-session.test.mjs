@@ -264,6 +264,7 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
 
   const webviewListeners = new Map();
   let nextColdSharedBufPayload = tab2Rswb;
+  let lanReloadFails = false;
   const mockWindow = {
     location: { protocol: 'rspreadsheet:', host: 'localhost', pathname: '/' },
     localStorage: { getItem: () => 'vi-VN', setItem() {} },
@@ -336,6 +337,10 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
               });
             }
           }, 15);
+        } else if (msg.method === 'lan.start') {
+          reply({ active: true, tabId: msg.params.tabId });
+        } else if (msg.method === 'lan.stop') {
+          reply({ active: false, reloadFailed: lanReloadFails });
         } else {
           reply({});
         }
@@ -458,6 +463,38 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
     'disposedTabEngineCount must increment by 1 when outgoing mounted Tab #1 is freed',
   );
   assert.equal(hostEl.backend.getCellSnapshot(0, 0, 0).displayText, 'ColdTab2SharedBuffer');
+
+  // LAN sharing of a tab in the background: its session holds the only copy when the host cannot reload the workbook.
+  const settle = () => new Promise((r) => setTimeout(r, 60));
+  const click = (id) => mockDocument.getElementById(id)._listeners.get('click').forEach((fn) => fn({}));
+  const showTab = async (tabId) => {
+    mockWindow.__RS_DESKTOP_ON_HOST_MESSAGE__({
+      type: 'event',
+      event: 'desktop-tabs-changed',
+      payload: {
+        activeTabId: tabId,
+        tabs: [2, 3].map((id) => ({ tabId: id, title: `T${id}.xlsx`, formatBadge: 'XLSX', dirty: false })),
+      },
+    });
+    for (const fn of webviewListeners.get('sharedbufferreceived')) {
+      await fn({
+        additionalData: JSON.stringify({ transferId: `tx-${tabId}`, tabId, byteLength: tab2Rswb.byteLength }),
+        getBuffer: () => tab2Rswb.slice().buffer,
+      });
+    }
+    await settle();
+  };
+  const liveTabs = () => [...mockWindow.__rsGetMultiTabDiagnostics().liveSessionTabIds].sort();
+  for (lanReloadFails of [true, false]) {
+    await showTab(2);
+    click('btn-lan-start');
+    await settle();
+    await showTab(3);
+    assert.deepEqual(liveTabs(), [2, 3]);
+    click('btn-lan-stop');
+    await settle();
+    assert.deepEqual(liveTabs(), lanReloadFails ? [2, 3] : [3]);
+  }
   hostEl.backend.dispose();
 });
 

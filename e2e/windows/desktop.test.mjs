@@ -305,6 +305,21 @@ test('closing an unsaved tab or the window asks inside the app, and every way ou
   await closeWindow();
   await dialog.waitFor();
   assert.deepEqual(await dialog.locator('.rs-confirm-file-name').allTextContents(), ['Bảng tính 1.xlsx']);
+  const hint = dialog.locator('#confirm-dialog-hint');
+  assert.notEqual(await hint.textContent(), '', 'the copy of the workbook is kept');
+  await dialog.locator('#btn-confirm-cancel').click();
+  await dialog.waitFor({ state: 'hidden' });
+
+  await s.click(1, 0);
+  await s.type('không xuất được');
+  await s.page.evaluate(() => {
+    const { backend } = document.querySelector('r-spreadsheet');
+    backend.drainRecoveryJournal = () => ({ ops: [], complete: false });
+    backend.exportRswb = backend.saveXlsx = () => Promise.reject(new Error('export failed'));
+  });
+  await closeWindow();
+  await dialog.waitFor();
+  assert.equal(await hint.textContent(), '', 'no copy is promised when the last edits could not be exported');
   await dialog.locator('#btn-confirm-cancel').click();
   await dialog.waitFor({ state: 'hidden' });
 
@@ -343,6 +358,66 @@ test('opening a file twice reads it once, and opening an open file keeps its uns
   await s.keys.press('Control+z');
   await s.settle();
   assert.equal(await s.show(3, 0), '', 'Undo history survives');
+});
+
+test('an error on the start screen covers none of its buttons and leaves with it', async (t) => {
+  const data = dataDir('desktop-start-error');
+  const files = { 'hong.xlsx': Buffer.from('PK\x03\x04hong'), 'tot.csv': 'mã\nA\n' };
+  mkdirSync(`${data}/RSpreadsheet`, { recursive: true });
+  const recent = Object.entries(files).map(([title, content], i) => {
+    writeFileSync(`${data}/${title}`, content);
+    const formatBadge = title.split('.')[1].toUpperCase();
+    return { path: `${data}\\${title}`, title, folderDisplay: 'data', formatBadge, lastOpenedUnixMs: 2 - i };
+  });
+  writeFileSync(`${data}/RSpreadsheet/recent-files.json`, JSON.stringify(recent));
+  const s = await startApp(t, `"${exe}"`, data, { stayOnStartScreen: true });
+  const { page } = s;
+  const banner = page.locator('#rs-start-error');
+  const sheetBanner = page.locator('r-spreadsheet .rs-error-banner');
+  const openRecent = (title) => page.locator('.rs-recent-open-btn', { hasText: title }).click();
+  const coveredButtons = () =>
+    page.evaluate(() =>
+      [...document.querySelectorAll('#rs-start-screen button')]
+        .filter((b) => b.getClientRects().length > 0)
+        .filter((b) => {
+          b.scrollIntoView({ block: 'nearest' });
+          const r = b.getBoundingClientRect();
+          return !b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        })
+        .map((b) => b.id || b.textContent),
+    );
+  const resize = await page.context().newCDPSession(page);
+
+  await openRecent('hong.xlsx');
+  await page.waitForFunction(() =>
+    [document, document.querySelector('r-spreadsheet').shadowRoot].some((root) =>
+      [...root.querySelectorAll('#rs-start-error, .rs-error-banner')].some((e) => !e.hidden),
+    ),
+  );
+  for (const [width, height] of [[1360, 860], [1000, 640], [700, 600]]) {
+    await resize.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    assert.deepEqual(await coveredButtons(), [], `${width} × ${height}`);
+  }
+  await resize.send('Emulation.clearDeviceMetricsOverride');
+
+  assert.ok(await banner.isVisible());
+  const english = await banner.textContent();
+  await page.locator('#rs-locale-select').selectOption('vi-VN');
+  assert.notEqual(await banner.textContent(), english, 'the text follows the language');
+  await page.locator('#btn-start-error-close').click();
+  assert.ok(await banner.isHidden());
+
+  await openRecent('hong.xlsx');
+  await banner.waitFor();
+  await openRecent('tot.csv');
+  await tabMounted(page);
+  await page.evaluate(() => document.querySelector('r-spreadsheet').showErrorMessage('lỗi của bảng tính'));
+  assert.ok(await sheetBanner.isVisible());
+  await page.locator('#btn-template-gallery').click();
+  assert.ok(await banner.isHidden(), 'the earlier error does not come back');
+  assert.ok(await sheetBanner.isHidden());
+  await page.locator('#btn-start-back').click();
+  assert.ok(await sheetBanner.isVisible(), 'the sheet keeps its own error');
 });
 
 test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent persistence, last-tab close, and CLI file open', async (t) => {

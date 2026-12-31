@@ -120,6 +120,14 @@
     <!-- Core Spreadsheet Surface (@rspreadsheet/core + @rspreadsheet/wasm 506 Excel & Google Sheets functions) -->
     <main class="rs-workspace" role="main">
       <section id="rs-start-screen" class="rs-start-screen" aria-labelledby="rs-start-heading">
+        <div id="rs-start-error" class="rs-start-error" role="alert" hidden>
+          <span id="rs-start-error-text"></span>
+          <button id="btn-start-error-close" type="button" class="rs-icon-btn" title="Đóng" aria-label="Đóng">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
         <aside class="rs-start-recent" aria-labelledby="rs-recent-heading">
           <div class="rs-start-recent-header">
             <h2 id="rs-recent-heading" class="rs-start-recent-title">Gần đây</h2>

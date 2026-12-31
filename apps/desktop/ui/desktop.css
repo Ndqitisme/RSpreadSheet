@@ -547,13 +547,39 @@ body {
   z-index: 20;
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   background-color: var(--rs-bg-page);
   color: var(--rs-text-primary);
   overflow: hidden;
   animation: rs-desk-fade var(--rs-duration-popup-in) linear;
 }
 
+.rs-start-error {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  background-color: var(--rs-error-soft);
+  color: var(--rs-error);
+  border-bottom: 1px solid var(--rs-error);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.rs-start-error[hidden] {
+  display: none;
+}
+
+/* The banner of the sheet would cover the buttons of the start screen. */
+.rs-start-screen:not([hidden]) ~ #rs-host::part(error-banner) {
+  display: none;
+}
+
 .rs-start-recent {
+  grid-row: 2;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -876,6 +902,7 @@ body {
 }
 
 .rs-start-main {
+  grid-row: 2;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
@@ -2000,6 +2027,13 @@ html.rs-print-mode #rs-print-host {
     display: flex;
     flex-direction: column;
     overflow-y: auto;
+  }
+
+  .rs-start-error {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    flex: 0 0 auto;
   }
 
   .rs-start-main {

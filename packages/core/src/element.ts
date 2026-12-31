@@ -2851,6 +2851,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     // 2c. Accessible Inline Alert Banner for File I/O, Plugin, and LAN Sync Errors
     const errorBanner = document.createElement('div');
     errorBanner.className = 'rs-error-banner';
+    errorBanner.setAttribute('part', 'error-banner');
     errorBanner.setAttribute('role', 'alert');
     errorBanner.hidden = true;
 

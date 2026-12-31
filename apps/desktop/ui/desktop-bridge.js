@@ -75,6 +75,7 @@ async function bootstrap() {
   const localeSelectEl = document.getElementById('rs-locale-select');
   const startScreenEl = document.getElementById('rs-start-screen');
   const templateTriggerBtn = document.getElementById('btn-template-gallery');
+  const startErrorEl = document.getElementById('rs-start-error');
   const startBackBtn = document.getElementById('btn-start-back');
   const startDonateBtn = document.getElementById('btn-start-donate');
   const donateDialog = document.getElementById('rs-donate-dialog');
@@ -516,6 +517,10 @@ async function bootstrap() {
     }
   }
 
+  function isStartScreenVisible() {
+    return Boolean(startScreenEl && !startScreenEl.hidden);
+  }
+
   window.__rsGetMultiTabDiagnostics = () => ({
     activeTabId: selectedTabId,
     loadedTabId: mountedTabId,
@@ -527,7 +532,7 @@ async function bootstrap() {
     liveSessionCount: tabSessions.size,
     disposedTabEngineCount,
     wasmLoaded: isDesktopWasmLoaded(),
-    startScreenVisible: Boolean(startScreenEl && !startScreenEl.hidden),
+    startScreenVisible: isStartScreenVisible(),
     recentCount: recentFiles.length,
   });
 
@@ -543,6 +548,9 @@ async function bootstrap() {
     }
     if (startScreenEl) {
       startScreenEl.hidden = !showStart;
+    }
+    if (startErrorEl && !showStart) {
+      startErrorEl.hidden = true;
     }
     if (startBackBtn) {
       startBackBtn.hidden = !hasOpenTabs;
@@ -746,11 +754,13 @@ async function bootstrap() {
     updateLanUi(lastLanStatus || { active: false });
     hideToast();
     if (lastPersistentErrorPayload) {
-      const bannerVisible = el?.shadowRoot?.querySelector?.('.rs-error-banner')?.hidden === false;
+      const bannerVisible =
+        startErrorEl?.hidden === false ||
+        el?.shadowRoot?.querySelector?.('.rs-error-banner')?.hidden === false;
       if (bannerVisible) {
         const formatted = formatDesktopError(lastPersistentErrorPayload, l10n().errGenericApp, l10n());
         if (formatted.persistent) {
-          el.showErrorMessage?.(formatted.text);
+          showPersistentError(formatted.text);
         }
       } else {
         lastPersistentErrorPayload = null;
@@ -808,6 +818,15 @@ async function bootstrap() {
     }
   }
 
+  function showPersistentError(text) {
+    if (startErrorEl && isStartScreenVisible()) {
+      setElementText('rs-start-error-text', text);
+      startErrorEl.hidden = false;
+    } else {
+      el.showErrorMessage?.(text);
+    }
+  }
+
   function presentDesktopError(payloadOrErr, fallback) {
     const formatted = formatDesktopError(payloadOrErr, fallback, l10n());
     if (formatted.persistent) {
@@ -817,7 +836,7 @@ async function bootstrap() {
         message: payloadOrErr?.message,
       };
       hideToast();
-      el.showErrorMessage?.(formatted.text);
+      showPersistentError(formatted.text);
     } else {
       showToast(formatted.text, 'error');
     }
@@ -3060,7 +3079,12 @@ async function bootstrap() {
   /* --- UI Event Listeners & Keyboard Shortcuts --- */
 
   document.getElementById('btn-new-tab')?.addEventListener('click', () => void handleNewTab());
-  document.getElementById('btn-start-open-other')?.addEventListener('click', () => void handleOpenDialog());
+  const startOpenOtherBtn = document.getElementById('btn-start-open-other');
+  startOpenOtherBtn?.addEventListener('click', () => void handleOpenDialog());
+  document.getElementById('btn-start-error-close')?.addEventListener('click', () => {
+    startErrorEl.hidden = true;
+    startOpenOtherBtn?.focus();
+  });
 
   function openDonateDialog() {
     if (!donateDialog || dialogInFlight) return;

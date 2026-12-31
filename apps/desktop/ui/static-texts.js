@@ -31,6 +31,11 @@ export function applyStaticTexts(m) {
   setElementText('rs-open-other-label', m.startOpenOtherLabel);
   const openOtherBtn = document.getElementById('btn-start-open-other');
   if (openOtherBtn) openOtherBtn.title = m.openTitle;
+  const startErrorCloseBtn = document.getElementById('btn-start-error-close');
+  if (startErrorCloseBtn) {
+    startErrorCloseBtn.title = m.close;
+    startErrorCloseBtn.setAttribute?.('aria-label', m.close);
+  }
   setElementText('rs-start-donate-label', m.startDonateLabel);
   const startDonateBtn = document.getElementById('btn-start-donate');
   if (startDonateBtn) startDonateBtn.title = m.startDonateTitle;
