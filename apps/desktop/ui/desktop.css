@@ -183,7 +183,7 @@ body {
 .rs-doc-tab[aria-selected="true"] {
   height: 33px;
   margin-bottom: 0;
-  background-color: var(--rs-bg-subtle);
+  background-color: var(--rs-bar);
   color: var(--rs-text-primary);
   border-color: var(--rs-border);
   position: relative;
@@ -197,7 +197,7 @@ body {
   right: 0;
   bottom: -1px;
   height: 2px;
-  background-color: var(--rs-bg-subtle);
+  background-color: var(--rs-bar);
 }
 
 /* The open document: a line along the top, as the ribbon and the sheet tabs have along the bottom. */

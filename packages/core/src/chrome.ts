@@ -3083,8 +3083,7 @@ export function buildSpreadsheetShadowCss(): string {
   border-bottom: 1px solid var(--rs-border);
 }
 
-.rs-root[data-compact="true"] .rs-formula-bar,
-.rs-root[data-ribbon-collapsed="true"] .rs-formula-bar {
+.rs-root[data-compact="true"] .rs-formula-bar {
   padding-top: 6px;
 }
 
