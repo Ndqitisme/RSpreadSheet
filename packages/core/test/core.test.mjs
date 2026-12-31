@@ -5634,8 +5634,11 @@ test('Phase 2 G3: Searchable Dropdown (Vietnamese NFD), WCAG >= 4.5:1 Colored Ch
       );
     }
   }
-  assert.deepEqual(resolveDvChipColors('Đà Nẵng', 'light'), resolveDvChipColors('Đà Nẵng', 'light'));
-  assert.deepEqual(resolveDvChipColors('Đà Nẵng', 'dark'), resolveDvChipColors('Đà Nẵng', 'dark'));
+  // A value keeps its color between versions, and has the same one in both themes.
+  for (const [value, slot] of [['Đà Nẵng', 4], ['Hà Nội', 1], ['TP.HCM', 3]]) {
+    assert.equal(resolveDvChipColors(value, 'light'), DV_CHIP_PALETTE[slot].light);
+    assert.equal(resolveDvChipColors(value, 'dark'), DV_CHIP_PALETTE[slot].dark);
+  }
 
   // 3. CellPrompt searchable dropdown: NFD filtering, <mark> highlight, Arrow/Enter/Esc & .selectedOptions
   const dom = installPhase2DomMock();

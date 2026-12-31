@@ -61,6 +61,18 @@ jobs:
       - name: Verify rspreadsheet-wasm tests without default collab feature
         run: cargo test -p rspreadsheet-wasm --no-default-features
 
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Test the C library and its Python and .NET bindings
+        run: |
+          cargo test --release --manifest-path bindings/ffi/Cargo.toml
+          cargo build --release --manifest-path bindings/ffi/Cargo.toml
+          python3 -m unittest discover -s bindings/python/tests -v
+          dotnet test bindings/dotnet-headless/RSpreadsheet.Headless.Tests/RSpreadsheet.Headless.Tests.csproj -c Release
+
       - name: Verify rustdoc zero warnings across workspace
         env:
           RUSTDOCFLAGS: -D warnings
@@ -112,6 +124,7 @@ jobs:
         run: |
           node scripts/sync-versions.mjs --check
           node scripts/lint-i18n.mjs --fail-on-unused
+          node scripts/test-lint-i18n.mjs
 
       - name: Build path-remapped WASM bundles (@rspreadsheet/wasm, @rspreadsheet/wasm-xls & @rspreadsheet/viewer)
         run: |
