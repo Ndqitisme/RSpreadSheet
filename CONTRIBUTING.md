@@ -55,7 +55,7 @@ pnpm --filter @rspreadsheet/wasm-xls run build:wasm
 pnpm --filter @rspreadsheet/viewer run build:all
 ```
 
-### TypeScript / NPM Workspace (10 packages)
+### TypeScript / NPM Workspace (12 packages)
 
 ```bash
 pnpm install
@@ -70,7 +70,7 @@ pnpm run build:embed
 pnpm -r run test
 
 # Xác nhận gói publish sạch (không lọt .map, không thiếu LICENSE-MIT/LICENSE-APACHE)
-for pkg in theme plugin-sdk collab core react wasm wasm-xls viewer embed server; do
+for pkg in theme plugin-sdk collab core react wasm wasm-xls viewer embed server sdk rspreadsheet; do
   (cd "packages/$pkg" && npm pack --dry-run)
 done
 ```

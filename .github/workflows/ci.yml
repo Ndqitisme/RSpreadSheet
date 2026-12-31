@@ -70,7 +70,7 @@ jobs:
         run: cargo check -p rspreadsheet-wasm -p rspreadsheet-xls-wasm -p rspreadsheet-viewer-wasm --target wasm32-unknown-unknown
 
   wasm-and-npm:
-    name: WASM & NPM Packages (10 Packages)
+    name: WASM & NPM Packages (12 Packages)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -128,7 +128,7 @@ jobs:
           RS_REQUIRE_EMBED_ARTIFACT: "1"
         run: pnpm -r run test
 
-      - name: Verify zero .map files, zero dev paths in WASM, and dry-run npm pack for all 10 packages
+      - name: Verify zero .map files, zero dev paths in WASM, and dry-run npm pack for all 12 packages
         run: |
           set -euo pipefail
           node scripts/build-wasm.mjs --verify-binaries \
@@ -136,7 +136,7 @@ jobs:
             packages/wasm-xls/dist/pkg/rspreadsheet_xls_bg.wasm \
             packages/viewer/dist/rspreadsheet_viewer_bg.wasm \
             packages/embed/dist/rspreadsheet_*_bg.*.wasm
-          for pkg in theme plugin-sdk collab core react wasm wasm-xls server viewer embed; do
+          for pkg in theme plugin-sdk collab core react wasm wasm-xls server viewer embed sdk rspreadsheet; do
             if find "packages/$pkg/dist" -name '*.map' | grep -q .; then
               echo "Unexpected .map files found in packages/$pkg/dist"
               exit 1

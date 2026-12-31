@@ -1,0 +1,105 @@
+{
+  "name": "rspreadsheet",
+  "version": "0.1.0",
+  "description": "Spreadsheet for the web: .xlsx editor (Web Component and React), read-only viewer (plain JavaScript and Vue), and a headless API for Node.js. Rust and WebAssembly, 506 functions.",
+  "keywords": [
+    "spreadsheet",
+    "excel",
+    "xlsx",
+    "xls",
+    "csv",
+    "data-grid",
+    "web-components",
+    "react",
+    "vue",
+    "webassembly"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/Ndqitisme/RSpreadSheet#readme",
+  "bugs": {
+    "url": "https://github.com/Ndqitisme/RSpreadSheet/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ndqitisme/RSpreadSheet.git",
+    "directory": "packages/rspreadsheet"
+  },
+  "type": "module",
+  "sideEffects": [
+    "./dist/core/index.js",
+    "./dist/core/element.js",
+    "./dist/viewer/index.js",
+    "./dist/theme/tokens.css"
+  ],
+  "main": "./dist/core/index.js",
+  "types": "./dist/core/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "import": "./dist/react/index.js"
+    },
+    "./viewer": {
+      "types": "./dist/viewer/index.d.ts",
+      "import": "./dist/viewer/index.js"
+    },
+    "./viewer/vue2": {
+      "types": "./dist/viewer/vue2.d.ts",
+      "import": "./dist/viewer/vue2.js"
+    },
+    "./viewer/vue3": {
+      "types": "./dist/viewer/vue3.d.ts",
+      "import": "./dist/viewer/vue3.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk/index.d.ts",
+      "import": "./dist/sdk/index.js"
+    },
+    "./sdk/node": {
+      "types": "./dist/sdk/node.d.ts",
+      "import": "./dist/sdk/node.js"
+    },
+    "./plugin-sdk": {
+      "types": "./dist/plugin-sdk/index.d.ts",
+      "import": "./dist/plugin-sdk/index.js"
+    },
+    "./tokens.css": "./dist/theme/tokens.css"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "LICENSE-LUCIDE"
+  ],
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "vue": ">=2.7.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@rspreadsheet/collab": "workspace:*",
+    "@rspreadsheet/core": "workspace:*",
+    "@rspreadsheet/plugin-sdk": "workspace:*",
+    "@rspreadsheet/react": "workspace:*",
+    "@rspreadsheet/sdk": "workspace:*",
+    "@rspreadsheet/theme": "workspace:*",
+    "@rspreadsheet/viewer": "workspace:*",
+    "@rspreadsheet/wasm": "workspace:*",
+    "@rspreadsheet/wasm-xls": "workspace:*"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-single-package.mjs",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\""
+  }
+}

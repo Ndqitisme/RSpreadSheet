@@ -81,10 +81,29 @@ Not planned: VBA execution, Power Query, Power Pivot (DAX), and Python in Excel.
 
 ## Packages
 
-The packages are not published to npm, NuGet, or crates.io yet. Build them from this repository.
+For a web page, a React or Vue application, or Node.js, install one package from npm:
+
+```sh
+npm install rspreadsheet
+```
+
+| To | Import |
+|---|---|
+| Edit spreadsheets in any web page (Web Component) | `rspreadsheet` |
+| Edit spreadsheets in React 18 or 19 | `rspreadsheet/react` |
+| Show Excel files read-only, in plain JavaScript or Vue | `rspreadsheet/viewer`, `rspreadsheet/viewer/vue2`, `rspreadsheet/viewer/vue3` |
+| Read, calculate, and write files without an interface | `rspreadsheet/sdk`, `rspreadsheet/sdk/node` |
+| Write plugins | `rspreadsheet/plugin-sdk` |
+
+Install [`@rspreadsheet/embed`](packages/embed) instead for a page without a bundler, and [`@rspreadsheet/server`](packages/server) to run the collaboration server.
+
+### All packages
+
+`rspreadsheet` contains the parts below that a web page or Node.js needs. They are also on npm separately, for projects that need only one of them. The NuGet packages and the Rust crates are not published yet; build them from this repository.
 
 | Package | Description |
 |---|---|
+| [`rspreadsheet`](packages/rspreadsheet) (npm) | Editor, React component, viewer, and headless SDK in one package without dependencies |
 | [`@rspreadsheet/viewer`](packages/viewer) | Ultra-light read-only single-`<script>` + Vue 2.7 / Vue 3 embeddable viewer (`~409 KiB` startup transfer over uncompressed HTTP via `DecompressionStream`, `~362 KiB` gzip-9) |
 | [`@rspreadsheet/embed`](packages/embed) | Self-contained single-`<script>` embeddable editor (`RSpreadsheetEditor`, `~794 KiB` IIFE + `~1.24 MiB` `.wasm.gz`) and static deployment bundle builder (`artifacts/embed/rspreadsheet/`) |
 | [`@rspreadsheet/core`](packages/core) | `<r-spreadsheet>` Web Component (`viewer`, `hide-app-actions`, `flat`), Canvas + Drawing renderer, and HTTP-safe clipboard |
@@ -96,7 +115,7 @@ The packages are not published to npm, NuGet, or crates.io yet. Build them from 
 | [`@rspreadsheet/plugin-sdk`](packages/plugin-sdk) | Plugin interfaces and error-isolated `PluginRegistry` |
 | [`@rspreadsheet/collab`](packages/collab) | Collaboration client (`RSWS v2` + IndexedDB offline & rejected-op quarantine store) |
 | [`@rspreadsheet/server`](packages/server) | Node.js wrapper and Docker bundle for the collaboration server |
-| [`rspreadsheet`](crates/rspreadsheet) | High-level headless Rust spreadsheet facade (`A1` addressing, styles, batching, `.xlsx`/`.xls`/`.csv` I/O) |
+| [`rspreadsheet`](crates/rspreadsheet) (Rust) | High-level headless Rust spreadsheet facade (`A1` addressing, styles, batching, `.xlsx`/`.xls`/`.csv` I/O) |
 | [`apps/cli`](apps/cli) | Headless batch CLI (`rspreadsheet-cli`: `inspect`, `eval`, `convert`, `recalc`) |
 | [`bindings/ffi`](bindings/ffi) | Panic-safe C-ABI shared library (`rspreadsheet.h` / `rspreadsheet_ffi`) |
 | [`bindings/python`](bindings/python) | Zero-dependency Python `ctypes` headless SDK over `bindings/ffi` |
@@ -104,7 +123,7 @@ The packages are not published to npm, NuGet, or crates.io yet. Build them from 
 | [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 (atomic save + `vi-VN`/`en-US`/`zh-CN` dialogs) |
 | [`apps/desktop`](apps/desktop) | Standalone native desktop application (with leftover LAN WAL recovery to new tab) |
 
-The Rust crates (14 workspace members plus standalone [`bindings/ffi`](bindings/ffi)) are located in [`crates/`](crates), [`apps/cli`](apps/cli), [`apps/desktop`](apps/desktop), and [`bindings/`](bindings), and the 11 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
+The Rust crates (14 workspace members plus standalone [`bindings/ffi`](bindings/ffi)) are located in [`crates/`](crates), [`apps/cli`](apps/cli), [`apps/desktop`](apps/desktop), and [`bindings/`](bindings), and the 12 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
 
 ## Building from source
 
@@ -130,7 +149,7 @@ node scripts/build-viewer.mjs
 pnpm build
 ```
 
-To use the packages in another project, create tarballs with `pnpm pack` in each package directory and install them together.
+To try a local build in another project, run `pnpm pack` in `packages/rspreadsheet` and install the resulting `.tgz` file.
 
 ```bash
 # NuGet package
@@ -149,10 +168,8 @@ cargo build --release -p rspreadsheet-server -p rspreadsheet-desktop
 ```
 
 ```js
-import { WasmBackendAdapter, defineSpreadsheetElement } from '@rspreadsheet/core';
-import '@rspreadsheet/theme/tokens.css';
-
-defineSpreadsheetElement();
+import { WasmBackendAdapter } from 'rspreadsheet';
+import 'rspreadsheet/tokens.css';
 
 const backend = new WasmBackendAdapter({ localeId: 'en-US' });
 await backend.init();
@@ -222,9 +239,9 @@ For static pages, legacy jQuery/Vue 2.7 apps, or iframe preview dialogs without 
 
 ```tsx
 import { useEffect, useState } from 'react';
-import { WasmBackendAdapter } from '@rspreadsheet/core';
-import { RSpreadsheet, useRSpreadsheet } from '@rspreadsheet/react';
-import '@rspreadsheet/theme/tokens.css';
+import { WasmBackendAdapter } from 'rspreadsheet';
+import { RSpreadsheet, useRSpreadsheet } from 'rspreadsheet/react';
+import 'rspreadsheet/tokens.css';
 
 export function Sheet() {
   const { ref, api } = useRSpreadsheet();

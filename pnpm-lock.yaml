@@ -358,6 +358,43 @@ importers:
         specifier: ^5.8.3
         version: 5.9.3
 
+  packages/rspreadsheet:
+    dependencies:
+      react:
+        specifier: '>=18.0.0'
+        version: 18.3.1
+      vue:
+        specifier: '>=2.7.0'
+        version: 3.5.48(typescript@5.9.3)
+    devDependencies:
+      '@rspreadsheet/collab':
+        specifier: workspace:*
+        version: link:../collab
+      '@rspreadsheet/core':
+        specifier: workspace:*
+        version: link:../core
+      '@rspreadsheet/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+      '@rspreadsheet/react':
+        specifier: workspace:*
+        version: link:../react
+      '@rspreadsheet/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@rspreadsheet/theme':
+        specifier: workspace:*
+        version: link:../theme
+      '@rspreadsheet/viewer':
+        specifier: workspace:*
+        version: link:../viewer
+      '@rspreadsheet/wasm':
+        specifier: workspace:*
+        version: link:../wasm
+      '@rspreadsheet/wasm-xls':
+        specifier: workspace:*
+        version: link:../wasm-xls
+
   packages/sdk:
     dependencies:
       '@rspreadsheet/wasm':

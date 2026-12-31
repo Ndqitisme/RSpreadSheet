@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { open, serve } from '../ui/harness.mjs';
+import { xlsx } from '../ui/zip.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const dir = await mkdtemp(join(await realpath(tmpdir()), 'rspreadsheet-consumer-'));
@@ -27,21 +28,54 @@ const readme = await readFile(join(repo, 'README.md'), 'utf8');
 const snippet = (language, n = 0) =>
   [...readme.matchAll(new RegExp('```' + language + '\\r?\\n([\\s\\S]*?)```', 'g'))][n][1];
 
-const packages = ['theme', 'plugin-sdk', 'collab', 'wasm', 'wasm-xls', 'core', 'react', 'viewer', 'embed', 'server'];
+const packages = ['theme', 'plugin-sdk', 'collab', 'wasm', 'wasm-xls', 'core', 'react', 'viewer', 'embed', 'server', 'sdk', 'rspreadsheet'];
+const npmName = (name) => (name === 'rspreadsheet' ? name : `@rspreadsheet/${name}`);
+
+const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const rel = (kind, target) => `<Relationship Id="rId1" Type="${REL}/${kind}" Target="${target}"/>`;
+const rels = (item) => ({ text: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${item}</Relationships>` });
+/** Needs two of the viewer's lazy chunks: a formula saved without its result, and a chart named "Sales". */
+const lazyChunksFile = xlsx(
+  '<sheetData><row r="1"><c r="B1" t="inlineStr"><is><t>Units</t></is></c></row><row r="2"><c r="A2"><v>21</v></c><c r="B2"><f>A2*2</f></c></row></sheetData><drawing r:id="rId1"/>',
+  {
+    'xl/drawings/drawing1.xml': {
+      type: 'application/vnd.openxmlformats-officedocument.drawing+xml',
+      text: `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>7</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>14</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="${REL}" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>`,
+    },
+    'xl/drawings/_rels/drawing1.xml.rels': rels(rel('chart', '../charts/chart1.xml')),
+    'xl/charts/chart1.xml': {
+      type: 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml',
+      text: '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Sales</c:v></c:tx><c:val><c:numRef><c:f>Sheet1!$A$2:$B$2</c:f></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:crossAx val="1"/></c:valAx></c:plotArea></c:chart></c:chartSpace>',
+    },
+  },
+  rel('drawing', '../drawings/drawing1.xml'),
+);
+
+async function viewerDrawsLazyChunks(t, url) {
+  const { page } = await open(t, { url, path: '/viewer.html', grid: null });
+  const drawn = () => page.evaluate(() => [...document.querySelectorAll('canvas')].flatMap((c) => c.drawn ?? []).map((d) => d.text));
+  await page.waitForFunction(() => [...document.querySelectorAll('canvas')].some((c) => c.drawn?.some((d) => d.text === 'Sales'))).catch(() => {});
+  const texts = await drawn();
+  assert.ok(texts.includes('42'), `the formula is calculated: ${texts}`);
+  assert.ok(texts.includes('Sales'), `the chart is drawn: ${texts}`);
+}
 
 before(async () => {
-  for (const name of packages) run(`pnpm pack --pack-destination "${dir}"`, join(repo, 'packages', name));
-  const tarballs = (await readdir(dir)).filter((f) => f.endsWith('.tgz'));
-  assert.equal(tarballs.length, packages.length);
+  const tarballs = {};
+  for (const name of packages) {
+    run(`pnpm pack --pack-destination "${dir}"`, join(repo, 'packages', name));
+    tarballs[npmName(name)] = (await readdir(dir)).find((f) => f.endsWith('.tgz') && !Object.values(tarballs).includes(f));
+  }
 
   await mkdir(join(dir, 'src'));
+  await mkdir(join(dir, 'public'));
   const files = {
     'package.json': JSON.stringify({
       name: 'consumer',
       private: true,
       type: 'module',
       dependencies: {
-        ...Object.fromEntries(tarballs.map((f) => [`@rspreadsheet/${f.slice(13).replace(/-\d.*/, '')}`, `file:./${f}`])),
+        ...Object.fromEntries(Object.entries(tarballs).map(([name, f]) => [name, `file:./${f}`])),
         react: '^19.0.0',
         'react-dom': '^19.0.0',
         vue: '^3.5.0',
@@ -71,7 +105,14 @@ before(async () => {
     }),
     'index.html': `<!doctype html><title>Consumer</title><link rel="icon" href="data:,">${snippet('html')}<script type="module" src="/src/page.js"></script>`,
     'react.html': '<!doctype html><title>Consumer</title><link rel="icon" href="data:,"><div id="root"></div><script type="module" src="/src/main.tsx"></script>',
-    'vite.config.js': "export default { base: './', build: { target: 'es2022', rollupOptions: { input: ['index.html', 'react.html'] } } };",
+    'vite.config.js': "export default { base: './', build: { target: 'es2022', rollupOptions: { input: ['index.html', 'react.html', 'viewer.html'] } } };",
+    'viewer.html': '<!doctype html><title>Consumer</title><link rel="icon" href="data:,"><div id="app"></div><script type="module" src="/src/viewer.js"></script>',
+    'src/viewer.js': `import { createApp, h } from 'vue';
+import Viewer from 'rspreadsheet/viewer/vue3';
+createApp({ render: () => h(Viewer, { src: './lazy.xlsx', locale: 'en-US', style: 'height: 500px' }) }).mount('#app');
+window.ready = true;
+`,
+    'public/lazy.xlsx': lazyChunksFile,
     'src/page.js': `${snippet('js')}\nwindow.ready = true;\n`,
     'src/Sheet.tsx': snippet('tsx'),
     'src/main.tsx': `import { StrictMode } from 'react';
@@ -97,9 +138,9 @@ test('the README code passes a strict type check', () => {
 test('every entry point can be imported in Node, as a server-side renderer does', async () => {
   const entries = [];
   for (const name of packages) {
-    const manifest = JSON.parse(await readFile(join(dir, 'node_modules/@rspreadsheet', name, 'package.json'), 'utf8'));
+    const manifest = JSON.parse(await readFile(join(dir, 'node_modules', npmName(name), 'package.json'), 'utf8'));
     for (const [path, target] of Object.entries(manifest.exports)) {
-      if (typeof target === 'object') entries.push(`@rspreadsheet/${name}${path.slice(1)}`);
+      if (typeof target === 'object') entries.push(`${npmName(name)}${path.slice(1)}`);
     }
   }
   const script = `
@@ -129,6 +170,8 @@ test('a Vite production build runs in the browser', async (t) => {
   await r.click(0, 0);
   await r.type('=6*7');
   assert.equal(await r.show(0, 0), '42');
+
+  await viewerDrawsLazyChunks(t, url);
 });
 
 test('a webpack production build runs in the browser', async (t) => {
@@ -146,4 +189,6 @@ test('the Vite development server needs no configuration', async (t) => {
   const s = await open(t, { url: 'http://127.0.0.1:5199', grid: null });
   await s.page.waitForFunction(() => document.querySelector('r-spreadsheet').backend?.kind === 'wasm');
   assert.equal(await s.show(1, 0), '20');
+
+  await viewerDrawsLazyChunks(t, 'http://127.0.0.1:5199');
 });

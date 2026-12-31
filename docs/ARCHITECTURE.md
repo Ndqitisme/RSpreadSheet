@@ -1,6 +1,6 @@
 # Kiến trúc Kỹ thuật RSpreadsheet
 
-Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **14 Rust workspace crates** (kèm `bindings/ffi`, `bindings/python`, `bindings/dotnet-headless`) và **11 NPM packages** (kèm `@rspreadsheet/sdk`), giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts*, `XLRICHVALUE`, `x14:conditionalFormattings` & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
+Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **14 Rust workspace crates** (kèm `bindings/ffi`, `bindings/python`, `bindings/dotnet-headless`) và **12 NPM packages** (kèm `@rspreadsheet/sdk`), giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa `vi-VN`/`en-US`/`zh-CN`, bảo toàn OPC *Unknown Parts*, `XLRICHVALUE`, `x14:conditionalFormattings` & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
 
 ---
 
@@ -25,7 +25,7 @@ flowchart TD
         DESKTOP["rspreadsheet-desktop (wry + tao + WebView2 COM)"]
     end
 
-    subgraph NpmPkgs["NPM Workspace — 11 Packages (@rspreadsheet/*)"]
+    subgraph NpmPkgs["NPM Workspace — 12 Packages (rspreadsheet, @rspreadsheet/*)"]
         THEME["@rspreadsheet/theme (tokens + BRAND_LOGO_SVG)"]
         SDK["@rspreadsheet/plugin-sdk"]
         HEADLESSSDK["@rspreadsheet/sdk (Headless JS/TS SDK)"]
@@ -37,6 +37,7 @@ flowchart TD
         VIEWER["@rspreadsheet/viewer (1-script IIFE + Vue 2.7/3)"]
         EMBED["@rspreadsheet/embed (1-script Editor + static bundle)"]
         JSSERVER["@rspreadsheet/server (CLI + Docker)"]
+        SINGLE["rspreadsheet (gói gộp để cài một lần)"]
     end
 
     subgraph Hosts["Desktop & .NET Hosts"]
@@ -144,10 +145,11 @@ Ngoài ra, [`bindings/ffi`](../bindings/ffi) cung cấp thư viện động C-AB
 
 ---
 
-## 3. Danh mục 11 NPM Packages (`@rspreadsheet/*`)
+## 3. Danh mục 12 NPM Packages (`rspreadsheet`, `@rspreadsheet/*`)
 
 | Gói | Vai trò & Hợp đồng chính |
 |---|---|
+| `rspreadsheet` | Gói gộp cho người dùng npm: `scripts/build-single-package.mjs` chép `dist` của `core`, `react`, `viewer`, `sdk`, `wasm`, `wasm-xls`, `theme`, `collab`, `plugin-sdk` vào một gói không phụ thuộc gói nào khác và đổi import nội bộ sang đường dẫn tương đối. Không có mã nguồn riêng; `embed` và `server` cài riêng. |
 | `@rspreadsheet/theme` | Token màu *Warm Stone* Light/Dark (`tokens.css`), `LIGHT_CANVAS_TOKENS`, `DARK_CANVAS_TOKENS`, `PEER_PRESENCE_PALETTE` (12 slot), hàm `wcagContrastRatio` / `meetsWcagAA` / `toRustThemeArgs`, bộ icon SVG Lucide tự lưu trữ, và biểu tượng thương hiệu nguồn duy nhất `BRAND_LOGO_SVG` / `renderBrandLogoSvg`. |
 | `@rspreadsheet/plugin-sdk` | Hợp đồng TypeScript không phụ thuộc ngoài cho 5 điểm mở rộng (`custom-function`, `cell-decorator`, `ui-slot`, `locale-theme`, `sync-adapter`), `BuiltinLocaleId` (`vi-VN`/`en-US`/`zh-CN`), tra cứu `i18n` không phân biệt hoa thường & theo tiền tố ngôn ngữ, trình kiểm `SemVer 2.0.0`, và `PluginRegistry` cách ly lỗi. |
 | `@rspreadsheet/collab` | Codec nhị phân `RSWS v2` khớp byte 100% với Rust `rspreadsheet-collab`, `LanCollabClient` (bắt tay kiểm tra phiên bản, backoff + jitter, presence throttle `>= 50 ms`, cách ly op bị từ chối vào `rejected_deltas`), và kho lưu ngoại tuyến `IndexedDbOpStore` / `MemoryOpStore`. |
