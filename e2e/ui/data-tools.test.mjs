@@ -217,6 +217,14 @@ test('filter conditions: number, date, text and rankings', async (t) => {
   assert.deepEqual(await hidden(s, 1, 5), [2, 5]);
   await openData(s, 'Xóa tất cả bộ lọc');
 
+  await conditionDialog(s, 4);
+  await test.selectOption({ label: 'Tháng 2 (mọi năm)' });
+  assert.equal(await value.isVisible(), false, 'a period needs no value');
+  assert.equal(await dialog.getByLabel('Điều kiện thứ hai').isVisible(), false);
+  await ok(s);
+  assert.deepEqual(await hidden(s, 1, 5), [2, 3, 5]);
+  await openData(s, 'Xóa tất cả bộ lọc');
+
   await conditionDialog(s, 1);
   await value.fill('ung');
   await dialog.getByRole('radio', { name: 'Hoặc' }).check();

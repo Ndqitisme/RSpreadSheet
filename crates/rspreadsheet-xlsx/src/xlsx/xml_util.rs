@@ -239,7 +239,11 @@ pub fn parse_toggle_tag_bool(e: &BytesStart<'_>) -> Result<bool, IoError> {
 /// Appends a resolved `Event::GeneralRef` (`&amp;`, `&lt;`, `&#10;`, `&#x000A;`) into `out`,
 /// silently skipping numeric character references to codepoints disallowed by XML 1.0 (`&#x0;`, etc.).
 pub fn push_general_ref(r: &BytesRef<'_>, out: &mut String) -> Result<(), IoError> {
-    let name = r.as_ref();
+    push_entity(r.as_ref(), out)
+}
+
+/// Appends what the entity `name` (without `&` and `;`) stands for.
+pub fn push_entity(name: &str, out: &mut String) -> Result<(), IoError> {
     if let Some(num_res) = try_parse_xml_numeric_char_ref(name) {
         if let Some(ch) = num_res? {
             out.push(ch);

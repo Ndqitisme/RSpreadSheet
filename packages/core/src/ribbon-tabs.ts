@@ -189,6 +189,7 @@ function buildInsertTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HT
   return [
     h.group([
       h.edits(h.tileBtn({ icon: 'table', caption: msg.tilePivot, ariaLabel: msg.tilePivot, onClick: () => ctx.onRunFeature('pivot') })),
+      h.edits(h.tileBtn({ icon: 'chart', caption: msg.tileChart, ariaLabel: msg.tileChart, cmdId: 'chart', onClick: () => ctx.onRunFeature('chart') })),
       h.edits(h.tileBtn({ icon: 'check-square', caption: msg.tileCheckbox, ariaLabel: msg.toggleCheckbox, cmdId: 'checkbox', onClick: () => ctx.onToggleStyleBool('checkbox') })),
     ], msg.groupTables),
     h.group([
@@ -383,6 +384,10 @@ function buildDataTabGroups(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTML
       h.pairStack(
         h.tileBtn({ icon: 'calculator', caption: msg.tileColStats, ariaLabel: msg.tileColStats, onClick: () => ctx.onRunFeature('column-stats') }),
         h.edits(h.tileBtn({ icon: 'layers', caption: msg.tileSubtotal, ariaLabel: msg.tileSubtotal, onClick: () => ctx.onRunFeature('subtotal') })),
+      ),
+      h.textStack(
+        h.edits(h.pillBtn({ icon: 'indent-increase', label: msg.btnGroup, title: `${msg.btnGroup} (Shift+Alt+→)`, onClick: () => ctx.onRunFeature('group') })),
+        h.edits(h.pillBtn({ icon: 'indent-decrease', label: msg.btnUngroup, title: `${msg.btnUngroup} (Shift+Alt+←)`, onClick: () => ctx.onRunFeature('ungroup') })),
       ),
     ], msg.groupCleanup),
   ];

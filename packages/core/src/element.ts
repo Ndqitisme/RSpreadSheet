@@ -63,9 +63,12 @@ import { CanvasViewportRenderer } from './canvas-renderer.js';
 import { CellPrompt } from './cell-prompt.js';
 import { filterRange } from './features/data-range.js';
 import { showDialog, type DialogSpec } from './features/dialog.js';
+import { iconFilterPanel } from './features/filter-icons.js';
 import { conditionEntry, openCondition } from './features/filter.js';
 import { FILL_OPTIONS } from './features/fill.js';
 import { canFollow, findPlace, type Place } from './features/links.js';
+import { whenChartsCanPrint, withCharts } from './charts/print.js';
+import { DELETE_CHART, EDIT_CHART, editChart } from './features/on-demand.js';
 import { quickSort } from './features/sort.js';
 import { validationAlertDialog } from './features/validation-alert.js';
 import {
@@ -105,7 +108,6 @@ import {
   type PageBreakDrop,
   type SetupPatch,
 } from './page-breaks.js';
-import { mountExcelPrintPreviewDialog } from './print-dialog.js';
 import {
   EXCEL_STANDARD_SWATCHES,
   EXCEL_THEME_SWATCHES,
@@ -151,6 +153,8 @@ import {
   tabPositions,
   turnIcon,
 } from './motion.js';
+import { loadExtras, withExtras } from './lazy-extras.js';
+import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
   type HostFileMenuItem,
@@ -516,13 +520,14 @@ export class RSpreadsheetController {
       ...override,
     };
     if (typeof this._backend.renderPrintPagesHtml === 'function') {
-      return this._backend.renderPrintPagesHtml(
+      const html = this._backend.renderPrintPagesHtml(
         sheetIdx,
         startPage,
         endPage,
         workbookTitle,
         mergedOverride,
       );
+      return withCharts(html, this._backend);
     }
     return '';
   }
@@ -1057,6 +1062,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private findBarEl: HTMLDivElement | null = null;
   private workspaceEl: HTMLDivElement | null = null;
   private canvasStageEl: HTMLDivElement | null = null;
+  private outlineGutter: OutlineGutter | null = null;
+  private outlineAskedFor: unknown = null;
   private cellPrompt: CellPrompt | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private mirrorEl: HTMLTextAreaElement | null = null;
@@ -2461,7 +2468,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   openPrintPreview(): void {
     this.ensureActiveEditCommittedOrThrow();
-    this.showPrintPreviewDialog();
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog());
   }
 
   setTheme(pref: ThemePreference): void {
@@ -2517,7 +2524,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.hideAppActions && !triggerBtn) {
       return false;
     }
-    this.showPrintPreviewDialog(triggerBtn);
+    whenChartsCanPrint(this.backend, () => this.showPrintPreviewDialog(triggerBtn));
     return true;
   }
 
@@ -3060,6 +3067,45 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.rebuildToolbarDom();
   }
 
+  /** Brackets and buttons of row and column groups; loaded with the first sheet that has any. */
+  private syncOutlineGutter(): void {
+    if (this.outlineGutter) return this.outlineGutter.update();
+    const outline = this.backend.getOutline?.(this.backend.getActiveSheetIndex());
+    const stage = this.canvasStageEl;
+    if (!stage || !outline?.some((axis) => axis.depth) || outline === this.outlineAskedFor) return;
+    this.outlineAskedFor = outline;
+    const element = this;
+    withExtras(this.featureHost(), (extras) => {
+      this.outlineGutter ??= new extras.OutlineGutter(stage, {
+        get backend() {
+          return element.backend;
+        },
+        get readOnly() {
+          return element.readOnly;
+        },
+        get viewport() {
+          return element.currentViewMode === 'page-layout' ? null : (element.renderer?.viewport ?? null);
+        },
+        say: (text) => this.featureHost().say(text),
+        act: (axis, action, level, first) => {
+          if (this.inputController?.isEditing) this.inputController.commitEdit();
+          const host = this.featureHost();
+          const spans = [[first, first]] as const;
+          host.edit((b) =>
+            b.editOutline!(host.sheet, axis === 'row' ? spans : [], axis === 'col' ? spans : [], action, level),
+          );
+        },
+        addStyles: (css) => applyShadowCss(this.shadowRoot!, css),
+        resized: () => {
+          this.resizeViewport();
+          this.inputController?.repositionTextareaMirror();
+        },
+        focusGrid: () => this.mirrorEl?.focus({ preventScroll: true }),
+      });
+      this.outlineGutter.update();
+    }, true);
+  }
+
   private rebindRuntimeControllers(): void {
     const canvas = this.canvasEl;
     const mirror = this.mirrorEl;
@@ -3078,6 +3124,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       pluginRegistry: this.plugins,
       reducedMotion,
     });
+    this.renderer.onFrame = () => this.syncOutlineGutter();
     this.lastPageBreakOverlayKey = '';
     if (this.animationsPaused) {
       this.renderer.setExternalPaused(true);
@@ -3216,15 +3263,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           const pos = this.stageToRootCoords(info.clientX, info.clientY);
           this.showContextMenu(info.target, pos.x, pos.y, info.row, info.col);
         },
-        onRequestDrawingMenu: ({ clientX, clientY }) => {
+        onRequestChartEdit: (id) => editChart(this.featureHost(), id),
+        onRequestDrawingMenu: ({ clientX, clientY }, item) => {
+          const host = this.featureHost();
+          const change: MenuItem = { icon: 'chart', label: host.say(EDIT_CHART), run: () => editChart(host, item.id) };
           const remove: MenuItem = {
             icon: 'delete',
-            label: this.controller.messages.deleteDrawing,
+            label: item.chart ? host.say(DELETE_CHART) : this.controller.messages.deleteDrawing,
             shortcut: 'Delete',
             danger: true,
             run: () => this.inputController?.deleteSelectedDrawing(),
           };
-          this.openMenu([remove], this.stageToRootCoords(clientX, clientY));
+          this.openMenu(item.chart ? [change, remove] : [remove], this.stageToRootCoords(clientX, clientY));
         },
         onRequestCommand: (id) => {
           if (id === 'quick-sum') {
@@ -7044,6 +7094,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
       top.append(toggleBtn, colorPanel);
     }
+    const iconPanel = iconFilterPanel(host, col, () => this.closeFloatingMenus(true));
+    if (iconPanel) top.append(iconPanel);
     popup.appendChild(top);
 
     // Search input (32px rounded 6px + 20x20 clear button)
@@ -7828,8 +7880,10 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (stageW <= 0) return;
     const barW = bar.offsetWidth || 440;
     const barH = bar.offsetHeight || (bar.querySelector('[data-replace-only]') ? 78 : 44);
-    const barLeft = Number.parseFloat(bar.style.left || '') || Math.max(8, stageW - barW - 22);
-    const barTop = Number.parseFloat(bar.style.top || '') || 8;
+    // The bar is placed in the workspace, the cell in the stage.
+    const { offsetLeft = 0, offsetTop = 0 } = this.canvasStageEl;
+    const barLeft = (Number.parseFloat(bar.style.left || '') || Math.max(8, stageW + offsetLeft - barW - 22)) - offsetLeft;
+    const barTop = (Number.parseFloat(bar.style.top || '') || 8) - offsetTop;
     const barRight = barLeft + barW;
     const barBottom = barTop + barH;
     const cellBox = this.stageRect({
@@ -8339,7 +8393,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       this.pageLayoutHudPrintBtnEl.textContent = msg.tilePrintSetup;
       this.pageLayoutHudPrintBtnEl.title = msg.printPdf;
     }
-    this.renderVisiblePageLayoutCards();
+    whenChartsCanPrint(this.backend, () => this.renderVisiblePageLayoutCards());
   }
 
   private renderVisiblePageLayoutCards(): void {
@@ -8586,49 +8640,52 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (this.currentViewMode === 'page-layout') this.syncPageLayoutView();
     };
 
-    mountExcelPrintPreviewDialog({
-      overlayLayerEl: this.overlayLayerEl,
-      messages: this.controller.messages,
-      locale: this.controller.locale,
-      workbookTitle: this.getAttribute('title') || 'RSpreadsheet',
-      selectionRange: this.currentSelectionRangeForPrint(),
-      getPrintSetup: () => (this.readOnly ? readOnlySessionSetup : this.controller.printSetup),
-      updatePrintSetup: (patch) => {
-        if (this.readOnly) {
-          readOnlySessionSetup = mergePrintPageSetup(readOnlySessionSetup, patch);
-          return readOnlySessionSetup;
-        }
-        const before = JSON.stringify(this.controller.printSetup);
-        let out = this.controller.printSetup;
-        this.edit(() => {
-          out = this.controller.updatePrintSetup(patch);
-        });
-        if (JSON.stringify(out) !== before) steps++;
-        refresh();
-        return out;
-      },
-      canKeepSetup: !this.readOnly,
-      onCancel: () => {
-        this.edit((b) => {
-          for (; steps > 0; steps--) b.undo(Date.now());
-        });
-        refresh();
-        this.closeFloatingMenus(true);
-      },
-      computePrintPlan: (override) =>
-        this.controller.computePrintPlan(
-          this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
-        ),
-      renderPrintPagesHtml: (startP, endP, title, override) =>
-        this.controller.renderPrintPagesHtml(
-          startP,
-          endP,
-          title,
-          this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
-        ),
-      onClose: (restoreFocus) => this.closeFloatingMenus(restoreFocus),
-      trapFocusOnTab: (container, ev) => this.trapFocusOnTab(container, ev),
-    });
+    const overlayLayerEl = this.overlayLayerEl;
+    withExtras(this.featureHost(), (extras) =>
+      extras.mountExcelPrintPreviewDialog({
+        overlayLayerEl,
+        messages: this.controller.messages,
+        locale: this.controller.locale,
+        workbookTitle: this.getAttribute('title') || 'RSpreadsheet',
+        selectionRange: this.currentSelectionRangeForPrint(),
+        getPrintSetup: () => (this.readOnly ? readOnlySessionSetup : this.controller.printSetup),
+        updatePrintSetup: (patch) => {
+          if (this.readOnly) {
+            readOnlySessionSetup = mergePrintPageSetup(readOnlySessionSetup, patch);
+            return readOnlySessionSetup;
+          }
+          const before = JSON.stringify(this.controller.printSetup);
+          let out = this.controller.printSetup;
+          this.edit(() => {
+            out = this.controller.updatePrintSetup(patch);
+          });
+          if (JSON.stringify(out) !== before) steps++;
+          refresh();
+          return out;
+        },
+        canKeepSetup: !this.readOnly,
+        onCancel: () => {
+          this.edit((b) => {
+            for (; steps > 0; steps--) b.undo(Date.now());
+          });
+          refresh();
+          this.closeFloatingMenus(true);
+        },
+        computePrintPlan: (override) =>
+          this.controller.computePrintPlan(
+            this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
+          ),
+        renderPrintPagesHtml: (startP, endP, title, override) =>
+          this.controller.renderPrintPagesHtml(
+            startP,
+            endP,
+            title,
+            this.readOnly ? { ...readOnlySessionSetup, ...override } : override,
+          ),
+        onClose: (restoreFocus) => this.closeFloatingMenus(restoreFocus),
+        trapFocusOnTab: (container, ev) => this.trapFocusOnTab(container, ev),
+      }),
+    );
   }
 
   private showLanShareDialog(triggerBtn?: HTMLElement): void {
@@ -8740,6 +8797,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         return done as ReturnType<typeof change> | undefined;
       },
       select: (range) => element.inputController?.selectRange(range),
+      visibleArea: () => element.renderer?.visibleSheetArea() ?? { x: 0, y: 0, w: 800, h: 500 },
+      selectDrawing: (id) => element.inputController?.selectDrawing(id),
       paste: (options) => element.pasteFromMenu(options),
       openDialog: (spec) => element.openDialog(spec),
       openTabColorPopover: (sheetIndex) => element.openSheetTabColorPopover(sheetIndex),
@@ -8772,6 +8831,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   private showFeatureMenu(anchorBtn: HTMLButtonElement, menu: FeatureMenu): void {
     const host = this.featureHost();
+    // While the menu is read, so that the dialog of the chosen command opens at once.
+    void loadExtras().catch(() => undefined);
     this.openMenu(
       featuresFor({ menu }, this.backend, this.readOnly).flatMap((group, i) => [
         ...(i > 0 ? (['separator'] as const) : []),
@@ -9890,7 +9951,7 @@ function applyShadowCss(shadow: ShadowRoot, css: string): void {
   if (view && 'adoptedStyleSheets' in shadow && 'replaceSync' in view.CSSStyleSheet.prototype) {
     const sheet = new view.CSSStyleSheet();
     sheet.replaceSync(css);
-    shadow.adoptedStyleSheets = [sheet];
+    shadow.adoptedStyleSheets = [...shadow.adoptedStyleSheets, sheet];
     return;
   }
   const style = shadow.ownerDocument.createElement('style');

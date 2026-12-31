@@ -66,14 +66,17 @@ test('a pivot table groups the data, and follows it', async (t) => {
   await s.click(2, 1);
   await command(s, 'Chèn', 'Bảng tổng hợp…');
   const dialog = s.host.getByRole('dialog');
-  await dialog.getByLabel('Cột').selectOption('Kho');
+  await dialog.getByRole('combobox', { name: 'Cột', exact: true }).selectOption('Kho');
   await s.keys.press('Enter');
   assert.match(await dialog.getByRole('alert').innerText(), /một lần/);
-  await dialog.getByLabel('Cột').selectOption('Tháng');
+  await dialog.getByRole('combobox', { name: 'Cột', exact: true }).selectOption('Tháng');
+  await dialog.getByRole('cell', { name: 'Tổng: Tiền' }).waitFor();
+  await dialog.getByRole('cell', { name: '2.300,00' }).waitFor();
   await snap(s, 'pivot-dialog');
   await s.keys.press('Enter');
   await dialog.waitFor({ state: 'detached' });
-  assert.deepEqual(await table(s, 5, 4), [
+  assert.deepEqual(await table(s, 6, 4), [
+    ['Tổng: Tiền', 'Tháng', '', ''],
     ['Kho', 'T1', 'T2', 'Tổng'],
     ['(trống)', '70,00', '', '70,00'],
     ['Bắc', '1.000,50', '300,00', '1.300,50'],
@@ -82,9 +85,42 @@ test('a pivot table groups the data, and follows it', async (t) => {
   ]);
   await snap(s, 'pivot-result');
   await s.call('setCellInput', 0, 5, 0, 'Bắc');
-  assert.deepEqual((await table(s, 2, 2))[1], ['Bắc', '1.070,50']);
+  assert.deepEqual((await table(s, 3, 2))[2], ['Bắc', '1.070,50']);
   await s.reopen();
-  assert.equal(await s.show(1, 1), '1.070,50');
+  assert.equal(await s.show(2, 1), '1.070,50');
+});
+
+test('a pivot table is changed from any of its cells, in one Undo step', async (t) => {
+  const s = await open(t);
+  await s.fill(SALES);
+  await s.click(2, 1);
+  await command(s, 'Chèn', 'Bảng tổng hợp…');
+  const dialog = s.host.getByRole('dialog');
+  await dialog.waitFor();
+  await s.keys.press('Enter');
+  await dialog.waitFor({ state: 'detached' });
+  const before = await table(s, 5, 2);
+  await s.click(3, 1);
+  await command(s, 'Chèn', 'Sửa bảng tổng hợp…');
+  await dialog.getByRole('button', { name: 'Thêm giá trị' }).click();
+  await dialog.getByText('Bộ lọc', { exact: true }).click();
+  await dialog.getByRole('button', { name: 'Thêm bộ lọc' }).click();
+  await dialog.getByLabel('Lọc theo').selectOption('Hàng');
+  await dialog.getByLabel('Tìm giá trị').fill('vít');
+  await dialog.getByLabel('Vít', { exact: true }).uncheck();
+  await dialog.getByText(/^Giữ 2 trong 3 giá trị/).waitFor();
+  await snap(s, 'pivot-edit');
+  await dialog.getByRole('button', { name: 'Áp dụng' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.deepEqual(await table(s, 4, 3), [
+    ['Kho', 'Tổng: Tiền', 'Đếm: Tiền'],
+    ['Bắc', '1300,5', '2'],
+    ['Nam', '2400', '2'],
+    ['Tổng', '3700,5', '4'],
+  ]);
+  assert.equal((await s.call('listSheets')).length, 2);
+  await s.keys.press('Control+z');
+  assert.deepEqual(await table(s, 5, 2), before);
 });
 
 test('a pivot table with two levels of rows shows a total for each group', async (t) => {
@@ -99,7 +135,7 @@ test('a pivot table with two levels of rows shows a total for each group', async
   await dialog.waitFor({ state: 'detached' });
   // Excel marks the total of a group with its key and an empty second column.
   assert.deepEqual(await table(s, 8, 3), [
-    ['Kho', 'Hàng', 'Tiền'],
+    ['Kho', 'Hàng', 'Đếm: Tiền'],
     ['Bắc', 'Đinh', '1'],
     ['Bắc', 'Ốc', '1'],
     ['Bắc', '', '2'],

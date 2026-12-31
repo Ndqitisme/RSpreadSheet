@@ -100,6 +100,7 @@ export interface SheetDrawingItem {
   readonly flipV?: boolean;
   readonly shape?: SheetDrawingShape | null;
   readonly label?: string | null;
+  readonly chart?: boolean;
 }
 
 export interface FindMatch {
@@ -150,6 +151,8 @@ export interface ViewerOptions {
   readonly xlsLoaderUrl?: string;
   /** Optional explicit URL for the lazy full-engine formula recalculator script. */
   readonly fullLoaderUrl?: string;
+  /** Optional URL of the chart painter, loaded when a chart comes into view. */
+  readonly chartsUrl?: string;
   /** Custom `.xls` (OLE2) -> `.xlsx` converter hook (overrides lazy `.xls` script fetch). */
   readonly xlsConverter?: (ole2Bytes: Uint8Array) => Promise<Uint8Array>;
   /** Custom uncached-formula recalculator hook (overrides lazy full-WASM script fetch). */

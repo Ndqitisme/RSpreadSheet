@@ -18,7 +18,8 @@ use crate::snapshot::{
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::records::{
-    Record, RecordKey, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
+    Record, RecordKey, chart_cell, chart_from_text, chart_key_of_cell, chart_to_text,
+    decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
 };
 
 /// 5-byte magic header for `RSOP v1` delta streams.
@@ -482,6 +483,15 @@ impl CellContent {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.value.is_empty() && self.formula.is_none()
+    }
+}
+
+impl From<CrdtValue> for CellContent {
+    fn from(value: CrdtValue) -> Self {
+        Self {
+            value,
+            ..Self::empty()
+        }
     }
 }
 
@@ -1003,6 +1013,12 @@ pub(crate) fn encode_crdt_op(w: &mut VarWriter, op: &CrdtOp) {
             w.write_bool(*alive);
         }
         OpPayload::SetRecord { key, record } => {
+            if let Some(coord) = chart_cell(key) {
+                w.write_u8(0x30);
+                encode_coord(w, coord);
+                encode_cell_content(w, &content_of_chart(record.as_ref()));
+                return;
+            }
             w.write_u8(0x50);
             encode_record_key(w, key);
             encode_opt_record(w, record.as_ref());
@@ -1120,10 +1136,17 @@ pub(crate) fn decode_crdt_op(r: &mut VarReader<'_>) -> Result<CrdtOp, CollabErro
             col: ColId(r.read_u64_le("SetColMetric.col")?),
             metric: decode_axis_metric(r)?,
         },
-        0x30 => OpPayload::SetCellContent {
-            coord: decode_coord(r)?,
-            content: decode_cell_content(r)?,
-        },
+        0x30 => {
+            let coord = decode_coord(r)?;
+            let content = decode_cell_content(r)?;
+            match chart_key_of_cell(coord) {
+                Some(key) => OpPayload::SetRecord {
+                    key,
+                    record: chart_of_content(&content)?,
+                },
+                None => OpPayload::SetCellContent { coord, content },
+            }
+        }
         0x31 => OpPayload::SetCellStyle {
             coord: decode_coord(r)?,
             style: decode_cell_style(r)?,
@@ -1294,11 +1317,7 @@ pub(crate) fn decode_visibility(r: &mut VarReader<'_>) -> Result<SheetVisibility
 #[inline]
 pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
     w.write_u16_le(metric.size_px);
-    let flags = (if metric.explicitly_sized { 0x01 } else { 0 })
-        | (if metric.hidden { 0x02 } else { 0 })
-        | (if metric.hidden_by_hand { 0x04 } else { 0 })
-        | (if metric.hidden_by_filter { 0x08 } else { 0 });
-    w.write_u8(flags);
+    w.write_u8(metric.wire_flags());
     w.write_u8(metric.outline_level);
 }
 
@@ -1306,19 +1325,9 @@ pub(crate) fn encode_axis_metric(w: &mut VarWriter, metric: AxisMetric) {
 pub(crate) fn decode_axis_metric(r: &mut VarReader<'_>) -> Result<AxisMetric, CollabError> {
     let size_px = r.read_u16_le("AxisMetric.size_px")?;
     let flags = r.read_u8("AxisMetric.flags")?;
-    if (flags & !0x0F) != 0 {
-        return Err(CollabError::CorruptedPayload {
-            context: "AxisMetric reserved flag bits",
-        });
-    }
     let outline_level = r.read_u8("AxisMetric.outline_level")?;
-    Ok(AxisMetric {
-        size_px,
-        explicitly_sized: (flags & 0x01) != 0,
-        hidden: (flags & 0x02) != 0,
-        hidden_by_hand: (flags & 0x04) != 0,
-        hidden_by_filter: (flags & 0x08) != 0,
-        outline_level,
+    AxisMetric::from_wire(size_px, flags, outline_level).ok_or(CollabError::CorruptedPayload {
+        context: "AxisMetric reserved flag bits",
     })
 }
 
@@ -1396,6 +1405,23 @@ pub(crate) fn decode_cell_content(r: &mut VarReader<'_>) -> Result<CellContent, 
         formula,
         is_cse_array,
     })
+}
+
+/// What the cell of `chart_cell` holds.
+pub(crate) fn content_of_chart(record: Option<&Record>) -> CellContent {
+    let value = match record {
+        Some(Record::Chart(chart)) => CrdtValue::Text(chart_to_text(chart)),
+        _ => CrdtValue::Empty,
+    };
+    value.into()
+}
+
+/// The chart a cell of `chart_key_of_cell` holds.
+pub(crate) fn chart_of_content(content: &CellContent) -> Result<Option<Record>, CollabError> {
+    match &content.value {
+        CrdtValue::Text(text) => chart_from_text(text).map(Some),
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn encode_opt_cell_style(w: &mut VarWriter, style: Option<&CellStyle>) {

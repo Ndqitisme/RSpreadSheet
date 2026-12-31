@@ -423,6 +423,8 @@ pub fn unicode_eq_ignore_case(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_lowercase))
 }
 
+/// Order of texts: letters first, then their marks, so `Áo` stands before `Bát` and `Đinh` before `Vít`
+/// as in Excel. Texts are equal only when [`unicode_eq_ignore_case`] says so.
 #[inline]
 pub fn unicode_cmp_ignore_case(a: &str, b: &str) -> Ordering {
     if a.is_ascii() && b.is_ascii() {
@@ -431,9 +433,56 @@ pub fn unicode_cmp_ignore_case(a: &str, b: &str) -> Ordering {
             .map(|c| c.to_ascii_lowercase())
             .cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
     }
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
+    let mut left = a.chars().flat_map(char::to_lowercase);
+    let mut right = b.chars().flat_map(char::to_lowercase);
+    let mut marks = Ordering::Equal;
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return marks,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x == y => {}
+            (Some(x), Some(y)) => {
+                let ((letter_x, mark_x), (letter_y, mark_y)) = (letter_and_mark(x), letter_and_mark(y));
+                if letter_x != letter_y {
+                    return letter_x.cmp(&letter_y);
+                }
+                marks = marks.then(mark_x.cmp(&mark_y));
+            }
+        }
+    }
+}
+
+/// A letter and its marked forms, tones in the order of a Vietnamese dictionary. `ă`, `â`, `đ`, `ê`,
+/// `ô`, `ơ` and `ư` are letters of their own, right after the plain one.
+const MARKED: [&str; 16] = [
+    "aàảãáạäå", "ăằẳẵắặ", "âầẩẫấậ", "cçćč", "dď", "đ", "eèẻẽéẹëě", "êềểễếệ", "iìỉĩíịïî", "nñńň", "oòỏõóọö", "ôồổỗốộ",
+    "ơờởỡớợ", "uùủũúụüûů", "ưừửữứự", "yỳỷỹýỵÿ",
+];
+
+/// Where a lowercase letter stands in the alphabet, and which mark it has. No two letters give the same.
+fn letter_and_mark(c: char) -> (u32, usize) {
+    let place = |c: char| u32::from(c) << 2;
+    if c.is_ascii() {
+        return (place(c), 0);
+    }
+    for forms in MARKED {
+        if let Some(mark) = forms.chars().position(|form| form == c) {
+            let letter = forms.chars().next().unwrap_or(c);
+            let place = match letter {
+                'ă' => place('a') + 1,
+                'â' => place('a') + 2,
+                'đ' => place('d') + 1,
+                'ê' => place('e') + 1,
+                'ô' => place('o') + 1,
+                'ơ' => place('o') + 2,
+                'ư' => place('u') + 1,
+                plain => place(plain),
+            };
+            return (place, mark);
+        }
+    }
+    (place(c), 0)
 }
 
 /// Row-major 2D dynamic array (`rows >= 1`, `cols >= 1`, `values.len() == rows * cols`).

@@ -565,3 +565,45 @@ test('Regression #43: Filter by Color syncs across collaborators and undoes clea
   assert.equal(await b.call('isRowHidden', 0, 2), false);
 });
 
+
+test('a chart reaches the others and a late joiner, follows a row inserted at the same time, and its maker can undo it', async (t) => {
+  const r = await room(t);
+  const [a, b] = await Promise.all([user(t, 'An'), user(t, 'Bình')]);
+  await r.join(a);
+  await r.join(b);
+  await a.type([0, 0, 'Tháng'], [0, 1, 'Thu'], [1, 0, 'T1'], [1, 1, '5'], [2, 0, 'T2'], [2, 1, '7']);
+  await b.waitFor(2, 1, '7');
+
+  const [{ name }] = await a.call('listSheets');
+  const xml = `<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numRef><c:f>'${name}'!$B$2:$B$3</c:f></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>`;
+  await Promise.all([a.call('setChart', 0, null, xml, { x: 200, y: 20, w: 300, h: 200 }), b.call('insertRows', 0, 1, 1)]);
+  await Promise.all([a.send('sendAll'), b.send('sendAll')]);
+
+  const chartsOf = async (u) => {
+    const drawings = (await u.call('getSheetDrawings', 0)).filter((d) => d.chart);
+    return Promise.all(drawings.map(async (d) => JSON.parse(await u.call('getChart', 0, d.id)).refs[0]));
+  };
+  const settled = async (u, check) => {
+    for (const end = Date.now() + 8000; ; await new Promise((wait) => setTimeout(wait, 100))) {
+      try {
+        check(await chartsOf(u));
+        return;
+      } catch (err) {
+        if (Date.now() > end) throw err;
+      }
+    }
+  };
+  const moved = (charts) => {
+    assert.deepEqual(charts.map(({ f, v }) => [f.replace(/^.*!/, ''), v]), [['$B$3:$B$4', [5, 7]]]);
+  };
+  await settled(a, moved);
+  await settled(b, moved);
+  const c = await user(t, 'Chi');
+  await r.join(c);
+  await settled(c, moved);
+
+  await a.call('undo');
+  await a.send('sendAll');
+  for (const u of [a, b, c]) await settled(u, (charts) => assert.deepEqual(charts, []));
+  assert.equal((await b.call('getCellSnapshot', 0, 3, 1)).displayText, '7');
+});

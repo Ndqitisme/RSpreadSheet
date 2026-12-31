@@ -8,6 +8,7 @@
 
 mod clip;
 mod clip_rules;
+pub(crate) mod outline;
 mod series;
 pub(crate) mod structure;
 
@@ -27,8 +28,8 @@ use rspreadsheet_model::{
     AnchorPoint, AutoFilterState, AxisMetric, BorderEdge, BorderStyle, CellComment, CellExtra,
     CellView, ColumnFilter, ColumnFilterKind, ConditionalFormatRule, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingEdit, DrawingKind, DrawingPlacement, EMU_PER_PX, HorizontalAlign, Hyperlink, MediaId,
-    MergedRegion, PageSetup, RuleId, SheetDrawing, SortOrder, StableRange, StyleId, UnderlineStyle,
-    VerticalAlign, resolve_stable_range,
+    MergedRegion, OUTLINE_SUMMARY_ABOVE, PageSetup, RuleId, SheetDrawing, SortOrder, StableRange, StyleId,
+    UnderlineStyle, VerticalAlign, outline_groups, resolve_stable_range,
 };
 use rspreadsheet_xlsx::inflate_media_asset;
 use rspreadsheet_xlsx::xlsx::translate_shared_formula;
@@ -235,21 +236,38 @@ pub(crate) enum SheetEdit {
     PageSetup(SheetId, Box<PageSetup>),
     /// Drawing id and where it goes; `None` deletes it.
     Drawing(SheetId, u32, Option<DrawingPlacement>),
+    /// A chart, put on the sheet or in the place of the drawing with its id.
+    Chart(SheetId, Box<SheetDrawing>),
 }
 
+/// What people working together are told about the chart in `drawing`.
 #[cfg(feature = "collab")]
+pub(crate) fn chart_record(drawing: &SheetDrawing) -> Option<Record> {
+    let chart = drawing.chart.as_ref()?;
+    let inserted = drawing.source_part.is_none().then(|| drawing.placement());
+    Some(Record::Chart(Box::new((inserted, (**chart).clone()))))
+}
+
 #[inline]
 pub(crate) fn pack_row_vis_nibble(m: AxisMetric) -> u64 {
     u64::from(m.hidden)
         | (u64::from(m.hidden_by_hand) << 1)
         | (u64::from(m.hidden_by_filter) << 2)
+        | (u64::from(m.collapsed) << 3)
 }
 
+/// `metric` with the visibility packed for line `idx`.
 #[inline]
-pub(crate) fn unpack_row_vis_nibble(packed: &[u64], idx: u32) -> (bool, bool, bool) {
+pub(crate) fn with_row_vis_nibble(metric: AxisMetric, packed: &[u64], idx: u32) -> AxisMetric {
     let word = packed.get((idx / 16) as usize).copied().unwrap_or(0);
     let nib = (word >> ((idx % 16) * 4)) & 0xF;
-    ((nib & 1) != 0, (nib & 2) != 0, (nib & 4) != 0)
+    AxisMetric {
+        hidden: (nib & 1) != 0,
+        hidden_by_hand: (nib & 2) != 0,
+        hidden_by_filter: (nib & 4) != 0,
+        collapsed: (nib & 8) != 0,
+        ..metric
+    }
 }
 
 #[cfg(feature = "collab")]
@@ -293,19 +311,12 @@ pub(crate) fn apply_packed_row_visibility(
     }
     let count = row_count.min(max_len - start_row);
     for off in 0..count {
-        let (h, h_hand, h_filt) = unpack_row_vis_nibble(packed, off);
-        if !h && !h_hand && !h_filt && store.rows.custom_metric_count() == 0 {
-            continue;
-        }
         let Some(rid) = store.rows.id_at(start_row + off) else {
             break;
         };
         let cur = store.rows.metric_of(rid);
-        if cur.hidden != h || cur.hidden_by_hand != h_hand || cur.hidden_by_filter != h_filt {
-            let mut next = cur;
-            next.hidden = h;
-            next.hidden_by_hand = h_hand;
-            next.hidden_by_filter = h_filt;
+        let next = with_row_vis_nibble(cur, packed, off);
+        if next != cur {
             store.rows.set_metric(rid, next);
         }
     }
@@ -930,14 +941,21 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
         if store.rows.custom_metric_count() == 0 {
             continue;
         }
+        // Without the dates a period stood for, or the formulas of icon rules, the file does not tell
+        // which rows the filter let through: the reader has marked them all as hidden by it.
+        let is_open = |f: &ColumnFilter| match &f.kind {
+            ColumnFilterKind::Period { period, window } => window.is_none() && period.months().is_none(),
+            ColumnFilterKind::Icon { .. } | ColumnFilterKind::ForeignIcon { .. } => true,
+            _ => false,
+        };
         let active_filter = store
             .auto_filter
             .as_ref()
-            .filter(|af| !af.column_filters.is_empty())
+            .filter(|af| !af.column_filters.is_empty() && !af.column_filters.iter().any(is_open))
             .and_then(|af| {
                 let rect = resolve_stable_range(&af.range, &store.rows, &store.cols)?;
                 let rows = rect.top_row + 1..=rect.bottom_row;
-                let tests = column_tests(wb, store, af, &rows);
+                let tests = column_tests(wb, store, af, &rows, None);
                 Some((rows, tests))
             });
         for (row, rid) in store.rows.iter() {
@@ -973,6 +991,22 @@ pub(crate) fn mark_rows_hidden_by_hand(wb: &mut Workbook, culture: &NumberCultur
         metric.hidden_by_hand = false;
         metric.hidden_by_filter = true;
         rows.set_metric(rid, metric);
+    }
+    // Rows of a group the file marks as shut stay hidden when the filter lets them through.
+    for i in 0..wb.sheets.len() {
+        let above = wb.unknown_parts.outline_flags(wb.sheets[i].id) & OUTLINE_SUMMARY_ABOVE != 0;
+        let rows = &mut wb.sheets[i].rows;
+        for g in outline_groups(rows, above) {
+            if !g.collapsed {
+                continue;
+            }
+            for row in g.first..=g.last {
+                if let Some(rid) = rows.id_at(row) {
+                    let metric = rows.metric_of(rid);
+                    rows.set_metric(rid, AxisMetric { hidden_by_hand: true, ..metric });
+                }
+            }
+        }
     }
 }
 
@@ -1447,6 +1481,9 @@ impl WorkbookEngine {
             push_json_f64_2dp(json.key("wPx"), w_px);
             push_json_f64_2dp(json.key("hPx"), h_px);
             let _ = write!(json.key("hidden"), "{hidden}");
+            if d.chart.is_some() {
+                json.key("chart").push_str("true");
+            }
             if let Some(frame) = frame {
                 let group = store.drawings.iter().find(|o| o.shares_anchor(d)).map_or(d.id, |o| o.id);
                 let mut at = JsonFields::open(json.key("frame"));
@@ -2363,10 +2400,7 @@ impl WorkbookEngine {
             return "[]".to_string();
         }
         let row_range = r_start..=r_end;
-        let tests = store
-            .auto_filter
-            .as_ref()
-            .map_or_else(Vec::new, |af| column_tests(&self.wb, store, af, &row_range));
+        let tests = self.filter_tests(store, store.auto_filter.as_ref(), &row_range);
         let self_test = tests.iter().find(|(c, _)| *c == col).map(|(_, test)| test);
         let other_tests: Vec<&(u32, super::filter::ColumnTest<'_>)> =
             tests.iter().filter(|(c, _)| *c != col).collect();
@@ -2764,16 +2798,9 @@ impl WorkbookEngine {
                         break;
                     };
                     let cur = store.rows.metric_of(rid);
-                    let (h, h_hand, h_filt) = unpack_row_vis_nibble(&next_packed, off);
-                    if cur.hidden != h
-                        || cur.hidden_by_hand != h_hand
-                        || cur.hidden_by_filter != h_filt
-                    {
-                        let mut m = cur;
-                        m.hidden = h;
-                        m.hidden_by_hand = h_hand;
-                        m.hidden_by_filter = h_filt;
-                        updates.push((rid, m));
+                    let next = with_row_vis_nibble(cur, &next_packed, off);
+                    if next != cur {
+                        updates.push((rid, next));
                     }
                 }
             }
@@ -2805,7 +2832,8 @@ impl WorkbookEngine {
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
             | SheetEdit::PageSetup(s, _)
-            | SheetEdit::Drawing(s, ..) => Some(*s),
+            | SheetEdit::Drawing(s, ..)
+            | SheetEdit::Chart(s, _) => Some(*s),
             SheetEdit::Name(scope, ..) => *scope,
         };
         let mutation = match edit {
@@ -2855,6 +2883,10 @@ impl WorkbookEngine {
                 key: RecordKey::Drawing(sheet, id),
                 record: Some(Record::Drawing(placement)),
             },
+            SheetEdit::Chart(sheet, drawing) => LocalMutation::SetRecord {
+                key: RecordKey::Chart(sheet, drawing.id),
+                record: chart_record(&drawing),
+            },
         };
         self.collab
             .try_apply_local_mutation(&mut self.wb, mutation, now)?;
@@ -2896,7 +2928,8 @@ impl WorkbookEngine {
             | SheetEdit::ConditionalFormat(s, ..)
             | SheetEdit::Validation(s, ..)
             | SheetEdit::PageSetup(s, _)
-            | SheetEdit::Drawing(s, ..) => *s,
+            | SheetEdit::Drawing(s, ..)
+            | SheetEdit::Chart(s, _) => *s,
         };
         let style_id = match &edit {
             SheetEdit::Style(_, style) => self.wb.styles.intern(style.clone()),
@@ -2943,6 +2976,9 @@ impl WorkbookEngine {
                 if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
                     d.place(placement);
                 }
+            }
+            SheetEdit::Chart(_, drawing) => {
+                store.swap_drawing(drawing.id, Some(drawing));
             }
             SheetEdit::Name(..) => {}
             SheetEdit::Merge(_, region) => {
@@ -3026,7 +3062,7 @@ impl WorkbookEngine {
     }
 
     /// Cell under a point of the sheet, growing the sheet to reach it, and the way into that cell.
-    fn anchor_point_at(&mut self, sheet: u16, x: f64, y: f64) -> Result<AnchorPoint, WasmEngineError> {
+    pub(crate) fn anchor_point_at(&mut self, sheet: u16, x: f64, y: f64) -> Result<AnchorPoint, WasmEngineError> {
         let store = &self.wb.sheets[sheet as usize];
         let spatial = &self.spatials[sheet as usize];
         let past = |px: f64, total: u64, size: u16| ((px - total as f64) / f64::from(size)) as u32;
@@ -3879,9 +3915,7 @@ impl WorkbookEngine {
             {
                 any_changed = true;
             }
-            let nib = u64::from(hidden)
-                | (u64::from(hidden_by_hand) << 1)
-                | (u64::from(hidden_by_filter) << 2);
+            let nib = pack_row_vis_nibble(AxisMetric { hidden, hidden_by_hand, hidden_by_filter, ..current });
             if nib != 0 {
                 let idx = off as usize;
                 next_packed[idx / 16] |= nib << ((idx % 16) * 4);

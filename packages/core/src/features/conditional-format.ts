@@ -1,22 +1,22 @@
-/** Conditional formatting: a new rule, the rules of the sheet, and clearing. Licensed under MIT OR Apache-2.0. */
+/** Conditional formatting: a new rule and the rules of the sheet. Licensed under MIT OR Apache-2.0. */
 
 import { renderIconSvg } from '@rspreadsheet/theme';
 import type { ConditionalFormat } from '../rules.js';
-import type { Feature, FeatureHost, Localized } from './feature.js';
+import type { FeatureHost, Localized } from './feature.js';
 import { describeRule, openRuleDialog, ruleSample } from './format-rule.js';
 import { formatRanges, selectedRanges } from './ranges.js';
 
-function newRule(host: FeatureHost, done?: () => void): void {
+export function newRule(host: FeatureHost, done?: () => void): void {
   openRuleDialog(host, { ranges: selectedRanges(host), at: host.activeCell }, done);
 }
 
 /** Lists the rules of the sheet. Each change applies at once and is one Undo step. */
-function openRuleManager(host: FeatureHost): void {
+export function openRuleManager(host: FeatureHost): void {
   const { sheet, backend } = host;
   const reopen = (): void => openRuleManager(host);
 
   host.openDialog({
-    title: host.say(manageRules.label),
+    title: host.say({ vi: 'Quản lý quy tắc định dạng…', en: 'Manage Formatting Rules…', zh: '管理格式规则…' }),
     okLabel: host.messages.close,
     widthPx: 760,
     build: (form) => {
@@ -141,40 +141,3 @@ function ruleRow(
   );
   return row;
 }
-
-const isSupported: Feature['isSupported'] = (backend) => Boolean(backend.setConditionalFormat);
-
-export const newFormatRule: Feature = {
-  id: 'conditional-format',
-  label: { vi: 'Định dạng có điều kiện…', en: 'Conditional Formatting…', zh: '条件格式…' },
-  icon: 'rule-format',
-  menu: 'format',
-  edits: true,
-  isSupported,
-  isEnabled: (host) => host.selections.length > 0,
-  run: (host) => newRule(host),
-};
-
-export const manageRules: Feature = {
-  id: 'conditional-format-rules',
-  label: { vi: 'Quản lý quy tắc định dạng…', en: 'Manage Formatting Rules…', zh: '管理格式规则…' },
-  icon: 'settings',
-  menu: 'format',
-  edits: true,
-  isSupported,
-  run: openRuleManager,
-};
-
-export const clearFormatRules: Feature = {
-  id: 'conditional-format-clear',
-  label: { vi: 'Xóa định dạng có điều kiện', en: 'Clear Conditional Formatting', zh: '清除条件格式' },
-  icon: 'delete',
-  menu: 'format',
-  edits: true,
-  isSupported,
-  isEnabled: (host) => host.selections.length > 0,
-  run: (host) => {
-    const ranges = selectedRanges(host);
-    host.edit((b) => b.clearConditionalFormats!(host.sheet, ranges));
-  },
-};

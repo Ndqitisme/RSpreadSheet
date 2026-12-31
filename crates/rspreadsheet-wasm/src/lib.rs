@@ -14,6 +14,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(target_arch = "wasm32", allow(clippy::incompatible_msrv))]
 
+mod ask;
+mod charts;
 mod custom_functions;
 mod data_tools;
 pub mod error;
@@ -1166,6 +1168,10 @@ impl WorkbookEngine {
     /// Inserts `count` rows before visual index `at_row` on `sheet`, shifting `StableId` formula
     /// references, recording CRDT/Undo ops, recalculating affected formulas, and updating spatial indices.
     pub fn insert_rows(&mut self, sheet: u16, at_row: u32, count: u32, now_ms: f64) {
+        self.insert_within_outline(sheet, false, at_row, count, now_ms, Self::insert_rows_plain);
+    }
+
+    fn insert_rows_plain(&mut self, sheet: u16, at_row: u32, count: u32, now_ms: f64) {
         if count == 0 || at_row > EXCEL_MAX_ROWS {
             return;
         }
@@ -1187,7 +1193,7 @@ impl WorkbookEngine {
             if let Ok(true) = self.end_can_give_way(sheet, false, at_row, count) {
                 self.begin_edit_group();
                 self.drop_blank_end(sheet, false, cur_rows - overflow, overflow, now_ms);
-                self.insert_rows(sheet, at_row, count, now_ms);
+                self.insert_rows_plain(sheet, at_row, count, now_ms);
                 self.end_edit_group();
             }
             return;
@@ -1430,6 +1436,10 @@ impl WorkbookEngine {
 
     /// Inserts `count` columns before visual index `at_col` on `sheet`.
     pub fn insert_cols(&mut self, sheet: u16, at_col: u32, count: u32, now_ms: f64) {
+        self.insert_within_outline(sheet, true, at_col, count, now_ms, Self::insert_cols_plain);
+    }
+
+    fn insert_cols_plain(&mut self, sheet: u16, at_col: u32, count: u32, now_ms: f64) {
         if count == 0 || at_col > EXCEL_MAX_COLS {
             return;
         }
@@ -1451,7 +1461,7 @@ impl WorkbookEngine {
             if let Ok(true) = self.end_can_give_way(sheet, true, at_col, count) {
                 self.begin_edit_group();
                 self.drop_blank_end(sheet, true, cur_cols - overflow, overflow, now_ms);
-                self.insert_cols(sheet, at_col, count, now_ms);
+                self.insert_cols_plain(sheet, at_col, count, now_ms);
                 self.end_edit_group();
             }
             return;
@@ -3084,12 +3094,13 @@ impl WorkbookEngine {
                     prev_setup: Box::new(ps),
                 }
             }
-            LocalUndoEntry::Drawing { sheet, prev } => LocalUndoEntry::Drawing {
+            LocalUndoEntry::Drawing { sheet, id, .. } => LocalUndoEntry::Drawing {
                 sheet: *sheet,
+                id: *id,
                 prev: wb_cursor
                     .sheet(*sheet)
-                    .and_then(|s| s.drawings.iter().find(|d| d.id == prev.id))
-                    .map_or_else(|| prev.clone(), |d| Box::new(d.clone())),
+                    .and_then(|s| s.drawings.iter().find(|d| d.id == *id))
+                    .map(|d| Box::new(d.clone())),
             },
             LocalUndoEntry::SheetRename { seq, sheet, .. } => {
                 let cur_name = wb_cursor
@@ -3353,12 +3364,9 @@ impl WorkbookEngine {
                     store.page_setup = (**prev_setup).clone();
                 }
             }
-            LocalUndoEntry::Drawing { sheet, prev } => {
-                let live = wb_cursor
-                    .sheet_mut(*sheet)
-                    .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
-                if let Some(live) = live {
-                    *live = (**prev).clone();
+            LocalUndoEntry::Drawing { sheet, id, prev } => {
+                if let Some(store) = wb_cursor.sheet_mut(*sheet) {
+                    store.swap_drawing(*id, prev.clone());
                 }
             }
             LocalUndoEntry::SheetRename {
@@ -3760,16 +3768,9 @@ impl WorkbookEngine {
                             break;
                         };
                         let cur = store.rows.metric_of(rid);
-                        let (h, h_hand, h_filt) = ui::unpack_row_vis_nibble(prev_packed, off);
-                        if cur.hidden != h
-                            || cur.hidden_by_hand != h_hand
-                            || cur.hidden_by_filter != h_filt
-                        {
-                            let mut m = cur;
-                            m.hidden = h;
-                            m.hidden_by_hand = h_hand;
-                            m.hidden_by_filter = h_filt;
-                            updates.push((rid, m));
+                        let next = ui::with_row_vis_nibble(cur, prev_packed, off);
+                        if next != cur {
+                            updates.push((rid, next));
                         }
                     }
                 }
@@ -3872,19 +3873,22 @@ impl WorkbookEngine {
                     now_u64,
                 );
             }
-            LocalUndoEntry::Drawing { sheet, prev } => {
-                let _ = replica.try_apply_local_mutation(
-                    wb_base,
-                    LocalMutation::SetRecord {
-                        key: RecordKey::Drawing(*sheet, prev.id),
-                        record: match prev.edit {
-                            DrawingEdit::None => None,
-                            DrawingEdit::Placed => Some(Record::Drawing(Some(prev.placement()))),
-                            DrawingEdit::Deleted => Some(Record::Drawing(None)),
-                        },
-                    },
-                    now_u64,
-                );
+            LocalUndoEntry::Drawing { sheet, id, prev } => {
+                let chart = prev.as_ref().and_then(|d| ui::chart_record(d));
+                let is_chart = chart.is_some() || prev.is_none();
+                let placed = prev.as_ref().and_then(|prev| match prev.edit {
+                    DrawingEdit::None => None,
+                    DrawingEdit::Placed => Some(Record::Drawing(Some(prev.placement()))),
+                    DrawingEdit::Deleted => Some(Record::Drawing(None)),
+                });
+                let chart = is_chart.then_some((RecordKey::Chart(*sheet, *id), chart));
+                for (key, record) in chart.into_iter().chain([(RecordKey::Drawing(*sheet, *id), placed)]) {
+                    let _ = replica.try_apply_local_mutation(
+                        wb_base,
+                        LocalMutation::SetRecord { key, record },
+                        now_u64,
+                    );
+                }
             }
             LocalUndoEntry::DefinedName {
                 scope,
@@ -7254,17 +7258,21 @@ impl WorkbookEngine {
                 }
                 *s
             }
-            ui::SheetEdit::Drawing(s, id, _) => {
+            ui::SheetEdit::Drawing(s, ..) | ui::SheetEdit::Chart(s, _) => {
+                let id = match &edit {
+                    ui::SheetEdit::Drawing(_, id, _) => *id,
+                    ui::SheetEdit::Chart(_, drawing) => drawing.id,
+                    _ => 0,
+                };
                 let live = self
                     .wb
                     .sheet(*s)
-                    .and_then(|store| store.drawings.iter().find(|d| d.id == *id));
-                if let Some(live) = live {
-                    self.local_undo.record_entry(LocalUndoEntry::Drawing {
-                        sheet: *s,
-                        prev: Box::new(live.clone()),
-                    });
-                }
+                    .and_then(|store| store.drawings.iter().find(|d| d.id == id));
+                self.local_undo.record_entry(LocalUndoEntry::Drawing {
+                    sheet: *s,
+                    id,
+                    prev: live.map(|d| Box::new(d.clone())),
+                });
                 *s
             }
             ui::SheetEdit::Name(scope, name, defined) => {
@@ -7338,6 +7346,9 @@ impl WorkbookEngine {
                 if let Some(d) = store.drawings.iter_mut().find(|d| d.id == id) {
                     d.place(placement);
                 }
+            }
+            ui::SheetEdit::Chart(_, drawing) => {
+                store.swap_drawing(drawing.id, Some(drawing));
             }
             ui::SheetEdit::Name(..) => {}
             ui::SheetEdit::Merge(_, region) => {
@@ -7640,14 +7651,10 @@ impl WorkbookEngine {
                         touched_sheets.insert(sheet);
                     }
                 }
-                LocalUndoEntry::Drawing { sheet, mut prev } => {
-                    let live = self
-                        .wb
-                        .sheet_mut(sheet)
-                        .and_then(|s| s.drawings.iter_mut().find(|d| d.id == prev.id));
-                    if let Some(live) = live {
-                        std::mem::swap(live, &mut *prev);
-                        inverse_entries.push(LocalUndoEntry::Drawing { sheet, prev });
+                LocalUndoEntry::Drawing { sheet, id, prev } => {
+                    if let Some(store) = self.wb.sheet_mut(sheet) {
+                        let prev = store.swap_drawing(id, prev);
+                        inverse_entries.push(LocalUndoEntry::Drawing { sheet, id, prev });
                         touched_sheets.insert(sheet);
                     }
                 }

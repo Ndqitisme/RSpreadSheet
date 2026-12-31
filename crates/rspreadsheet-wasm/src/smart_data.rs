@@ -17,10 +17,11 @@ use std::hash::{Hash, Hasher};
 use rspreadsheet_locale::{
     LocaleId, NumberCulture, format_excel_value, round_15_significant, try_read_strict,
 };
+use rspreadsheet_layout::RuleContext;
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     CellCoord, CellStyle, CellValue, ColId, ColumnFilterKind, ComparisonOperator, EXCEL_MAX_COLS,
-    EXCEL_MAX_ROWS, FilterCondition, RowId, SheetId, SheetStore, StableRange, StyleId, VisualRect,
+    EXCEL_MAX_ROWS, FilterCondition, FilterPeriod, RowId, SheetId, SheetStore, StableRange, StyleId, VisualRect,
 };
 use wasm_bindgen::prelude::*;
 
@@ -1043,6 +1044,15 @@ fn parse_criterion_object(
                 },
             });
         }
+        if let Some(period) = FilterPeriod::from_name(op.trim()) {
+            return Some(ParsedFilterCriterion {
+                col,
+                kind: ColumnFilterKind::Period {
+                    period,
+                    window: None,
+                },
+            });
+        }
         let val = obj
             .get("value")
             .map(JsonVal::to_string_value)
@@ -1138,12 +1148,13 @@ fn build_local_column_tests<'a>(
     store: &SheetStore,
     criteria: &'a [LocalFilterCriterion],
     rows: &std::ops::RangeInclusive<u32>,
+    rules: RuleContext<'_>,
 ) -> Vec<(u32, ColumnTest<'a>)> {
     criteria
         .iter()
         .filter_map(|crit| {
             let col = store.cols.index_of(crit.col)?;
-            Some((col, build_column_test(wb, store, col, &crit.kind, rows)))
+            Some((col, build_column_test(wb, store, col, &crit.kind, rows, Some(rules))))
         })
         .collect()
 }
@@ -3042,6 +3053,7 @@ impl WorkbookEngine {
         if criteria.is_empty() {
             return 0;
         }
+        let criteria = &self.criteria_today(criteria);
         let Some(store) = self.wb.sheets.get(sheet as usize) else {
             return 0;
         };
@@ -3060,7 +3072,9 @@ impl WorkbookEngine {
             return 0;
         }
         let rows = first..=last;
-        let tests = build_local_column_tests(&self.wb, store, criteria, &rows);
+        let formulas = self.rule_formulas();
+        let rules = self.rule_context(&formulas);
+        let tests = build_local_column_tests(&self.wb, store, criteria, &rows, rules);
         if tests.is_empty() {
             return 0;
         }
@@ -3080,6 +3094,15 @@ impl WorkbookEngine {
         hidden
     }
 
+    /// `criteria` with the dates that today gives their periods.
+    fn criteria_today(&self, criteria: &[LocalFilterCriterion]) -> Vec<LocalFilterCriterion> {
+        let mut criteria = criteria.to_vec();
+        for criterion in &mut criteria {
+            self.update_filter_window(&mut criterion.kind);
+        }
+        criteria
+    }
+
     /// Re-applies the active local filter view (if any) onto `self.spatials[sheet_idx]` without
     /// modifying `self.wb` or CRDT state.
     pub(crate) fn apply_active_local_filter_view_to_spatial(&mut self, sheet_idx: usize) {
@@ -3092,6 +3115,19 @@ impl WorkbookEngine {
         let Some(store) = self.wb.sheets.get(sheet_idx) else {
             return;
         };
+        let criteria = self.criteria_today(&view.criteria);
+        let tested = rspreadsheet_model::resolve_stable_range(&view.range, &store.rows, &store.cols)
+            .and_then(|resolved| {
+                let last = resolved.bottom_row.min(store.rows.len().saturating_sub(1));
+                let rows = resolved.top_row + 1..=last;
+                if rows.is_empty() {
+                    return None;
+                }
+                let formulas = self.rule_formulas();
+                let rules = self.rule_context(&formulas);
+                let tests = build_local_column_tests(&self.wb, store, &criteria, &rows, rules);
+                Some((rows, tests))
+            });
         let Some(spatial) = self.spatials.get_mut(sheet_idx) else {
             return;
         };
@@ -3102,31 +3138,20 @@ impl WorkbookEngine {
         spatial.rebuild_from_sheet(store);
 
         let mut hidden_count = 0u32;
-        if let Some(resolved) =
-            rspreadsheet_model::resolve_stable_range(&view.range, &store.rows, &store.cols)
-        {
-            if resolved.bottom_row > resolved.top_row {
-                let max_row = store.rows.len().saturating_sub(1);
-                let first = resolved.top_row + 1;
-                let last = resolved.bottom_row.min(max_row);
-                if first <= last {
-                    let rows = first..=last;
-                    let tests = build_local_column_tests(&self.wb, store, &view.criteria, &rows);
-                    for r in rows {
-                        let hidden_by_hand = store
-                            .rows
-                            .id_at(r)
-                            .is_some_and(|rid| store.rows.metric_of(rid).hidden_by_hand);
-                        if hidden_by_hand {
-                            spatial.set_row_hidden(r, true);
-                            continue;
-                        }
-                        let passes = row_passes(&self.wb, &self.culture, store, &tests, r);
-                        spatial.set_row_hidden(r, !passes);
-                        if !passes {
-                            hidden_count += 1;
-                        }
-                    }
+        if let Some((rows, tests)) = tested {
+            for r in rows {
+                let hidden_by_hand = store
+                    .rows
+                    .id_at(r)
+                    .is_some_and(|rid| store.rows.metric_of(rid).hidden_by_hand);
+                if hidden_by_hand {
+                    spatial.set_row_hidden(r, true);
+                    continue;
+                }
+                let passes = row_passes(&self.wb, &self.culture, store, &tests, r);
+                spatial.set_row_hidden(r, !passes);
+                if !passes {
+                    hidden_count += 1;
                 }
             }
         }

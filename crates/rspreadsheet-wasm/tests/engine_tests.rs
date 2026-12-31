@@ -92,26 +92,26 @@ fn excel_365_formulas_dynamic_arrays_and_spill_obstruction() {
     assert_eq!(eng.get_cell_display(0, 0, 8), "1100");
 
     // 6. GROUPBY (Category -> SUM of Revenue) at J2
-    // Sorted by Unicode codepoint ('G' U+0047 < 'Đ' U+0110): Gia dụng = 400, Điện tử = 600, Total = 1000
+    // In alphabetical order ('Đ' right after 'D'), as in Excel: Điện tử = 600, Gia dụng = 400, Total = 1000
     eng.set_cell_input_native(0, 1, 9, "=GROUPBY(B2:B6, D2:D6, SUM)", 1006.0)
         .unwrap();
-    assert_eq!(eng.get_cell_display(0, 1, 9), "Gia dụng");
-    assert_eq!(eng.get_cell_display(0, 1, 10), "400");
-    assert_eq!(eng.get_cell_display(0, 2, 9), "Điện tử");
-    assert_eq!(eng.get_cell_display(0, 2, 10), "600");
+    assert_eq!(eng.get_cell_display(0, 1, 9), "Điện tử");
+    assert_eq!(eng.get_cell_display(0, 1, 10), "600");
+    assert_eq!(eng.get_cell_display(0, 2, 9), "Gia dụng");
+    assert_eq!(eng.get_cell_display(0, 2, 10), "400");
 
     // 7. PIVOTBY (Category × Region -> SUM of Revenue) at M2
     eng.set_cell_input_native(0, 1, 12, "=PIVOTBY(B2:B6, C2:C6, D2:D6, SUM)", 1007.0)
         .unwrap();
-    // Header row M2..: Bắc / Nam; Row M3 = Gia dụng (Bắc=150, Nam=250), Row M4 = Điện tử (Bắc=400, Nam=200)
+    // Header row M2..: Bắc / Nam; Row M3 = Điện tử (Bắc=400, Nam=200), Row M4 = Gia dụng (Bắc=150, Nam=250)
     assert_eq!(eng.get_cell_display(0, 1, 13), "Bắc");
     assert_eq!(eng.get_cell_display(0, 1, 14), "Nam");
-    assert_eq!(eng.get_cell_display(0, 2, 12), "Gia dụng");
-    assert_eq!(eng.get_cell_display(0, 2, 13), "150");
-    assert_eq!(eng.get_cell_display(0, 2, 14), "250");
-    assert_eq!(eng.get_cell_display(0, 3, 12), "Điện tử");
-    assert_eq!(eng.get_cell_display(0, 3, 13), "400");
-    assert_eq!(eng.get_cell_display(0, 3, 14), "200");
+    assert_eq!(eng.get_cell_display(0, 2, 12), "Điện tử");
+    assert_eq!(eng.get_cell_display(0, 2, 13), "400");
+    assert_eq!(eng.get_cell_display(0, 2, 14), "200");
+    assert_eq!(eng.get_cell_display(0, 3, 12), "Gia dụng");
+    assert_eq!(eng.get_cell_display(0, 3, 13), "150");
+    assert_eq!(eng.get_cell_display(0, 3, 14), "250");
 
     // 8. REGEXTEST / REGEXEXTRACT / REGEXREPLACE
     eng.set_cell_input_native(0, 8, 0, "HD-2026-0089", 1008.0)
@@ -2629,6 +2629,7 @@ fn r4_l1_and_r4_l2_four_replica_crdt_convergence_witness_purity_and_row_metric_r
                         hidden_by_hand: false,
                         hidden_by_filter: false,
                         outline_level: 0,
+                        collapsed: false,
                     },
                 },
             },
@@ -2645,6 +2646,7 @@ fn r4_l1_and_r4_l2_four_replica_crdt_convergence_witness_purity_and_row_metric_r
                         hidden_by_hand: false,
                         hidden_by_filter: false,
                         outline_level: 0,
+                        collapsed: false,
                     },
                 },
             },
@@ -2661,6 +2663,7 @@ fn r4_l1_and_r4_l2_four_replica_crdt_convergence_witness_purity_and_row_metric_r
                         hidden_by_hand: false,
                         hidden_by_filter: false,
                         outline_level: 0,
+                        collapsed: false,
                     },
                 },
             },
@@ -2677,6 +2680,7 @@ fn r4_l1_and_r4_l2_four_replica_crdt_convergence_witness_purity_and_row_metric_r
                         hidden_by_hand: false,
                         hidden_by_filter: false,
                         outline_level: 0,
+                        collapsed: false,
                     },
                 },
             },

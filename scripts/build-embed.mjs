@@ -438,6 +438,11 @@ function createBrowserIifePlugin({ stripStandaloneBackend = false, esbuild = nul
           }
           return null;
         });
+        // The rarely used dialogs are a file of their own: `setExtrasLoader` says where.
+        build.onResolve({ filter: /^\.\/extras\.js$/ }, (args) =>
+          args.kind === 'dynamic-import' ? { path: '@rspreadsheet/extras', namespace: 'rs-iife-no-extras' } : null,
+        );
+        build.onLoad({ filter: /.*/, namespace: 'rs-iife-no-extras' }, () => ({ contents: 'export {}', loader: 'js' }));
         build.onResolve({ filter: /^\.\/smart-data-ops\.js$/ }, (args) => {
           if (args.importer && /[\\/]packages[\\/]core[\\/](src|dist)[\\/]/.test(args.importer)) {
             return { path: args.path, namespace: 'rs-iife-wasm-smart-stub' };
@@ -671,6 +676,17 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
   const fullLoaderName = `rspreadsheet-full-loader.${shortHash(fullLoaderBuf)}.js`;
   fs.writeFileSync(path.join(EMBED_DIST_DIR, fullLoaderName), fullLoaderBuf);
 
+  const chartsBuilt = await esbuild.build({
+    ...common,
+    entryPoints: [path.join(VIEWER_PKG_DIR, 'src', 'charts-loader.ts')],
+    write: false,
+    format: 'esm',
+    platform: 'browser',
+  });
+  const chartsBuf = Buffer.from(chartsBuilt.outputFiles[0].contents);
+  const chartsName = `rspreadsheet-charts.${shortHash(chartsBuf)}.js`;
+  fs.writeFileSync(path.join(EMBED_DIST_DIR, chartsName), chartsBuf);
+
   const viewerIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-viewer.iife.js');
   await esbuild.build({
     ...common,
@@ -685,9 +701,22 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
       __RS_VIEWER_WASM_RAW__: JSON.stringify(viewerWasm.rawName),
       __RS_XLS_LOADER_JS__: JSON.stringify(xlsLoaderName),
       __RS_FULL_LOADER_JS__: JSON.stringify(fullLoaderName),
+      __RS_CHARTS_JS__: JSON.stringify(chartsName),
     },
     plugins: [createBrowserIifePlugin()],
   });
+
+  const extrasBuilt = await esbuild.build({
+    ...common,
+    entryPoints: [path.join(REPO_ROOT, 'packages', 'core', 'dist', 'extras.js')],
+    write: false,
+    format: 'esm',
+    platform: 'browser',
+    plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
+  });
+  const extrasBuf = Buffer.from(extrasBuilt.outputFiles[0].contents);
+  const extrasName = `rspreadsheet-editor-extras.${shortHash(extrasBuf)}.js`;
+  fs.writeFileSync(path.join(EMBED_DIST_DIR, extrasName), extrasBuf);
 
   const editorIifePath = path.join(EMBED_DIST_DIR, 'rspreadsheet-editor.iife.js');
   await esbuild.build({
@@ -702,6 +731,7 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
       __RS_EDITOR_WASM_GZ__: JSON.stringify(editorWasm.gzName),
       __RS_EDITOR_WASM_RAW__: JSON.stringify(editorWasm.rawName),
       __RS_XLS_LOADER_JS__: JSON.stringify(xlsLoaderName),
+      __RS_EXTRAS_JS__: JSON.stringify(extrasName),
     },
     plugins: [createBrowserIifePlugin({ stripStandaloneBackend: true, esbuild })],
   });
@@ -716,12 +746,12 @@ async function bundleEmbedLoadersAndIifes(esbuild, common, { viewerWasm, editorW
     }
   }
 
-  return { xlsLoaderBuf, xlsLoaderName, fullLoaderName, viewerIifePath, editorIifePath };
+  return { xlsLoaderBuf, xlsLoaderName, fullLoaderName, chartsBuf, chartsName, extrasBuf, extrasName, viewerIifePath, editorIifePath };
 }
 
 function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
   const { viewerWasm, editorWasm, xlsWasm } = wasms;
-  const { xlsLoaderName, fullLoaderName } = loaders;
+  const { xlsLoaderName, fullLoaderName, chartsName, extrasName } = loaders;
   const runtimeFiles = [
     'rspreadsheet-viewer.iife.js',
     'rspreadsheet-editor.iife.js',
@@ -733,6 +763,8 @@ function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
     xlsWasm.gzName,
     xlsLoaderName,
     fullLoaderName,
+    chartsName,
+    extrasName,
   ];
 
   for (const lic of ['LICENSE-MIT', 'LICENSE-APACHE']) {
@@ -782,6 +814,8 @@ function writeEmbedAssetsAndVersionManifest({ wasms, loaders, requireReadme }) {
       xlsWasmGz: xlsWasm.gzName,
       xlsWasmRaw: xlsWasm.rawName,
       fullLoader: fullLoaderName,
+      viewerCharts: chartsName,
+      editorExtras: extrasName,
     },
     files: fileInventory,
   };
@@ -824,6 +858,8 @@ async function buildSelfContainedEmbedDist(esbuild, { requireReadme }) {
     runtimeFiles,
     ...wasms,
     xlsLoaderBuf: loaders.xlsLoaderBuf,
+    chartsBuf: loaders.chartsBuf,
+    extrasBuf: loaders.extrasBuf,
     viewerIifePath: loaders.viewerIifePath,
     editorIifePath: loaders.editorIifePath,
   };
@@ -837,7 +873,7 @@ function mirrorDeploymentArtifact(buildResult) {
   }
   assertNoMapFiles(ARTIFACT_OUT_DIR);
 
-  const { viewerWasm, editorWasm, xlsWasm, xlsLoaderBuf, viewerIifePath, editorIifePath } =
+  const { viewerWasm, editorWasm, xlsWasm, xlsLoaderBuf, chartsBuf, extrasBuf, viewerIifePath, editorIifePath } =
     buildResult;
   const viewerJsBuf = fs.readFileSync(viewerIifePath);
   const viewerJsGz = zlib.gzipSync(viewerJsBuf, { level: 9 }).length;
@@ -865,6 +901,8 @@ function mirrorDeploymentArtifact(buildResult) {
   console.log(`  Editor raw fb : ${fmtKb(editorFallback)} (fallback when DecompressionStream absent)`);
   console.log('  --------------------------------------------------------------------------');
   console.log(`  Lazy .xls     : ${fmtKb(xlsLoaderBuf.length)} JS + ${fmtKb(xlsWasm.gzBytes)} .wasm.gz (0 B on .xlsx startup)`);
+  console.log(`  Lazy charts   : ${fmtKb(chartsBuf.length)} JS for the viewer (0 B without charts)`);
+  console.log(`  Lazy dialogs  : ${fmtKb(extrasBuf.length)} JS (0 B on startup)`);
   console.log('============================================================================\n');
 }
 

@@ -4,7 +4,7 @@ import type { SplitFormat, TextSplit } from '../backend.js';
 import { formatRangeAddress, parseRangeAddress } from '../clipboard.js';
 import { editFromDialog, selectedTable } from './data-range.js';
 import type { DialogForm } from './dialog.js';
-import type { Feature, FeatureHost, Localized } from './feature.js';
+import type { FeatureHost, Localized } from './feature.js';
 
 const PREVIEW_ROWS = 8;
 
@@ -51,7 +51,7 @@ function drawRuler(form: DialogForm, lines: readonly string[], breaks: readonly 
   form.body.append(ruler);
 }
 
-function openTextToColumns(host: FeatureHost): void {
+export function openTextToColumns(host: FeatureHost): void {
   const { backend, sheet, selection, activeCell } = host;
   const { range } = selectedTable(host);
   const merged = backend
@@ -239,13 +239,3 @@ function openTextToColumns(host: FeatureHost): void {
     },
   });
 }
-
-export const textToColumns: Feature = {
-  id: 'text-to-columns',
-  label: { vi: 'Tách văn bản thành cột…', en: 'Text to Columns…', zh: '分列…' },
-  icon: 'table',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend) => Boolean(backend.splitText && backend.previewTextSplit),
-  run: openTextToColumns,
-};

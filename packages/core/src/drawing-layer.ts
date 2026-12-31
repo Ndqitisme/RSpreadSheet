@@ -30,6 +30,7 @@ import type {
   SheetDrawingShape,
 } from './backend.js';
 import type { Canvas2DContextLike } from './canvas-renderer.js';
+import { ChartPictures, type ChartPicturesOptions } from './charts/pictures.js';
 import { splitCjkTextRuns, wrapText } from './text-wrap.js';
 
 export type { MediaAsset, SheetDrawingCrop, SheetDrawingItem, SheetDrawingShape };
@@ -72,6 +73,8 @@ export interface DrawingLayerOptions {
    * `1.5` adds `0.25×` margin on every side of each scrollable pane. Default: `1.5`.
    */
   readonly prefetchSpanMultiplier?: number;
+  /** Where charts come from; without it they show as placeholders. */
+  readonly charts?: Omit<ChartPicturesOptions, 'changed'>;
   /** Optional custom async image decoder (defaults to `createImageBitmap` -> `HTMLImageElement`). */
   readonly decodeImage?: DrawingDecodeFn;
 }
@@ -582,6 +585,7 @@ export class DrawingLayer {
   private readonly maxConcurrentDecodes: number;
   private readonly prefetchMarginRatio: number;
   private readonly decodeImageFn: DrawingDecodeFn;
+  private readonly charts: ChartPictures | null;
 
   // Bounded LRU cache (Map insertion order: oldest = LRU, newest = MRU)
   private readonly cache = new Map<number, DecodedDrawingImage>();
@@ -615,6 +619,7 @@ export class DrawingLayer {
     const spanMult = Math.max(1, options.prefetchSpanMultiplier ?? DEFAULT_PREFETCH_SPAN_MULTIPLIER);
     this.prefetchMarginRatio = (spanMult - 1) / 2;
     this.decodeImageFn = options.decodeImage ?? defaultDecodeImage;
+    this.charts = options.charts ? new ChartPictures({ ...options.charts, changed: () => this.notifyDecoded() }) : null;
   }
 
   /** Number of decoded bitmaps currently retained in the LRU cache. */
@@ -649,6 +654,7 @@ export class DrawingLayer {
    */
   clear(): void {
     this.generation++;
+    this.charts?.clear();
     for (const entry of this.cache.values()) {
       entry.close();
     }
@@ -884,6 +890,7 @@ export class DrawingLayer {
   flushScheduledDecodes(
     getMediaAsset: ((mediaId: number) => MediaAsset | null) | null,
   ): void {
+    if (!this.disposed) this.charts?.flush();
     this.activeGetMediaAsset = getMediaAsset;
     if (!getMediaAsset || this.disposed) return;
     this.pumpDecodeQueue();
@@ -1085,10 +1092,23 @@ export class DrawingLayer {
           this.paintConnector(ctx, item, dx, dy, tokens, dpr);
           break;
         case 'placeholder':
+          if (item.chart && this.paintChart(ctx, item, dx, dy, tokens, dpr)) break;
           this.paintPlaceholder(ctx, item, dx, dy, item.mime, item.label, tokens, dpr);
           break;
       }
     }
+  }
+
+  /** `false` when there is no picture of the chart and will be none. */
+  private paintChart(ctx: Canvas2DContextLike, { id, wPx, hPx }: SheetDrawingItem, x: number, y: number, tokens: CanvasThemeTokens, dpr: number): boolean {
+    if (!this.charts || !ctx.drawImage) return false;
+    const picture = this.charts.show(id, wPx, hPx, dpr, tokens.mode === 'dark');
+    if (picture) ctx.drawImage(picture, x, y, wPx, hPx);
+    else if (picture === undefined) {
+      ctx.fillStyle = tokens.cellBg;
+      ctx.fillRect(x, y, wPx, hPx);
+    }
+    return picture !== null;
   }
 
   private paintPicture(

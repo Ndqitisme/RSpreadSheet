@@ -140,15 +140,19 @@ export function paintRuleIcon(
 
 /** All icons of a set in one picture, lowest first. */
 export function ruleIconsPicture(icons: RuleIcons, reverse = false): HTMLCanvasElement {
-  const levels = Number(icons[0]);
+  const levels = Array.from({ length: Number(icons[0]) }, (_, i) => i);
+  return iconsPicture(icons, reverse ? levels.reverse() : levels);
+}
+
+export function iconsPicture(icons: RuleIcons, levels: readonly number[]): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   const scale = globalThis.devicePixelRatio || 1;
-  const width = levels * 18;
+  const width = levels.length * 18;
   canvas.width = Math.round(width * scale);
   canvas.height = Math.round(16 * scale);
   canvas.style.cssText = `width:${width}px;height:16px`;
   const ctx = canvas.getContext('2d')!;
   ctx.scale(scale, scale);
-  for (let i = 0; i < levels; i++) paintRuleIcon(ctx, icons, reverse ? levels - 1 - i : i, 1 + i * 18, 0, 16);
+  levels.forEach((level, i) => paintRuleIcon(ctx, icons, level, 1 + i * 18, 0, 16));
   return canvas;
 }

@@ -217,6 +217,7 @@ describe('VDS embed artifact hygiene', () => {
       /^rspreadsheet_wasm_bg\.[0-9a-f]{8}\.wasm\.gz$/,
       /^rspreadsheet_wasm_bg\.[0-9a-f]{8}\.wasm$/,
       /^rspreadsheet-xls-loader\.[0-9a-f]{8}\.js$/,
+      /^rspreadsheet-charts\.[0-9a-f]{8}\.js$/,
       /^rspreadsheet_xls_bg\.[0-9a-f]{8}\.wasm\.gz$/,
     ];
     for (const re of patterns) {

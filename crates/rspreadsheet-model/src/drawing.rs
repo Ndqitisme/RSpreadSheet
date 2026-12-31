@@ -508,6 +508,19 @@ pub enum DrawingKind {
     },
 }
 
+/// The chart a drawing shows. Its [`DrawingKind`] stays the placeholder shown where charts are not
+/// drawn.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DrawingChart {
+    /// Chart part of the opened file.
+    pub part: Option<String>,
+    /// The chart as XML once it was made or edited here; `None` while it is as in `part`.
+    pub xml: Option<Arc<str>>,
+    /// The formulas inside the XML in document order, as they read now: they follow the cells, the
+    /// XML does not.
+    pub formulas: Vec<String>,
+}
+
 /// What was done to a drawing since its workbook was loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DrawingEdit {
@@ -539,9 +552,30 @@ pub struct SheetDrawing {
     /// Visual coordinates of the top-level XML anchor when loaded or last placed.
     pub initial_anchor_coords: Option<InitialAnchorCoords>,
     pub edit: DrawingEdit,
+    pub chart: Option<Box<DrawingChart>>,
 }
 
 impl SheetDrawing {
+    /// A chart that no opened file has.
+    pub fn new_chart(id: u32, placement: DrawingPlacement, chart: DrawingChart) -> Self {
+        Self {
+            id,
+            z_order: id,
+            anchor: placement.anchor,
+            kind: DrawingKind::Placeholder {
+                kind_label: "Chart".to_string(),
+                title: None,
+            },
+            hidden: false,
+            group_sub_rect: None,
+            source_part: None,
+            source_anchor_index: None,
+            initial_anchor_coords: Some(placement.coords),
+            edit: DrawingEdit::None,
+            chart: Some(Box::new(chart)),
+        }
+    }
+
     /// Puts the drawing somewhere else, or deletes it.
     pub fn place(&mut self, placement: Option<DrawingPlacement>) {
         match placement {
@@ -598,6 +632,22 @@ impl SheetDrawing {
             _ => return None,
         };
         Some((raw & 1 != 0, edit))
+    }
+}
+
+impl SheetStore {
+    /// Puts `drawing` in the place of the one with this id, or takes that away, and returns what was
+    /// there.
+    pub fn swap_drawing(&mut self, id: u32, drawing: Option<Box<SheetDrawing>>) -> Option<Box<SheetDrawing>> {
+        let at = self.drawings.iter().position(|d| d.id == id);
+        match (at, drawing) {
+            (Some(at), Some(new)) => Some(Box::new(std::mem::replace(&mut self.drawings[at], *new))),
+            (Some(at), None) => Some(Box::new(self.drawings.remove(at))),
+            (None, new) => {
+                self.drawings.extend(new.map(|d| *d));
+                None
+            }
+        }
     }
 }
 

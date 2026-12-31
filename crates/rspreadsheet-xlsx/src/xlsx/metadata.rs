@@ -31,6 +31,7 @@ pub const CONTENT_TYPE_TABLE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 pub const CONTENT_TYPE_DRAWING: &str =
     "application/vnd.openxmlformats-officedocument.drawing+xml";
+pub const CONTENT_TYPE_THEME: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 pub const CONTENT_TYPE_CHART: &str =
     "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 

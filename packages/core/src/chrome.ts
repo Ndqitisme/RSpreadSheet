@@ -284,6 +284,7 @@ export interface ChromeMessages {
   readonly clearAll: string;
   readonly clearFormats: string;
   readonly tilePivot: string;
+  readonly tileChart: string;
   readonly tileCheckbox: string;
   readonly tileInsertRow: string;
   readonly tileInsertCol: string;
@@ -372,6 +373,8 @@ export interface ChromeMessages {
   readonly btnTextToNum: string;
   readonly tileColStats: string;
   readonly tileSubtotal: string;
+  readonly btnGroup: string;
+  readonly btnUngroup: string;
   readonly tileFreeze: string;
   readonly tileCrosshair: string;
   readonly tileZoom100: string;
@@ -698,6 +701,7 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: 'Xóa tất cả',
   clearFormats: 'Xóa định dạng',
   tilePivot: 'Bảng tổng hợp',
+  tileChart: 'Biểu đồ',
   tileCheckbox: 'Hộp kiểm',
   tileInsertRow: 'Chèn dòng',
   tileInsertCol: 'Chèn cột',
@@ -786,6 +790,8 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: 'Chuyển sang số',
   tileColStats: 'Thống kê cột',
   tileSubtotal: 'Tổng phụ',
+  btnGroup: 'Nhóm',
+  btnUngroup: 'Bỏ nhóm',
   tileFreeze: 'Cố định ô',
   tileCrosshair: 'Tâm điểm ô',
   tileZoom100: '100%',
@@ -1114,6 +1120,7 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: 'Clear All',
   clearFormats: 'Clear Formats',
   tilePivot: 'Pivot Table',
+  tileChart: 'Chart',
   tileCheckbox: 'Checkbox',
   tileInsertRow: 'Insert Row',
   tileInsertCol: 'Insert Column',
@@ -1202,6 +1209,8 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: 'Text to Number',
   tileColStats: 'Column Stats',
   tileSubtotal: 'Subtotal',
+  btnGroup: 'Group',
+  btnUngroup: 'Ungroup',
   tileFreeze: 'Freeze Panes',
   tileCrosshair: 'Crosshair',
   tileZoom100: '100%',
@@ -1531,6 +1540,7 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   clearAll: '全部清除',
   clearFormats: '清除格式',
   tilePivot: '数据透视表',
+  tileChart: '图表',
   tileCheckbox: '复选框',
   tileInsertRow: '插入行',
   tileInsertCol: '插入列',
@@ -1619,6 +1629,8 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   btnTextToNum: '文本转数值',
   tileColStats: '列统计',
   tileSubtotal: '分类汇总',
+  btnGroup: '组合',
+  btnUngroup: '取消组合',
   tileFreeze: '冻结窗格',
   tileCrosshair: '焦点十字线',
   tileZoom100: '原始 100%',

@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rspreadsheet_locale::{
-    excel_float_cmp, excel_float_eq, gregorian_days_in_month, ymd_to_serial, NumberCulture,
+    excel_float_cmp, excel_float_eq, ymd_to_serial, NumberCulture,
 };
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     excel_names_eq_ignore_case, format_a1, parse_a1_cell, resolve_stable_range, rule_base_cell,
     unquote_sheet_name, CellBorders, CellValue, CfValueObject, ComparisonOperator,
-    ConditionalFormatKind, ConditionalFormatRule, DxfStyle, IconSetKind, SheetId, SheetStore,
-    TimePeriod, VisualRect, Workbook,
+    ConditionalFormatKind, ConditionalFormatRule, DateUnit, DxfStyle, FilterPeriod, IconSetKind,
+    SheetId, SheetStore, TimePeriod, VisualRect, Workbook,
 };
 
 use crate::ink_map::{pack_argb, unpack_argb};
@@ -913,12 +913,9 @@ fn prepare_rule_kind(
             dxf: style.clone(),
         }),
         ConditionalFormatKind::TimePeriod { period, style } => {
-            let (min_day, max_day) = prepare_time_period_bounds(
-                *period,
-                source.wb.date_system_1904,
-                source.clock_unix_ms,
-                source.tz_offset_minutes,
-            )?;
+            let date1904 = source.wb.date_system_1904;
+            let today = Today::new(source.clock_unix_ms, source.tz_offset_minutes, date1904)?;
+            let (min_day, max_day) = today.time_period(*period)?;
             Some(PreparedRuleKind::TimePeriod {
                 min_day,
                 max_day,
@@ -1126,66 +1123,87 @@ const fn civil_from_unix_days(days_since_unix: i64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
-fn month_day_span(year: i32, month: u32, date1904: bool) -> Option<(i64, i64)> {
-    let min_day = ymd_to_serial(year, month, 1, date1904)? as i64;
-    let last_dom = if !date1904 && year == 1900 && month == 2 {
-        29
-    } else {
-        gregorian_days_in_month(year, month)?
-    };
-    let max_day = ymd_to_serial(year, month, last_dom, date1904)? as i64;
-    Some((min_day, max_day))
+/// The current date in the date system of a workbook, which periods such as "last week" start from.
+pub struct Today {
+    serial: i64,
+    /// Months since year 0.
+    month: i32,
+    date1904: bool,
 }
 
-fn prepare_time_period_bounds(
-    period: TimePeriod,
-    date1904: bool,
-    clock_unix_ms: Option<f64>,
-    tz_offset_minutes: i32,
-) -> Option<(i64, i64)> {
-    let unix_ms = match clock_unix_ms {
-        Some(ms) if ms.is_finite() => ms,
-        _ => default_platform_unix_ms(),
-    };
-    let local_ms = unix_ms + (tz_offset_minutes as f64) * 60_000.0;
-    if !local_ms.is_finite() {
-        return None;
+impl Today {
+    /// Uses the clock and time zone of `TODAY()`.
+    pub fn new(clock_unix_ms: Option<f64>, tz_offset_minutes: i32, date1904: bool) -> Option<Self> {
+        let unix_ms = match clock_unix_ms {
+            Some(ms) if ms.is_finite() => ms,
+            _ => default_platform_unix_ms(),
+        };
+        let local_ms = unix_ms + (tz_offset_minutes as f64) * 60_000.0;
+        if !local_ms.is_finite() {
+            return None;
+        }
+        let total_secs = (local_ms / 1000.0).floor() as i64;
+        let (y, m, d) = civil_from_unix_days(total_secs.div_euclid(86_400));
+        Some(Self {
+            serial: ymd_to_serial(y, m, d, date1904)? as i64,
+            month: y * 12 + m as i32 - 1,
+            date1904,
+        })
     }
-    let total_secs = (local_ms / 1000.0).floor() as i64;
-    let days_since_1970 = total_secs.div_euclid(86_400);
-    let (today_y, today_m, today_d) = civil_from_unix_days(days_since_1970);
-    let today_serial = ymd_to_serial(today_y, today_m, today_d, date1904)? as i64;
-    let weekday_sun0 = if !date1904 {
-        (today_serial - 1).rem_euclid(7)
-    } else {
-        (today_serial + 5).rem_euclid(7)
-    };
-    let week_start = today_serial - weekday_sun0;
-    match period {
-        TimePeriod::Yesterday => Some((today_serial - 1, today_serial - 1)),
-        TimePeriod::Today => Some((today_serial, today_serial)),
-        TimePeriod::Tomorrow => Some((today_serial + 1, today_serial + 1)),
-        TimePeriod::Last7Days => Some((today_serial - 6, today_serial)),
-        TimePeriod::ThisWeek => Some((week_start, week_start + 6)),
-        TimePeriod::LastWeek => Some((week_start - 7, week_start - 1)),
-        TimePeriod::NextWeek => Some((week_start + 7, week_start + 13)),
-        TimePeriod::ThisMonth => month_day_span(today_y, today_m, date1904),
-        TimePeriod::LastMonth => {
-            let (y, m) = if today_m == 1 {
-                (today_y - 1, 12)
-            } else {
-                (today_y, today_m - 1)
-            };
-            month_day_span(y, m, date1904)
+
+    fn month_start(&self, month: i32) -> Option<i64> {
+        let first = ymd_to_serial(month.div_euclid(12), month.rem_euclid(12) as u32 + 1, 1, self.date1904)?;
+        Some(first as i64)
+    }
+
+    /// First day of the unit `offset` units from the current one, and the day after its last.
+    fn span(&self, unit: DateUnit, offset: i32) -> Option<(i64, i64)> {
+        let days = |first: i64, len: i64| {
+            let first = first + i64::from(offset) * len;
+            Some((first, first + len))
+        };
+        match unit {
+            DateUnit::Day => days(self.serial, 1),
+            DateUnit::Week => {
+                let since_sunday = self.serial + if self.date1904 { 5 } else { -1 };
+                days(self.serial - since_sunday.rem_euclid(7), 7)
+            }
+            DateUnit::Months(len) => {
+                let first = self.month - self.month.rem_euclid(len) + offset * len;
+                Some((self.month_start(first)?, self.month_start(first + len)?))
+            }
         }
-        TimePeriod::NextMonth => {
-            let (y, m) = if today_m == 12 {
-                (today_y + 1, 1)
-            } else {
-                (today_y, today_m + 1)
-            };
-            month_day_span(y, m, date1904)
-        }
+    }
+
+    /// First day of `period` and the day after its last, as `<dynamicFilter>` stores them. The
+    /// quarters and months of any year have no such days.
+    pub fn filter_window(&self, period: FilterPeriod) -> Option<(f64, f64)> {
+        let (first, end) = match period.relative() {
+            Some((unit, offset)) => self.span(unit, offset)?,
+            None if period == FilterPeriod::YEAR_TO_DATE => {
+                (self.span(DateUnit::Months(12), 0)?.0, self.serial + 1)
+            }
+            None => return None,
+        };
+        Some((first as f64, end as f64))
+    }
+
+    /// First and last day of `period`.
+    fn time_period(&self, period: TimePeriod) -> Option<(i64, i64)> {
+        let (unit, offset) = match period {
+            TimePeriod::Last7Days => return Some((self.serial - 6, self.serial)),
+            TimePeriod::Yesterday => (DateUnit::Day, -1),
+            TimePeriod::Today => (DateUnit::Day, 0),
+            TimePeriod::Tomorrow => (DateUnit::Day, 1),
+            TimePeriod::LastWeek => (DateUnit::Week, -1),
+            TimePeriod::ThisWeek => (DateUnit::Week, 0),
+            TimePeriod::NextWeek => (DateUnit::Week, 1),
+            TimePeriod::LastMonth => (DateUnit::Months(1), -1),
+            TimePeriod::ThisMonth => (DateUnit::Months(1), 0),
+            TimePeriod::NextMonth => (DateUnit::Months(1), 1),
+        };
+        let (first, end) = self.span(unit, offset)?;
+        Some((first, end - 1))
     }
 }
 

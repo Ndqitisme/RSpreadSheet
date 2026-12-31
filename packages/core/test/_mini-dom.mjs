@@ -34,6 +34,7 @@ function createCanvas2dStub(canvas) {
     save() {},
     restore() {},
     scale() {},
+    translate() {},
     setTransform() {},
     clearRect() {},
     fillRect() {},
@@ -51,6 +52,7 @@ function createCanvas2dStub(canvas) {
     fillText() {},
     setLineDash() {},
     drawImage() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
     measureText: (t) => ({ width: String(t).length * 7 }),
   };
 }
@@ -202,6 +204,11 @@ export class MiniEl {
   append(...nodes) {
     nodes.forEach((n) => this.appendChild(n));
   }
+  replaceChildren(...nodes) {
+    for (const c of this.children) c.parentElement = null;
+    this.children = [];
+    this.append(...nodes);
+  }
   prepend(...nodes) {
     for (const n of [...nodes].reverse()) {
       if (n && typeof n === 'object') {
@@ -264,6 +271,9 @@ export class MiniEl {
   }
   getBoundingClientRect() {
     return { left: 0, top: 0, width: 1280, height: 720, right: 1280, bottom: 720 };
+  }
+  getRootNode() {
+    return this.parentElement ? this.parentElement.getRootNode() : this;
   }
   getContext() {
     return createCanvas2dStub(this);

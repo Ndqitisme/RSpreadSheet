@@ -1,5 +1,5 @@
 //! Records attached to the workbook or a worksheet: conditional formats, data validations, cell
-//! hyperlinks and defined names. Each one is a last-writer-wins register under its [`RecordKey`],
+//! hyperlinks, defined names and charts. Each one is a last-writer-wins register under its [`RecordKey`],
 //! so two people adding different rules both keep theirs; removing a record sets it to `None`.
 //!
 //! Records follow the grid through stable row and column ids. Their ranges already use them; the
@@ -11,11 +11,11 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use rspreadsheet_model::formula_refs::{split_formula_refs, AxisRef, FormulaPiece};
+use rspreadsheet_model::formula_refs::{pin_formula_refs, split_formula_refs, AxisRef, FormulaPiece};
 use rspreadsheet_model::{
-    quote_sheet_name, resolve_stable_range, rule_base_cell, AxisIndex, CellCoord, ColId,
-    ConditionalFormatRule, DataValidationRule, DefinedName, DrawingAnchor, DrawingPlacement,
-    Hyperlink, PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS,
+    quote_sheet_name, resolve_stable_range, rule_base_cell, AnchorPoint, AxisIndex, CellCoord, ColId,
+    ConditionalFormatRule, DataValidationRule, DefinedName, DrawingAnchor, DrawingChart, DrawingEditAs, DrawingPlacement,
+    Hyperlink, InitialAnchorCoords, PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, StableAxisId, StableRange, VisualRect, Workbook, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS,
 };
 
@@ -41,6 +41,8 @@ pub enum RecordKey {
     PageSetup(SheetId),
     /// Sheet and drawing id.
     Drawing(SheetId, u32),
+    /// Sheet and drawing id.
+    Chart(SheetId, u32),
 }
 
 impl RecordKey {
@@ -55,7 +57,8 @@ impl RecordKey {
             Self::ConditionalFormat(sheet, _)
             | Self::DataValidation(sheet, _)
             | Self::PageSetup(sheet)
-            | Self::Drawing(sheet, _) => Some(sheet),
+            | Self::Drawing(sheet, _)
+            | Self::Chart(sheet, _) => Some(sheet),
             Self::Hyperlink(coord) => Some(coord.sheet),
             Self::DefinedName(scope, _) => scope,
         }
@@ -72,6 +75,8 @@ pub enum Record {
     /// Where a drawing was moved to; `None` once it is deleted. Without a record it is where the
     /// loaded file has it.
     Drawing(Option<DrawingPlacement>),
+    /// What a chart shows, and for one that no opened file has where it was inserted.
+    Chart(Box<(Option<DrawingPlacement>, DrawingChart)>),
 }
 
 pub type Records = BTreeMap<RecordKey, LwwReg<Option<Record>>>;
@@ -112,7 +117,8 @@ pub(crate) fn encode_record_key(w: &mut VarWriter, key: &RecordKey) {
             w.write_u8(5);
             w.write_u16_le(sheet.0);
         }
-        RecordKey::Drawing(sheet, id) => {
+        // A chart goes on the wire as a cell, see `chart_cell`.
+        RecordKey::Drawing(sheet, id) | RecordKey::Chart(sheet, id) => {
             w.write_u8(6);
             w.write_u16_le(sheet.0);
             w.write_u32_le(*id);
@@ -166,6 +172,7 @@ pub(crate) fn encode_opt_record(w: &mut VarWriter, record: Option<&Record>) {
                 encode_anchor_coords(w, coords);
             }
         }
+        Some(Record::Chart(_)) => {}
     }
 }
 
@@ -193,7 +200,93 @@ pub(crate) fn decode_opt_record(
         } else {
             None
         }),
+        RecordKey::Chart(..) => {
+            return Err(CollabError::CorruptedPayload {
+                context: "RecordKey.chart",
+            });
+        }
     }))
+}
+
+/// A change to a chart travels as text in the cell of this row and of the column numbered like the
+/// drawing. No sheet has the row, so a program that knows no charts keeps the cell, passes it on and
+/// shows nothing, where an unknown record would make it refuse the workbook.
+const CHART_ROW: RowId = RowId::LAST;
+
+pub(crate) fn chart_cell(key: &RecordKey) -> Option<CellCoord> {
+    match *key {
+        RecordKey::Chart(sheet, id) => Some(CellCoord::new(sheet, CHART_ROW, ColId(u64::from(id)))),
+        _ => None,
+    }
+}
+
+pub(crate) fn chart_key_of_cell(at: CellCoord) -> Option<RecordKey> {
+    let id = u32::try_from(at.col.0).ok()?;
+    (at.row == CHART_ROW).then_some(RecordKey::Chart(at.sheet, id))
+}
+
+/// Between the parts of a chart written as text. XML cannot hold it, nor can a formula.
+const PART_MARK: char = '\u{1e}';
+
+pub(crate) fn chart_to_text((placement, chart): &(Option<DrawingPlacement>, DrawingChart)) -> String {
+    let mut out = String::new();
+    if let Some(DrawingPlacement { anchor: DrawingAnchor::TwoCell { from, to, .. }, coords }) = placement {
+        let numbers = [
+            from.col.0,
+            from.col_off_emu as u64,
+            from.row.0,
+            from.row_off_emu as u64,
+            to.col.0,
+            to.col_off_emu as u64,
+            to.row.0,
+            to.row_off_emu as u64,
+            coords.from_row.into(),
+            coords.from_col.into(),
+            coords.to_row.unwrap_or(0).into(),
+            coords.to_col.unwrap_or(0).into(),
+        ];
+        for number in numbers {
+            out.push_str(&number.to_string());
+            out.push(' ');
+        }
+    }
+    let texts = [chart.part.as_deref(), chart.xml.as_deref()].map(Option::unwrap_or_default);
+    for text in texts.into_iter().chain(chart.formulas.iter().map(String::as_str)) {
+        out.push(PART_MARK);
+        out.push_str(text);
+    }
+    out
+}
+
+pub(crate) fn chart_from_text(text: &str) -> Result<Record, CollabError> {
+    let bad = || CollabError::CorruptedPayload {
+        context: "Record.chart",
+    };
+    let mut parts = text.split(PART_MARK);
+    let mut numbers = [0u64; 12];
+    let mut count = 0;
+    for number in parts.next().unwrap_or_default().split_ascii_whitespace() {
+        *numbers.get_mut(count).ok_or_else(bad)? = number.parse().map_err(|_| bad())?;
+        count += 1;
+    }
+    let [c1, cx, r1, ry, c2, cx2, r2, ry2, row, col, to_row, to_col] = numbers;
+    let placement = (count == numbers.len()).then(|| DrawingPlacement {
+        anchor: DrawingAnchor::TwoCell {
+            from: AnchorPoint::new(ColId(c1), cx as i64, RowId(r1), ry as i64),
+            to: AnchorPoint::new(ColId(c2), cx2 as i64, RowId(r2), ry2 as i64),
+            edit_as: DrawingEditAs::TwoCell,
+        },
+        coords: InitialAnchorCoords {
+            from_row: row as u32,
+            from_col: col as u32,
+            to_row: Some(to_row as u32),
+            to_col: Some(to_col as u32),
+        },
+    });
+    let mut text = || parts.next().filter(|t| !t.is_empty());
+    let (part, xml) = (text().map(str::to_owned), text().map(Into::into));
+    let formulas = parts.map(str::to_owned).collect();
+    Ok(Record::Chart(Box::new((placement, DrawingChart { part, xml, formulas }))))
 }
 
 /* ============================================================================
@@ -222,13 +315,13 @@ pub(crate) fn anchor_record(
             return record;
         }
         Record::Drawing(placement) => {
-            let points = match placement.as_ref().map(|p| &p.anchor) {
-                Some(DrawingAnchor::TwoCell { from, to, .. }) => vec![*from, *to],
-                Some(DrawingAnchor::OneCell { from, .. }) => vec![*from],
-                Some(DrawingAnchor::Absolute { .. }) | None => Vec::new(),
-            };
-            if let Some(sid) = key.sheet() {
-                used.extend(points.iter().map(|p| (sid, Some(p.row), Some(p.col))));
+            use_placement(key, placement.as_ref(), used);
+            return record;
+        }
+        Record::Chart(chart) => {
+            use_placement(key, chart.0.as_ref(), used);
+            for formula in &mut chart.1.formulas {
+                *formula = anchor_formula(wb, sheet, None, &pin_formula_refs(formula), used);
             }
             return record;
         }
@@ -296,6 +389,17 @@ pub(crate) fn anchor_record(
     record
 }
 
+fn use_placement(key: &RecordKey, placement: Option<&DrawingPlacement>, used: &mut UsedAxes) {
+    let points = match placement.map(|p| &p.anchor) {
+        Some(DrawingAnchor::TwoCell { from, to, .. }) => vec![*from, *to],
+        Some(DrawingAnchor::OneCell { from, .. }) => vec![*from],
+        Some(DrawingAnchor::Absolute { .. }) | None => Vec::new(),
+    };
+    if let Some(sid) = key.sheet() {
+        used.extend(points.iter().map(|p| (sid, Some(p.row), Some(p.col))));
+    }
+}
+
 /// Retargets anchored references to `from` inside a copied sheet's record so they point to `to`.
 pub(crate) fn retarget_record_sheet(record: &mut Record, from: SheetId, to: SheetId) {
     let formulas = match record {
@@ -307,6 +411,7 @@ pub(crate) fn retarget_record_sheet(record: &mut Record, from: SheetId, to: Shee
             }
             vec![&mut name.formula]
         }
+        Record::Chart(chart) => chart.1.formulas.iter_mut().collect(),
         Record::Hyperlink(_) | Record::PageSetup(_) | Record::Drawing(_) => return,
     };
     for formula in formulas {
@@ -685,18 +790,37 @@ fn project_page_setup(state: &SheetCrdt, sheet: &SheetStore, ps: &PageSetup) -> 
     out
 }
 
-/// Drawings of `sheet` as loaded, with the recorded moves and deletions; `None` without any record.
-pub(crate) fn project_drawings(
+/// Drawings of `sheet` as loaded, with the recorded moves and deletions and the charts; `None`
+/// without any record.
+fn project_drawings(
     records: &Records,
+    sheets: &BTreeMap<SheetId, SheetCrdt>,
+    wb: &Workbook,
     sheet: SheetId,
-    loaded: &[SheetDrawing],
 ) -> Option<Vec<SheetDrawing>> {
-    let mut range = records
+    let charts = records.range(RecordKey::Chart(sheet, 0)..=RecordKey::Chart(sheet, u32::MAX));
+    let mut moves = records
         .range(RecordKey::Drawing(sheet, 0)..=RecordKey::Drawing(sheet, u32::MAX))
         .peekable();
-    range.peek()?;
-    let mut drawings = loaded.to_vec();
-    for (key, reg) in range {
+    if moves.peek().is_none() && charts.clone().next().is_none() {
+        return None;
+    }
+    let mut drawings = sheets.get(&sheet)?.baseline.drawings.clone();
+    for (key, reg) in charts {
+        if let (RecordKey::Chart(_, id), Some(Record::Chart(record))) = (key, &reg.value) {
+            let (placement, chart) = &**record;
+            let mut chart = chart.clone();
+            for formula in &mut chart.formulas {
+                *formula = project_formula(sheets, wb, None, formula);
+            }
+            match (drawings.iter_mut().find(|d| d.id == *id), placement) {
+                (Some(d), _) => d.chart = Some(Box::new(chart)),
+                (None, Some(at)) => drawings.push(SheetDrawing::new_chart(*id, *at, chart)),
+                (None, None) => {}
+            }
+        }
+    }
+    for (key, reg) in moves {
         if let (RecordKey::Drawing(_, id), Some(Record::Drawing(placement))) = (key, &reg.value) {
             if let Some(d) = drawings.iter_mut().find(|d| d.id == *id) {
                 d.place(*placement);
@@ -706,7 +830,7 @@ pub(crate) fn project_drawings(
     Some(drawings)
 }
 
-/// Rebuilds the conditional formats, data validations and defined names of `wb`.
+/// Rebuilds the conditional formats, data validations, defined names and drawings of `wb`.
 pub(crate) fn project_rules(
     records: &Records,
     sheets: &BTreeMap<SheetId, SheetCrdt>,
@@ -776,6 +900,13 @@ pub(crate) fn project_rules(
         }
     }
 
+    let mut drawings: BTreeMap<SheetId, Vec<SheetDrawing>> = BTreeMap::new();
+    for sheet in &wb.sheets {
+        if let Some(list) = project_drawings(records, sheets, wb, sheet.id) {
+            drawings.insert(sheet.id, list);
+        }
+    }
+
     wb.defined_names = names;
     for sheet in &mut wb.sheets {
         sheet.conditional_formats = formats.remove(&sheet.id).unwrap_or_default();
@@ -785,11 +916,8 @@ pub(crate) fn project_rules(
         } else if let Some(sc) = sheets.get(&sheet.id) {
             sheet.page_setup = project_page_setup(sc, sheet, &sc.baseline.page_setup);
         }
-        if let Some(drawings) = sheets
-            .get(&sheet.id)
-            .and_then(|sc| project_drawings(records, sheet.id, &sc.baseline.drawings))
-        {
-            sheet.drawings = drawings;
+        if let Some(list) = drawings.remove(&sheet.id) {
+            sheet.drawings = list;
         }
     }
 }

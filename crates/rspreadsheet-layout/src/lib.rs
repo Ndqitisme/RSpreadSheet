@@ -39,7 +39,7 @@ pub use ink_map::{
 };
 pub use look::{
     lerp_argb, AddedFontStyles, CellLook, CellLookProvider, DataBarLook, IconSetBadge, RuleCache,
-    RuleContext, RuleFormulas, RuleValue, SheetConditionalLookEvaluator,
+    RuleContext, RuleFormulas, RuleValue, SheetConditionalLookEvaluator, Today,
 };
 pub use print::{
     compute_print_plan, expand_print_tokens_full, layout_print_page_range, paginate_for_print,

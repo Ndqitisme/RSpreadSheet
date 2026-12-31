@@ -1,7 +1,7 @@
 /** Subtotals below each group of rows. Licensed under MIT OR Apache-2.0. */
 
 import { editFromDialog, requireTable, tableFields } from './data-range.js';
-import type { Feature, FeatureHost, Localized } from './feature.js';
+import type { FeatureHost, Localized } from './feature.js';
 
 /** First argument of `SUBTOTAL`, name, and the labels of the group and the grand total. */
 const FUNCTIONS: readonly (readonly [fn: number, name: Localized, group: Localized, grand: Localized])[] = [
@@ -12,7 +12,7 @@ const FUNCTIONS: readonly (readonly [fn: number, name: Localized, group: Localiz
   [5, { vi: 'Nhỏ nhất', en: 'Min', zh: '最小值' }, { vi: 'Nhỏ nhất {}', en: '{} Min', zh: '{} 最小值' }, { vi: 'Nhỏ nhất chung', en: 'Grand Min', zh: '总最小值' }],
 ];
 
-function openSubtotal(host: FeatureHost): void {
+export function openSubtotal(host: FeatureHost): void {
   const table = requireTable(host);
   if (!table) return;
   let fields!: ReturnType<typeof tableFields>;
@@ -92,13 +92,3 @@ function openSubtotal(host: FeatureHost): void {
     },
   });
 }
-
-export const subtotal: Feature = {
-  id: 'subtotal',
-  label: { vi: 'Tổng phụ…', en: 'Subtotal…', zh: '分类汇总…' },
-  icon: 'sum',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend) => Boolean(backend.addSubtotals && backend.describeData),
-  run: openSubtotal,
-};

@@ -10,7 +10,7 @@ use rspreadsheet_model::{
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
     DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
     DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
-    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset,
+    FilterCondition, FilterPeriod, HeaderFooterSetup, Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset,
     MediaId, MediaMime, MediaPayload, MediaStore, PageMargins, PageOrder, PageOrientation,
     PageSetup, PaperSize, RichTextRun, RowId, RuleId, SheetDrawing, SheetId, SheetVisibility,
     SortOrder, SortSpec, StableRange, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
@@ -21,14 +21,14 @@ use crate::error::CollabError;
 use crate::frackey::FracKey;
 use crate::hlc::Hlc;
 use crate::oplog::{
-    CellContent, FreezePanes, OpId, StateVector, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
+    CellContent, FreezePanes, OpId, StateVector, chart_of_content, content_of_chart, VarReader, VarWriter, decode_axis_metric, decode_cell_content,
     decode_cell_style, decode_coord, decode_frackey, decode_freeze, decode_opt_cell_style, decode_opt_comment, decode_hlc, decode_merged_region,
     decode_op_id, decode_visibility, encode_axis_metric, encode_cell_content, encode_cell_style,
     encode_coord, encode_frackey, encode_freeze, encode_opt_cell_style, encode_opt_comment, encode_hlc, encode_merged_region, encode_op_id,
     encode_visibility,
 };
 use crate::records::{
-    Record, RecordKey, Records, UsedAxes, anchor_record, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
+    Record, RecordKey, Records, UsedAxes, anchor_record, chart_cell, chart_key_of_cell, decode_opt_record, decode_record_key, encode_opt_record, encode_record_key,
 };
 use crate::replica::{
     AxisEntry, BOOTSTRAP_PEER_ID, CellRegister, LwwReg, MergeKey, SheetBaselineMeta, SheetCrdt,
@@ -125,11 +125,17 @@ where
         encode_sheet_crdt(&mut w, sheet);
     }
 
-    w.write_var_u32(cell_count as u32);
+    let charts: Vec<_> = records.iter().filter_map(|(key, reg)| Some((chart_cell(key)?, reg))).collect();
+    w.write_var_u32((cell_count + charts.len()) as u32);
     emit_cells(&mut w);
+    for (coord, reg) in &charts {
+        encode_coord(&mut w, *coord);
+        encode_lww(&mut w, reg, |w, record| encode_cell_content(w, &content_of_chart(record.as_ref())));
+        encode_lww(&mut w, &LwwReg::zero(CellStyle::default()), encode_cell_style);
+    }
 
-    w.write_var_u32(records.len() as u32);
-    for (key, reg) in records {
+    w.write_var_u32((records.len() - charts.len()) as u32);
+    for (key, reg) in records.iter().filter(|(key, _)| chart_cell(key).is_none()) {
         encode_record_key(&mut w, key);
         encode_lww(&mut w, reg, |w, record| encode_opt_record(w, record.as_ref()));
     }
@@ -210,10 +216,16 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
         });
     }
     let mut cells = BTreeMap::new();
+    let mut charts = Records::new();
     for _ in 0..cell_count {
         let coord = decode_coord(&mut r)?;
         let content: LwwReg<CellContent> = decode_lww(&mut r, decode_cell_content)?;
         let style: LwwReg<CellStyle> = decode_lww(&mut r, decode_cell_style)?;
+        if let Some(key) = chart_key_of_cell(coord) {
+            let chart = chart_of_content(&content.value)?;
+            charts.insert(key, LwwReg::new(chart, content.hlc, content.origin_op));
+            continue;
+        }
         if cells.insert(coord, CellRegister { content, style }).is_some() {
             return Err(CollabError::CorruptedPayload {
                 context: "duplicate CellCoord in RSSN snapshot",
@@ -230,7 +242,7 @@ pub fn decode_compacted_state(bytes: &[u8]) -> Result<CompactedState, CollabErro
             context: "CompactedState.records",
         });
     }
-    let mut records = Records::new();
+    let mut records = charts;
     for _ in 0..record_count {
         let key = decode_record_key(&mut r)?;
         let reg = decode_lww(&mut r, |r| decode_opt_record(r, &key))?;
@@ -1416,18 +1428,7 @@ pub(crate) fn encode_conditional_format(w: &mut VarWriter, rule: &ConditionalFor
             show_value,
         } => {
             w.write_u8(4);
-            w.write_u8(match kind {
-                IconSetKind::Arrows3 => 0,
-                IconSetKind::TrafficLights3 => 1,
-                IconSetKind::Flags3 => 2,
-                IconSetKind::Symbols3 => 3,
-                IconSetKind::Arrows4 => 4,
-                IconSetKind::Ratings4 => 5,
-                IconSetKind::TrafficLights4 => 6,
-                IconSetKind::Arrows5 => 7,
-                IconSetKind::Quarters5 => 8,
-                IconSetKind::Ratings5 => 9,
-            });
+            w.write_u8(*kind as u8);
             w.write_var_u32(thresholds.len() as u32);
             for (vo, gte) in thresholds {
                 encode_cfvo(w, vo);
@@ -1549,23 +1550,7 @@ pub(crate) fn decode_conditional_format(
             show_value: r.read_bool("CF.show_value")?,
         },
         4 => {
-            let icon_kind = match r.read_u8("CF.IconSetKind")? {
-                0 => IconSetKind::Arrows3,
-                1 => IconSetKind::TrafficLights3,
-                2 => IconSetKind::Flags3,
-                3 => IconSetKind::Symbols3,
-                4 => IconSetKind::Arrows4,
-                5 => IconSetKind::Ratings4,
-                6 => IconSetKind::TrafficLights4,
-                7 => IconSetKind::Arrows5,
-                8 => IconSetKind::Quarters5,
-                9 => IconSetKind::Ratings5,
-                _ => {
-                    return Err(CollabError::CorruptedPayload {
-                        context: "CF.IconSetKind",
-                    });
-                }
-            };
+            let icon_kind = decode_icon_set(r)?;
             let tc = r.read_var_u32("CF.thresholds")? as usize;
             if tc.saturating_mul(2) > r.remaining() {
                 return Err(CollabError::TruncatedBuffer {
@@ -1818,6 +1803,27 @@ pub(crate) fn decode_data_validation(
     })
 }
 
+fn decode_icon_set(r: &mut VarReader<'_>) -> Result<IconSetKind, CollabError> {
+    IconSetKind::from_code(r.read_u8("IconSetKind")?).ok_or(CollabError::CorruptedPayload {
+        context: "IconSetKind",
+    })
+}
+
+fn encode_icon(w: &mut VarWriter, icon: Option<u8>) {
+    w.write_bool(icon.is_some());
+    if let Some(icon) = icon {
+        w.write_u8(icon);
+    }
+}
+
+fn decode_icon(r: &mut VarReader<'_>) -> Result<Option<u8>, CollabError> {
+    Ok(if r.read_bool("ColumnFilter.icon_flag")? {
+        Some(r.read_u8("ColumnFilter.icon")?)
+    } else {
+        None
+    })
+}
+
 pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterState>) {
     match opt {
         None => w.write_u8(0),
@@ -1887,6 +1893,25 @@ pub(crate) fn encode_opt_auto_filter(w: &mut VarWriter, opt: Option<&AutoFilterS
                             }
                             None => w.write_u8(0),
                         }
+                    }
+                    ColumnFilterKind::Period { period, window } => {
+                        w.write_u8(8);
+                        w.write_u8(period.code());
+                        w.write_bool(window.is_some());
+                        if let Some((first, end)) = window {
+                            w.write_u64_le(first.to_bits());
+                            w.write_u64_le(end.to_bits());
+                        }
+                    }
+                    ColumnFilterKind::Icon { set, icon } => {
+                        w.write_u8(9);
+                        w.write_u8(*set as u8);
+                        encode_icon(w, *icon);
+                    }
+                    ColumnFilterKind::ForeignIcon { set, icon } => {
+                        w.write_u8(10);
+                        w.write_str(set);
+                        encode_icon(w, *icon);
                     }
                 }
             }
@@ -2007,6 +2032,30 @@ pub(crate) fn decode_opt_auto_filter(r: &mut VarReader<'_>) -> Result<Option<Aut
                             color_argb,
                         }
                     }
+                    8 => {
+                        let code = r.read_u8("ColumnFilter.period")?;
+                        let period =
+                            FilterPeriod::from_code(code).ok_or(CollabError::CorruptedPayload {
+                                context: "ColumnFilter.period",
+                            })?;
+                        let window = if r.read_bool("ColumnFilter.window_flag")? {
+                            Some((
+                                f64::from_bits(r.read_u64_le("ColumnFilter.first")?),
+                                f64::from_bits(r.read_u64_le("ColumnFilter.end")?),
+                            ))
+                        } else {
+                            None
+                        };
+                        ColumnFilterKind::Period { period, window }
+                    }
+                    9 => ColumnFilterKind::Icon {
+                        set: decode_icon_set(r)?,
+                        icon: decode_icon(r)?,
+                    },
+                    10 => ColumnFilterKind::ForeignIcon {
+                        set: r.read_str("ColumnFilter.icon_set")?,
+                        icon: decode_icon(r)?,
+                    },
                     _ => {
                         return Err(CollabError::CorruptedPayload {
                             context: "ColumnFilter.kind",
@@ -2707,6 +2756,7 @@ pub(crate) fn decode_sheet_drawings(
             source_anchor_index,
             initial_anchor_coords,
             edit,
+            chart: None,
         });
     }
     Ok(out)

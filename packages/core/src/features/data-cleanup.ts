@@ -14,7 +14,7 @@ import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import type { ChangeCaseMode, SheetBackend } from '../backend.js';
 import { formatRangeAddress, normalizeRange } from '../clipboard.js';
 import { editFromDialog } from './data-range.js';
-import type { Feature, FeatureHost } from './feature.js';
+import type { FeatureHost } from './feature.js';
 
 /** Resolves the working range: multi-cell selection clipped to used bounds, or current region / used block for 1 cell. */
 export function resolveDataTargetRange(host: FeatureHost): CellRange {
@@ -498,72 +498,3 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
     },
   });
 }
-
-export const cleanupSuggestions: Feature = {
-  id: 'cleanup-suggestions',
-  label: { vi: 'Làm sạch dữ liệu…', en: 'Data Cleanup…', zh: '数据清理…' },
-  icon: 'rule-format',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.inspectCleanupSuggestions === 'function',
-  run: openCleanupSuggestionsDialog,
-};
-
-export const trimWhitespace: Feature = {
-  id: 'trim-whitespace',
-  label: { vi: 'Cắt khoảng trắng', en: 'Trim whitespace', zh: '清除空格' },
-  icon: 'align-left',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.trimWhitespace === 'function',
-  run: runTrimWhitespace,
-};
-
-export const convertTextToNumbers: Feature = {
-  id: 'convert-text-to-numbers',
-  label: { vi: 'Chuyển văn bản thành số', en: 'Convert text to numbers', zh: '文本转数值' },
-  icon: 'sum',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.convertTextToNumbers === 'function',
-  run: runConvertTextToNumbers,
-};
-
-export const changeCase: Feature = {
-  id: 'change-case',
-  label: { vi: 'Đổi kiểu chữ…', en: 'Change case…', zh: '更改大小写…' },
-  icon: 'text-color',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.changeCase === 'function',
-  run: (host) => openChangeCaseDialog(host),
-};
-
-export const removeBlankRows: Feature = {
-  id: 'remove-blank-rows',
-  label: { vi: 'Xóa dòng trống', en: 'Remove blank rows', zh: '删除空行' },
-  icon: 'delete',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.removeBlankRows === 'function',
-  run: runRemoveBlankRows,
-};
-
-export const randomizeRange: Feature = {
-  id: 'randomize-range',
-  label: { vi: 'Đặt ngẫu nhiên phạm vi', en: 'Randomize range', zh: '随机排列范围' },
-  icon: 'sort-desc',
-  menu: 'data',
-  edits: true,
-  isSupported: (backend: SheetBackend) => typeof backend.randomizeRange === 'function',
-  run: runRandomizeRange,
-};
-
-export const dataCleanupFeatures: readonly Feature[] = [
-  cleanupSuggestions,
-  trimWhitespace,
-  convertTextToNumbers,
-  changeCase,
-  removeBlankRows,
-  randomizeRange,
-];

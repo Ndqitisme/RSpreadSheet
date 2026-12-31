@@ -421,10 +421,13 @@ const COMMAND_KEYS: Readonly<Record<string, string>> = {
   'Ctrl+Shift+9': 'unhide-rows',
   'Ctrl+0': 'hide-cols',
   'Ctrl+Shift+0': 'unhide-cols',
+  'Alt+Shift+ARROWRIGHT': 'group',
+  'Alt+Shift+ARROWLEFT': 'ungroup',
   'Ctrl+Alt+V': 'paste-special',
   'Shift+F2': 'edit-note',
   'Ctrl+K': 'edit-link',
   'Ctrl+F3': 'names',
+  'Alt+F1': 'quick-chart',
   'Alt+=': 'quick-sum',
   'Alt+Shift++': 'quick-sum',
   'Ctrl+Shift+L': 'toggle-filter',
@@ -548,7 +551,8 @@ export interface InputControllerCallbacks {
     readonly row: number;
     readonly col: number;
   }): void;
-  onRequestDrawingMenu?(at: { readonly clientX: number; readonly clientY: number }): void;
+  onRequestDrawingMenu?(at: { readonly clientX: number; readonly clientY: number }, item: SheetDrawingItem): void;
+  onRequestChartEdit?(id: number): void;
   onRequestCommand?(featureId: string): void;
   /** Undoes or redoes one step; returns whether there was one. */
   onRequestHistoryStep?(redo: boolean): boolean;
@@ -3370,7 +3374,7 @@ export class SpreadsheetInputController {
     return drawings.find((d) => d.id === selected.id && !d.hidden) ?? null;
   }
 
-  private selectDrawing(id: number | null, placement: DrawingRect | null = null): void {
+  selectDrawing(id: number | null, placement: DrawingRect | null = null): void {
     const sheetIdx = this.backend.getActiveSheetIndex();
     this.selectedDrawing = id === null ? null : { sheetIdx, id };
     this.renderer?.setDrawingSelection(id === null ? null : { sheetIndex: sheetIdx, id, placement });
@@ -3403,6 +3407,8 @@ export class SpreadsheetInputController {
       this.placeDrawing(item, null);
     } else if (ev.key === 'Escape') {
       this.selectDrawing(null);
+    } else if (ev.key === 'Enter' && item.chart) {
+      this.callbacks.onRequestChartEdit?.(item.id);
     } else {
       return false;
     }
@@ -3716,11 +3722,26 @@ export class SpreadsheetInputController {
     const drawing = this.drawingUnder({ offsetX, offsetY });
     if (drawing && (button === 2 || (button ?? 0) === 0)) {
       ev.preventDefault?.();
-      this.lastPrimaryDownMs = 0;
+      const now = Date.now();
+      const isClickOnChart = Boolean(drawing.item.chart) && button !== 2;
+      const isDouble =
+        isClickOnChart &&
+        this.currentDrawing?.id === drawing.item.id &&
+        ((ev.detail ?? 0) >= 2 ||
+          (now - this.lastPrimaryDownMs <= 340 &&
+            Math.abs(x - this.lastPrimaryDownX) <= 6 &&
+            Math.abs(y - this.lastPrimaryDownY) <= 6));
+      this.lastPrimaryDownMs = isClickOnChart && !isDouble ? now : 0;
+      this.lastPrimaryDownX = x;
+      this.lastPrimaryDownY = y;
       this.textarea.focus({ preventScroll: true });
       this.selectDrawing(drawing.item.id);
+      if (isDouble) {
+        this.callbacks.onRequestChartEdit?.(drawing.item.id);
+        return;
+      }
       if (button === 2) {
-        this.callbacks.onRequestDrawingMenu?.({ clientX: offsetX, clientY: offsetY });
+        this.callbacks.onRequestDrawingMenu?.({ clientX: offsetX, clientY: offsetY }, drawing.item);
         return;
       }
       this.downPointerCss = { x: offsetX, y: offsetY };

@@ -115,12 +115,12 @@ test('2. Vietnamese vi-VN NumberCulture, leading zeros, and 506 Excel 365 formul
     engine.set_cell_input(0, 0, 9, '=LET(thue, LAMBDA(v, v * 1.08), thue(SUM(E2:E6)))', 1015);
     assert.equal(engine.get_cell_display(0, 0, 9), '1080');
 
-    // GROUPBY -> K2:L4 (Gia dụng = 400, Điện tử = 600, Total = 1000)
+    // GROUPBY -> K2:L4 (Điện tử = 600, Gia dụng = 400, Total = 1000)
     engine.set_cell_input(0, 1, 10, '=GROUPBY(D2:D6, E2:E6, SUM)', 1016);
-    assert.equal(engine.get_cell_display(0, 1, 10), 'Gia dụng');
-    assert.equal(engine.get_cell_display(0, 1, 11), '400');
-    assert.equal(engine.get_cell_display(0, 2, 10), 'Điện tử');
-    assert.equal(engine.get_cell_display(0, 2, 11), '600');
+    assert.equal(engine.get_cell_display(0, 1, 10), 'Điện tử');
+    assert.equal(engine.get_cell_display(0, 1, 11), '600');
+    assert.equal(engine.get_cell_display(0, 2, 10), 'Gia dụng');
+    assert.equal(engine.get_cell_display(0, 2, 11), '400');
 
     // REGEXREPLACE
     engine.set_cell_input(0, 7, 2, 'HD-2026-0099', 1017);

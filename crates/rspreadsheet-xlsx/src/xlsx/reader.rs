@@ -161,7 +161,9 @@ use rspreadsheet_model::{
     ColumnFilter, ColumnFilterKind, ComparisonOperator, ConditionalFormatKind,
     ConditionalFormatRule, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataValidationKind,
     DataValidationRule, DefinedName, DxfStyle, EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition,
-    FormulaId, Hyperlink, IconSetKind, MergedRegion, PageOrder, PageOrientation, PaperSize,
+    FilterPeriod,
+    FormulaId, Hyperlink, IconSetKind, MAX_OUTLINE_LEVEL, MergedRegion, OUTLINE_APPLY_STYLES,
+    OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, PageOrder, PageOrientation, PaperSize,
     RichTextRun, RowId, RuleId, SheetId, SheetStore, SheetVisibility, SortOrder, SortSpec,
     StableRange, StringId, StyleId, TableColumnDef, TableDef, TableStyleInfo, TextOperator,
     TimePeriod, TotalsRowFunction, ValidationErrorStyle, VisualRect,
@@ -961,6 +963,10 @@ fn load_sheet_comments_and_drawings<B: AsRef<[u8]>>(
                         )))
                     }
                 }
+            }
+
+            fn part_name(&self, part_path: &str) -> String {
+                self.pkg.resolve_key(part_path).unwrap_or(part_path).to_string()
             }
 
             fn read_part(&mut self, part_path: &str) -> Result<Option<Vec<u8>>, IoError> {
@@ -3596,6 +3602,19 @@ fn apply_sheet_pr_child(
                 sheet_mut_or_err(wb, sheet_id)?.page_setup.use_fit_to_page = parse_xml_bool(&fit);
             }
         }
+        "outlinePr" => {
+            let mut flags = 0;
+            for (name, default, bit) in [
+                ("summaryBelow", true, OUTLINE_SUMMARY_ABOVE),
+                ("summaryRight", true, OUTLINE_SUMMARY_LEFT),
+                ("applyStyles", false, OUTLINE_APPLY_STYLES),
+            ] {
+                if attr_local(e, name)?.is_some_and(|v| parse_xml_bool(&v) != default) {
+                    flags |= bit;
+                }
+            }
+            wb.unknown_parts.set_outline_flags(sheet_id, flags);
+        }
         _ => {}
     }
     Ok(())
@@ -3772,10 +3791,14 @@ fn apply_col_tag(
         .unwrap_or(false);
     let outline_level = attr_local(e, "outlineLevel")?
         .and_then(|s| s.trim().parse::<u8>().ok())
-        .unwrap_or(0);
+        .map_or(0, |level| level.min(MAX_OUTLINE_LEVEL));
+    let collapsed = attr_local(e, "collapsed")?
+        .as_deref()
+        .map(parse_xml_bool)
+        .unwrap_or(false);
 
     let explicitly_sized = custom_width || width_opt.is_some();
-    if !explicitly_sized && !hidden && outline_level == 0 {
+    if !explicitly_sized && !hidden && outline_level == 0 && !collapsed {
         return Ok(());
     }
 
@@ -3793,9 +3816,10 @@ fn apply_col_tag(
         size_px,
         explicitly_sized,
         hidden,
-        hidden_by_hand: false,
+        hidden_by_hand: hidden,
         hidden_by_filter: false,
         outline_level,
+        collapsed,
     };
     for c in start_col..=end_col {
         if let Some(cid) = sh.cols.id_at(c) {
@@ -4304,7 +4328,7 @@ fn parse_sheet_data_section<R: BufRead>(
 }
 
 /// Single-pass zero-alloc `<row>` attribute scanner extracting `r`, `ht`, `customHeight`, `hidden`,
-/// and `outlineLevel` in one iteration over attributes.
+/// `outlineLevel` and `collapsed` in one iteration over attributes.
 fn parse_row_start_and_metrics(
     e: &BytesStart<'_>,
     fallback: u32,
@@ -4317,6 +4341,7 @@ fn parse_row_start_and_metrics(
     let mut custom_height = false;
     let mut hidden = false;
     let mut outline_level: u8 = 0;
+    let mut collapsed = false;
 
     for attr_res in e.attributes().with_checks(false) {
         let attr = attr_res.map_err(|err| IoError::Xml(err.to_string()))?;
@@ -4356,7 +4381,11 @@ fn parse_row_start_and_metrics(
                 let val = attr_raw_or_normalized(&attr)?;
                 outline_level = parse_ascii_u32(&val)
                     .and_then(|v| u8::try_from(v).ok())
-                    .unwrap_or(0);
+                    .map_or(0, |level| level.min(MAX_OUTLINE_LEVEL));
+            }
+            "collapsed" => {
+                let val = attr_raw_or_normalized(&attr)?;
+                collapsed = std::str::from_utf8(&val).is_ok_and(parse_xml_bool);
             }
             _ => {}
         }
@@ -4375,7 +4404,7 @@ fn parse_row_start_and_metrics(
     };
 
     let explicitly_sized = custom_height || ht_opt.is_some();
-    if explicitly_sized || hidden || outline_level != 0 {
+    if explicitly_sized || hidden || outline_level != 0 || collapsed {
         ensure_grid_size_budgeted(wb, sheet_id, v_row + 1, 0, max_total_axis_slots)?;
         let sh = sheet_mut_or_err(wb, sheet_id)?;
         let default_px = sh.rows.default_size_px();
@@ -4397,6 +4426,7 @@ fn parse_row_start_and_metrics(
                     hidden_by_hand: hidden,
                     hidden_by_filter: false,
                     outline_level,
+                    collapsed,
                 },
             );
         }
@@ -5407,28 +5437,12 @@ fn parse_filter_column_inner<R: BufRead>(
                 "customFilters" => {
                     any = !attr_local(&e, "and")?.is_some_and(|v| parse_xml_bool(&v));
                 }
-                "colorFilter" => {
-                    let cell_color = attr_local(&e, "cellColor")?
-                        .as_deref()
-                        .map(parse_xml_bool)
-                        .unwrap_or(true);
-                    let color_argb = attr_local(&e, "dxfId")?
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .and_then(|id| dxfs.get(id))
-                        .and_then(|dxf| {
-                            if cell_color {
-                                dxf.bg_argb
-                            } else {
-                                dxf.bg_argb.or(dxf.fg_argb)
-                            }
-                        });
-                    kind = Some(ColumnFilterKind::Color {
-                        cell_color,
-                        color_argb,
-                    });
+                // Filters by the icon sets of Excel 2010 come wrapped.
+                "extLst" | "ext" | "AlternateContent" | "Choice" => {}
+                _ => {
+                    kind = kind.or(parse_whole_filter(&e, dxfs)?);
                     skip_element(reader, &e)?;
                 }
-                _ => skip_element(reader, &e)?,
             },
             Event::Empty(e) => match e.local_name().as_ref() {
                 "dateGroupItem" => {
@@ -5450,41 +5464,6 @@ fn parse_filter_column_inner<R: BufRead>(
                     },
                     value: attr_local(&e, "val")?.unwrap_or_default(),
                 }),
-                "colorFilter" => {
-                    let cell_color = attr_local(&e, "cellColor")?
-                        .as_deref()
-                        .map(parse_xml_bool)
-                        .unwrap_or(true);
-                    let color_argb = attr_local(&e, "dxfId")?
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .and_then(|id| dxfs.get(id))
-                        .and_then(|dxf| {
-                            if cell_color {
-                                dxf.bg_argb
-                            } else {
-                                dxf.bg_argb.or(dxf.fg_argb)
-                            }
-                        });
-                    kind = Some(ColumnFilterKind::Color {
-                        cell_color,
-                        color_argb,
-                    });
-                }
-                "top10" => {
-                    let flag = |name, default| {
-                        attr_local(&e, name).map(|v| v.map_or(default, |v| parse_xml_bool(&v)))
-                    };
-                    kind = Some(ColumnFilterKind::Top {
-                        count: attr_local(&e, "val")?.and_then(|v| v.parse().ok()).unwrap_or(10.0),
-                        percent: flag("percent", false)?,
-                        bottom: !flag("top", true)?,
-                    });
-                }
-                "dynamicFilter" => match attr_local(&e, "type")?.as_deref() {
-                    Some("aboveAverage") => kind = Some(ColumnFilterKind::Average { above: true }),
-                    Some("belowAverage") => kind = Some(ColumnFilterKind::Average { above: false }),
-                    _ => {}
-                },
                 "filters" => {
                     saw_filters = true;
                     if let Some(bl) = attr_local(&e, "blank")? {
@@ -5497,7 +5476,7 @@ fn parse_filter_column_inner<R: BufRead>(
                         allowed.insert(v);
                     }
                 }
-                _ => {}
+                _ => kind = kind.or(parse_whole_filter(&e, dxfs)?),
             },
             Event::End(e) if e.local_name().as_ref() == "filterColumn" => break,
             Event::Eof => break,
@@ -5516,6 +5495,70 @@ fn parse_filter_column_inner<R: BufRead>(
     } else {
         Some(ColumnFilterKind::Custom { conditions, any })
     })
+}
+
+/// Reads a filter that is a single element.
+fn parse_whole_filter(
+    e: &BytesStart<'_>,
+    dxfs: &[DxfStyle],
+) -> Result<Option<ColumnFilterKind>, IoError> {
+    let flag = |name, default| {
+        attr_local(e, name).map(|v| v.map_or(default, |v| parse_xml_bool(&v)))
+    };
+    let number = |name| -> Result<Option<f64>, IoError> {
+        Ok(attr_local(e, name)?.and_then(|v| v.trim().parse().ok()).filter(|n: &f64| n.is_finite()))
+    };
+    Ok(Some(match e.local_name().as_ref() {
+        "colorFilter" => {
+            let cell_color = flag("cellColor", true)?;
+            let color_argb = attr_local(e, "dxfId")?
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .and_then(|id| dxfs.get(id))
+                .and_then(|dxf| {
+                    if cell_color {
+                        dxf.bg_argb
+                    } else {
+                        dxf.bg_argb.or(dxf.fg_argb)
+                    }
+                });
+            ColumnFilterKind::Color {
+                cell_color,
+                color_argb,
+            }
+        }
+        "top10" => ColumnFilterKind::Top {
+            count: number("val")?.unwrap_or(10.0),
+            percent: flag("percent", false)?,
+            bottom: !flag("top", true)?,
+        },
+        "dynamicFilter" => match attr_local(e, "type")?.as_deref() {
+            Some("aboveAverage") => ColumnFilterKind::Average { above: true },
+            Some("belowAverage") => ColumnFilterKind::Average { above: false },
+            name => {
+                let Some(period) = name.and_then(FilterPeriod::from_name) else {
+                    return Ok(None);
+                };
+                ColumnFilterKind::Period {
+                    period,
+                    window: number("val")?.zip(number("maxVal")?).filter(|_| period.months().is_none()),
+                }
+            }
+        },
+        "iconFilter" => {
+            let icon = attr_local(e, "iconId")?.and_then(|v| v.trim().parse().ok());
+            match attr_local(e, "iconSet")?.unwrap_or_default() {
+                set if set == "NoIcons" => return Ok(None),
+                set if matches!(set.as_str(), "3Stars" | "3Triangles" | "5Boxes") => {
+                    ColumnFilterKind::ForeignIcon { set, icon }
+                }
+                set => ColumnFilterKind::Icon {
+                    set: icon_set_kind(Some(&set)),
+                    icon,
+                },
+            }
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn parse_sort_state_inner<R: BufRead>(
@@ -6162,22 +6205,22 @@ fn parse_data_bar_inner<R: BufRead>(
     }
 }
 
+/// The icon set called `name`, or the one drawn in its place.
+fn icon_set_kind(name: Option<&str>) -> IconSetKind {
+    match name.unwrap_or_default() {
+        "3TrafficLights2" => IconSetKind::TrafficLights3,
+        "3Symbols2" => IconSetKind::Symbols3,
+        "4ArrowsGray" => IconSetKind::Arrows4,
+        "5ArrowsGray" => IconSetKind::Arrows5,
+        name => IconSetKind::from_name(name).unwrap_or(IconSetKind::Arrows3),
+    }
+}
+
 fn parse_icon_set_inner<R: BufRead>(
     reader: &mut Reader<R>,
     start: &BytesStart<'_>,
 ) -> Result<Option<ConditionalFormatKind>, IoError> {
-    let kind = match attr_local(start, "iconSet")?.as_deref() {
-        Some("3TrafficLights1" | "3TrafficLights2") => IconSetKind::TrafficLights3,
-        Some("3Flags") => IconSetKind::Flags3,
-        Some("3Symbols" | "3Symbols2") => IconSetKind::Symbols3,
-        Some("4Arrows" | "4ArrowsGray") => IconSetKind::Arrows4,
-        Some("4Rating") => IconSetKind::Ratings4,
-        Some("4TrafficLights") => IconSetKind::TrafficLights4,
-        Some("5Arrows" | "5ArrowsGray") => IconSetKind::Arrows5,
-        Some("5Quarters") => IconSetKind::Quarters5,
-        Some("5Rating") => IconSetKind::Ratings5,
-        _ => IconSetKind::Arrows3,
-    };
+    let kind = icon_set_kind(attr_local(start, "iconSet")?.as_deref());
     let show_value = attr_local(start, "showValue")?
         .as_deref()
         .map(parse_xml_bool)

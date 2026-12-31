@@ -12,7 +12,7 @@ use rspreadsheet_model::{
     AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
     CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
-    PageSetup, RowId, RuleId, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
+    PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
     StyleId, TableDef, UnknownPartsStore, VisualRect, Workbook, WorkbookError,
     excel_names_eq_ignore_case, validate_sheet_name,
 };
@@ -23,12 +23,12 @@ use crate::hlc::{Hlc, HlcClock};
 use crate::oplog::{
     BorrowedCrdtValue, CellContent, CrdtOp, CrdtValue, FreezePanes, OpId, OpPayload,
     RsopStreamWriter, StateVector, decode_rsop_delta, encode_axis_metric,
-    encode_borrowed_cell_content, encode_cell_style, encode_coord, encode_frackey, encode_freeze,
+    content_of_chart, encode_borrowed_cell_content, encode_cell_content, encode_cell_style, encode_coord, encode_frackey, encode_freeze,
     encode_hlc, encode_merged_region, encode_op_header, encode_op_id, encode_opt_cell_style,
     encode_opt_comment, encode_visibility,
 };
 use crate::records::{
-    Record, RecordKey, Records, UsedAxes, anchor_record, encode_opt_record, encode_record_key,
+    Record, RecordKey, Records, UsedAxes, anchor_record, chart_cell, encode_opt_record, encode_record_key,
     project_rules, retarget_record_sheet,
 };
 use crate::rsws::{RswsPeerPresence, StableCellCoord, StableCellRange};
@@ -810,7 +810,7 @@ pub struct SheetBaselineMeta {
     pub default_row_px: u16,
     pub default_col_px: u16,
     pub tables: Vec<TableDef>,
-    pub drawings: Vec<rspreadsheet_model::SheetDrawing>,
+    pub drawings: Vec<SheetDrawing>,
     pub page_setup: PageSetup,
     pub raw_ext_lst: Option<Vec<u8>>,
     pub extras: BTreeMap<(RowId, ColId), CellExtra>,
@@ -2168,6 +2168,8 @@ impl CrdtCoreState {
                         changed = true;
                     }
                 }
+                let outline_flags = self.wb_baseline.unknown_parts.outline_flags(*from);
+                self.wb_baseline.unknown_parts.set_outline_flags(*to, outline_flags);
                 if copy_sidecar_sheet_protection(&mut self.wb_baseline.unknown_parts, *from, *to) {
                     changed = true;
                 }
@@ -3043,19 +3045,24 @@ impl CollabReplica {
 
             // Capture preserved worksheet baseline metadata & extras.
             if let Some(sc) = core.sheets.get_mut(&sheet_store.id) {
+                let mut drawings = sheet_store.drawings.clone();
+                for drawing in &mut drawings {
+                    // What a chart shows is a record of its own.
+                    drawing.chart = None;
+                }
+                let mut data_bar_exts = BTreeMap::new();
+                for (&rule, ext) in &sheet_store.data_bar_exts {
+                    data_bar_exts.insert(rule, ext.clone());
+                }
                 sc.baseline = SheetBaselineMeta {
                     default_row_px: sheet_store.rows.default_size_px(),
                     default_col_px: sheet_store.cols.default_size_px(),
                     tables: sheet_store.tables.clone(),
-                    drawings: sheet_store.drawings.clone(),
+                    drawings,
                     page_setup: sheet_store.page_setup.clone(),
                     raw_ext_lst: sheet_store.raw_ext_lst.clone(),
                     extras: BTreeMap::new(),
-                    data_bar_exts: sheet_store
-                        .data_bar_exts
-                        .iter()
-                        .map(|(&rid, ext)| (rid, ext.clone()))
-                        .collect(),
+                    data_bar_exts,
                 };
             }
 
@@ -3285,6 +3292,14 @@ impl CollabReplica {
         for name in &wb.defined_names {
             let key = RecordKey::defined_name(name.scope, &name.name);
             records.push((key, Record::DefinedName(name.clone())));
+        }
+        for sheet in &wb.sheets {
+            for drawing in &sheet.drawings {
+                if let Some(chart) = &drawing.chart {
+                    let key = RecordKey::Chart(sheet.id, drawing.id);
+                    records.push((key, Record::Chart(Box::new((None, (**chart).clone())))));
+                }
+            }
         }
         for (key, record) in records {
             // All rows and columns of `wb` are registered above.
@@ -4480,6 +4495,9 @@ impl CollabReplica {
                         RecordKey::PageSetup(sheet) if *sheet == from => RecordKey::PageSetup(to),
                         RecordKey::Drawing(sheet, id) if *sheet == from => {
                             RecordKey::Drawing(to, *id)
+                        }
+                        RecordKey::Chart(sheet, id) if *sheet == from => {
+                            RecordKey::Chart(to, *id)
                         }
                         _ => continue,
                     };
@@ -7896,6 +7914,12 @@ fn stream_core_ops_into(
     for (key, reg) in &base.records {
         if keep(reg.origin_op, reg.hlc) {
             writer.emit_with(|w| {
+                if let Some(coord) = chart_cell(key) {
+                    encode_op_header(w, reg.origin_op, reg.hlc, 0x30);
+                    encode_coord(w, coord);
+                    encode_cell_content(w, &content_of_chart(reg.value.as_ref()));
+                    return;
+                }
                 encode_op_header(w, reg.origin_op, reg.hlc, 0x50);
                 encode_record_key(w, key);
                 encode_opt_record(w, reg.value.as_ref());

@@ -54,6 +54,7 @@ import {
   type ParsedClipboardGrid,
   type SupportedLocaleId,
 } from './clipboard.js';
+import { parseOutline, type AxisOutline } from './outline.js';
 import {
   encodeFields,
   type CellHyperlink,
@@ -63,9 +64,11 @@ import {
   type DataValidationRule,
   type DefinedName,
   type HyperlinkTarget,
+  type RuleIcons,
   type ValidationAlert,
   type ValidationListItem,
 } from './rules.js';
+import type { FilterPeriod } from './features/period-names.js';
 import { splitExcelFormatSections } from './number-format-step.js';
 import { skipFormulaQuotedOrBracketed } from './formula-refs.js';
 import {
@@ -511,6 +514,9 @@ export type Axis = 'row' | 'col';
 /** First and last row or column. */
 export type AxisSpan = readonly [first: number, last: number];
 
+const OUTLINE_ACTIONS = ['group', 'ungroup', 'clear', 'show', 'hide', 'open', 'shut', 'levels'] as const;
+export type OutlineAction = (typeof OUTLINE_ACTIONS)[number];
+
 export interface SelectionAggregates {
   readonly count: number;
   readonly numericCount: number;
@@ -538,7 +544,8 @@ export type FilterOperator =
   | 'topPercent'
   | 'bottomPercent'
   | 'aboveAverage'
-  | 'belowAverage';
+  | 'belowAverage'
+  | FilterPeriod;
 
 /**
  * `value` is written as typed into a cell. In text, `*` and `?` are wildcards and `~` makes the next
@@ -547,6 +554,18 @@ export type FilterOperator =
 export interface FilterRule {
   readonly op: FilterOperator;
   readonly value: string;
+}
+
+/** Cells next to which a conditional format shows icon number `icon` of `set`, or no icon for `null`. */
+export interface IconFilter {
+  readonly set: RuleIcons;
+  /** From 0 for the icon of the lowest values. */
+  readonly icon: number | null;
+}
+
+export interface ColumnIconOptions {
+  readonly icons: readonly IconFilter[];
+  readonly active: IconFilter | null;
 }
 
 /** One rule, or two comparisons joined by "and" (`any: false`) or "or" (`any: true`). */
@@ -571,6 +590,18 @@ export interface ColumnColorOptions {
 }
 
 export type ColumnKind = 'text' | 'number' | 'date';
+
+/** A table of the workbook that has a row of titles. */
+export interface TableInfo {
+  readonly name: string;
+  readonly sheet: number;
+  /** With the titles and without the total row. */
+  readonly range: CellRange;
+  readonly columns: readonly string[];
+}
+
+/** One value of the result of a formula. */
+export type FormulaResult = string | number | boolean | null | { readonly error: string };
 
 export interface DataColumn {
   /** What the first row of the range shows. */
@@ -776,6 +807,8 @@ export interface SheetDrawingItem {
   readonly flipV?: boolean;
   readonly shape?: SheetDrawingShape | null;
   readonly label?: string | null;
+  /** The drawing is a chart: `getChart` tells what it shows. */
+  readonly chart?: boolean;
 }
 
 export interface MediaAsset {
@@ -1171,6 +1204,9 @@ export interface SheetBackend {
     cellColor: boolean,
     color: string | null,
   ): void;
+  /** Icons that conditional formats show in a filter column, and the one it is filtered by. */
+  getColumnIcons?(sheet: number, col: number): ColumnIconOptions;
+  setFilterIcon?(sheet: number, col: number, filter: IconFilter): void;
   isColumnFiltered(sheet: number, col: number): boolean;
   getColumnSortOrder(sheet: number, col: number): 'asc' | 'desc' | null;
   sortColumn(sheet: number, col: number, direction: 'asc' | 'desc'): void;
@@ -1186,6 +1222,11 @@ export interface SheetBackend {
   /** The filled block around a cell. */
   getCurrentRegion?(sheet: number, row: number, col: number): CellRange;
   describeData?(sheet: number, range: CellRange): DataDescription;
+  /** Rows of what `formula` would give on `sheet`, at most `maxRows` of them. Changes nothing. */
+  evaluate?(sheet: number, formula: string, maxRows: number): readonly (readonly FormulaResult[])[];
+  listTables?(): readonly TableInfo[];
+  /** The cells filled by the formula that fills this one; it stands in the first of them. */
+  getFormulaArea?(sheet: number, row: number, col: number): CellRange | null;
   sortRange?(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase?: boolean): void;
   /** Removes rows that repeat an earlier one in `cols` and returns how many. */
   removeDuplicates?(sheet: number, range: CellRange, cols: readonly number[]): number;
@@ -1198,6 +1239,20 @@ export interface SheetBackend {
   ): SplitPreview;
   splitText?(sheet: number, source: CellRange, split: TextSplit, target: CellCoord): void;
   addSubtotals?(sheet: number, range: CellRange, options: SubtotalOptions): void;
+  /** Groups of rows and of columns. The same object as before while nothing about them changed. */
+  getOutline?(sheet: number): readonly [rows: AxisOutline, cols: AxisOutline] | null;
+  /**
+   * Groups or ungroups lines, clears their levels, shows or hides the detail they belong to, opens or
+   * shuts the group of `level` that starts there, or shows everything up to `level`. False when nothing
+   * changed.
+   */
+  editOutline?(
+    sheet: number,
+    rows: readonly AxisSpan[],
+    cols: readonly AxisSpan[],
+    action: OutlineAction,
+    level?: number,
+  ): boolean;
 
   findMatches(
     sheet: number,
@@ -1250,6 +1305,14 @@ export interface SheetBackend {
   getSheetDrawings?(sheet: number): readonly SheetDrawingItem[];
   /** Moves and resizes a drawing, together with its group, or deletes it with `null`. */
   placeDrawing?(sheet: number, id: number, rect: DrawingRect | null, nowMs?: number): void;
+  /** A chart as JSON of its XML, the theme colours and the values of its formulas; empty for none. */
+  getChart?(sheet: number, id: number): string;
+  /** What formulas of a chart on `sheet` point at, as JSON in the form `getChart` has. */
+  chartValues?(sheet: number, formulas: readonly string[]): string;
+  /** Numbers written in an Excel number format. */
+  formatValues?(code: string, values: readonly number[]): readonly string[];
+  /** Changes the XML of the chart `id`, or puts a new chart at `rect`. Returns the id of the drawing. */
+  setChart?(sheet: number, id: number | null, xml: string, rect?: DrawingRect | null, nowMs?: number): number;
   getMediaAsset?(mediaId: number): MediaAsset | null;
   hasUncachedFormulas?(): boolean;
   /** Reports unsupported `.xlsx` content that would be dropped when saving back to `.xlsx`. */
@@ -1451,11 +1514,13 @@ const EDIT_METHODS: EditMethods = {
     found === null ? null : { kind: 'cell-input', sheetIndex, ...input },
   setHidden: editOf('size'),
   setAxisSize: editOf('size'),
+  editOutline: editIfDone('size'),
   autoFit: editOf('size'),
   sortColumn: editOf('sort'),
   setAutoFilterRange: editOf('filter'),
   applyColumnFilter: editOf('filter'),
   setFilterColor: editOf('filter'),
+  setFilterIcon: editOf('filter'),
   setFilterCondition: editOf('filter'),
   clearFilters: editOf('filter'),
   reapplyFilters: editOf('filter'),
@@ -1482,6 +1547,7 @@ const EDIT_METHODS: EditMethods = {
   setSheetTabColor: editOf('sheet'),
   setSheetPageSetup: editOf('sheet'),
   placeDrawing: editOf('drawing'),
+  setChart: editOf('drawing'),
   deleteSheet: (_args, done, b) => editOfWorkbook('sheet')(_args, done, b),
   flashFill: ([sheetIndex, range], res) =>
     res.filled > 0 ? { kind: 'fill', sheetIndex, range: res.appliedRange ?? range } : null,
@@ -1797,6 +1863,8 @@ export interface WasmWorkbookEngineInstance {
     color: string | null | undefined,
     nowMs: number,
   ): void;
+  column_icons?(sheet: number, col: number): string;
+  set_filter_icon?(sheet: number, col: number, set: string, icon: number | undefined, nowMs: number): void;
   is_column_filtered(sheet: number, col: number): boolean;
   column_sort_order(sheet: number, col: number): number;
   filter_column_kind(sheet: number, col: number): string;
@@ -1806,6 +1874,9 @@ export interface WasmWorkbookEngineInstance {
   reapply_filter(sheet: number, nowMs: number): void;
   current_region(sheet: number, row: number, col: number): Uint32Array;
   describe_data(sheet: number, range: FlatCells): string;
+  evaluate(sheet: number, formula: string, maxRows: number): string;
+  tables(): string;
+  formula_area(sheet: number, row: number, col: number): Uint32Array;
   sort_texts(sheet: number, range: FlatCells, cols: FlatCells): string[];
   sort_range(
     sheet: number,
@@ -1847,6 +1918,15 @@ export interface WasmWorkbookEngineInstance {
     labels: string[],
     nowMs: number,
   ): void;
+  outline?(sheet: number, cols: boolean): Uint32Array;
+  edit_outline(
+    sheet: number,
+    rows: FlatCells,
+    cols: FlatCells,
+    action: number,
+    level: number,
+    nowMs: number,
+  ): boolean;
   find(sheet: number, query: string, matchCase: boolean): Uint32Array;
   parse_number(text: string): number | undefined;
   goal_seek(sheet: number, formula: FlatCells, goal: number, input: FlatCells, nowMs: number): number | undefined;
@@ -1976,6 +2056,10 @@ export interface WasmWorkbookEngineInstance {
   get_sheet_page_setup_json?(sheet: number): string;
   set_sheet_page_setup_json?(sheet: number, json: string, nowMs: number): void;
   place_drawing?(sheet: number, id: number, rect: Float64Array, nowMs: number): void;
+  chart_json?(sheet: number, id: number): string;
+  chart_values?(sheet: number, formulas: string[]): string;
+  format_values?(code: string, values: Float64Array): string[];
+  set_chart?(sheet: number, id: number, rect: Float64Array, xml: string, nowMs: number): number;
   compute_print_plan_json?(sheet: number, overrideJson: string): string;
   render_print_pages_html?(
     sheet: number,
@@ -2262,11 +2346,13 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'set_sheet_tab_color',
   'set_sheet_page_setup_json',
   'place_drawing',
+  'set_chart',
   'set_row_height',
   'set_col_width',
   'auto_fit_col',
   'set_hidden',
   'set_axis_size',
+  'edit_outline',
   'auto_fit',
   'set_freeze',
   'begin_edit_group',
@@ -2295,6 +2381,7 @@ const JOURNALED_ENGINE_METHODS: ReadonlySet<string> = new Set([
   'set_auto_filter',
   'filter_column',
   'set_filter_color',
+  'set_filter_icon',
   'set_filter_condition',
   'clear_filters',
   'reapply_filter',
@@ -2427,6 +2514,7 @@ export class WasmBackendAdapter implements SheetBackend {
   >();
   private contentVersion = 0;
   private fallbackLayoutGeometryEpoch = 0;
+  private outlineCache: { readonly key: unknown[]; readonly outline: readonly [AxisOutline, AxisOutline] } | null = null;
   private overlayVersion = 0;
   private inRoom = false;
   private roomTimezoneOffsetMinutes = 0;
@@ -4404,6 +4492,28 @@ export class WasmBackendAdapter implements SheetBackend {
     );
   }
 
+  getColumnIcons(sheet: number, col: number): ColumnIconOptions {
+    const icons: IconFilter[] = [];
+    let active: IconFilter | null = null;
+    // `set:icon` for each, with `!` before the one in force.
+    for (const item of this.engine?.column_icons?.(sheet, col)?.split(',') ?? []) {
+      const [set, icon] = item.replace('!', '').split(':') as [RuleIcons, string?];
+      if (!set) continue;
+      const filter = { set, icon: icon ? Number(icon) : null };
+      if (item.startsWith('!')) active = filter;
+      else icons.push(filter);
+    }
+    const chosen = active;
+    if (chosen && !icons.some((i) => i.icon === chosen.icon && (i.icon === null || i.set === chosen.set))) {
+      icons.push(chosen);
+    }
+    return { icons, active };
+  }
+
+  setFilterIcon(sheet: number, col: number, { set, icon }: IconFilter): void {
+    this.edit((e) => e.set_filter_icon?.(sheet, col, set, icon ?? undefined, Date.now()), undefined);
+  }
+
   isColumnFiltered(sheet: number, col: number): boolean {
     return this.engine?.is_column_filtered(sheet, col) ?? false;
   }
@@ -4455,6 +4565,18 @@ export class WasmBackendAdapter implements SheetBackend {
     return JSON.parse(this.engine.describe_data(sheet, flattenRange(range))) as DataDescription;
   }
 
+  evaluate(sheet: number, formula: string, maxRows: number): readonly (readonly FormulaResult[])[] {
+    return JSON.parse(this.engine?.evaluate(sheet, formula, maxRows) ?? '[]');
+  }
+
+  listTables(): readonly TableInfo[] {
+    return JSON.parse(this.engine?.tables() ?? '[]');
+  }
+
+  getFormulaArea(sheet: number, row: number, col: number): CellRange | null {
+    return rangesFromFlat(this.engine?.formula_area(sheet, row, col) ?? [])[0] ?? null;
+  }
+
   sortRange(sheet: number, range: CellRange, levels: readonly SortLevel[], matchCase = false): void {
     this.edit((e) => {
       const flat = flattenRange(range);
@@ -4501,6 +4623,28 @@ export class WasmBackendAdapter implements SheetBackend {
         e.split_text(sheet, flattenRange(source), ...splitArguments(split), [target.row, target.col], Date.now()),
       undefined,
     );
+  }
+
+  getOutline(sheet: number): readonly [AxisOutline, AxisOutline] | null {
+    const engine = this.liveEngine();
+    if (!engine?.outline) return null;
+    const key = [engine, sheet, this.fallbackLayoutGeometryEpoch];
+    if (!this.outlineCache || key.some((part, i) => part !== this.outlineCache!.key[i])) {
+      const outline = [parseOutline(engine.outline(sheet, false)), parseOutline(engine.outline(sheet, true))] as const;
+      this.outlineCache = { key, outline };
+    }
+    return this.outlineCache.outline;
+  }
+
+  editOutline(
+    sheet: number,
+    rows: readonly AxisSpan[],
+    cols: readonly AxisSpan[],
+    action: OutlineAction,
+    level = 0,
+  ): boolean {
+    const code = OUTLINE_ACTIONS.indexOf(action);
+    return this.edit((e) => e.edit_outline(sheet, rows.flat(), cols.flat(), code, level, Date.now()), false);
   }
 
   addSubtotals(sheet: number, range: CellRange, options: SubtotalOptions): void {
@@ -4968,6 +5112,24 @@ export class WasmBackendAdapter implements SheetBackend {
   placeDrawing(sheet: number, id: number, rect: DrawingRect | null, nowMs = Date.now()): void {
     const to = Float64Array.from(rect ? [rect.x, rect.y, rect.w, rect.h] : []);
     this.edit((e) => e.place_drawing?.(sheet, id, to, nowMs), undefined);
+  }
+
+  getChart(sheet: number, id: number): string {
+    const engine = this.liveEngine();
+    return this.cached(`chart:${sheet}:${id}`, () => engine?.chart_json?.(sheet, id) ?? '');
+  }
+
+  chartValues(sheet: number, formulas: readonly string[]): string {
+    return this.liveEngine()?.chart_values?.(sheet, [...formulas]) ?? '[]';
+  }
+
+  formatValues(code: string, values: readonly number[]): readonly string[] {
+    return this.liveEngine()?.format_values?.(code, Float64Array.from(values)) ?? values.map(String);
+  }
+
+  setChart(sheet: number, id: number | null, xml: string, rect: DrawingRect | null = null, nowMs = Date.now()): number {
+    const at = Float64Array.from(rect ? [rect.x, rect.y, rect.w, rect.h] : []);
+    return this.edit((e) => e.set_chart?.(sheet, id ?? 0, at, xml, nowMs) ?? -1, -1);
   }
 
   getMediaAsset(mediaId: number): MediaAsset | null {

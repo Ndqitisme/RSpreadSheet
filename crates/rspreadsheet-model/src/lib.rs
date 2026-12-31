@@ -12,6 +12,7 @@ pub mod formula_refs;
 pub mod hash;
 pub mod ids;
 pub mod intern;
+pub mod outline;
 pub mod sheet;
 pub mod style;
 pub mod utf8;
@@ -27,7 +28,7 @@ pub use axis::{
 };
 pub use compact_sort::CompactSort;
 pub use drawing::{
-    AnchorPoint, DrawingAnchor, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
+    AnchorPoint, DrawingAnchor, DrawingChart, DrawingEdit, DrawingEditAs, DrawingHAlign, DrawingKind,
     DrawingPlacement, DrawingVAlign,
     EMU_PER_PX, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload, MediaStore,
     SheetDrawing,
@@ -35,8 +36,8 @@ pub use drawing::{
 pub use features::{
     AutoFilterState, CellComment, CfValueObject, ColumnFilter, ColumnFilterKind,
     ComparisonOperator, ConditionalFormatKind, ConditionalFormatRule, DataBarAxisPosition,
-    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DxfStyle,
-    FilterCondition, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
+    DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DateUnit, DxfStyle,
+    FilterCondition, FilterPeriod, HeaderFooterSetup, Hyperlink, IconSetKind, MergeError, MergedRegion,
     PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize, RuleId, SortOrder, SortSpec,
     TableColumnDef, TableDef, TableStyleInfo, TextOperator, TimePeriod, TotalsRowFunction,
     ValidationErrorStyle, allocate_unique_table_name, dedupe_table_col_name, resolve_stable_range,
@@ -51,6 +52,10 @@ pub use ids::{
     unquote_sheet_name,
 };
 pub use intern::{StringInterner, StringInternerError};
+pub use outline::{
+    MAX_OUTLINE_LEVEL, OUTLINE_APPLY_STYLES, OUTLINE_SUMMARY_ABOVE, OUTLINE_SUMMARY_LEFT, OutlineGroup,
+    groups_of_lines, outline_groups, outline_lines,
+};
 pub use sheet::{
     CHUNK_ROWS, CellExtra, CellView, CompactCell, DENSE_MIXED_PACKED_ABSENT,
     DENSE_MIXED_PACKED_BOOL, DENSE_MIXED_PACKED_EMPTY, DENSE_MIXED_PACKED_ERROR,

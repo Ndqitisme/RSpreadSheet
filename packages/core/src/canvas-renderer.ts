@@ -516,6 +516,8 @@ export class CanvasViewportRenderer {
     return this.backend.getMediaAsset?.(mediaId) ?? null;
   };
   private disposed = false;
+  /** Called after each painted frame, for what is drawn beside the canvas. */
+  onFrame: (() => void) | null = null;
 
   // Bounded LRU text measurement & wrapping caches
   private readonly textWidthCache = new Map<string, number>();
@@ -594,6 +596,11 @@ export class CanvasViewportRenderer {
     }
 
     this.drawingLayer = new DrawingLayer({
+      charts: {
+        read: (id) => this.backend.getChart?.(this.lastDrawingSheetIdx, id) ?? '',
+        format: (code, values) => this.backend.formatValues?.(code, values) ?? values.map(String),
+        createCanvas: (width, height) => this.offscreenFactory?.(width, height) ?? null,
+      },
       ...options.drawingLayerOptions,
       onImageDecoded: () => {
         this.invalidateOverlay();
@@ -849,6 +856,18 @@ export class CanvasViewportRenderer {
     this.invalidate();
   }
 
+  /** The part of the sheet on show that scrolls, in sheet pixels. */
+  visibleSheetArea(): DrawingRect {
+    const m = this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const [left, top] = [m.rowHeaderWidthPx + m.frozenWidthPx, m.colHeaderHeightPx + m.frozenHeightPx];
+    return {
+      x: this.scrollX + m.frozenWidthPx,
+      y: this.scrollY + m.frozenHeightPx,
+      w: Math.max(0, (this.viewportWidth - SCROLLBAR_GUTTER_PX) / this.zoom - left),
+      h: Math.max(0, (this.viewportHeight - SCROLLBAR_GUTTER_PX) / this.zoom - top),
+    };
+  }
+
   /** Marks the selected drawing, and shows it at `placement` while it is dragged. */
   setDrawingSelection(selection: DrawingSelectionOverlay | null): void {
     if (this.drawingSelection === null && selection === null) return;
@@ -950,6 +969,7 @@ export class CanvasViewportRenderer {
       this.rafId = null;
       if (!this.disposed) {
         this.renderFrameInternal(false);
+        this.onFrame?.();
       }
     });
   }
@@ -961,7 +981,9 @@ export class CanvasViewportRenderer {
       this.rafId = null;
     }
     this.pendingOverlayOnly = false;
-    return this.renderFrameInternal(true)!;
+    const frame = this.renderFrameInternal(true)!;
+    this.onFrame?.();
+    return frame;
   }
 
   /** Renders an externally supplied `Rsf1FrameView` directly (useful for replay & unit tests). */
@@ -3244,7 +3266,7 @@ export class CanvasViewportRenderer {
         : this.getVisibleAxes(sheetIdx, contentVersion, metrics, frozenX, frozenY, vw, vh);
     }
 
-    // Pass E: Cell Text, DV List Colored Chips, Spill Ghost Borders, Comment Dots
+    // Pass E: Cell Text, DV List Colored Chips, Comment Dots
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     textState.lastFont = '';
@@ -3256,20 +3278,6 @@ export class CanvasViewportRenderer {
     for (let i = cellStart; i < cellEnd; i++) {
       const cell = frame.readCellStyleInto(i, this.cellScratch);
       const decorated = resolvedLooks?.get(i)?.look;
-
-      if (cell.spillGhost) {
-        ctx.save();
-        ctx.strokeStyle = tokens.accent;
-        ctx.globalAlpha = 0.35;
-        ctx.lineWidth = crispHairlineWidth(dpr);
-        ctx.strokeRect(
-          crispLine(cell.xPx, dpr),
-          crispLine(cell.yPx, dpr),
-          Math.max(0, cell.wPx - 1),
-          Math.max(0, cell.hPx - 1),
-        );
-        ctx.restore();
-      }
 
       if (cell.hasCommentDot) {
         if (textState.lastFillStyle !== tokens.warning) {

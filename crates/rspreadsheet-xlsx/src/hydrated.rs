@@ -21,8 +21,8 @@ use rspreadsheet_model::{
     DENSE_MIXED_TAG_ERROR, DENSE_MIXED_TAG_NUMBER, DENSE_MIXED_TAG_TEXT,
     DENSE_MIXED_WORD_PAYLOAD_MASK, DENSE_MIXED_WORD_TAG_SHIFT, DataBarAxisPosition,
     DataBarDirection, DataBarExt, DataValidationKind, DataValidationRule, DefinedName,
-    DrawingAnchor, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
-    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition, FormulaId, HeaderFooterSetup, HorizontalAlign,
+    DrawingAnchor, DrawingChart, DrawingEditAs, DrawingHAlign, DrawingKind, DrawingVAlign, DxfStyle,
+    EXCEL_MAX_COLS, EXCEL_MAX_ROWS, FilterCondition, FilterPeriod, FormulaId, HeaderFooterSetup, HorizontalAlign,
     Hyperlink, IconSetKind, InitialAnchorCoords, MediaAsset, MediaId, MediaMime, MediaPayload,
     MediaStore, MergedRegion, PageMargins, PageOrder, PageOrientation, PageSetup, PaperSize,
     RichTextRun, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, SortOrder,
@@ -1315,7 +1315,8 @@ fn encode_axis_metric(w: &mut Writer, m: AxisMetric) {
     let flags = (if m.explicitly_sized { 0x01 } else { 0 })
         | (if m.hidden { 0x02 } else { 0 })
         | (if m.hidden_by_hand { 0x04 } else { 0 })
-        | (if m.hidden_by_filter { 0x08 } else { 0 });
+        | (if m.hidden_by_filter { 0x08 } else { 0 })
+        | (if m.collapsed { 0x10 } else { 0 });
     w.write_u8(flags);
     w.write_u8(m.outline_level);
 }
@@ -1330,6 +1331,7 @@ fn decode_axis_metric(r: &mut Reader<'_>) -> Result<AxisMetric, IoError> {
         hidden: (flags & 0x02) != 0,
         hidden_by_hand: (flags & 0x04) != 0,
         hidden_by_filter: (flags & 0x08) != 0,
+        collapsed: (flags & 0x10) != 0,
         outline_level,
     })
 }
@@ -2584,19 +2586,7 @@ fn decode_conditional_format(r: &mut Reader<'_>) -> Result<ConditionalFormatRule
             show_value: r.read_bool("CF.DataBar.show_value")?,
         },
         11 => {
-            let kind = match r.read_u8("CF.IconSet.kind")? {
-                0 => IconSetKind::Arrows3,
-                1 => IconSetKind::TrafficLights3,
-                2 => IconSetKind::Flags3,
-                3 => IconSetKind::Symbols3,
-                4 => IconSetKind::Arrows4,
-                5 => IconSetKind::Ratings4,
-                6 => IconSetKind::TrafficLights4,
-                7 => IconSetKind::Arrows5,
-                8 => IconSetKind::Quarters5,
-                9 => IconSetKind::Ratings5,
-                _ => return Err(r.err("RSWB invalid IconSetKind")),
-            };
+            let kind = decode_icon_set(r)?;
             let t_count = r.read_u32("CF.IconSet.t_count")? as usize;
             r.check_min_remaining(t_count, 2, "CF.IconSet.thresholds")?;
             let mut thresholds = Vec::with_capacity(t_count);
@@ -2840,6 +2830,10 @@ fn decode_data_validation(r: &mut Reader<'_>) -> Result<DataValidationRule, IoEr
     })
 }
 
+fn decode_icon_set(r: &mut Reader<'_>) -> Result<IconSetKind, IoError> {
+    IconSetKind::from_code(r.read_u8("IconSetKind")?).ok_or_else(|| r.err("RSWB invalid IconSetKind"))
+}
+
 fn encode_opt_auto_filter(w: &mut Writer, af: Option<&AutoFilterState>) {
     match af {
         None => w.write_u8(0),
@@ -2899,6 +2893,25 @@ fn encode_opt_auto_filter(w: &mut Writer, af: Option<&AutoFilterState>) {
                         w.write_u8(4);
                         w.write_bool(*cell_color);
                         w.write_opt_u32(*color_argb);
+                    }
+                    ColumnFilterKind::Period { period, window } => {
+                        w.write_u8(5);
+                        w.write_u8(period.code());
+                        w.write_bool(window.is_some());
+                        if let Some((first, end)) = *window {
+                            w.write_f64(first);
+                            w.write_f64(end);
+                        }
+                    }
+                    ColumnFilterKind::Icon { set, icon } => {
+                        w.write_u8(6);
+                        w.write_u8(*set as u8);
+                        w.write_opt_u32(icon.map(u32::from));
+                    }
+                    ColumnFilterKind::ForeignIcon { set, icon } => {
+                        w.write_u8(7);
+                        w.write_str(set);
+                        w.write_opt_u32(icon.map(u32::from));
                     }
                 }
             }
@@ -2975,6 +2988,25 @@ fn decode_opt_auto_filter(r: &mut Reader<'_>) -> Result<Option<AutoFilterState>,
                     4 => ColumnFilterKind::Color {
                         cell_color: r.read_bool("ColumnFilter.Color.cell_color")?,
                         color_argb: r.read_opt_u32("ColumnFilter.Color.argb")?,
+                    },
+                    5 => ColumnFilterKind::Period {
+                        period: FilterPeriod::from_code(r.read_u8("ColumnFilter.Period")?)
+                            .ok_or_else(|| r.err("RSWB invalid FilterPeriod"))?,
+                        window: match r.read_bool("ColumnFilter.Period.window_flag")? {
+                            true => Some((
+                                r.read_f64("ColumnFilter.Period.first")?,
+                                r.read_f64("ColumnFilter.Period.end")?,
+                            )),
+                            false => None,
+                        },
+                    },
+                    6 => ColumnFilterKind::Icon {
+                        set: decode_icon_set(r)?,
+                        icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
+                    },
+                    7 => ColumnFilterKind::ForeignIcon {
+                        set: r.read_string("ColumnFilter.Icon.set")?,
+                        icon: r.read_opt_u32("ColumnFilter.Icon.icon")?.map(|i| i as u8),
                     },
                     _ => return Err(r.err("RSWB invalid ColumnFilterKind")),
                 };
@@ -3262,9 +3294,17 @@ fn encode_sheet_drawing(w: &mut Writer, d: &SheetDrawing) {
             w.write_bool(*flip_v);
         }
         DrawingKind::Placeholder { kind_label, title } => {
-            w.write_u8(3);
+            w.write_u8(if d.chart.is_some() { 4 } else { 3 });
             w.write_str(kind_label);
             w.write_opt_str(title.as_deref());
+            if let Some(chart) = &d.chart {
+                w.write_opt_str(chart.part.as_deref());
+                w.write_opt_str(chart.xml.as_deref());
+                w.write_u32(chart.formulas.len() as u32);
+                for formula in &chart.formulas {
+                    w.write_str(formula);
+                }
+            }
         }
     }
     w.write_u8(d.state_byte());
@@ -3310,7 +3350,8 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         },
         _ => return Err(r.err("RSWB invalid DrawingAnchor")),
     };
-    let kind = match r.read_u8("Drawing.kind")? {
+    let kind_tag = r.read_u8("Drawing.kind")?;
+    let kind = match kind_tag {
         0 => DrawingKind::Picture {
             media_id: MediaId(r.read_u32("Picture.media_id")?),
             crop_ltrb: decode_opt_rect_f32(r)?,
@@ -3353,11 +3394,21 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
             flip_h: r.read_bool("Connector.flip_h")?,
             flip_v: r.read_bool("Connector.flip_v")?,
         },
-        3 => DrawingKind::Placeholder {
+        3 | 4 => DrawingKind::Placeholder {
             kind_label: r.read_string("Placeholder.label")?,
             title: r.read_opt_string("Placeholder.title")?,
         },
         _ => return Err(r.err("RSWB invalid DrawingKind")),
+    };
+    let chart = if kind_tag == 4 {
+        let part = r.read_opt_string("Chart.part")?;
+        let xml = r.read_opt_string("Chart.xml")?.map(Arc::from);
+        let count = r.read_u32("Chart.formulas")? as usize;
+        r.check_min_remaining(count, 4, "Chart.formulas")?;
+        let formulas = (0..count).map(|_| r.read_string("Chart.formula")).collect::<Result<_, _>>()?;
+        Some(Box::new(DrawingChart { part, xml, formulas }))
+    } else {
+        None
     };
     let (hidden, edit) = SheetDrawing::state_from_byte(r.read_u8("Drawing.state")?)
         .ok_or_else(|| r.err("RSWB invalid drawing state"))?;
@@ -3385,6 +3436,7 @@ fn decode_sheet_drawing(r: &mut Reader<'_>) -> Result<SheetDrawing, IoError> {
         source_anchor_index,
         initial_anchor_coords,
         edit,
+        chart,
     })
 }
 

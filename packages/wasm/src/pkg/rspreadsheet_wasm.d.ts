@@ -72,6 +72,21 @@ export class WorkbookEngine {
      */
     change_case(sheet: number, r1: number, c1: number, r2: number, c2: number, mode: string): string;
     /**
+     * The chart `id` as `{xml, theme, refs}`, or nothing when that drawing is none. `theme` holds
+     * (The drawing 0, which no file has, stands for a chart still to be made.) `theme` holds
+     * the colours in the order of a cell colour's `theme` index, and `refs` what
+     * [`Self::chart_values`] tells of every formula in the XML, in document order.
+     */
+    chart_json(sheet: number, id: number): string;
+    /**
+     * What each of `formulas` points at: `{f, v, rows, cols, at, fmt, hidden}`. `v` lists the values
+     * row by row, an error as `[text]`; it is missing where the formula leads out of the workbook or
+     * nowhere. `at` is the sheet index and the first and last row and column of a single range,
+     * `fmt` the number format of the first filled cell and `hidden` the stretches of `v` in hidden
+     * rows or columns, each as first and last index.
+     */
+    chart_values(sheet: number, formulas: string[]): string;
+    /**
      * Fails when inserting `count` rows (`cols` false) or columns before `at` would push cells with
      * contents off the sheet.
      */
@@ -132,6 +147,13 @@ export class WorkbookEngine {
      * `{"fills":["#rrggbb",...],"hasNoFill":bool,"fonts":["#rrggbb",...],"hasAutoFont":bool,"active":null|{"cellColor":bool,"color":"#rrggbb"|null}}`.
      */
     column_colors(sheet: number, col: number): string;
+    /**
+     * Icons that conditional formats show in a filter column, as `set:icon` with the lowest icon
+     * `0`, separated by commas; the icon is left out for cells that show none. Rows hidden by other
+     * columns do not count. The icon of the filter in force comes first, after `!`. `""` when the
+     * column has no icon.
+     */
+    column_icons(sheet: number, col: number): string;
     /**
      * `1` ascending, `-1` descending, `0` when the filter column is not sorted.
      */
@@ -223,12 +245,24 @@ export class WorkbookEngine {
      * Copies a sheet with everything on it, puts the copy after it and returns its index.
      */
     duplicate_sheet(sheet: number, now_ms: number): number;
+    /**
+     * Changes the groups of the given rows and columns: groups (0) or ungroups (1) them, clears their
+     * levels (2), shows (3) or hides (4) the detail they belong to, opens (5) or shuts (6) the group
+     * of `level` that starts there, or shows everything up to `level` (7). Returns whether anything
+     * changed.
+     */
+    edit_outline(sheet: number, rows: Uint32Array | number[], cols: Uint32Array | number[], action: number, level: number, now_ms: number): boolean;
     end_edit_group(): void;
     /**
      * Makes at least `rows` × `cols` cells available for scrolling and editing. Blank rows and
      * columns added this way are not saved to the file.
      */
     ensure_grid(sheet: number, rows: number, cols: number): void;
+    /**
+     * JSON rows of what `formula`, typed in the language of the workbook, would give in the first cell
+     * of `sheet`: at most `max_rows` of them. An error is `{"error":"#N/A"}`. Changes nothing.
+     */
+    evaluate(sheet: number, formula: string, max_rows: number): string;
     /**
      * Exits any active local filter view on `sheet` and restores the sheet's true row visibility.
      */
@@ -312,6 +346,15 @@ export class WorkbookEngine {
      * `value` in the number format of a cell, or nothing when the cell has none.
      */
     format_like(sheet: number, row: number, col: number, value: number): string;
+    /**
+     * `values` in the number format `code`.
+     */
+    format_values(code: string, values: Float64Array | number[]): string[];
+    /**
+     * `[top, left, bottom, right]` of the cells filled by the formula that fills this one, which stands
+     * in the first of them. Empty when no formula does.
+     */
+    formula_area(sheet: number, row: number, col: number): Uint32Array;
     /**
      * Returns the formatted display string of cell `(sheet, row, col)` according to its Excel SSF
      * format and the active `NumberCulture` (`"vi-VN"` or `"en-US"`).
@@ -436,6 +479,11 @@ export class WorkbookEngine {
      * Applies the conditional formats in the order of `ids`.
      */
     order_conditional_formats(sheet: number, ids: string[], now_ms: number): void;
+    /**
+     * Groups of the rows (`cols` false) or columns: whether summaries come first, then level, first
+     * line, last line, summary line (`u32::MAX` for none) and whether it is shut for each.
+     */
+    outline(sheet: number, cols: boolean): Uint32Array;
     /**
      * Gives `target` the formatting of `source`, repeated as pasting would.
      */
@@ -607,6 +655,11 @@ export class WorkbookEngine {
      */
     set_cell_input(sheet: number, row: number, col: number, input: string, now_ms: number): void;
     /**
+     * Makes the chart of the drawing `id` read `xml`, or puts a new one at `[x, y, w, h]` in sheet
+     * pixels when there is no such drawing. Returns the id of the drawing.
+     */
+    set_chart(sheet: number, id: number, rect: Float64Array | number[], xml: string, now_ms: number): number;
+    /**
      * Seeds the physical Unix epoch clock (in milliseconds) used by `NOW()`, `TODAY()`, and
      * `TimePeriod` conditional formatting rules, recalculating any live/uncached volatile
      * formulas while preserving file-cached `<v>` values loaded with `recalculate == false`.
@@ -649,6 +702,10 @@ export class WorkbookEngine {
      * comparisons with "or".
      */
     set_filter_condition(sheet: number, col: number, rules: string[], any: boolean, now_ms: number): void;
+    /**
+     * Shows only the cells with icon number `icon` of the icon set called `set`, or with no icon.
+     */
+    set_filter_icon(sheet: number, col: number, set: string, icon: number | null | undefined, now_ms: number): void;
     /**
      * Highlights search results given as `[row, col, ...]`; `current` is the index of the active one.
      */
@@ -781,6 +838,10 @@ export class WorkbookEngine {
      */
     static supported_function_count(): number;
     /**
+     * JSON array of the tables of the workbook that have a title row. Their range is without totals.
+     */
+    tables(): string;
+    /**
      * Returns and clears the latest cross-workbook paste notice JSON (`""` if none, or
      * `{"code":"EXTERNAL_FORMULA_PASTED_AS_VALUES","count":N}`).
      */
@@ -909,6 +970,8 @@ export interface InitOutput {
     readonly workbookengine_begin_edit_group: (a: number) => void;
     readonly workbookengine_cell_snapshot: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_change_case: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
+    readonly workbookengine_chart_json: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_chart_values: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_check_insert: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_clear_filters: (a: number, b: number, c: number) => [number, number];
@@ -924,6 +987,7 @@ export interface InitOutput {
     readonly workbookengine_collab_peer_id: (a: number) => number;
     readonly workbookengine_collab_state_vector: (a: number) => [number, number];
     readonly workbookengine_column_colors: (a: number, b: number, c: number) => [number, number];
+    readonly workbookengine_column_icons: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_column_sort_order: (a: number, b: number, c: number) => number;
     readonly workbookengine_column_stats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_column_values: (a: number, b: number, c: number) => [number, number];
@@ -942,8 +1006,10 @@ export interface InitOutput {
     readonly workbookengine_delete_sheet: (a: number, b: number) => number;
     readonly workbookengine_describe_data: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_duplicate_sheet: (a: number, b: number, c: number) => [number, number, number];
+    readonly workbookengine_edit_outline: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number];
     readonly workbookengine_end_edit_group: (a: number) => void;
     readonly workbookengine_ensure_grid: (a: number, b: number, c: number, d: number) => void;
+    readonly workbookengine_evaluate: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly workbookengine_exit_local_filter_view: (a: number, b: number) => number;
     readonly workbookengine_export_rswb: (a: number) => [number, number];
     readonly workbookengine_external_link_count: (a: number) => number;
@@ -958,6 +1024,8 @@ export interface InitOutput {
     readonly workbookengine_find: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_flash_fill: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_format_like: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_format_values: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_formula_area: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_display: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_cell_formula: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_get_locale: (a: number) => [number, number];
@@ -986,6 +1054,7 @@ export interface InitOutput {
     readonly workbookengine_move_sheet: (a: number, b: number, c: number, d: number) => [number, number];
     readonly workbookengine_new: (a: number, b: number) => number;
     readonly workbookengine_order_conditional_formats: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly workbookengine_outline: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_paint_format: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number];
     readonly workbookengine_parse_number: (a: number, b: number, c: number) => [number, number];
     readonly workbookengine_paste: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
@@ -1020,6 +1089,7 @@ export interface InitOutput {
     readonly workbookengine_set_axis_size: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_cell_coord_tags: (a: number, b: number) => void;
     readonly workbookengine_set_cell_input: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_chart: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
     readonly workbookengine_set_clock_unix_ms: (a: number, b: number) => void;
     readonly workbookengine_set_col_width: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_collab_peer_id: (a: number, b: number) => void;
@@ -1029,6 +1099,7 @@ export interface InitOutput {
     readonly workbookengine_set_defined_name: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
     readonly workbookengine_set_filter_color: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_filter_condition: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly workbookengine_set_filter_icon: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly workbookengine_set_find_matches: (a: number, b: number, c: number, d: number) => void;
     readonly workbookengine_set_freeze: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly workbookengine_set_hidden: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -1058,6 +1129,7 @@ export interface InitOutput {
     readonly workbookengine_split_text: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number];
     readonly workbookengine_stale_external_formula_count: (a: number) => number;
     readonly workbookengine_supported_function_count: () => number;
+    readonly workbookengine_tables: (a: number) => [number, number];
     readonly workbookengine_take_last_paste_notice_json: (a: number) => [number, number];
     readonly workbookengine_trim_whitespace: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly workbookengine_undo: (a: number, b: number) => number;
