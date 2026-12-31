@@ -289,13 +289,6 @@ body {
   flex: 0 0 auto;
 }
 
-.rs-divider {
-  width: 1px;
-  height: 16px;
-  background-color: var(--rs-separator);
-  margin: 0 4px;
-}
-
 .rs-action-btn,
 .rs-primary-btn,
 .rs-danger-btn,
@@ -453,6 +446,12 @@ body {
   display: none;
 }
 
+/* The open list copies the colours of the select, so without its own it would change whenever the pointer enters or leaves. */
+.rs-locale-select option {
+  background-color: var(--rs-bg-surface);
+  color: var(--rs-text-primary);
+}
+
 .rs-locale-select:hover {
   background-color: var(--rs-bg-hover);
   color: var(--rs-text-primary);
@@ -465,12 +464,6 @@ body {
   color: var(--rs-text-disabled);
   cursor: not-allowed;
   opacity: 0.65;
-}
-
-.rs-lan-btn[data-lan-active="true"] {
-  background-color: var(--rs-success-soft);
-  color: var(--rs-success);
-  border-color: var(--rs-success);
 }
 
 .rs-lan-dot {
@@ -1670,12 +1663,6 @@ body {
   gap: 8px;
 }
 
-.rs-print-grid-4 {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-}
-
 .rs-print-warn {
   margin: 0;
   padding: 6px 8px;
@@ -1699,7 +1686,6 @@ body {
 
 .rs-checkbox-row[hidden],
 .rs-print-grid-2[hidden],
-.rs-print-grid-4[hidden],
 .rs-field-group[hidden],
 .rs-print-warn[hidden] {
   display: none !important;
@@ -1990,18 +1976,6 @@ html.rs-print-mode #rs-print-host {
 }
 
 @media (max-width: 900px) {
-  #rs-desktop-actions .rs-action-btn span {
-    display: none;
-  }
-
-  .rs-lan-btn .rs-lan-dot:not([hidden]) {
-    display: inline-block;
-  }
-
-  .rs-lan-btn #lan-btn-label {
-    display: inline;
-  }
-
   .rs-lan-grid,
   .rs-donate-grid {
     grid-template-columns: 1fr;
@@ -2063,10 +2037,6 @@ html.rs-print-mode #rs-print-host {
 }
 
 @media (max-width: 760px) {
-  .rs-lan-btn #lan-btn-label {
-    display: none;
-  }
-
   .rs-doc-tab {
     max-width: 176px;
   }

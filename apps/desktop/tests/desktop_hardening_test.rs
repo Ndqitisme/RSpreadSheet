@@ -321,11 +321,10 @@ function createDomHarness({ isDesktop, pathname = '/index.html', onRpc, onLoadBy
     'rs-lan-recovery-banner', 'rs-lan-recovery-summary',
     'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
     'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
-    'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
     'btn-copy-lan-url', 'btn-copy-lan-pin',
     'rs-print-dialog', 'rs-print-preview-frame',
-    'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-    'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+    'btn-new-tab',
+    'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
     'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
     'btn-lan-recovery-restore', 'btn-lan-recovery-discard',
     'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
@@ -337,6 +336,8 @@ function createDomHarness({ isDesktop, pathname = '/index.html', onRpc, onLoadBy
   rsHost.setAttribute('locale', 'en-US');
   rsHost.setAnimationsPaused = () => {};
   rsHost.attachCollabSession = () => () => {};
+  const lanStates = [];
+  rsHost.setHostLanState = (state) => { lanStates.push(state); };
   rsHost.loadBytes = async (bytes) => {
     const marker = bytes[4] ?? 0;
     if (onLoadBytes) {
@@ -452,6 +453,7 @@ function createDomHarness({ isDesktop, pathname = '/index.html', onRpc, onLoadBy
     win,
     elements,
     rsHost,
+    lanStates,
     rpcLog,
     toastLog,
     loadedSeq,
@@ -617,8 +619,8 @@ process.on('unhandledRejection', () => { unhandledCount += 1; });
   if (!h.rpcLog.some((r) => r.method === 'lan.stop')) {
     throw new Error(`Failed WS connect after lan.start MUST rollback with lan.stop! rpcLog=${JSON.stringify(h.rpcLog)}`);
   }
-  if (h.elements.get('btn-share-lan').dataset.lanActive !== 'false') {
-    throw new Error(`LAN button must reset to inactive after rollback, got ${h.elements.get('btn-share-lan').dataset.lanActive}`);
+  if (h.lanStates.at(-1)?.active !== false) {
+    throw new Error(`LAN state must reset to inactive after rollback, got ${JSON.stringify(h.lanStates)}`);
   }
 }
 

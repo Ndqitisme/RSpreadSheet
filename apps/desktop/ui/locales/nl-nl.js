@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nieuwe werkmap',
   actionsAria: 'Bestands- en samenwerkingsacties',
   openTitle: 'Bestand .xlsx, .xls, .csv openen (Ctrl+O)',
-  openLabel: 'Openen',
-  saveTitle: 'Werkmap opslaan (Ctrl+S)',
-  saveLabel: 'Opslaan',
-  saveAsTitle: 'Opslaan als nieuw .xlsx- of .csv-bestand (Ctrl+Shift+S)',
-  saveAsLabel: 'Opslaan als...',
-  printTitle: 'Pagina-instelling en vector-PDF-export (Ctrl+P)',
-  printLabel: 'Afdruk & PDF',
-  lanTitle: 'Live LAN-samenwerking delen',
-  lanLabel: 'LAN delen',
   localeAria: 'Taal',
   themeTitle: 'Licht / donker thema schakelen',
   recoveryTitle: 'Niet-opgeslagen automatisch herstel:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Scan VietQR · NAPAS 247',
   copiedAccountHolder: 'Naam rekeninghouder gekopieerd.',
   copiedAccountNumber: 'Rekeningnummer gekopieerd.',
-  lanSharing: (n) => `Delen (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} niet-opgeslagen herstelbestand(en) in %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nová tabulka',
   actionsAria: 'Akce souborů a spolupráce',
   openTitle: 'Otevřít soubor .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Otevřít',
-  saveTitle: 'Uložit sešit (Ctrl+S)',
-  saveLabel: 'Uložit',
-  saveAsTitle: 'Uložit jako nový soubor .xlsx nebo .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Uložit jako...',
-  printTitle: 'Vzhled stránky a export vektorového PDF (Ctrl+P)',
-  printLabel: 'Tisk a PDF',
-  lanTitle: 'Živé sdílení spolupráce v síti LAN',
-  lanLabel: 'Sdílet LAN',
   localeAria: 'Jazyk',
   themeTitle: 'Přepnout světlý / tmavý motiv',
   recoveryTitle: 'Neuložená kopie automatického ukládání:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Naskenujte VietQR · NAPAS 247',
   copiedAccountHolder: 'Jméno majitele účtu bylo zkopírováno.',
   copiedAccountNumber: 'Číslo účtu bylo zkopírováno.',
-  lanSharing: (n) => `Sdílení (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (neuložených souborů pro obnovení: ${count} v %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

@@ -554,7 +554,7 @@ fn r2_29_2b_binary_recovery_upload_token_and_request_validation() {
             valid_uri,
             &good_headers,
             token,
-            200 * 1024 * 1024
+            512 * 1024 * 1024 + 1
         )
         .unwrap_err()
         .0,
@@ -573,11 +573,11 @@ fn r2_26_desktop_ui_html_css_copy_and_bridge_regressions() {
     let css_src = fs::read_to_string(roots.ui_dir.join("desktop.css")).unwrap();
     let js_path = roots.ui_dir.join("desktop-bridge.js");
 
-    // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions host-actions flat>`
+    // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions host-actions is-share-lan flat>`
     //    with 0 duplicate Save/Open/Print/LAN buttons inside `#rs-desktop-topbar`.
     assert!(
-        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" mode="sheet" hide-app-actions host-actions flat>"#),
-        "apps/desktop/ui/index.html must set hide-app-actions host-actions flat on <r-spreadsheet id=\"rs-host\"> without hardcoding locale"
+        html_src.contains(r#"<r-spreadsheet id="rs-host" theme="light" mode="sheet" hide-app-actions host-actions is-share-lan flat>"#),
+        "apps/desktop/ui/index.html must set hide-app-actions host-actions is-share-lan flat on <r-spreadsheet id=\"rs-host\"> without hardcoding locale"
     );
     for removed_dup in ["btn-open-file", "btn-save-file", "btn-save-as", "btn-print-pdf", "btn-share-lan"] {
         assert!(
@@ -796,10 +796,9 @@ for (const id of [
   'rs-recovery-banner', 'rs-recovery-summary',
   'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
   'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
-  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'rs-print-dialog', 'rs-print-preview-frame',
-  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-new-tab',
+  'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
   'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
   'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings',
@@ -980,7 +979,7 @@ if (!keyPrevented || printDlg.showModalCount !== 1) {
 }
 printDlg.close();
 
-// (b) Marching Ants pause around Open File Dialog (both legacy `#btn-open-file` and Ribbon `rs-host-action`) + `window.__rsHostSetFocused`
+// (b) Marching Ants pause around Open File Dialog (Ribbon `rs-host-action`) + `window.__rsHostSetFocused`
 pauseLog.length = 0;
 let hostOpenPrevented = false;
 rsHost.dispatchEvent({
@@ -1012,7 +1011,7 @@ if (pauseLog.at(-1) !== false) throw new Error('__rsHostSetFocused(true) must re
 
 // Save As and Export PDF also pause animations around dialogInFlight and resume in finally!
 pauseLog.length = 0;
-elements.get('btn-save-as').click();
+rsHost.dispatchEvent({ type: 'rs-host-action', detail: { action: 'save-as' }, preventDefault() {} });
 await sleep(25);
 if (!pauseLog.includes(true) || pauseLog.at(-1) !== false) {
   throw new Error(`Expected Save As to pause then resume animations, log=${JSON.stringify(pauseLog)}`);

@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nova planilha',
   actionsAria: 'Ações de arquivo e colaboração',
   openTitle: 'Abrir arquivo .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Abrir',
-  saveTitle: 'Salvar pasta de trabalho (Ctrl+S)',
-  saveLabel: 'Salvar',
-  saveAsTitle: 'Salvar como novo arquivo .xlsx ou .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Salvar como...',
-  printTitle: 'Configurar página e exportar PDF vetorial (Ctrl+P)',
-  printLabel: 'Imprimir e PDF',
-  lanTitle: 'Compartilhamento colaborativo LAN em tempo real',
-  lanLabel: 'Compartilhar LAN',
   localeAria: 'Idioma',
   themeTitle: 'Alternar tema claro / escuro',
   recoveryTitle: 'Cópia de salvamento automático não salva:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Escanear VietQR · NAPAS 247',
   copiedAccountHolder: 'Nome do titular da conta copiado.',
   copiedAccountNumber: 'Número da conta copiado.',
-  lanSharing: (n) => `Compartilhando (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} arquivo(s) de recuperação não salvo(s) em %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

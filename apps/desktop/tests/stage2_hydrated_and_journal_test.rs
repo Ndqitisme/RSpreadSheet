@@ -106,8 +106,8 @@ fn hydrated_open_delivers_rswb_and_staged_rswb_save_persists_valid_xlsx() {
     assert_eq!(validated_tid, TabId(opened.info.tab_id));
     assert_eq!(validated_seq, Some(1));
 
-    // P-B1: Verified `RSWB\x01` bundles > 128 MiB (up to 768 MiB) must pass binary IPC validation,
-    // while non-RSWB raw `.xlsx` payloads > 128 MiB must still be rejected with 413 PAYLOAD_TOO_LARGE!
+    // P-B1: Verified `RSWB\x01` bundles > 512 MiB (up to 768 MiB) must pass binary IPC validation,
+    // while non-RSWB raw `.xlsx` payloads > 512 MiB must still be rejected with 413 PAYLOAD_TOO_LARGE!
     assert_eq!(
         validate_binary_ipc_payload_header(
             &Method::POST,
@@ -115,7 +115,7 @@ fn hydrated_open_delivers_rswb_and_staged_rswb_save_persists_valid_xlsx() {
             &headers,
             router.ipc_token(),
             &RSWB_MAGIC,
-            240 * 1024 * 1024,
+            600 * 1024 * 1024,
         ),
         Ok((TabId(opened.info.tab_id), Some(1)))
     );
@@ -139,7 +139,7 @@ fn hydrated_open_delivers_rswb_and_staged_rswb_save_persists_valid_xlsx() {
             &headers,
             router.ipc_token(),
             b"PK\x03\x04",
-            200 * 1024 * 1024,
+            512 * 1024 * 1024 + 1,
         )
         .unwrap_err()
         .0,
@@ -151,7 +151,7 @@ fn hydrated_open_delivers_rswb_and_staged_rswb_save_persists_valid_xlsx() {
             &uri,
             &headers,
             router.ipc_token(),
-            200 * 1024 * 1024,
+            512 * 1024 * 1024 + 1,
         )
         .unwrap_err()
         .0,
@@ -187,7 +187,6 @@ fn hydrated_open_delivers_rswb_and_staged_rswb_save_persists_valid_xlsx() {
     let stage_resp = build_binary_stage_payload_http_response(
         &mut router,
         validated_tid,
-        validated_seq,
         edited_rswb,
     );
     assert_eq!(stage_resp.status(), StatusCode::OK);
@@ -707,10 +706,9 @@ for (const id of [
   'rs-recovery-banner', 'rs-recovery-summary', 'rs-lan-recovery-banner', 'rs-lan-recovery-summary',
   'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
   'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
-  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'rs-print-dialog', 'rs-print-preview-frame', 'rs-save-warning-dialog', 'save-warning-list',
-  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-new-tab',
+  'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
   'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
   'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings'
@@ -1446,10 +1444,9 @@ for (const id of [
   'rs-recovery-banner', 'rs-recovery-summary', 'rs-lan-recovery-banner', 'rs-lan-recovery-summary',
   'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
   'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
-  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'rs-print-dialog', 'rs-print-preview-frame', 'rs-save-warning-dialog', 'save-warning-list',
-  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-new-tab',
+  'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
   'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
   'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings',
@@ -1631,7 +1628,7 @@ if (journalRpcs.length !== 1 || journalRpcs[0].params.ops.length !== 3) {
 
 // 2. BUG-1: Invalid active cell edit blocks BOTH openPrintDialog AND handleHostCloseRequested!
 commitActiveEditReturn = false;
-elements.get('btn-print-pdf').click();
+rsHost.dispatchEvent({ type: 'rs-host-action', detail: { action: 'print' }, preventDefault() {} });
 if (elements.get('rs-print-dialog').open) {
   throw new Error('BUG-1: openPrintDialog must abort when commitActiveEdit() === false!');
 }
@@ -1645,7 +1642,7 @@ if (!confirmCloseAbort || confirmCloseAbort.params.confirm !== false) {
 // 3. Valid edit opens Print Dialog WITHOUT forcing el.showPageBreaks = true, defaults header/footer to 'none',
 //    and preserves CustomMm B5 (182x257) when changing Orientation (BUG-4c)!
 commitActiveEditReturn = true;
-elements.get('btn-print-pdf').click();
+rsHost.dispatchEvent({ type: 'rs-host-action', detail: { action: 'print' }, preventDefault() {} });
 if (!elements.get('rs-print-dialog').open) {
   throw new Error('Expected print dialog to open after valid commitActiveEdit()');
 }

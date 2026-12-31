@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'নতুন স্প্রেডশিট',
   actionsAria: 'ফাইল ও সহযোগিতা কার্যক্রম',
   openTitle: '.xlsx, .xls, .csv ফাইল খুলুন (Ctrl+O)',
-  openLabel: 'খুলুন',
-  saveTitle: 'ওয়ার্কবুক সংরক্ষণ করুন (Ctrl+S)',
-  saveLabel: 'সংরক্ষণ',
-  saveAsTitle: 'নতুন .xlsx বা .csv ফাইল হিসাবে সংরক্ষণ করুন (Ctrl+Shift+S)',
-  saveAsLabel: 'নতুন নামে সংরক্ষণ...',
-  printTitle: 'পৃষ্ঠা সেটআপ এবং ভেক্টর PDF রপ্তানি (Ctrl+P)',
-  printLabel: 'মুদ্রণ ও PDF',
-  lanTitle: 'লাইভ LAN সহযোগিতা শেয়ারিং',
-  lanLabel: 'LAN শেয়ার',
   localeAria: 'ভাষা',
   themeTitle: 'হালকা / গাঢ় থিম টগল করুন',
   recoveryTitle: 'অসংরক্ষিত অটোসেভ অনুলিপি:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'হিসাবধারীর নাম কপি করা হয়েছে।',
   copiedAccountNumber: 'হিসাব নম্বর কপি করা হয়েছে।',
 
-  lanSharing: (n) => `শেয়ার চলছে (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (%LOCALAPPDATA%\\RSpreadsheet\\recovery-তে ${count}টি অসংরক্ষিত পুনরুদ্ধার ফাইল)।`,
   recoveryConflictSummary: (title, missing) =>

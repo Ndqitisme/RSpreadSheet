@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nueva hoja de cálculo',
   actionsAria: 'Acciones de archivo y colaboración',
   openTitle: 'Abrir archivo .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Abrir',
-  saveTitle: 'Guardar libro (Ctrl+S)',
-  saveLabel: 'Guardar',
-  saveAsTitle: 'Guardar como nuevo archivo .xlsx o .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Guardar como...',
-  printTitle: 'Configurar página y exportar PDF vectorial (Ctrl+P)',
-  printLabel: 'Imprimir y PDF',
-  lanTitle: 'Uso compartido colaborativo en LAN en tiempo real',
-  lanLabel: 'Compartir LAN',
   localeAria: 'Idioma',
   themeTitle: 'Cambiar tema claro / oscuro',
   recoveryTitle: 'Copia de autoguardado sin guardar:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Escanear VietQR · NAPAS 247',
   copiedAccountHolder: 'Nombre del titular de la cuenta copiado.',
   copiedAccountNumber: 'Número de cuenta copiado.',
-  lanSharing: (n) => `Compartiendo (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} archivo(s) de recuperación sin guardar en %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

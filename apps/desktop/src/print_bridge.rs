@@ -7,7 +7,7 @@
 use std::fmt;
 
 use rspreadsheet_layout::{
-    append_print_plan_sections_html, compute_print_plan, escape_print_html,
+    append_print_plan_sections_html, compute_print_plan,
     render_print_plan_to_html, wrap_print_document_html, MediaBytesResolver,
     PrintHtmlRenderOptions, PrintPlan, PrintPlanOptions, ViewportSpatialIndex,
 };
@@ -371,12 +371,6 @@ impl DesktopPrintSetup {
         (f64::from(w), f64::from(h))
     }
 
-    /// Returns `(width_mm, height_mm)` respecting `paper_size` (`custom_paper_mm`) and `orientation`.
-    #[inline]
-    pub fn effective_paper_mm(&self) -> (f64, f64) {
-        self.effective_paper_mm_for_sheet(None)
-    }
-
     /// Returns `(width_mm, height_mm)` respecting `sheet`'s `CustomMm` paper size and `orientation`.
     #[inline]
     pub fn effective_paper_mm_for_sheet(&self, sheet: Option<&SheetStore>) -> (f64, f64) {
@@ -385,13 +379,6 @@ impl DesktopPrintSetup {
             DesktopPrintOrientation::Portrait => (w, h),
             DesktopPrintOrientation::Landscape => (h, w),
         }
-    }
-
-    /// Returns `(width_inches, height_inches)` for `ICoreWebView2PrintSettings`.
-    #[inline]
-    pub fn effective_paper_inches(&self) -> (f64, f64) {
-        let (w_mm, h_mm) = self.effective_paper_mm();
-        (w_mm / MM_PER_INCH, h_mm / MM_PER_INCH)
     }
 
     fn to_model_page_setup(&self, sheet: &SheetStore) -> PageSetup {
@@ -535,12 +522,6 @@ impl fmt::Display for PrintBridgeError {
 }
 
 impl std::error::Error for PrintBridgeError {}
-
-/// Strict HTML entity escaping blocking `<script>`, tag injection, and attribute breakouts.
-#[inline]
-pub fn escape_html(raw: &str) -> String {
-    escape_print_html(raw)
-}
 
 /// Generates a standalone paginated Vector HTML/CSS/SVG print document from `wb` using the shared
 /// `rspreadsheet-layout` two-phase pagination engine (`1:1` parity with `rspreadsheet-wasm`).

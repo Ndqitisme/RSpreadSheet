@@ -642,9 +642,8 @@ fn r3_44_4_44_8_45_2_desktop_bridge_races_tab_not_found_and_narrow_tab_autoscrol
     );
     assert!(
         css_src.contains("@media (max-width: 760px)")
-            && css_src.contains(".rs-lan-btn #lan-btn-label")
             && css_src.contains("max-width: 176px;"),
-        "desktop.css must collapse #lan-btn-label and cap tab width below 760px so 700x500 shows active 2nd tab unclipped"
+        "desktop.css must cap tab width below 760px so 700x500 shows active 2nd tab unclipped"
     );
 
     let harness = r#"
@@ -720,10 +719,9 @@ for (const id of [
   'rs-recovery-banner', 'rs-recovery-summary',
   'rs-lan-dialog', 'lan-inactive-panel', 'lan-active-panel',
   'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
-  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'rs-print-dialog', 'rs-print-preview-frame',
-  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-new-tab',
+  'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
   'rs-join-lan-dialog', 'form-join-lan', 'join-lan-error',
   'icon-theme-sun', 'icon-theme-moon', 'print-gridlines', 'print-headings'
@@ -958,7 +956,7 @@ if (!autosaveSeqMatch) {
 const autosaveSeq = Number(autosaveSeqMatch[1]);
 
 contentVer = 11;
-elements.get('btn-save-file').click();
+rsHost.dispatchEvent({ type: 'rs-host-action', detail: { action: 'save-file' }, preventDefault() {} });
 await sleep(40);
 if (inFlightFetchAbortCount !== 1) {
   throw new Error(`Expected Ctrl+S to abort in-flight recovery upload, abortCount=${inFlightFetchAbortCount}`);

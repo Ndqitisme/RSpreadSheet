@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rspreadsheet_io_xls::{DeferredXlsFormula, XlsLoadOptions, read_xls_bytes_with_options};
 use rspreadsheet_model::Workbook;
 use rspreadsheet_xlsx::{
-    DeferredFormula, EmptyFormulaSource, FormulaExport, IoError, LoadOptions, MapFormulaSource,
-    OpcError, RSWB_MAGIC, SpreadsheetFileFormat, decode_hydrated_xlsx_bundle, detect_format_magic,
+    DeferredFormula, EmptyFormulaSource, FormulaExport, IoError, LoadOptions, MAX_INPUT_FILE_BYTES,
+    MapFormulaSource, OpcError, RSWB_MAGIC, SpreadsheetFileFormat, decode_hydrated_xlsx_bundle, detect_format_magic,
     encode_hydrated_xlsx_bundle, encode_hydrated_xlsx_bundle_into, extract_xf0_style,
     inspect_xlsx_metadata, read_csv_streaming, read_xlsx_bytes, write_csv_bytes, write_xlsx_bytes,
     write_xlsx_bytes_with_xf0,
@@ -25,9 +25,9 @@ use rspreadsheet_server::{
     WAL_RECORD_HEADER_BYTES, validate_room_id,
 };
 
-/// Maximum raw external file size (`128 MiB`) accepted by the Desktop host, matching `MAX_WASM_INPUT_BYTES`
+/// Maximum raw external file size (`512 MiB`) accepted by the Desktop host, matching `MAX_WASM_INPUT_BYTES`
 /// so oversized compressed external files are rejected before reading into RAM.
-pub const MAX_DESKTOP_OPEN_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_DESKTOP_OPEN_FILE_BYTES: u64 = MAX_INPUT_FILE_BYTES as u64;
 
 /// Maximum internal flat hydrated `RSWB\x01` bundle size (`768 MiB`, matching `MAX_SHARED_BUFFER_BYTES`
 /// and `MAX_RSWB_INPUT_BYTES`) so 80–150+ MB `.xlsx` workbooks stay on the native 64-bit `RSWB\x01` fast path!
@@ -59,15 +59,6 @@ impl DocumentFormat {
             Self::Xlsx => "XLSX",
             Self::Xls => "XLS",
             Self::Csv => "CSV",
-        }
-    }
-
-    #[inline]
-    pub const fn default_extension(self) -> &'static str {
-        match self {
-            Self::Xlsx => "xlsx",
-            Self::Xls => "xls",
-            Self::Csv => "csv",
         }
     }
 
@@ -367,16 +358,16 @@ pub enum DocumentError {
     SaveAsRequired { tab_id: u64, reason: String },
     /// File system read/write failure.
     Io { path: PathBuf, detail: String },
-    /// File exceeds the safe maximum byte limit (`128 MiB`).
+    /// File exceeds the safe maximum byte limit (`512 MiB`).
     FileTooLarge {
         path: Option<PathBuf>,
         actual_bytes: u64,
         max_bytes: u64,
     },
-    /// Unpacked OpenXML payload exceeds the safe decompression ceiling (`256 MiB` buffered / `1.5 GiB` streamed).
+    /// Unpacked OpenXML payload exceeds the safe decompression ceiling (`256 MiB` buffered / `8 GiB` streamed).
     DecompressionLimitExceeded {
         path: Option<PathBuf>,
-        limit_bytes: usize,
+        limit_bytes: u64,
     },
     /// Spreadsheet container parse/serialize error (`.csv`, `.xls`, `.xlsx`).
     Format { detail: String },
@@ -483,9 +474,15 @@ fn metadata_mtime_unix_ms(meta: &fs::Metadata) -> Option<u64> {
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Performs all blocking disk I/O, file-size pre-checks, ZIP metadata verification, and `.xls`/`.csv`
-/// conversion completely off the UI thread (`Send + 'static`).
-pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentError> {
+struct SourceFile {
+    abs_path: PathBuf,
+    title: String,
+    mtime_ms: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+/// Reads a file that the user opens, unless it is over the size limit.
+fn read_source_file(path: &Path) -> Result<SourceFile, DocumentError> {
     let abs_path = make_absolute_best_effort(path)?;
     let meta = fs::metadata(&abs_path).map_err(|e| DocumentError::Io {
         path: abs_path.clone(),
@@ -498,18 +495,35 @@ pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentEr
             max_bytes: MAX_DESKTOP_OPEN_FILE_BYTES,
         });
     }
-    let source_mtime_ms = metadata_mtime_unix_ms(&meta);
+    let mtime_ms = metadata_mtime_unix_ms(&meta);
 
-    let raw_bytes = fs::read(&abs_path).map_err(|e| DocumentError::Io {
+    let bytes = fs::read(&abs_path).map_err(|e| DocumentError::Io {
         path: abs_path.clone(),
         detail: e.to_string(),
     })?;
-    let disk_len = raw_bytes.len() as u64;
-    let disk_crc32 = crc32fast::hash(&raw_bytes);
     let title = abs_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Workbook.xlsx".to_string());
+    Ok(SourceFile {
+        abs_path,
+        title,
+        mtime_ms,
+        bytes,
+    })
+}
+
+/// Performs all blocking disk I/O, file-size pre-checks, ZIP metadata verification, and `.xls`/`.csv`
+/// conversion completely off the UI thread (`Send + 'static`).
+pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentError> {
+    let SourceFile {
+        abs_path,
+        title,
+        mtime_ms: source_mtime_ms,
+        bytes: raw_bytes,
+    } = read_source_file(path)?;
+    let disk_len = raw_bytes.len() as u64;
+    let disk_crc32 = crc32fast::hash(&raw_bytes);
 
     let mut prepared = prepare_bytes_for_open(Some(abs_path), title, &raw_bytes)?;
     prepared.disk_source_byte_len = disk_len;
@@ -522,28 +536,12 @@ pub fn prepare_file_for_open(path: &Path) -> Result<PreparedFileOpen, DocumentEr
 /// encodes a flat `RSWB\x01` bundle (`0` ZIP inflate and `0` XML parse in 32-bit WASM!),
 /// dropping both `raw_bytes` and `Workbook` immediately so Host RAM is reclaimed by the OS.
 pub fn prepare_file_for_open_hydrated(path: &Path) -> Result<PreparedFileOpen, DocumentError> {
-    let abs_path = make_absolute_best_effort(path)?;
-    let meta = fs::metadata(&abs_path).map_err(|e| DocumentError::Io {
-        path: abs_path.clone(),
-        detail: e.to_string(),
-    })?;
-    if meta.len() > MAX_DESKTOP_OPEN_FILE_BYTES {
-        return Err(DocumentError::FileTooLarge {
-            path: Some(abs_path),
-            actual_bytes: meta.len(),
-            max_bytes: MAX_DESKTOP_OPEN_FILE_BYTES,
-        });
-    }
-    let source_mtime_ms = metadata_mtime_unix_ms(&meta);
-
-    let raw_bytes = fs::read(&abs_path).map_err(|e| DocumentError::Io {
-        path: abs_path.clone(),
-        detail: e.to_string(),
-    })?;
-    let title = abs_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Workbook.xlsx".to_string());
+    let SourceFile {
+        abs_path,
+        title,
+        mtime_ms: source_mtime_ms,
+        bytes: raw_bytes,
+    } = read_source_file(path)?;
 
     if raw_bytes.is_empty() {
         return Err(DocumentError::Format {
@@ -1760,12 +1758,6 @@ impl DocumentManager {
         })
     }
 
-    /// Initializes [`DocumentManager`] using the OS default `%LOCALAPPDATA%\RSpreadsheet` directory.
-    pub fn with_default_app_data() -> Result<Self, DocumentError> {
-        let root = resolve_default_app_data_dir()?;
-        Self::new(&root)
-    }
-
     #[inline]
     pub fn app_data_dir(&self) -> &Path {
         &self.app_data_dir
@@ -2201,18 +2193,9 @@ impl DocumentManager {
         })
     }
 
-    /// Marks `tab_id` dirty/clean and optionally updates its active sheet index.
-    pub fn set_tab_dirty(
-        &mut self,
-        tab_id: TabId,
-        dirty: bool,
-        active_sheet_index: Option<usize>,
-    ) -> Result<TabDocumentInfo, DocumentError> {
-        self.set_tab_dirty_with_seq(tab_id, dirty, active_sheet_index, None)
-    }
-
-    /// Sequenced variant of [`DocumentManager::set_tab_dirty`]: clearing `dirty = false` only
-    /// takes effect when no newer mutation generation has already been recorded for `tab_id`.
+    /// Marks `tab_id` dirty/clean and optionally updates its active sheet index. Clearing
+    /// `dirty = false` only takes effect when no newer mutation generation has already been recorded
+    /// for `tab_id`.
     pub fn set_tab_dirty_with_seq(
         &mut self,
         tab_id: TabId,
@@ -2355,21 +2338,7 @@ impl DocumentManager {
         mutation_seq: Option<u64>,
         defer_crc_to_worker: bool,
     ) -> Result<PendingRecoveryWrite, DocumentError> {
-        if self
-            .inherited_recovery_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&tab_id)
-        {
-            let (_, json_path) = self.recovery_paths(tab_id);
-            return Err(DocumentError::Io {
-                path: json_path,
-                detail: format!(
-                    "từ chối ghi đè lên bản sao khôi phục phiên trước của thẻ #{}",
-                    tab_id.0
-                ),
-            });
-        }
+        self.refuse_inherited_recovery(tab_id)?;
 
         if payload_bytes.is_empty() {
             return Err(DocumentError::CorruptRecovery {
@@ -2439,18 +2408,10 @@ impl DocumentManager {
     /// Appends incremental edit journal operations to `tab_id` (`< 1 ms` on the UI thread, 0 `.xlsx`
     /// serialization / DEFLATE compression!) and builds a [`PendingRecoveryWrite`] writing
     /// `tab-<id>.recovery.journal` + `tab-<id>.recovery.json` with CRC-32 verification.
-    pub fn stage_tab_journal_append(
-        &mut self,
-        tab_id: TabId,
-        new_ops: Vec<serde_json::Value>,
-        active_sheet_index: Option<usize>,
-    ) -> Result<PendingRecoveryWrite, DocumentError> {
-        self.stage_tab_journal_append_with_seq(tab_id, new_ops, active_sheet_index, None)
-    }
-
-    /// Sequenced variant of [`DocumentManager::stage_tab_journal_append`] tagging each appended WAL/journal
-    /// entry with its monotonic mutation sequence so an overlapping `commit_completed_disk_save`
-    /// prunes ONLY entries `<= saved_mutation_seq` and retains concurrent edits typed during save.
+    ///
+    /// Each appended entry is tagged with its monotonic mutation sequence so an overlapping
+    /// `commit_completed_disk_save` prunes ONLY entries `<= saved_mutation_seq` and retains
+    /// concurrent edits typed during save.
     pub fn stage_tab_journal_append_with_seq(
         &mut self,
         tab_id: TabId,
@@ -2458,21 +2419,7 @@ impl DocumentManager {
         active_sheet_index: Option<usize>,
         mutation_seq: Option<u64>,
     ) -> Result<PendingRecoveryWrite, DocumentError> {
-        if self
-            .inherited_recovery_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&tab_id)
-        {
-            let (_, json_path) = self.recovery_paths(tab_id);
-            return Err(DocumentError::Io {
-                path: json_path,
-                detail: format!(
-                    "từ chối ghi đè lên bản sao khôi phục phiên trước của thẻ #{}",
-                    tab_id.0
-                ),
-            });
-        }
+        self.refuse_inherited_recovery(tab_id)?;
 
         {
             let entry = self
@@ -2513,11 +2460,8 @@ impl DocumentManager {
         self.stage_recovery_write_internal(tab_id, true)
     }
 
-    fn stage_recovery_write_internal(
-        &self,
-        tab_id: TabId,
-        defer_crc_to_worker: bool,
-    ) -> Result<PendingRecoveryWrite, DocumentError> {
+    /// Copies left by the previous session stay as they are until the user restores or discards them.
+    fn refuse_inherited_recovery(&self, tab_id: TabId) -> Result<(), DocumentError> {
         if self
             .inherited_recovery_ids
             .lock()
@@ -2533,6 +2477,15 @@ impl DocumentManager {
                 ),
             });
         }
+        Ok(())
+    }
+
+    fn stage_recovery_write_internal(
+        &self,
+        tab_id: TabId,
+        defer_crc_to_worker: bool,
+    ) -> Result<PendingRecoveryWrite, DocumentError> {
+        self.refuse_inherited_recovery(tab_id)?;
 
         let entry = self
             .tabs
@@ -2767,18 +2720,9 @@ impl DocumentManager {
     }
 
     /// Prepares a validated save plan for `tab_id` (`Ctrl+S`) without performing blocking disk I/O
-    /// so the GUI host can run [`execute_disk_save`] on `spawn_blocking`.
-    pub fn prepare_save_tab(
-        &self,
-        tab_id: TabId,
-        latest_xlsx_bytes: Option<&[u8]>,
-    ) -> Result<PendingDiskSavePlan, DocumentError> {
-        self.prepare_save_tab_with_seq(tab_id, latest_xlsx_bytes, None)
-    }
-
-    /// Sequenced variant of [`DocumentManager::prepare_save_tab`] preserving the tab's exact opened
-    /// container format (e.g. `.txt`/`.csv`/`.tsv` as `DocumentFormat::Csv`), original delimiter,
-    /// BOM preference, and `saved_mutation_seq`.
+    /// so the GUI host can run [`execute_disk_save`] on `spawn_blocking`. Preserves the tab's exact
+    /// opened container format (e.g. `.txt`/`.csv`/`.tsv` as `DocumentFormat::Csv`), original
+    /// delimiter, BOM preference, and `saved_mutation_seq`.
     pub fn prepare_save_tab_with_seq(
         &self,
         tab_id: TabId,
@@ -2849,16 +2793,6 @@ impl DocumentManager {
     }
 
     /// Prepares a validated Save As plan for `tab_id` without performing blocking disk writes.
-    pub fn prepare_save_tab_as(
-        &self,
-        tab_id: TabId,
-        dest_path: &Path,
-        latest_xlsx_bytes: Option<&[u8]>,
-    ) -> Result<PendingDiskSavePlan, DocumentError> {
-        self.prepare_save_tab_as_with_seq(tab_id, dest_path, latest_xlsx_bytes, None)
-    }
-
-    /// Sequenced variant of [`DocumentManager::prepare_save_tab_as`].
     pub fn prepare_save_tab_as_with_seq(
         &self,
         tab_id: TabId,
@@ -4035,7 +3969,8 @@ fn remove_dir_all_best_effort(dir: &Path) {
     }
 }
 
-/// Off-thread disk save plan prepared by [`DocumentManager::prepare_save_tab`] / `prepare_save_tab_as`.
+/// Off-thread disk save plan prepared by [`DocumentManager::prepare_save_tab_with_seq`] /
+/// [`DocumentManager::prepare_save_tab_as_with_seq`].
 #[derive(Debug)]
 pub struct PendingDiskSavePlan {
     pub tab_id: TabId,

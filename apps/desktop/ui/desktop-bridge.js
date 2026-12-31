@@ -154,16 +154,6 @@ const DESKTOP_MESSAGES = {
     newTabAria: 'Tạo bảng tính mới',
     actionsAria: 'Thao tác tệp và cộng tác',
     openTitle: 'Mở tệp .xlsx, .xls, .csv (Ctrl+O)',
-    openLabel: 'Mở tệp',
-    saveTitle: 'Lưu bảng tính (Ctrl+S)',
-    saveLabel: 'Lưu',
-    saveAsTitle: 'Lưu thành tệp mới .xlsx hoặc .csv (Ctrl+Shift+S)',
-    saveAsLabel: 'Lưu thành...',
-    printTitle: 'Thiết lập trang in và xuất PDF Vector (Ctrl+P)',
-    printLabel: 'In & PDF',
-    lanTitle: 'Chia sẻ cộng tác trực tiếp trong mạng LAN',
-    lanLabel: 'Chia sẻ LAN',
-    lanSharing: (n) => `Đang chia sẻ (${n})`,
     localeAria: 'Ngôn ngữ',
     themeTitle: 'Chuyển chế độ Sáng / Tối',
     recoveryTitle: 'Bản sao tự động chưa lưu:',
@@ -426,16 +416,6 @@ const DESKTOP_MESSAGES = {
     newTabAria: 'New spreadsheet',
     actionsAria: 'File and collaboration actions',
     openTitle: 'Open .xlsx, .xls, .csv file (Ctrl+O)',
-    openLabel: 'Open',
-    saveTitle: 'Save workbook (Ctrl+S)',
-    saveLabel: 'Save',
-    saveAsTitle: 'Save as new .xlsx or .csv file (Ctrl+Shift+S)',
-    saveAsLabel: 'Save As...',
-    printTitle: 'Page setup and vector PDF export (Ctrl+P)',
-    printLabel: 'Print & PDF',
-    lanTitle: 'Live LAN collaboration sharing',
-    lanLabel: 'LAN Share',
-    lanSharing: (n) => `Sharing (${n})`,
     localeAria: 'Language',
     themeTitle: 'Toggle Light / Dark theme',
     recoveryTitle: 'Unsaved autosave copy:',
@@ -698,16 +678,6 @@ const DESKTOP_MESSAGES = {
     newTabAria: '新建工作簿',
     actionsAria: '文件与协作操作',
     openTitle: '打开 .xlsx、.xls、.csv 文件 (Ctrl+O)',
-    openLabel: '打开文件',
-    saveTitle: '保存工作簿 (Ctrl+S)',
-    saveLabel: '保存',
-    saveAsTitle: '另存为新的 .xlsx 或 .csv 文件 (Ctrl+Shift+S)',
-    saveAsLabel: '另存为...',
-    printTitle: '页面设置与导出矢量 PDF (Ctrl+P)',
-    printLabel: '打印与 PDF',
-    lanTitle: '局域网实时协作共享',
-    lanLabel: '局域网共享',
-    lanSharing: (n) => `共享中 (${n})`,
     localeAria: '界面语言',
     themeTitle: '切换浅色 / 深色主题',
     recoveryTitle: '未保存的自动恢复副本：',
@@ -1188,9 +1158,6 @@ async function bootstrap() {
   const lanUrlInput = document.getElementById('lan-url-input');
   const lanPinDisplay = document.getElementById('lan-pin-display');
   const lanPeerSummary = document.getElementById('lan-peer-summary');
-  const lanBtn = document.getElementById('btn-share-lan');
-  const lanBtnLabel = document.getElementById('lan-btn-label');
-  const lanLiveDot = document.getElementById('lan-live-dot');
 
   const printDialog = document.getElementById('rs-print-dialog');
   const printPreviewFrame = document.getElementById('rs-print-preview-frame');
@@ -1653,10 +1620,6 @@ async function bootstrap() {
     if (topbarEl) {
       topbarEl.setAttribute?.('data-has-tabs', hasOpenTabs ? 'true' : 'false');
     }
-    for (const id of ['btn-save-file', 'btn-save-as', 'btn-print-pdf', 'btn-share-lan']) {
-      const btn = document.getElementById(id);
-      if (btn) btn.disabled = showStart;
-    }
     if (startScreenEl) {
       startScreenEl.hidden = !showStart;
     }
@@ -2037,14 +2000,6 @@ async function bootstrap() {
     if (node) node.textContent = text;
   }
 
-  function setButtonLabelAndTitle(id, label, title) {
-    const btn = document.getElementById(id);
-    if (!btn) return;
-    if (title !== undefined) btn.title = title;
-    const span = btn.querySelector?.('span');
-    if (span) span.textContent = label;
-  }
-
   function setSelectOptionText(selectId, value, text) {
     const sel = document.getElementById(selectId);
     const opt = sel?.querySelector?.(`option[value="${value}"]`);
@@ -2138,11 +2093,6 @@ async function bootstrap() {
     setElementText('rs-start-heading', m.startHeading);
     setElementText('rs-start-subtitle', m.startSubtitle);
     setElementText('rs-start-back-label', m.startBackLabel);
-    setButtonLabelAndTitle('btn-open-file', m.openLabel, m.openTitle);
-    setButtonLabelAndTitle('btn-save-file', m.saveLabel, m.saveTitle);
-    setButtonLabelAndTitle('btn-save-as', m.saveAsLabel, m.saveAsTitle);
-    setButtonLabelAndTitle('btn-print-pdf', m.printLabel, m.printTitle);
-    if (lanBtn) lanBtn.title = m.lanTitle;
     const themeBtn = document.getElementById('btn-toggle-theme');
     if (themeBtn) {
       themeBtn.title = m.themeTitle;
@@ -2328,11 +2278,11 @@ async function bootstrap() {
       const actualBytes =
         typeof details?.actualBytes === 'number' ? details.actualBytes : NaN;
       const maxBytes =
-        typeof details?.maxBytes === 'number' ? details.maxBytes : 128 * 1024 * 1024;
+        typeof details?.maxBytes === 'number' ? details.maxBytes : 512 * 1024 * 1024;
+      const maxMib = String(Math.round(maxBytes / (1024 * 1024)));
       const actualMib = Number.isFinite(actualBytes)
         ? (actualBytes / (1024 * 1024)).toFixed(1)
-        : '>128';
-      const maxMib = String(Math.round(maxBytes / (1024 * 1024)));
+        : `>${maxMib}`;
       return { text: m.errFileTooLarge(actualMib, maxMib), persistent: true };
     }
     if (
@@ -2341,7 +2291,7 @@ async function bootstrap() {
       /ZIP decompression limit/i.test(rawMsg)
     ) {
       const maxBytes =
-        typeof details?.maxBytes === 'number' ? details.maxBytes : 1536 * 1024 * 1024;
+        typeof details?.maxBytes === 'number' ? details.maxBytes : 8192 * 1024 * 1024;
       const maxMib = String(Math.max(1, Math.round(maxBytes / (1024 * 1024))));
       return { text: m.errDecompressionLimit(maxMib), persistent: true };
     }
@@ -3286,6 +3236,44 @@ async function bootstrap() {
     }
   }
 
+  function discardTabEngine(backend) {
+    backend.dispose?.();
+    disposedTabEngineCount += 1;
+  }
+
+  function loadProgressOf(expectedGen) {
+    return {
+      onProgress: (info) => {
+        if (expectedGen === tabLoadGeneration) {
+          el.updateLoadingProgress?.(info.progress, info.phase);
+        }
+      },
+    };
+  }
+
+  /** Puts a loaded engine on the grid in place of the one the tab had. */
+  function showTabEngine(tabId, targetBackend, journalOps) {
+    const prevSameTab = registerTabSession(tabId, targetBackend, null);
+    suppressDirtyDepth += 1;
+    try {
+      attachElementToBackend(targetBackend, null);
+      applyLoadedTabPostState(tabId, journalOps);
+    } finally {
+      suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+    }
+    if (prevSameTab?.backend && prevSameTab.backend !== targetBackend) {
+      disposeBackendInstanceSafely(prevSameTab.backend);
+    }
+    pruneOrphanedTabSessions();
+  }
+
+  async function finishTabLoad() {
+    startScreenOverlayOpen = false;
+    syncWorkspaceChromeState();
+    focusMountedSpreadsheetGrid();
+    await reconnectLanIfActiveSharedTab();
+  }
+
   async function performLoadWorkbookBytesIntoGrid(bytes, tabId, expectedGen, journalOps = null) {
     if (expectedGen !== tabLoadGeneration) {
       return;
@@ -3302,53 +3290,24 @@ async function bootstrap() {
       const targetBackend = await createDesktopWasmBackend(currentLocale);
       if (targetBackend) {
         if (expectedGen !== tabLoadGeneration) {
-          targetBackend.dispose?.();
-          disposedTabEngineCount += 1;
+          discardTabEngine(targetBackend);
           return;
         }
-        let indicatorStarted = false;
-        if (typeof el.beginLoadingIndicator === 'function') {
-          indicatorStarted = true;
-          el.beginLoadingIndicator();
-        }
+        el.beginLoadingIndicator?.();
         try {
-          await targetBackend.loadBytes(bytes, false, {
-            onProgress: (info) => {
-              if (expectedGen === tabLoadGeneration) {
-                el.updateLoadingProgress?.(info.progress, info.phase);
-              }
-            },
-          });
+          await targetBackend.loadBytes(bytes, false, loadProgressOf(expectedGen));
         } catch (err) {
-          targetBackend.dispose?.();
-          disposedTabEngineCount += 1;
+          discardTabEngine(targetBackend);
           throw err;
         } finally {
-          if (indicatorStarted) {
-            el.endLoadingIndicator?.(false);
-          }
+          el.endLoadingIndicator?.(false);
         }
         if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
-          targetBackend.dispose?.();
-          disposedTabEngineCount += 1;
+          discardTabEngine(targetBackend);
           return;
         }
-        const prevSameTab = registerTabSession(tabId, targetBackend, null);
-        suppressDirtyDepth += 1;
-        try {
-          attachElementToBackend(targetBackend, null);
-          applyLoadedTabPostState(tabId, journalOps);
-        } finally {
-          suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
-        }
-        if (prevSameTab?.backend && prevSameTab.backend !== targetBackend) {
-          disposeBackendInstanceSafely(prevSameTab.backend);
-        }
-        pruneOrphanedTabSessions();
-        startScreenOverlayOpen = false;
-        syncWorkspaceChromeState();
-        focusMountedSpreadsheetGrid();
-        await reconnectLanIfActiveSharedTab();
+        showTabEngine(tabId, targetBackend, journalOps);
+        await finishTabLoad();
         return;
       }
     }
@@ -3364,10 +3323,7 @@ async function bootstrap() {
       suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
     }
 
-    startScreenOverlayOpen = false;
-    syncWorkspaceChromeState();
-    focusMountedSpreadsheetGrid();
-    await reconnectLanIfActiveSharedTab();
+    await finishTabLoad();
   }
 
   async function performLoadSharedBufferIntoGrid(
@@ -3402,15 +3358,10 @@ async function bootstrap() {
           if (expectedGen !== tabLoadGeneration) {
             sharedBuf = null;
             releaseOnce();
-            targetBackend.dispose?.();
-            disposedTabEngineCount += 1;
+            discardTabEngine(targetBackend);
             return;
           }
-          let indicatorStarted = false;
-          if (typeof el.beginLoadingIndicator === 'function') {
-            indicatorStarted = true;
-            el.beginLoadingIndicator();
-          }
+          el.beginLoadingIndicator?.();
           try {
             const bufToConsume = sharedBuf;
             sharedBuf = null;
@@ -3419,48 +3370,24 @@ async function bootstrap() {
               byteLength,
               releaseOnce,
               false,
-              {
-                onProgress: (info) => {
-                  if (expectedGen === tabLoadGeneration) {
-                    el.updateLoadingProgress?.(info.progress, info.phase);
-                  }
-                },
-              },
+              loadProgressOf(expectedGen),
             );
           } catch (err) {
             releaseOnce();
-            targetBackend.dispose?.();
-            disposedTabEngineCount += 1;
+            discardTabEngine(targetBackend);
             throw err;
           } finally {
             // Guarantee OS SharedBuffer section + Host ICoreWebView2SharedBuffer handle are released
             // BEFORE attaching UI state or awaiting LAN reconnection!
             releaseOnce();
-            if (indicatorStarted) {
-              el.endLoadingIndicator?.(false);
-            }
+            el.endLoadingIndicator?.(false);
           }
           if (expectedGen !== tabLoadGeneration || isStaleHostTabDelivery(tabId)) {
-            targetBackend.dispose?.();
-            disposedTabEngineCount += 1;
+            discardTabEngine(targetBackend);
             return;
           }
-          const prevSameTab = registerTabSession(tabId, targetBackend, null);
-          suppressDirtyDepth += 1;
-          try {
-            attachElementToBackend(targetBackend, null);
-            applyLoadedTabPostState(tabId, journalOps);
-          } finally {
-            suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
-          }
-          if (prevSameTab?.backend && prevSameTab.backend !== targetBackend) {
-            disposeBackendInstanceSafely(prevSameTab.backend);
-          }
-          pruneOrphanedTabSessions();
-          startScreenOverlayOpen = false;
-          syncWorkspaceChromeState();
-          focusMountedSpreadsheetGrid();
-          await reconnectLanIfActiveSharedTab();
+          showTabEngine(tabId, targetBackend, journalOps);
+          await finishTabLoad();
           return;
         }
       }
@@ -3482,10 +3409,7 @@ async function bootstrap() {
         suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
       }
 
-      startScreenOverlayOpen = false;
-      syncWorkspaceChromeState();
-      focusMountedSpreadsheetGrid();
-      await reconnectLanIfActiveSharedTab();
+      await finishTabLoad();
     } finally {
       releaseOnce();
     }
@@ -5171,18 +5095,6 @@ async function bootstrap() {
     lastLanStatus = status || { active: false };
     const isActive = Boolean(status?.active);
     el?.setHostLanState?.({ active: isActive, peers: status?.activePeers ?? 0 });
-    if (lanBtn) {
-      lanBtn.dataset.lanActive = isActive ? 'true' : 'false';
-    }
-    if (lanLiveDot) {
-      lanLiveDot.hidden = !isActive;
-    }
-    if (lanBtnLabel) {
-      lanBtnLabel.textContent = isActive
-        ? l10n().lanSharing(status.activePeers ?? 0)
-        : l10n().lanLabel;
-    }
-
     if (!isActive) {
       if (lanInactivePanel) lanInactivePanel.hidden = false;
       if (lanActivePanel) lanActivePanel.hidden = true;
@@ -5559,7 +5471,6 @@ async function bootstrap() {
   /* --- UI Event Listeners & Keyboard Shortcuts --- */
 
   document.getElementById('btn-new-tab')?.addEventListener('click', () => void handleNewTab());
-  document.getElementById('btn-open-file')?.addEventListener('click', () => void handleOpenDialog());
   document.getElementById('btn-start-open-other')?.addEventListener('click', () => void handleOpenDialog());
 
   function openDonateDialog() {
@@ -5620,10 +5531,6 @@ async function bootstrap() {
     ev.preventDefault();
     cards[nextIdx]?.focus?.();
   });
-  document.getElementById('btn-save-file')?.addEventListener('click', () => void handleSave(false));
-  document.getElementById('btn-save-as')?.addEventListener('click', () => void handleSave(true));
-  document.getElementById('btn-print-pdf')?.addEventListener('click', () => openPrintDialog());
-  document.getElementById('btn-share-lan')?.addEventListener('click', () => lanDialog?.showModal());
   document.getElementById('btn-toggle-theme')?.addEventListener('click', (ev) => {
     applyTheme(currentTheme === 'dark' ? 'light' : 'dark', true);
     ev?.currentTarget?.blur?.();
@@ -6183,10 +6090,6 @@ async function bootstrap() {
     for (const id of [
       'btn-template-gallery',
       'btn-new-tab',
-      'btn-open-file',
-      'btn-save-file',
-      'btn-save-as',
-      'btn-share-lan',
       'btn-start-donate',
     ]) {
       const btn = document.getElementById(id);

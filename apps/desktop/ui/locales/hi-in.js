@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'नई स्प्रेडशीट',
   actionsAria: 'फ़ाइल और सहयोग क्रियाएँ',
   openTitle: '.xlsx, .xls, .csv फ़ाइल खोलें (Ctrl+O)',
-  openLabel: 'खोलें',
-  saveTitle: 'कार्यपुस्तिका सहेजें (Ctrl+S)',
-  saveLabel: 'सहेजें',
-  saveAsTitle: 'नई .xlsx या .csv फ़ाइल के रूप में सहेजें (Ctrl+Shift+S)',
-  saveAsLabel: 'इस रूप में सहेजें...',
-  printTitle: 'पृष्ठ सेटअप और वेक्टर PDF निर्यात (Ctrl+P)',
-  printLabel: 'प्रिंट और PDF',
-  lanTitle: 'लाइव LAN सहयोग साझाकरण',
-  lanLabel: 'LAN साझाकरण',
   localeAria: 'भाषा',
   themeTitle: 'हल्का / गहरा थीम टॉगल करें',
   recoveryTitle: 'असहेजी गई ऑटोसेव प्रति:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'खाताधारक का नाम कॉपी किया गया।',
   copiedAccountNumber: 'खाता संख्या कॉपी की गई।',
 
-  lanSharing: (n) => `साझाकरण (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (%LOCALAPPDATA%\\RSpreadsheet\\recovery में ${count} असहेजी गई पुनर्प्राप्ति फ़ाइलें)।`,
   recoveryConflictSummary: (title, missing) =>

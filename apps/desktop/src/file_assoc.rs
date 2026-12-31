@@ -271,11 +271,6 @@ impl InMemoryRegistryBackend {
         let k = Self::normalize_key(subkey);
         self.keys.contains_key(&k)
     }
-
-    /// Returns all currently stored subkey paths in sorted order.
-    pub fn all_subkeys(&self) -> Vec<String> {
-        self.keys.keys().cloned().collect()
-    }
 }
 
 impl RegistryBackend for InMemoryRegistryBackend {

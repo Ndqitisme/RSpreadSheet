@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'نئی اسپریڈشیٹ',
   actionsAria: 'فائل اور اشتراکِ عمل کی کارروائیاں',
   openTitle: '.xlsx, .xls, .csv فائل کھولیں (Ctrl+O)',
-  openLabel: 'کھولیں',
-  saveTitle: 'ورک بک محفوظ کریں (Ctrl+S)',
-  saveLabel: 'محفوظ کریں',
-  saveAsTitle: 'نئی .xlsx یا .csv فائل کے بطور محفوظ کریں (Ctrl+Shift+S)',
-  saveAsLabel: 'بطور محفوظ کریں...',
-  printTitle: 'صفحہ سیٹ اپ اور ویکٹر PDF برآمدگی (Ctrl+P)',
-  printLabel: 'پرنٹ اور PDF',
-  lanTitle: 'لائیو LAN اشتراکِ عمل شیئرنگ',
-  lanLabel: 'LAN شیئر',
   localeAria: 'زبان',
   themeTitle: 'ہلکی / گہری تھیم ٹوگل کریں',
   recoveryTitle: 'غیر محفوظ شدہ آٹوسیو نقل:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'اکاؤنٹ ہولڈر کا نام کاپی ہو گیا۔',
   copiedAccountNumber: 'اکاؤنٹ نمبر کاپی ہو گیا۔',
 
-  lanSharing: (n) => `شیئرنگ (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (%LOCALAPPDATA%\\RSpreadsheet\\recovery میں ${count} غیر محفوظ شدہ بحالی فائلیں)۔`,
   recoveryConflictSummary: (title, missing) =>

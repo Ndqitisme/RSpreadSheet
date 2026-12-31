@@ -372,7 +372,7 @@ fn rspreadsheet_exe_headless_cli_flags_exit_zero_without_opening_gui_window() {
         .expect("spawn rspreadsheet --version");
     assert!(out_ver.status.success(), "stderr: {}", String::from_utf8_lossy(&out_ver.stderr));
     let ver_str = String::from_utf8_lossy(&out_ver.stdout);
-    assert!(ver_str.contains("rspreadsheet-desktop 0.1.0"), "got: {ver_str}");
+    assert!(ver_str.contains(concat!("rspreadsheet-desktop ", env!("CARGO_PKG_VERSION"))), "got: {ver_str}");
 
     // 2. `--help`
     let out_help = Command::new(exe)

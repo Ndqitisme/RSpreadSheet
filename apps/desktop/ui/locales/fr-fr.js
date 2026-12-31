@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nouvelle feuille de calcul',
   actionsAria: 'Actions de fichier et de collaboration',
   openTitle: 'Ouvrir un fichier .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Ouvrir',
-  saveTitle: 'Enregistrer le classeur (Ctrl+S)',
-  saveLabel: 'Enregistrer',
-  saveAsTitle: 'Enregistrer sous un nouveau fichier .xlsx ou .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Enregistrer sous...',
-  printTitle: 'Mise en page et exportation PDF vectoriel (Ctrl+P)',
-  printLabel: 'Imprimer et PDF',
-  lanTitle: 'Partage collaboratif en direct sur réseau LAN',
-  lanLabel: 'Partage LAN',
   localeAria: 'Langue',
   themeTitle: 'Basculer le thème clair / sombre',
   recoveryTitle: 'Copie de sauvegarde automatique non enregistrée :',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Scanner VietQR · NAPAS 247',
   copiedAccountHolder: 'Nom du titulaire du compte copié.',
   copiedAccountNumber: 'Numéro de compte copié.',
-  lanSharing: (n) => `Partage (${n})`,
   recoverySummary: (title, count) =>
     `« ${title} » (${count} fichier(s) de récupération non enregistré(s) dans %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

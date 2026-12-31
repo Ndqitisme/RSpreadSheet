@@ -842,10 +842,9 @@ for (const id of [
   'rs-recovery-banner', 'rs-recovery-banner__strong', 'rs-recovery-summary',
   'rs-lan-recovery-banner', 'rs-lan-recovery-title', 'rs-lan-recovery-summary',
   'btn-lan-recovery-restore', 'btn-lan-recovery-discard',
-  'btn-new-tab', 'btn-open-file', 'btn-save-file', 'btn-save-as',
-  'btn-print-pdf', 'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
+  'btn-new-tab',
+  'btn-toggle-theme', 'btn-lan-start', 'btn-lan-stop',
   'btn-export-pdf', 'btn-system-print', 'btn-recovery-restore', 'btn-recovery-discard',
-  'btn-share-lan', 'lan-btn-label', 'lan-live-dot',
   'lan-inactive-panel', 'lan-active-panel', 'lan-qr-box', 'lan-url-input', 'lan-pin-display', 'lan-peer-summary',
   'rs-print-preview-frame', 'save-warning-list',
   'confirm-dialog-title', 'confirm-dialog-lead', 'confirm-dialog-list', 'confirm-dialog-hint',
@@ -1744,7 +1743,7 @@ if (win.__rsGetMultiTabDiagnostics().mountedTabId !== eTabId || rsHost.backend.c
 }
 
 // Verify `handleOpenDialog` with `delivery: 'inline-base64'` hydrates and mounts the opened tab cleanly!
-elements.get('btn-open-file').click();
+rsHost.dispatchEvent({ type: 'rs-host-action', detail: { action: 'open-file' }, preventDefault() {} });
 await sleep(35);
 if (rsHost.backend.cells.get('0:0:0') !== 'OPENED_VIA_DIALOG_INLINE') {
   throw new Error(`#13-2 handleOpenDialog inline-base64 failed, got ${rsHost.backend.cells?.get?.('0:0:0')}`);

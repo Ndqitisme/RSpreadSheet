@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Hamparan baharu',
   actionsAria: 'Tindakan fail dan kolaborasi',
   openTitle: 'Buka fail .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Buka',
-  saveTitle: 'Simpan buku kerja (Ctrl+S)',
-  saveLabel: 'Simpan',
-  saveAsTitle: 'Simpan sebagai fail .xlsx atau .csv baharu (Ctrl+Shift+S)',
-  saveAsLabel: 'Simpan Sebagai...',
-  printTitle: 'Persediaan halaman dan eksport PDF vektor (Ctrl+P)',
-  printLabel: 'Cetak & PDF',
-  lanTitle: 'Perkongsian kolaborasi LAN langsung',
-  lanLabel: 'Kongsi LAN',
   localeAria: 'Bahasa',
   themeTitle: 'Togol tema Cerah / Gelap',
   recoveryTitle: 'Salinan autosimpan belum disimpan:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'Nama pemegang akaun disalin.',
   copiedAccountNumber: 'Nombor akaun disalin.',
 
-  lanSharing: (n) => `Berkongsi (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} fail pemulihan belum disimpan dalam %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

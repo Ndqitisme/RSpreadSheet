@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nowy arkusz kalkulacyjny',
   actionsAria: 'Akcje plików i współpracy',
   openTitle: 'Otwórz plik .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Otwórz',
-  saveTitle: 'Zapisz skoroszyt (Ctrl+S)',
-  saveLabel: 'Zapisz',
-  saveAsTitle: 'Zapisz jako nowy plik .xlsx lub .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Zapisz jako...',
-  printTitle: 'Ustawienia strony i eksport wektorowego PDF (Ctrl+P)',
-  printLabel: 'Drukuj i PDF',
-  lanTitle: 'Współpraca na żywo w sieci LAN',
-  lanLabel: 'Udostępnij LAN',
   localeAria: 'Język',
   themeTitle: 'Przełącz motyw jasny / ciemny',
   recoveryTitle: 'Niezapisana kopia autozapisu:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Zeskanuj VietQR · NAPAS 247',
   copiedAccountHolder: 'Skopiowano nazwę posiadacza rachunku.',
   copiedAccountNumber: 'Skopiowano numer rachunku.',
-  lanSharing: (n) => `Udostępnianie (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (niezapisanych plików odzyskiwania: ${count} w %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

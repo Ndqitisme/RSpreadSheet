@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Bagong spreadsheet',
   actionsAria: 'Mga pagkilos sa file at kolaborasyon',
   openTitle: 'Buksan ang file na .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Buksan',
-  saveTitle: 'I-save ang workbook (Ctrl+S)',
-  saveLabel: 'I-save',
-  saveAsTitle: 'I-save bilang bagong .xlsx o .csv file (Ctrl+Shift+S)',
-  saveAsLabel: 'I-save Bilang...',
-  printTitle: 'Page setup at vector PDF export (Ctrl+P)',
-  printLabel: 'I-print at PDF',
-  lanTitle: 'Live na pagbabahagi ng kolaborasyon sa LAN',
-  lanLabel: 'Ibahagi sa LAN',
   localeAria: 'Wika',
   themeTitle: 'I-toggle ang Maliwanag / Madilim na tema',
   recoveryTitle: 'Hindi naka-save na kopya ng autosave:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'Kinopya ang pangalan ng may-ari ng account.',
   copiedAccountNumber: 'Kinopya ang numero ng account.',
 
-  lanSharing: (n) => `Nagbabahagi (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} hindi naka-save na recovery file sa %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

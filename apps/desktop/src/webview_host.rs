@@ -393,7 +393,7 @@ fn validate_binary_ipc_request_with_limit(
 
 /// Validates an incoming binary custom-protocol recovery upload request
 /// (`POST /__ipc/recovery-save?tabId=<id>[&seq=<n>]`) against method, per-launch `X-RS-IPC-Token`,
-/// `tabId` and optional monotonic `seq` query parameters, and the `128 MiB` compressed `.xlsx` cap.
+/// `tabId` and optional monotonic `seq` query parameters, and the `512 MiB` compressed `.xlsx` cap.
 pub fn validate_binary_recovery_request_with_seq(
     method: &Method,
     raw_uri: &str,
@@ -413,7 +413,7 @@ pub fn validate_binary_recovery_request_with_seq(
 
 /// Validates an incoming binary custom-protocol payload upload (`/recovery-save` or `/stage-payload`),
 /// permitting verified internal flat hydrated `RSWB\x01` bundles up to `MAX_SHARED_BUFFER_BYTES` (`768 MiB`)
-/// while keeping non-RSWB raw `.xlsx` payloads capped at `MAX_DESKTOP_OPEN_FILE_BYTES` (`128 MiB`).
+/// while keeping non-RSWB raw `.xlsx` payloads capped at `MAX_DESKTOP_OPEN_FILE_BYTES` (`512 MiB`).
 pub fn validate_binary_ipc_payload_header(
     method: &Method,
     raw_uri: &str,
@@ -569,11 +569,10 @@ fn format_binary_recovery_outcome_http(
 pub fn build_binary_stage_payload_http_response(
     router: &mut IpcRouter,
     tab_id: TabId,
-    seq: Option<u64>,
     payload_bytes: Vec<u8>,
 ) -> Response<Vec<u8>> {
     let byte_len = payload_bytes.len();
-    match router.stage_client_payload(tab_id, seq, payload_bytes) {
+    match router.stage_client_payload(tab_id, payload_bytes) {
         Ok(()) => build_http_response(
             StatusCode::OK,
             "application/json; charset=utf-8",
@@ -622,7 +621,7 @@ pub fn resolve_custom_protocol_asset(
         );
     }
 
-    let Some(decoded) = percent_decode_path(raw_path) else {
+    let Some(decoded) = rspreadsheet_server::percent_decode_utf8(raw_path) else {
         return build_http_response(
             StatusCode::BAD_REQUEST,
             "text/plain; charset=utf-8",
@@ -1251,36 +1250,6 @@ fn is_safe_file_inside(candidate: &Path, allowed_root: &Path) -> bool {
     canon_file.is_file() && canon_file.starts_with(&canon_root)
 }
 
-fn percent_decode_path(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn mime_for_path(path: &Path) -> &'static str {
     match path
         .extension()
@@ -1371,7 +1340,6 @@ pub enum AsyncHostOpOutcome {
         tab_id: u64,
         discard_recovery: bool,
         client_loaded_tabs: Vec<TabId>,
-        client_creates_blank: bool,
         prev_reload: Option<(u64, Box<PreparedLanReload>)>,
         prev_wal_dir: Option<PathBuf>,
     },
@@ -1410,7 +1378,6 @@ pub enum DesktopUserEvent {
     /// Raw binary `RSWB\x01` / `.xlsx` payload staging via `POST rspreadsheet://localhost/__ipc/stage-payload?tabId=<id>[&seq=<n>]`.
     StageBinaryPayload {
         tab_id: TabId,
-        seq: Option<u64>,
         payload_bytes: Vec<u8>,
         responder: RequestAsyncResponder,
     },
@@ -1455,13 +1422,11 @@ impl fmt::Debug for DesktopUserEvent {
                 .finish(),
             Self::StageBinaryPayload {
                 tab_id,
-                seq,
                 payload_bytes,
                 ..
             } => f
                 .debug_struct("StageBinaryPayload")
                 .field("tab_id", tab_id)
-                .field("seq", seq)
                 .field("byte_len", &payload_bytes.len())
                 .finish(),
             Self::FilesDropped(paths) => f.debug_tuple("FilesDropped").field(paths).finish(),
@@ -1639,7 +1604,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             let ev = if is_stage {
                                 DesktopUserEvent::StageBinaryPayload {
                                     tab_id,
-                                    seq,
                                     payload_bytes: request.into_body(),
                                     responder,
                                 }
@@ -1764,6 +1728,14 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let should_exit_rc = Rc::new(RefCell::new(false));
 
     event_loop.run(move |event, _, control_flow| {
+        let keep_recovery_and_exit = || {
+            router_rc.borrow_mut().drain_pending_recovery_writes();
+            let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
+            shared_buffers_rc.borrow_mut().close_all();
+            *shared_buffer_next_reap_rc.borrow_mut() = None;
+            router_rc.borrow_mut().shutdown();
+            *should_exit_rc.borrow_mut() = true;
+        };
         match event {
             Event::NewEvents(StartCause::Init) => {}
 
@@ -1797,23 +1769,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         }
                         trim_host_process_memory();
                     }
-                }
-
-                // Watchdog fallback if WebView failed to respond to `CloseRequested`:
-                // clears `close_state` immediately when a dialog is in flight so the event loop never
-                // spins on a past deadline or surprise-kills the app on dialog close.
-                if evaluate_close_watchdog(
-                    &lifecycle_rc.borrow(),
-                    &mut close_state_rc.borrow_mut(),
-                    now,
-                ) == CloseWatchdogDecision::ForceExit
-                {
-                    router_rc.borrow_mut().drain_pending_recovery_writes();
-                    let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
-                    shared_buffers_rc.borrow_mut().close_all();
-                    *shared_buffer_next_reap_rc.borrow_mut() = None;
-                    router_rc.borrow_mut().shutdown();
-                    *should_exit_rc.borrow_mut() = true;
                 }
             }
 
@@ -1909,12 +1864,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     }
                 } else if !*ui_ready_rc.borrow() {
                     *close_state_rc.borrow_mut() = None;
-                    router_rc.borrow_mut().drain_pending_recovery_writes();
-                    let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
-                    shared_buffers_rc.borrow_mut().close_all();
-                    *shared_buffer_next_reap_rc.borrow_mut() = None;
-                    router_rc.borrow_mut().shutdown();
-                    *should_exit_rc.borrow_mut() = true;
+                    keep_recovery_and_exit();
                 } else {
                     let already_waiting = close_state_rc.borrow().is_some();
                     if !already_waiting {
@@ -1927,12 +1877,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         });
                         if post_json_to_webview(&webview, &close_ev.to_string()).is_err() {
                             *close_state_rc.borrow_mut() = None;
-                            router_rc.borrow_mut().drain_pending_recovery_writes();
-                            let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
-                            shared_buffers_rc.borrow_mut().close_all();
-                            *shared_buffer_next_reap_rc.borrow_mut() = None;
-                            router_rc.borrow_mut().shutdown();
-                            *should_exit_rc.borrow_mut() = true;
+                            keep_recovery_and_exit();
                         }
                     }
                 }
@@ -2069,8 +2014,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             owner_hwnd,
                             &proxy,
                             &router_rc,
-                            &shared_buffers_rc,
-                            &shared_buffer_next_reap_rc,
                             &lifecycle_rc,
                             &async_open_tracker_rc,
                             true,
@@ -2097,14 +2040,12 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
                 DesktopUserEvent::StageBinaryPayload {
                     tab_id,
-                    seq,
                     payload_bytes,
                     responder,
                 } => {
                     let resp = build_binary_stage_payload_http_response(
                         &mut router_rc.borrow_mut(),
                         tab_id,
-                        seq,
                         payload_bytes,
                     );
                     responder.respond(resp);
@@ -2144,8 +2085,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             owner_hwnd,
                             &proxy,
                             &router_rc,
-                            &shared_buffers_rc,
-                            &shared_buffer_next_reap_rc,
                             &async_open_tracker_rc,
                             ready_wake,
                             #[cfg(windows)]
@@ -2158,12 +2097,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     lifecycle_rc.borrow_mut().end_file_dialog();
                     window.set_focus();
                     handle_completed_file_dialog(
-                        &window,
                         &webview,
                         &proxy,
                         &router_rc,
-                        &shared_buffers_rc,
-                        &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
                         &async_open_tracker_rc,
                         dialog_outcome,
@@ -2174,8 +2110,6 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                         owner_hwnd,
                         &proxy,
                         &router_rc,
-                        &shared_buffers_rc,
-                        &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
                         &async_open_tracker_rc,
                         *ui_ready_rc.borrow(),
@@ -2254,17 +2188,13 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                             IpcResponse::err(request_id, "PDF_EXPORT_FAILED", err_msg, true)
                         }
                     };
-                    if let Ok(s) = serde_json::to_string(&resp) {
-                        let _ = post_json_to_webview(&webview, &s);
-                    }
+                    respond(&webview, &resp);
                     drain_deferred_external_events(
                         &window,
                         &webview,
                         owner_hwnd,
                         &proxy,
                         &router_rc,
-                        &shared_buffers_rc,
-                        &shared_buffer_next_reap_rc,
                         &lifecycle_rc,
                         &async_open_tracker_rc,
                         *ui_ready_rc.borrow(),
@@ -2283,6 +2213,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             _ => {}
         }
 
+        // Watchdog fallback if WebView failed to respond to `CloseRequested`:
+        // clears `close_state` immediately when a dialog is in flight so the event loop never
+        // spins on a past deadline or surprise-kills the app on dialog close.
         if !*should_exit_rc.borrow() {
             let now = Instant::now();
             if evaluate_close_watchdog(
@@ -2291,12 +2224,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                 now,
             ) == CloseWatchdogDecision::ForceExit
             {
-                router_rc.borrow_mut().drain_pending_recovery_writes();
-                let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
-                shared_buffers_rc.borrow_mut().close_all();
-                *shared_buffer_next_reap_rc.borrow_mut() = None;
-                router_rc.borrow_mut().shutdown();
-                *should_exit_rc.borrow_mut() = true;
+                keep_recovery_and_exit();
             }
         }
 
@@ -2365,8 +2293,6 @@ fn drain_deferred_external_events(
     owner_hwnd: Option<isize>,
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
-    shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
-    shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
     async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     ui_ready: bool,
@@ -2392,8 +2318,6 @@ fn drain_deferred_external_events(
             owner_hwnd,
             proxy,
             router_rc,
-            shared_buffers_rc,
-            shared_buffer_next_reap_rc,
             async_open_tracker_rc,
             wake,
             #[cfg(windows)]
@@ -2409,8 +2333,6 @@ fn process_single_instance_wake(
     owner_hwnd: Option<isize>,
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
-    _shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
-    _shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     wake: SingleInstancePayload,
     #[cfg(windows)] webview_low_memory_rc: &Rc<RefCell<bool>>,
@@ -2546,10 +2468,7 @@ fn apply_dispatch_outcome(
                 &mut lifecycle_rc.borrow_mut(),
                 *close_state_rc.borrow(),
             ) {
-                let resp = IpcResponse::err(request_id, code, msg, true);
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &IpcResponse::err(request_id, code, msg, true));
                 return;
             }
             let cb_proxy = proxy.clone();
@@ -2582,9 +2501,7 @@ fn apply_dispatch_outcome(
                     format!("Không khởi chạy được hộp thoại mở tệp: {err}"),
                     true,
                 );
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
             }
         }
 
@@ -2600,10 +2517,7 @@ fn apply_dispatch_outcome(
                 &mut lifecycle_rc.borrow_mut(),
                 *close_state_rc.borrow(),
             ) {
-                let resp = IpcResponse::err(request_id, code, msg, true);
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &IpcResponse::err(request_id, code, msg, true));
                 return;
             }
             let cb_proxy = proxy.clone();
@@ -2642,9 +2556,7 @@ fn apply_dispatch_outcome(
                     format!("Không khởi chạy được hộp thoại lưu tệp: {err}"),
                     true,
                 );
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
             }
         }
 
@@ -2786,7 +2698,6 @@ fn apply_dispatch_outcome(
             tab_id,
             discard_recovery,
             client_loaded_tabs,
-            client_creates_blank,
         } => {
             let mut lan = router_rc.borrow().lan.clone();
             let rt = router_rc.borrow().tokio_handle();
@@ -2817,7 +2728,6 @@ fn apply_dispatch_outcome(
                         tab_id,
                         discard_recovery,
                         client_loaded_tabs,
-                        client_creates_blank,
                         prev_reload,
                         prev_wal_dir,
                     },
@@ -2889,10 +2799,7 @@ fn apply_dispatch_outcome(
                     &lifecycle_rc.borrow(),
                     *close_state_rc.borrow(),
                 ) {
-                    let resp = IpcResponse::err(request_id, code, msg, true);
-                    if let Ok(s) = serde_json::to_string(&resp) {
-                        let _ = post_json_to_webview(webview, &s);
-                    }
+                    respond(webview, &IpcResponse::err(request_id, code, msg, true));
                     return;
                 }
                 if start_pdf_export_to_path(webview, proxy, request_id, pdf_path, &setup) {
@@ -2907,19 +2814,14 @@ fn apply_dispatch_outcome(
                     "Một tiến trình xuất PDF khác đang chạy. Đợi hoàn tất trước khi xuất lại.",
                     true,
                 );
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
                 return;
             }
             if let Err((code, msg)) = try_begin_file_dialog_guarded(
                 &mut lifecycle_rc.borrow_mut(),
                 *close_state_rc.borrow(),
             ) {
-                let resp = IpcResponse::err(request_id, code, msg, true);
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &IpcResponse::err(request_id, code, msg, true));
                 return;
             }
             let cb_proxy = proxy.clone();
@@ -2955,9 +2857,7 @@ fn apply_dispatch_outcome(
                     format!("Không khởi chạy được hộp thoại xuất PDF: {err}"),
                     true,
                 );
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
             }
         }
 
@@ -2966,9 +2866,7 @@ fn apply_dispatch_outcome(
                 Ok(()) => IpcResponse::ok(request_id, json!({ "opened": true })),
                 Err(e) => IpcResponse::err(request_id, "PRINT_UI_FAILED", e.to_string(), true),
             };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
         }
 
         HostSideEffect::SetWindowTheme { theme } => {
@@ -3018,14 +2916,16 @@ fn apply_dispatch_outcome(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn respond(webview: &WebView, resp: &IpcResponse) {
+    if let Ok(s) = serde_json::to_string(resp) {
+        let _ = post_json_to_webview(webview, &s);
+    }
+}
+
 fn handle_completed_file_dialog(
-    _window: &Window,
     webview: &WebView,
     proxy: &EventLoopProxy<DesktopUserEvent>,
     router_rc: &Rc<RefCell<IpcRouter>>,
-    _shared_buffers_rc: &Rc<RefCell<SharedBufferRegistry>>,
-    _shared_buffer_next_reap_rc: &Rc<RefCell<Option<Instant>>>,
     lifecycle_rc: &Rc<RefCell<DialogLifecycleGuard>>,
     async_open_tracker_rc: &Rc<RefCell<AsyncOpenTracker>>,
     dialog_outcome: FileDialogOutcome,
@@ -3037,9 +2937,7 @@ fn handle_completed_file_dialog(
                     request_id,
                     json!({ "cancelled": true, "openedCount": 0 }),
                 );
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
                 return;
             }
             spawn_async_open_files(
@@ -3063,9 +2961,7 @@ fn handle_completed_file_dialog(
         } => {
             let Some(dest_path) = chosen_path else {
                 let resp = IpcResponse::ok(request_id, json!({ "cancelled": true, "saved": false }));
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
                 return;
             };
             router_rc.borrow_mut().drain_pending_recovery_writes();
@@ -3096,9 +2992,7 @@ fn handle_completed_file_dialog(
                     let (code, details) = document_error_code_and_details(&err);
                     let resp =
                         IpcResponse::err_with_details(request_id, code, err.to_string(), true, details);
-                    if let Ok(s) = serde_json::to_string(&resp) {
-                        let _ = post_json_to_webview(webview, &s);
-                    }
+                    respond(webview, &resp);
                 }
             }
         }
@@ -3111,9 +3005,7 @@ fn handle_completed_file_dialog(
             let Some(pdf_path) = chosen_path else {
                 let resp =
                     IpcResponse::ok(request_id, json!({ "cancelled": true, "exported": false }));
-                if let Ok(s) = serde_json::to_string(&resp) {
-                    let _ = post_json_to_webview(webview, &s);
-                }
+                respond(webview, &resp);
                 return;
             };
             if start_pdf_export_to_path(webview, proxy, request_id, pdf_path, &setup) {
@@ -3141,9 +3033,7 @@ fn handle_async_host_op_completed(
     match op_outcome {
         AsyncHostOpOutcome::LanStatus { request_id, status } => {
             let resp = IpcResponse::ok(request_id, json!(status));
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
         }
         AsyncHostOpOutcome::LanStart {
             request_id,
@@ -3172,9 +3062,7 @@ fn handle_async_host_op_completed(
                     IpcResponse::err(request_id, "LAN_START_FAILED", err.to_string(), true)
                 }
             };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
         }
         AsyncHostOpOutcome::LanStop {
             request_id,
@@ -3225,7 +3113,6 @@ fn handle_async_host_op_completed(
             tab_id,
             discard_recovery,
             client_loaded_tabs,
-            client_creates_blank,
             prev_reload,
             prev_wal_dir,
         } => {
@@ -3247,7 +3134,6 @@ fn handle_async_host_op_completed(
                     TabId(tab_id),
                     discard_recovery,
                     &client_loaded_tabs,
-                    client_creates_blank,
                 );
             if outcome.immediate_response.as_ref().is_some_and(|r| r.ok) {
                 async_open_tracker_rc
@@ -3390,9 +3276,7 @@ fn handle_async_host_op_completed(
                     )
                 }
             };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
         }
         AsyncHostOpOutcome::PrintGenerateHtml { request_id, result } => {
             let resp = match result {
@@ -3404,9 +3288,7 @@ fn handle_async_host_op_completed(
                     false,
                 ),
             };
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
         }
     }
 }
@@ -3437,9 +3319,7 @@ fn start_pdf_export_to_path(
         );
         if let Err(err) = call_res {
             let resp = IpcResponse::err(request_id, "PDF_EXPORT_FAILED", err.to_string(), true);
-            if let Ok(s) = serde_json::to_string(&resp) {
-                let _ = post_json_to_webview(webview, &s);
-            }
+            respond(webview, &resp);
             false
         } else {
             true
@@ -3457,9 +3337,7 @@ fn start_pdf_export_to_path(
             ),
             false,
         );
-        if let Ok(s) = serde_json::to_string(&resp) {
-            let _ = post_json_to_webview(webview, &s);
-        }
+        respond(webview, &resp);
         false
     }
 }
@@ -3556,9 +3434,7 @@ fn focus_already_open_file(
                 "delivery": "already-open",
             }),
         );
-        if let Ok(s) = serde_json::to_string(&resp) {
-            let _ = post_json_to_webview(webview, &s);
-        }
+        respond(webview, &resp);
     }
     if let Some(tab_id) = open_tab {
         let focus_ev = json!({
@@ -3778,9 +3654,7 @@ fn handle_prepared_external_files(
                 "superseded": !activate,
             }),
         );
-        if let Ok(s) = serde_json::to_string(&resp) {
-            let _ = post_json_to_webview(webview, &s);
-        }
+        respond(webview, &resp);
     }
 }
 

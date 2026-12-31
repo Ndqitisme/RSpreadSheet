@@ -10,7 +10,7 @@
 //!   an atomic `.xlsx` save to disk, and releases all OS ports and file locks with zero zombie tasks.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -92,26 +92,6 @@ pub struct LanShareStartOptions {
     pub save_interval_secs: u64,
     /// Room timezone offset in minutes relative to UTC (`-720..=840`; default `0` = UTC).
     pub room_timezone_offset_minutes: i32,
-}
-
-impl LanShareStartOptions {
-    pub fn for_lan_workbook(
-        data_dir: PathBuf,
-        room_id: impl Into<String>,
-        xlsx_path: PathBuf,
-    ) -> Self {
-        Self {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            data_dir,
-            room_id: room_id.into(),
-            xlsx_path,
-            initial_workbook: None,
-            initial_formulas: Vec::new(),
-            static_assets: None,
-            save_interval_secs: 30,
-            room_timezone_offset_minutes: 0,
-        }
-    }
 }
 
 /// Actionable errors from [`DesktopLanShare`].
@@ -777,7 +757,6 @@ pub fn encode_qr_matrix(bytes: &[u8]) -> Result<Vec<Vec<bool>>, LanShareError> {
     }
 
     // 6. Evaluate all 8 ISO/IEC 18004 data masks and pick the lowest penalty score
-    let mut best_mask = 0u8;
     let mut best_penalty = u32::MAX;
     let mut best_grid = modules.clone();
 
@@ -788,11 +767,9 @@ pub fn encode_qr_matrix(bytes: &[u8]) -> Result<Vec<Vec<bool>>, LanShareError> {
         let penalty = compute_mask_penalty(&candidate);
         if penalty < best_penalty {
             best_penalty = penalty;
-            best_mask = mask_id;
             best_grid = candidate;
         }
     }
-    let _ = best_mask;
 
     Ok(best_grid)
 }

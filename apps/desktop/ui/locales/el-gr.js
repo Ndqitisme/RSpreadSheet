@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Νέο υπολογιστικό φύλλο',
   actionsAria: 'Ενέργειες αρχείου και συνεργασίας',
   openTitle: 'Άνοιγμα αρχείου .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Άνοιγμα',
-  saveTitle: 'Αποθήκευση βιβλίου εργασίας (Ctrl+S)',
-  saveLabel: 'Αποθήκευση',
-  saveAsTitle: 'Αποθήκευση ως νέο αρχείο .xlsx ή .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Αποθήκευση ως...',
-  printTitle: 'Διαμόρφωση σελίδας και εξαγωγή διανυσματικού PDF (Ctrl+P)',
-  printLabel: 'Εκτύπωση & PDF',
-  lanTitle: 'Ζωντανή κοινή χρήση συνεργασίας LAN',
-  lanLabel: 'Κοινή χρήση LAN',
   localeAria: 'Γλώσσα',
   themeTitle: 'Εναλλαγή φωτεινού / σκούρου θέματος',
   recoveryTitle: 'Μη αποθηκευμένο αντίγραφο αυτόματης αποθήκευσης:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Σάρωση VietQR · NAPAS 247',
   copiedAccountHolder: 'Αντιγράφηκε το όνομα κατόχου λογαριασμού.',
   copiedAccountNumber: 'Αντιγράφηκε ο αριθμός λογαριασμού.',
-  lanSharing: (n) => `Κοινή χρήση (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} μη αποθηκευμένο(-α) αρχείο(-α) ανάκτησης στο %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

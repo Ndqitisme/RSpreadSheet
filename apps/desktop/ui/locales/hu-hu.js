@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Új táblázat',
   actionsAria: 'Fájl- és együttműködési műveletek',
   openTitle: '.xlsx, .xls, .csv fájl megnyitása (Ctrl+O)',
-  openLabel: 'Megnyitás',
-  saveTitle: 'Munkafüzet mentése (Ctrl+S)',
-  saveLabel: 'Mentés',
-  saveAsTitle: 'Mentés új .xlsx vagy .csv fájlként (Ctrl+Shift+S)',
-  saveAsLabel: 'Mentés másként...',
-  printTitle: 'Oldalbeállítás és vektoros PDF exportálás (Ctrl+P)',
-  printLabel: 'Nyomtatás & PDF',
-  lanTitle: 'Élő LAN együttműködési megosztás',
-  lanLabel: 'LAN megosztás',
   localeAria: 'Nyelv',
   themeTitle: 'Világos / sötét téma váltása',
   recoveryTitle: 'Nem mentett automatikus mentés:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'VietQR beolvasása · NAPAS 247',
   copiedAccountHolder: 'Számlatulajdonos neve másolva.',
   copiedAccountNumber: 'Számlaszám másolva.',
-  lanSharing: (n) => `Megosztás (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} nem mentett helyreállítási fájl itt: %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'جدول بيانات جديد',
   actionsAria: 'إجراءات الملف والتعاون',
   openTitle: 'فتح ملف .xlsx أو .xls أو .csv (Ctrl+O)',
-  openLabel: 'فتح',
-  saveTitle: 'حفظ المصنف (Ctrl+S)',
-  saveLabel: 'حفظ',
-  saveAsTitle: 'حفظ كملف .xlsx أو .csv جديد (Ctrl+Shift+S)',
-  saveAsLabel: 'حفظ باسم...',
-  printTitle: 'إعداد الصفحة وتصدير PDF متجهي (Ctrl+P)',
-  printLabel: 'طباعة وPDF',
-  lanTitle: 'مشاركة التعاون المباشر عبر LAN',
-  lanLabel: 'مشاركة LAN',
   localeAria: 'اللغة',
   themeTitle: 'تبديل المظهر الفاتح / الداكن',
   recoveryTitle: 'نسخة حفظ تلقائي غير محفوظة:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'تم نسخ اسم صاحب الحساب.',
   copiedAccountNumber: 'تم نسخ رقم الحساب.',
 
-  lanSharing: (n) => `قيد المشاركة (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} ملف(ات) استرداد غير محفوظة في %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

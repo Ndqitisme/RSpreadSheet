@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Yeni elektronik tablo',
   actionsAria: 'Dosya ve işbirliği eylemleri',
   openTitle: '.xlsx, .xls, .csv dosyası aç (Ctrl+O)',
-  openLabel: 'Aç',
-  saveTitle: 'Çalışma kitabını kaydet (Ctrl+S)',
-  saveLabel: 'Kaydet',
-  saveAsTitle: 'Yeni .xlsx veya .csv dosyası olarak kaydet (Ctrl+Shift+S)',
-  saveAsLabel: 'Farklı Kaydet...',
-  printTitle: 'Sayfa yapısı ve vektör PDF dışa aktarma (Ctrl+P)',
-  printLabel: 'Yazdır ve PDF',
-  lanTitle: 'Canlı LAN işbirliği paylaşımı',
-  lanLabel: 'LAN Paylaşımı',
   localeAria: 'Dil',
   themeTitle: 'Açık / Koyu temayı değiştir',
   recoveryTitle: 'Kaydedilmemiş otomatik kayıt kopyası:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'Hesap sahibinin adı kopyalandı.',
   copiedAccountNumber: 'Hesap numarası kopyalandı.',
 
-  lanSharing: (n) => `Paylaşılıyor (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (%LOCALAPPDATA%\\RSpreadsheet\\recovery konumunda ${count} kaydedilmemiş kurtarma dosyası).`,
   recoveryConflictSummary: (title, missing) =>

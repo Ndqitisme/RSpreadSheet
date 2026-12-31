@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Foaie de calcul nouă',
   actionsAria: 'Acțiuni fișiere și colaborare',
   openTitle: 'Deschidere fișier .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Deschidere',
-  saveTitle: 'Salvare registru de lucru (Ctrl+S)',
-  saveLabel: 'Salvare',
-  saveAsTitle: 'Salvare ca fișier nou .xlsx sau .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Salvare ca...',
-  printTitle: 'Inițializare pagină și export PDF vectorial (Ctrl+P)',
-  printLabel: 'Imprimare & PDF',
-  lanTitle: 'Partajare colaborare live în rețea LAN',
-  lanLabel: 'Partajare LAN',
   localeAria: 'Limbă',
   themeTitle: 'Comutare temă Luminoasă / Întunecată',
   recoveryTitle: 'Copie de salvare automată nesalvată:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Scanați VietQR · NAPAS 247',
   copiedAccountHolder: 'Numele titularului de cont a fost copiat.',
   copiedAccountNumber: 'Numărul de cont a fost copiat.',
-  lanSharing: (n) => `Partajare (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} fișiere de recuperare nesalvate în %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

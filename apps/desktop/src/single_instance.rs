@@ -288,7 +288,7 @@ mod win32_imp {
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
+        CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL,
         INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
     };
@@ -1010,7 +1010,6 @@ mod win32_imp {
                     cancel_and_drain_overlapped(pipe, &drain_ov);
                 }
             }
-            let _ = ERROR_BROKEN_PIPE;
         }
     }
 

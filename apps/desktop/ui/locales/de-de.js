@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Neue Tabelle',
   actionsAria: 'Datei- und Zusammenarbeitsaktionen',
   openTitle: '.xlsx-, .xls-, .csv-Datei öffnen (Ctrl+O)',
-  openLabel: 'Öffnen',
-  saveTitle: 'Arbeitsmappe speichern (Ctrl+S)',
-  saveLabel: 'Speichern',
-  saveAsTitle: 'Als neue .xlsx- oder .csv-Datei speichern (Ctrl+Shift+S)',
-  saveAsLabel: 'Speichern unter...',
-  printTitle: 'Seite einrichten und Vektor-PDF-Export (Ctrl+P)',
-  printLabel: 'Drucken & PDF',
-  lanTitle: 'Live-LAN-Zusammenarbeit freigeben',
-  lanLabel: 'LAN-Freigabe',
   localeAria: 'Sprache',
   themeTitle: 'Helles / Dunkles Design umschalten',
   recoveryTitle: 'Nicht gespeicherte AutoWiederherstellen-Kopie:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'VietQR scannen · NAPAS 247',
   copiedAccountHolder: 'Name des Kontoinhabers kopiert.',
   copiedAccountNumber: 'Kontonummer kopiert.',
-  lanSharing: (n) => `Freigegeben (${n})`,
   recoverySummary: (title, count) =>
     `„${title}“ (${count} nicht gespeicherte Wiederherstellungsdatei(en) in %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

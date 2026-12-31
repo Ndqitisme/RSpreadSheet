@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'صفحه‌گسترده جدید',
   actionsAria: 'اقدامات فایل و همکاری',
   openTitle: 'باز کردن فایل .xlsx، .xls، .csv (Ctrl+O)',
-  openLabel: 'باز کردن',
-  saveTitle: 'ذخیره کارپوشه (Ctrl+S)',
-  saveLabel: 'ذخیره',
-  saveAsTitle: 'ذخیره به‌عنوان فایل جدید .xlsx یا .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'ذخیره با نام...',
-  printTitle: 'تنظیم صفحه و خروجی PDF برداری (Ctrl+P)',
-  printLabel: 'چاپ و PDF',
-  lanTitle: 'اشتراک‌گذاری زنده همکاری LAN',
-  lanLabel: 'اشتراک LAN',
   localeAria: 'زبان',
   themeTitle: 'تغییر پوسته روشن / تیره',
   recoveryTitle: 'نسخه ذخیره خودکار ذخیره‌نشده:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'نام دارنده حساب کپی شد.',
   copiedAccountNumber: 'شماره حساب کپی شد.',
 
-  lanSharing: (n) => `در حال اشتراک (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} فایل بازیابی ذخیره‌نشده در %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

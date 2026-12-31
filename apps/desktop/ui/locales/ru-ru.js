@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Новая таблица',
   actionsAria: 'Действия с файлами и совместной работой',
   openTitle: 'Открыть файл .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'Открыть',
-  saveTitle: 'Сохранить книгу (Ctrl+S)',
-  saveLabel: 'Сохранить',
-  saveAsTitle: 'Сохранить как новый файл .xlsx или .csv (Ctrl+Shift+S)',
-  saveAsLabel: 'Сохранить как...',
-  printTitle: 'Параметры страницы и экспорт векторного PDF (Ctrl+P)',
-  printLabel: 'Печать и PDF',
-  lanTitle: 'Совместная работа по локальной сети LAN',
-  lanLabel: 'Доступ LAN',
   localeAria: 'Язык',
   themeTitle: 'Переключить светлую / темную тему',
   recoveryTitle: 'Несохраненная копия автосохранения:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Сканируйте VietQR · NAPAS 247',
   copiedAccountHolder: 'Имя владельца счета скопировано.',
   copiedAccountNumber: 'Номер счета скопирован.',
-  lanSharing: (n) => `Доступ (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (несохраненных файлов восстановления: ${count} в %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

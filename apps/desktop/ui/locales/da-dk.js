@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nyt regneark',
   actionsAria: 'Fil- og samarbejdshandlinger',
   openTitle: 'Åbn .xlsx-, .xls-, .csv-fil (Ctrl+O)',
-  openLabel: 'Åbn',
-  saveTitle: 'Gem projektmappe (Ctrl+S)',
-  saveLabel: 'Gem',
-  saveAsTitle: 'Gem som ny .xlsx- eller .csv-fil (Ctrl+Shift+S)',
-  saveAsLabel: 'Gem som...',
-  printTitle: 'Sideopsætning og vektor-PDF-eksport (Ctrl+P)',
-  printLabel: 'Udskriv & PDF',
-  lanTitle: 'Live deling til LAN-samarbejde',
-  lanLabel: 'LAN-deling',
   localeAria: 'Sprog',
   themeTitle: 'Skift lyst / mørkt tema',
   recoveryTitle: 'Ikke-gemt autogem-kopi:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Scan VietQR · NAPAS 247',
   copiedAccountHolder: 'Kopierede kontohavers navn.',
   copiedAccountNumber: 'Kopierede kontonummer.',
-  lanSharing: (n) => `Deler (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} ikke-gemt(e) gendannelsesfil(er) i %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

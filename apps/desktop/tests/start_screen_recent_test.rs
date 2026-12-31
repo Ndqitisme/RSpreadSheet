@@ -189,7 +189,7 @@ fn staged_client_payload_ttl_reaps_orphaned_uploads_after_60s() {
     let staged_bytes = sample_xlsx_bytes("STAGED_PAYLOAD_MARKER");
 
     router
-        .stage_client_payload(TabId(tid), Some(1), staged_bytes.clone())
+        .stage_client_payload(TabId(tid), staged_bytes.clone())
         .unwrap();
     assert_eq!(router.reap_expired_staged_payloads(Instant::now()), 0);
 

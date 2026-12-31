@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'Nytt kalkylblad',
   actionsAria: 'Fil- och samarbetsåtgärder',
   openTitle: 'Öppna .xlsx-, .xls-, .csv-fil (Ctrl+O)',
-  openLabel: 'Öppna',
-  saveTitle: 'Spara arbetsbok (Ctrl+S)',
-  saveLabel: 'Spara',
-  saveAsTitle: 'Spara som ny .xlsx- eller .csv-fil (Ctrl+Shift+S)',
-  saveAsLabel: 'Spara som...',
-  printTitle: 'Utskriftsformat och vektor-PDF-export (Ctrl+P)',
-  printLabel: 'Utskrift & PDF',
-  lanTitle: 'Delning för LAN-samarbete i realtid',
-  lanLabel: 'LAN-delning',
   localeAria: 'Språk',
   themeTitle: 'Växla ljust / mörkt tema',
   recoveryTitle: 'Osparad autosparad kopia:',
@@ -192,7 +183,6 @@ export default Object.freeze({
   vietQrCaption: 'Skanna VietQR · NAPAS 247',
   copiedAccountHolder: 'Kopierade kontoinnehavarens namn.',
   copiedAccountNumber: 'Kopierade kontonummer.',
-  lanSharing: (n) => `Delar (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} osparad(e) återställningsfil(er) i %LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

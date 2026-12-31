@@ -4,15 +4,6 @@ export default Object.freeze({
   newTabAria: 'גיליון אלקטרוני חדש',
   actionsAria: 'פעולות קובץ ושיתוף פעולה',
   openTitle: 'פתח קובץ .xlsx, .xls, .csv (Ctrl+O)',
-  openLabel: 'פתח',
-  saveTitle: 'שמור חוברת עבודה (Ctrl+S)',
-  saveLabel: 'שמור',
-  saveAsTitle: 'שמור כקובץ .xlsx או .csv חדש (Ctrl+Shift+S)',
-  saveAsLabel: 'שמירה בשם...',
-  printTitle: 'הגדרת עמוד וייצוא PDF וקטורי (Ctrl+P)',
-  printLabel: 'הדפסה ו-PDF',
-  lanTitle: 'שיתוף פעולה חי ב-LAN',
-  lanLabel: 'שיתוף LAN',
   localeAria: 'שפה',
   themeTitle: 'החלף ערכת נושא בהירה / כהה',
   recoveryTitle: 'עותק שמירה אוטומטית שלא נשמר:',
@@ -193,7 +184,6 @@ export default Object.freeze({
   copiedAccountHolder: 'שם בעל החשבון הועתק.',
   copiedAccountNumber: 'מספר החשבון הועתק.',
 
-  lanSharing: (n) => `משתף (${n})`,
   recoverySummary: (title, count) =>
     `"${title}" (${count} קובצי שחזור שלא נשמרו ב-%LOCALAPPDATA%\\RSpreadsheet\\recovery).`,
   recoveryConflictSummary: (title, missing) =>

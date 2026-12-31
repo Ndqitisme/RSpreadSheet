@@ -355,14 +355,16 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path, target_env: &str
         return;
     }
 
+    let version = env!("CARGO_PKG_VERSION");
+    let comma_version = version.replace('.', ",");
     let rc_file = out_dir.join("rspreadsheet_res.rc");
     let rc_content = format!(
         "#define RT_MANIFEST 24\n\
          1 ICON \"{}\"\n\
          1 RT_MANIFEST \"{}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 0,1,0,0\n\
-         PRODUCTVERSION 0,1,0,0\n\
+         FILEVERSION {comma_version},0\n\
+         PRODUCTVERSION {comma_version},0\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -370,12 +372,12 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path, target_env: &str
              BEGIN\n\
                VALUE \"CompanyName\", \"RSpreadsheet\\0\"\n\
                VALUE \"FileDescription\", \"RSpreadsheet Standalone Desktop Spreadsheet\\0\"\n\
-               VALUE \"FileVersion\", \"0.1.0\\0\"\n\
+               VALUE \"FileVersion\", \"{version}\\0\"\n\
                VALUE \"InternalName\", \"rspreadsheet\\0\"\n\
                VALUE \"LegalCopyright\", \"MIT OR Apache-2.0\\0\"\n\
                VALUE \"OriginalFilename\", \"rspreadsheet.exe\\0\"\n\
                VALUE \"ProductName\", \"RSpreadsheet\\0\"\n\
-               VALUE \"ProductVersion\", \"0.1.0\\0\"\n\
+               VALUE \"ProductVersion\", \"{version}\\0\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\
