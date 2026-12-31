@@ -1,5 +1,6 @@
 /** From a range of cells to the series of a chart and back. Licensed under MIT OR Apache-2.0. */
 
+import { colIndexToLetters } from '../clipboard.js';
 import type { SeriesForm } from './edit.js';
 import type { ChartCell, ChartRef } from './spec.js';
 
@@ -26,7 +27,6 @@ export interface Split {
 /** Excel shows no more series than this in one chart. */
 export const MOST_SERIES = 255;
 
-const letters = (col: number): string => (col < 26 ? '' : letters(Math.floor(col / 26) - 1)) + String.fromCharCode(65 + (col % 26));
 const column = (text: string): number => [...text.toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
 
 const count = (spans: readonly Span[]): number => spans.reduce((sum, [from, to]) => sum + to - from + 1, 0);
@@ -45,7 +45,7 @@ function merge(spans: readonly Span[]): Span[] {
 const withoutFirst = ([[from, to] = [0, 0], ...rest]: readonly Span[]): Span[] => (from < to ? [[from + 1, to], ...rest] : rest);
 
 function areaText([top, bottom]: Span, [left, right]: Span, mark: string): string {
-  const cell = (row: number, col: number): string => `${mark}${letters(col)}${mark}${row + 1}`;
+  const cell = (row: number, col: number): string => `${mark}${colIndexToLetters(col)}${mark}${row + 1}`;
   return top === bottom && left === right ? cell(top, left) : `${cell(top, left)}:${cell(bottom, right)}`;
 }
 

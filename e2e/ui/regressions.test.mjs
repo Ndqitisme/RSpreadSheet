@@ -1003,6 +1003,23 @@ test('undo and redo show the cell they change, on another sheet and out of view'
   assert.equal(await shown(s, 4, 2), '999');
 });
 
+test('undo of a new sheet returns to where it was added, redo opens it again', async (t) => {
+  const s = await open(t);
+  await s.click(3, 1);
+  await s.host.getByRole('button', { name: 'Thêm trang tính' }).click();
+  await s.settle();
+  const tabs = s.host.getByRole('tab');
+  const added = await tabs.last().textContent();
+  await s.keys.press('Control+z');
+  await s.settle();
+  assert.deepEqual((await place(s)).cell, { row: 3, col: 1 });
+  assert.equal((await place(s)).sheet, 0);
+  await s.keys.press('Control+y');
+  await s.settle();
+  assert.equal((await place(s)).sheet, 1);
+  assert.equal(await s.host.getByRole('tab', { selected: true }).textContent(), added);
+});
+
 test('every sheet keeps its own selection and scroll position', async (t) => {
   const s = await open(t);
   await s.click(5, 2);

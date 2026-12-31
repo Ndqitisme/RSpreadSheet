@@ -633,7 +633,9 @@ export class RSpreadsheetController {
             });
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('[rspreadsheet] The rejected local changes could not be counted:', err);
+        });
     };
 
     const collectLocalChanges = (): void => {
@@ -3403,10 +3405,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   /** Undoes or redoes one step, then goes to where it was made: a change off screen looks like none. */
   private stepHistory(redo: boolean): boolean {
+    const before = new Set(this.backend.listSheets().map((s) => s.id));
     if (!this.edit((b) => (redo ? b.redo(Date.now()) : b.undo(Date.now())))) return false;
     const history = this.undoPlaces.get(this.backend);
     const step = history?.steps[history.depth - (redo ? 1 : 0)];
-    const sheet = this.backend.listSheets().findIndex((s) => s.id === step?.sheet && !s.hidden);
+    const sheets = this.backend.listSheets();
+    const broughtBack = sheets.findIndex((s) => !before.has(s.id) && !s.hidden);
+    if (broughtBack >= 0 && !this.inputController?.isEditing) {
+      if (broughtBack !== this.backend.getActiveSheetIndex()) this.showSheet(broughtBack);
+      this.syncDomChrome();
+      return true;
+    }
+    const sheet = sheets.findIndex((s) => s.id === step?.sheet && !s.hidden);
     if (step && sheet >= 0 && !this.inputController?.isEditing) {
       if (sheet !== this.backend.getActiveSheetIndex()) {
         this.showSheet(sheet);
