@@ -14,6 +14,9 @@ import { xlsx } from '../ui/zip.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const dir = await mkdtemp(join(await realpath(tmpdir()), 'rspreadsheet-consumer-'));
+let viteServer;
+// After the pages have closed: Vite's client reports a server that goes away as an error.
+after(() => viteServer?.kill());
 after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }));
 const run = (command, cwd = dir) => {
   try {
@@ -183,9 +186,8 @@ test('a webpack production build runs in the browser', async (t) => {
 });
 
 test('the Vite development server needs no configuration', async (t) => {
-  const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--port', '5199', '--host', '127.0.0.1'], { cwd: dir });
-  t.after(() => server.kill());
-  await new Promise((started) => server.stdout.on('data', (text) => /127\.0\.0\.1/.test(text) && started()));
+  viteServer = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--port', '5199', '--host', '127.0.0.1'], { cwd: dir });
+  await new Promise((started) => viteServer.stdout.on('data', (text) => /127\.0\.0\.1/.test(text) && started()));
   const s = await open(t, { url: 'http://127.0.0.1:5199', grid: null });
   await s.page.waitForFunction(() => document.querySelector('r-spreadsheet').backend?.kind === 'wasm');
   assert.equal(await s.show(1, 0), '20');

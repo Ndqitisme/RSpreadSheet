@@ -300,7 +300,8 @@ test('resolveServerBinaryPath follows exact priority order and gives actionable 
 test('CLI handles --help and --version cleanly', async () => {
   const versionRes = await runNodeCli(['--version']);
   assert.equal(versionRes.exitCode, 0);
-  assert.match(versionRes.stdout, /^rspreadsheet-server 0\.1\.0/);
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(versionRes.stdout.trim(), `rspreadsheet-server ${version}`);
 
   const helpRes = await runNodeCli(['--help']);
   assert.equal(helpRes.exitCode, 0);
