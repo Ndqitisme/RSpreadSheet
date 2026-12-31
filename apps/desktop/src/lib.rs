@@ -4,12 +4,15 @@
 //! forwarding, and 1-click embedded LAN CRDT collaboration.
 
 pub mod document_manager;
+pub mod embedded_ui;
 pub mod file_assoc;
 pub mod ipc_router;
 pub mod lan_server;
 pub mod print_bridge;
 pub mod single_instance;
 pub mod webview_host;
+#[cfg(all(windows, target_env = "gnu", target_arch = "x86_64"))]
+mod webview2_static_gnu;
 pub mod win_webview2;
 
 use std::path::PathBuf;
@@ -19,7 +22,7 @@ use serde_json::json;
 use crate::document_manager::{resolve_default_app_data_dir, validate_persistent_app_dir};
 use crate::lan_server::detect_lan_ipv4;
 use crate::single_instance::default_pipe_name;
-use crate::webview_host::UiAssetRoots;
+use crate::webview_host::UiSource;
 use crate::win_webview2::detect_webview2_runtime_version;
 
 /// Parsed command-line action for `rspreadsheet.exe`.
@@ -29,6 +32,8 @@ pub enum CliAction {
     PrintHelp,
     /// Print `--version` string to stdout and exit `0` without opening any GUI window.
     PrintVersion,
+    /// Print both license texts to stdout and exit `0`; the single-file executable has no license files next to it.
+    PrintLicenses,
     /// Print headless JSON environment diagnostics (`--check-env`) and exit `0` without opening any GUI window.
     CheckEnv,
     /// Register `.csv`, `.xls`, `.xlsx` into `HKCU\Software\Classes` (`0` Admin) and exit `0`.
@@ -70,6 +75,7 @@ where
             }
             "-h" | "--help" => return Ok(CliAction::PrintHelp),
             "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "--licenses" => return Ok(CliAction::PrintLicenses),
             "--check-env" => return Ok(CliAction::CheckEnv),
             "--register-files" => return Ok(CliAction::RegisterFiles),
             "--unregister-files" => return Ok(CliAction::UnregisterFiles),
@@ -97,6 +103,7 @@ pub fn format_help_text() -> String {
          TÙY CHỌN:\n  \
            -h, --help               Hiển thị hướng dẫn sử dụng rồi thoát\n  \
            -V, --version            Hiển thị phiên bản ứng dụng rồi thoát\n  \
+               --licenses           Hiển thị giấy phép MIT và Apache-2.0 rồi thoát\n  \
                --check-env          In thông tin môi trường & đường dẫn (JSON) không mở cửa sổ GUI\n  \
                --register-files     Đăng ký định dạng .csv / .xls / .xlsx cho người dùng hiện tại (HKCU, 0 cần Admin)\n  \
                --unregister-files   Gỡ đăng ký định dạng .csv / .xls / .xlsx khỏi HKCU sạch sẽ\n",
@@ -113,7 +120,7 @@ pub fn format_version_text() -> String {
 pub fn build_check_env_json() -> Result<String, String> {
     let app_data = resolve_default_app_data_dir().map_err(|e| e.to_string())?;
     let temp_blocked = validate_persistent_app_dir(&std::env::temp_dir()).is_err();
-    let ui_roots = UiAssetRoots::discover().ok();
+    let ui_source = UiSource::discover().ok();
     let wv2_ver = detect_webview2_runtime_version();
     let exe_path = std::env::current_exe()
         .ok()
@@ -133,7 +140,7 @@ pub fn build_check_env_json() -> Result<String, String> {
         "singleInstancePipe": default_pipe_name(),
         "primaryLanIpv4": detect_lan_ipv4().map(|ip| ip.to_string()),
         "webview2RuntimeVersion": wv2_ver,
-        "uiAssetsDir": ui_roots.as_ref().map(|r| r.ui_dir.to_string_lossy().into_owned()),
+        "uiAssets": ui_source.map(|source| source.describe()),
         "lanServerDefaultActive": false,
     });
 

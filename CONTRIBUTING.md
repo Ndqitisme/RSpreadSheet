@@ -120,7 +120,8 @@ dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
    - Bổ sung bài kiểm thử round-trip OpenXML chuẩn (golden compatibility) trong `crates/rspreadsheet-xlsx/tests/` cho mọi bản vá tương thích công thức / OpenXML.
 6. **Không để tệp `.map` trong bản đóng gói phát hành** (`packages/*/dist/` phải sạch `.map`).
 7. **2 tệp giấy phép kép bắt buộc:**
-   - Mọi gói NPM được xuất bản (`packages/*`), gói NuGet (`RSpreadsheet.WinForms`), và bản Desktop Portable đều phải đính kèm đầy đủ cả hai tệp `LICENSE-MIT` và `LICENSE-APACHE` khớp với thư mục gốc.
+   - Mọi gói NPM được xuất bản (`packages/*`), gói NuGet (`RSpreadsheet.WinForms`), đều phải đính kèm đầy đủ cả hai tệp `LICENSE-MIT` và `LICENSE-APACHE` khớp với thư mục gốc.
+   - Bản Desktop Portable là một tệp `RSpreadsheet.exe` duy nhất, nên hai giấy phép nằm trong tệp: `RSpreadsheet.exe --licenses`.
 8. **Changesets cho gói NPM:**
    - Với thay đổi ảnh hưởng API hoặc bản phát hành `@rspreadsheet/*`, tạo changeset qua `pnpm changeset`.
 

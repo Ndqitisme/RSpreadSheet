@@ -253,10 +253,13 @@ function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === '--cargo-release') {
     const cargoArgs = ['build', '--release', ...argv.slice(1)];
-    runChecked('cargo', cargoArgs, {
-      cwd: REPO_ROOT,
-      env: buildChildEnv({ stripMode: 'symbols' }),
-    });
+    const env = buildChildEnv({ stripMode: 'symbols' });
+    // The executables must start on a Windows without the Visual C++ runtime.
+    const host = spawnSync('rustc', ['-vV'], { encoding: 'utf8' }).stdout ?? '';
+    if (/^host: .*-msvc$/m.test(host)) {
+      env.CARGO_ENCODED_RUSTFLAGS += '\x1f-C\x1ftarget-feature=+crt-static';
+    }
+    runChecked('cargo', cargoArgs, { cwd: REPO_ROOT, env });
     return;
   }
 

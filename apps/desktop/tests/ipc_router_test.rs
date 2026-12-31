@@ -13,7 +13,7 @@ use rspreadsheet_desktop::ipc_router::{
     HostSideEffect, IpcResponse, IpcRouter, decode_base64, encode_base64,
 };
 use rspreadsheet_desktop::webview_host::{
-    UiAssetRoots, decode_ico_dib_rgba, resolve_custom_protocol_asset,
+    UiSource, decode_ico_dib_rgba, resolve_custom_protocol_asset,
 };
 use rspreadsheet_desktop::win_webview2::SharedBufferRegistry;
 use rspreadsheet_xlsx::{LoadOptions, read_xlsx_bytes};
@@ -254,9 +254,9 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
 
 #[test]
 fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
-    let roots = UiAssetRoots::discover().expect("discover ui/ and packages/*/dist");
+    let ui = UiSource::discover().expect("discover ui/ and packages/*/dist");
 
-    let html_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/index.html");
+    let html_resp = resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/index.html");
     assert_eq!(html_resp.status(), StatusCode::OK);
     assert_eq!(
         html_resp.headers().get("cache-control").unwrap(),
@@ -271,14 +271,14 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     assert!(html_body.contains("In tiêu đề dòng/cột"));
     assert!(!html_body.contains("In tiêu đề hàng/cột"));
 
-    let js_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/desktop-bridge.js");
+    let js_resp = resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/desktop-bridge.js");
     assert_eq!(js_resp.status(), StatusCode::OK);
     assert_eq!(
         js_resp.headers().get("cache-control").unwrap(),
         "public, max-age=86400, immutable"
     );
 
-    let fav_svg_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/favicon.svg");
+    let fav_svg_resp = resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/favicon.svg");
     assert_eq!(fav_svg_resp.status(), StatusCode::OK);
     assert_eq!(
         fav_svg_resp.headers().get("content-type").unwrap(),
@@ -290,7 +290,7 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     );
     assert!(String::from_utf8_lossy(fav_svg_resp.body()).contains("#C2410C"));
 
-    let fav_ico_resp = resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/favicon.ico");
+    let fav_ico_resp = resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/favicon.ico");
     assert_eq!(fav_ico_resp.status(), StatusCode::OK);
     assert_eq!(
         fav_ico_resp.headers().get("content-type").unwrap(),
@@ -316,11 +316,11 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     }
 
     let core_resp =
-        resolve_custom_protocol_asset(&roots, "rspreadsheet://localhost/assets/core/index.js");
+        resolve_custom_protocol_asset(&ui, "rspreadsheet://localhost/assets/core/index.js");
     assert_eq!(core_resp.status(), StatusCode::OK);
 
     let wasm_resp = resolve_custom_protocol_asset(
-        &roots,
+        &ui,
         "rspreadsheet://localhost/assets/wasm/pkg/rspreadsheet_wasm_bg.wasm",
     );
     assert_eq!(wasm_resp.status(), StatusCode::OK);
@@ -335,7 +335,7 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
     assert!(wasm_resp.body().starts_with(b"\0asm"));
 
     let xls_wasm_resp = resolve_custom_protocol_asset(
-        &roots,
+        &ui,
         "rspreadsheet://localhost/assets/wasm-xls/pkg/rspreadsheet_xls_bg.wasm",
     );
     assert_eq!(xls_wasm_resp.status(), StatusCode::OK);
@@ -352,7 +352,7 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
         "rspreadsheet://localhost/assets/%2e%2e/%2e%2e/Cargo.toml",
         "rspreadsheet://localhost/..\\Cargo.toml",
     ] {
-        let resp = resolve_custom_protocol_asset(&roots, attack);
+        let resp = resolve_custom_protocol_asset(&ui, attack);
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
@@ -364,19 +364,6 @@ fn custom_protocol_serves_ui_and_wasm_assets_and_blocks_path_traversal() {
 #[test]
 fn rspreadsheet_exe_headless_cli_flags_exit_zero_without_opening_gui_window() {
     let exe = env!("CARGO_BIN_EXE_rspreadsheet");
-
-    #[cfg(windows)]
-    {
-        let exe_dir = std::path::Path::new(exe)
-            .parent()
-            .expect("rspreadsheet.exe parent directory");
-        let loader_dll = exe_dir.join("WebView2Loader.dll");
-        assert!(
-            loader_dll.is_file(),
-            "build.rs must stage WebView2Loader.dll next to rspreadsheet.exe at {:?}",
-            loader_dll
-        );
-    }
 
     // 1. `--version`
     let out_ver = Command::new(exe)

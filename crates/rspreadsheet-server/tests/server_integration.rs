@@ -340,6 +340,7 @@ async fn test_auth_pin_token_hmac_readonly_and_bruteforce() -> Result<(), Box<dy
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -658,6 +659,7 @@ async fn test_two_clients_concurrent_edits_row_inserts_ack_and_idempotent_reconn
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -953,6 +955,7 @@ async fn test_16mib_oversized_frame_and_rate_limits_keep_server_alive()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig {
             presence_min_interval_ms: 50,
             op_delta_per_sec: 1,
@@ -1156,6 +1159,7 @@ async fn test_wal_crash_recovery_and_atomic_xlsx_backup_persistence()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1347,6 +1351,46 @@ async fn test_wal_crash_recovery_and_atomic_xlsx_backup_persistence()
 // ============================================================================
 
 #[tokio::test]
+async fn web_ui_held_in_memory_is_served_like_a_directory() -> Result<(), Box<dyn std::error::Error>> {
+    const PAGE: &str = "<!doctype html><script type=\"importmap\">{\r\n}</script>";
+    fn lookup(path: &str) -> Option<Vec<u8>> {
+        match path {
+            "index.html" => Some(PAGE.as_bytes().to_vec()),
+            "assets/core/index.js" => Some(b"export {};".to_vec()),
+            _ => None,
+        }
+    }
+    let tmp = TempDirGuard::new("memory_ui")?;
+    let (mut cfg, _pin) = ServerConfig::with_generated_pin()?;
+    cfg.bind_addr = ephemeral_loopback();
+    cfg.rooms.data_dir = tmp.path().join("rooms");
+    cfg.static_assets = Some(lookup);
+    let server = CollabServer::start(cfg).await?;
+    let addr = server.local_addr();
+
+    for (path, content_type, expected) in [
+        ("/", "text/html; charset=utf-8", PAGE),
+        ("/s/room-1", "text/html; charset=utf-8", PAGE),
+        ("/assets/core/index.js", "text/javascript; charset=utf-8", "export {};"),
+    ] {
+        let (status, headers, body) = raw_http_get(addr, path, &[]).await?;
+        assert_eq!((status, &body[..]), (200, expected.as_bytes()), "{path}");
+        assert!(headers.iter().any(|(k, v)| k == "content-type" && v == content_type));
+        assert!(headers.iter().any(|(k, _)| k == "content-security-policy"));
+    }
+    // SHA-256 of "{\n}": the browser drops the carriage return before hashing.
+    let (_, headers, _) = raw_http_get(addr, "/", &[]).await?;
+    let policy = &headers.iter().find(|(k, _)| k == "content-security-policy").unwrap().1;
+    assert!(policy.contains("script-src 'self' 'sha256-jrlby8FUUwkx4V/EGMix/pkQlWcUCVUgmeoapZaZnt4=' 'wasm-unsafe-eval'"), "{policy}");
+
+    assert_eq!(raw_http_get(addr, "/assets/core/none.js", &[]).await?.0, 404);
+    assert_eq!(raw_http_get(addr, "/assets/%2e%2e/index.html", &[]).await?.0, 400);
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_path_traversal_blocked_100_percent() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDirGuard::new("traversal")?;
     let canary_secret = tmp.path().join("secret.txt");
@@ -1374,6 +1418,7 @@ async fn test_path_traversal_blocked_100_percent() -> Result<(), Box<dyn std::er
             ..RoomManagerConfig::default()
         },
         static_dir: Some(nested_root),
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1568,6 +1613,7 @@ async fn test_real_js_lan_collab_client_interop_with_rust_server()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1845,6 +1891,7 @@ async fn test_wal_compaction_quota_atomicity_and_backup_guard()
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -1920,6 +1967,7 @@ async fn test_wal_compaction_quota_atomicity_and_backup_guard()
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -2323,6 +2371,7 @@ async fn test_new_room_web_wasm_a1_z100_export_and_atomic_save_xlsx_roundtrip()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),

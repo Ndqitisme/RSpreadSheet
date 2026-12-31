@@ -379,6 +379,46 @@ pub fn detect_webview2_runtime_version() -> Option<String> {
     wry::webview_version().ok()
 }
 
+/// Tells the user why the window did not open. Started from Explorer, the application has no console
+/// to print to. A missing WebView2 Runtime is the usual reason, so it gets its own text and page.
+#[cfg(windows)]
+pub fn show_startup_error(detail: &str) {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDOK, MB_ICONERROR, MB_OK, MB_OKCANCEL, MessageBoxW,
+    };
+    use windows_core::{HSTRING, w};
+
+    const RUNTIME_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    const LANG_CHINESE: u16 = 0x04;
+    const LANG_VIETNAMESE: u16 = 0x2A;
+
+    let missing_runtime = detect_webview2_runtime_version().is_none();
+    let text = if missing_runtime {
+        // SAFETY: takes no arguments.
+        match unsafe { GetUserDefaultUILanguage() } & 0x3FF {
+            LANG_VIETNAMESE => {
+                "Máy tính chưa cài Microsoft Edge WebView2 Runtime.\n\nBấm OK để mở trang tải của Microsoft, cài đặt, sau đó mở lại RSpreadsheet."
+            }
+            LANG_CHINESE => {
+                "此电脑未安装 Microsoft Edge WebView2 Runtime。\n\n单击“确定”打开 Microsoft 下载页面，安装后重新打开 RSpreadsheet。"
+            }
+            _ => {
+                "Microsoft Edge WebView2 Runtime is not installed on this computer.\n\nSelect OK to open the Microsoft download page, install it, then open RSpreadsheet again."
+            }
+        }
+    } else {
+        detail
+    };
+    let buttons = if missing_runtime { MB_OKCANCEL } else { MB_OK };
+    // SAFETY: the strings are NUL-terminated and outlive the call.
+    let answer =
+        unsafe { MessageBoxW(None, &HSTRING::from(text), w!("RSpreadsheet"), buttons | MB_ICONERROR) };
+    if missing_runtime && answer == IDOK {
+        open_address(RUNTIME_PAGE);
+    }
+}
+
 /// Posts a JSON string message from Rust host to JavaScript (`window.chrome.webview` `message` event on Windows,
 /// or `window.__RS_DESKTOP_ON_HOST_MESSAGE__` fallback on macOS/Linux).
 pub fn post_json_to_webview(webview: &wry::WebView, json_str: &str) -> Result<(), WinWebViewError> {

@@ -302,7 +302,7 @@ jobs:
           if-no-files-found: error
 
   desktop-portable:
-    name: Standalone Desktop & Server Release Build + Portable Zip
+    name: Standalone Desktop & Server Release Build + Portable Executable
     needs: [wasm-and-npm]
     runs-on: windows-latest
     steps:
@@ -365,17 +365,18 @@ jobs:
         run: |
           node scripts/build-wasm.mjs --verify-binaries target/release/rspreadsheet-server.exe target/release/rspreadsheet.exe
 
-      - name: Package Portable Zip
+      - name: Check and stage the portable executable
         shell: pwsh
-        run: |
-          ./apps/desktop/installer/portable-zip.ps1 -ReleaseBinDir "target/release" -OutputDir "artifacts/portable"
-          if (-not (Test-Path "artifacts/portable/RSpreadsheet-Portable.zip")) {
-            throw "Expected artifacts/portable/RSpreadsheet-Portable.zip to exist"
-          }
+        run: ./apps/desktop/installer/portable.ps1 -ReleaseBinDir "target/release" -OutputDir "artifacts/portable"
+
+      - name: Drive the portable executable
+        env:
+          RSPREADSHEET_EXE: ${{ github.workspace }}\artifacts\portable\RSpreadsheet.exe
+        run: node --test e2e/windows/desktop.test.mjs
 
       - name: Upload Desktop Portable artifact
         uses: actions/upload-artifact@v4
         with:
           name: rspreadsheet-desktop-portable-win-x64
-          path: artifacts/portable/RSpreadsheet-Portable.zip
+          path: artifacts/portable/RSpreadsheet.exe
           if-no-files-found: error

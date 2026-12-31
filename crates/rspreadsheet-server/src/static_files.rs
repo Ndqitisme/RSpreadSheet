@@ -4,16 +4,21 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use data_encoding::BASE64;
+use sha2::{Digest, Sha256};
 
 use crate::error::ServerError;
 use crate::storage::validate_room_id;
 
 /// Maximum static asset size served into memory (`32 MiB` — ample for WASM + JS + fonts).
 const MAX_STATIC_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; font-src 'self' data:; frame-ancestors 'self'";
 
 /// Canonicalized root directory for serving the RSpreadsheet web UI over LAN.
 #[derive(Clone, Debug)]
@@ -100,51 +105,9 @@ impl StaticDirServer {
     /// percent-encoded path traversal attempt (`..`, `%2e%2e`, `\`, NUL, drive letters, or
     /// symlinks/junctions escaping `canonical_root`).
     pub async fn serve_request(&self, raw_uri_path: &str) -> Response {
-        if contains_raw_traversal_pattern(raw_uri_path) {
-            return text_error_response(
-                StatusCode::BAD_REQUEST,
-                "Path traversal or unsafe URI characters rejected.",
-            );
-        }
-
-        let Some(decoded_path) = percent_decode_utf8(raw_uri_path) else {
-            return text_error_response(
-                StatusCode::BAD_REQUEST,
-                "Malformed percent-encoding in request URI.",
-            );
-        };
-
-        if contains_decoded_traversal_pattern(&decoded_path) {
-            return text_error_response(
-                StatusCode::BAD_REQUEST,
-                "Path traversal rejected.",
-            );
-        }
-
-        // Map `/` and valid SPA room URLs `/s/{room}` -> `index.html`.
-        let rel_path = if decoded_path == "/" || decoded_path.is_empty() {
-            PathBuf::from("index.html")
-        } else if let Some(room_seg) = decoded_path
-            .strip_prefix("/s/")
-            .map(|s| s.trim_end_matches('/'))
-        {
-            if validate_room_id(room_seg).is_err() {
-                return text_error_response(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid room identifier in share URL.",
-                );
-            }
-            PathBuf::from("index.html")
-        } else {
-            match sanitize_relative_web_path(&decoded_path) {
-                Some(p) => p,
-                None => {
-                    return text_error_response(
-                        StatusCode::BAD_REQUEST,
-                        "Unsafe static asset path rejected.",
-                    );
-                }
-            }
+        let rel_path = match relative_asset_path(raw_uri_path) {
+            Ok(path) => path,
+            Err(rejection) => return *rejection,
         };
 
         let candidate = self.canonical_root.join(&rel_path);
@@ -203,16 +166,125 @@ impl StaticDirServer {
             }
         };
 
-        let mime = content_type_for_path(&target_file);
-        let mut headers = security_headers();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-cache"),
-        );
-
-        (StatusCode::OK, headers, Body::from(bytes)).into_response()
+        asset_response(&target_file, bytes)
     }
+}
+
+/// Returns the contents of a web UI asset by its path below the root, such as `assets/core/index.js`.
+pub type StaticAssetLookup = fn(&str) -> Option<Vec<u8>>;
+
+/// Source of the web UI served next to the WebSocket endpoint.
+#[derive(Clone)]
+pub(crate) enum StaticFiles {
+    Dir(Arc<StaticDirServer>),
+    Memory(StaticAssetLookup),
+}
+
+impl StaticFiles {
+    pub(crate) async fn serve_request(&self, raw_uri_path: &str) -> Response {
+        let lookup = match self {
+            Self::Dir(server) => return server.serve_request(raw_uri_path).await,
+            Self::Memory(lookup) => *lookup,
+        };
+        let path = match relative_asset_path(raw_uri_path) {
+            Ok(path) => path,
+            Err(rejection) => return *rejection,
+        };
+        let name = path.to_string_lossy().replace('\\', "/");
+        // Lookups may decompress several megabytes.
+        match tokio::task::spawn_blocking(move || lookup(&name)).await {
+            Ok(Some(bytes)) => asset_response(&path, bytes),
+            Ok(None) => text_error_response(StatusCode::NOT_FOUND, "Static asset not found."),
+            Err(_) => text_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed reading static asset.",
+            ),
+        }
+    }
+}
+
+/// Maps a request path to a path below the web UI root, or to the response that rejects it.
+fn relative_asset_path(raw_uri_path: &str) -> Result<PathBuf, Box<Response>> {
+    if contains_raw_traversal_pattern(raw_uri_path) {
+        return Err(Box::new(text_error_response(
+            StatusCode::BAD_REQUEST,
+            "Path traversal or unsafe URI characters rejected.",
+        )));
+    }
+
+    let Some(decoded_path) = percent_decode_utf8(raw_uri_path) else {
+        return Err(Box::new(text_error_response(
+            StatusCode::BAD_REQUEST,
+            "Malformed percent-encoding in request URI.",
+        )));
+    };
+
+    if contains_decoded_traversal_pattern(&decoded_path) {
+        return Err(Box::new(text_error_response(
+            StatusCode::BAD_REQUEST,
+            "Path traversal rejected.",
+        )));
+    }
+
+    // Map `/` and valid SPA room URLs `/s/{room}` -> `index.html`.
+    Ok(if decoded_path == "/" || decoded_path.is_empty() {
+        PathBuf::from("index.html")
+    } else if let Some(room_seg) = decoded_path
+        .strip_prefix("/s/")
+        .map(|s| s.trim_end_matches('/'))
+    {
+        if validate_room_id(room_seg).is_err() {
+            return Err(Box::new(text_error_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid room identifier in share URL.",
+            )));
+        }
+        PathBuf::from("index.html")
+    } else {
+        match sanitize_relative_web_path(&decoded_path) {
+            Some(p) => p,
+            None => {
+                return Err(Box::new(text_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Unsafe static asset path rejected.",
+                )));
+            }
+        }
+    })
+}
+
+fn asset_response(path: &Path, bytes: Vec<u8>) -> Response {
+    let mut headers = security_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type_for_path(path)),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    if let Some(policy) = import_map_hash(path, &bytes).and_then(|hash| {
+        CONTENT_SECURITY_POLICY
+            .replace("script-src 'self'", &format!("script-src 'self' 'sha256-{hash}'"))
+            .parse()
+            .ok()
+    }) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    (StatusCode::OK, headers, Body::from(bytes)).into_response()
+}
+
+/// Base64 SHA-256 of the page's import map. Browsers accept import maps only inline, which the
+/// policy forbids, so that one block is allowed by its hash.
+fn import_map_hash(path: &Path, page: &[u8]) -> Option<String> {
+    if path.extension()? != "html" {
+        return None;
+    }
+    let (_, rest) = std::str::from_utf8(page).ok()?.split_once("<script type=\"importmap\">")?;
+    let (map, _) = rest.split_once("</script>")?;
+    // The browser hashes the parsed text, where every line ends with LF.
+    let digest = Sha256::digest(map.replace("\r\n", "\n"));
+    Some(BASE64.encode(&digest))
 }
 
 /// Standard security headers applied to every HTTP response emitted by `rspreadsheet-server`.
@@ -236,9 +308,7 @@ pub fn security_headers() -> HeaderMap {
     );
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; font-src 'self' data:; frame-ancestors 'self'",
-        ),
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
     );
     headers
 }

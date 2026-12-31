@@ -136,7 +136,7 @@ To use the packages in another project, create tarballs with `pnpm pack` in each
 # NuGet package
 dotnet pack dotnet/RSpreadsheet.WinForms/RSpreadsheet.WinForms.csproj -c Release -o artifacts/nuget
 
-# Collaboration server and desktop application
+# Collaboration server and desktop application (the desktop executable contains the interface built by `pnpm build`)
 cargo build --release -p rspreadsheet-server -p rspreadsheet-desktop
 ```
 

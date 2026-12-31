@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use rspreadsheet_model::Workbook;
 use rspreadsheet_server::{
+    StaticAssetLookup,
     AtomicSaveReport, CollabServer, FixedRoomConfig, RoomManagerConfig, RunningServer,
     ServerConfig, detect_primary_lan_ipv4, validate_room_id,
 };
@@ -85,8 +86,8 @@ pub struct LanShareStartOptions {
     pub initial_workbook: Option<Workbook>,
     /// Optional deferred formulas accompanying `initial_workbook`.
     pub initial_formulas: Vec<DeferredFormula>,
-    /// Optional static web UI directory (`ui/`) so colleagues can join directly via browser.
-    pub static_dir: Option<PathBuf>,
+    /// Web user interface, so colleagues can join directly in a browser.
+    pub static_assets: Option<StaticAssetLookup>,
     /// Periodic atomic auto-save interval in seconds (`30` default).
     pub save_interval_secs: u64,
     /// Room timezone offset in minutes relative to UTC (`-720..=840`; default `0` = UTC).
@@ -106,7 +107,7 @@ impl LanShareStartOptions {
             xlsx_path,
             initial_workbook: None,
             initial_formulas: Vec::new(),
-            static_dir: None,
+            static_assets: None,
             save_interval_secs: 30,
             room_timezone_offset_minutes: 0,
         }
@@ -364,11 +365,7 @@ impl DesktopLanShare {
             .map_err(|e| LanShareError::Server(e.to_string()))?;
         cfg.bind_addr = opts.bind_addr;
         cfg.save_interval_secs = opts.save_interval_secs;
-        cfg.static_dir = select_isolated_static_dir(
-            opts.static_dir.as_deref(),
-            &validated_data_dir,
-            &opts.xlsx_path,
-        );
+        cfg.static_assets = opts.static_assets;
 
         let room_id = opts.room_id.clone();
         let session_data_dir = validated_data_dir.clone();
@@ -539,21 +536,6 @@ fn fold_vietnamese_or_latin_ascii(ch: char) -> Option<char> {
 #[inline]
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     detect_primary_lan_ipv4()
-}
-
-fn select_isolated_static_dir(
-    candidate: Option<&Path>,
-    data_dir: &Path,
-    xlsx_path: &Path,
-) -> Option<PathBuf> {
-    let dir = candidate?;
-    let canon_static = dunce::canonicalize(dir).ok()?;
-    let srv = rspreadsheet_server::StaticDirServer::new(&canon_static).ok()?;
-    if srv.ensure_storage_isolated(data_dir, Some(xlsx_path)).is_ok() {
-        Some(canon_static)
-    } else {
-        None
-    }
 }
 
 /* ============================================================================

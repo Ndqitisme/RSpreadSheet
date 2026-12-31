@@ -7,10 +7,10 @@
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "RSpreadsheet Contributors"
 #define MyAppURL "https://github.com/Ndqitisme/RSpreadSheet"
-#define MyAppExeName "rspreadsheet.exe"
+#define MyAppExeName "RSpreadsheet.exe"
 
 #ifndef StageDir
-  #define StageDir "..\..\..\target\release\dist-portable\RSpreadsheet-Portable"
+  #define StageDir "..\..\..\target\release\dist-portable"
 #endif
 
 [Setup]
@@ -47,10 +47,8 @@ Name: "fileassoc"; Description: "Register RSpreadsheet in 'Open with' & Default 
 
 [Files]
 Source: "{#StageDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\ui\*"; DestDir: "{app}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

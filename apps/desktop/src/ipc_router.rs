@@ -11,6 +11,8 @@ use rspreadsheet_model::Workbook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use rspreadsheet_server::StaticAssetLookup;
+
 use crate::document_manager::{
     CompletedRecoveryRestore, DocumentError, DocumentFormat, DocumentManager, LanSessionMetadata,
     OpenedTabPayload, PendingDiskSavePlan, PendingRecoveryWrite, PreparedLanRecoveryPlan,
@@ -677,7 +679,8 @@ pub struct IpcRouter {
     pub lan: DesktopLanShare,
     pub ui_theme: ActiveUiTheme,
     pub ui_locale: String,
-    pub static_ui_dir: Option<PathBuf>,
+    /// User interface that LAN sharing serves to browsers; `None` when it is not embedded.
+    pub lan_ui: Option<StaticAssetLookup>,
     /// When `true` (Windows WebView2 runtime), large workbook bytes are delivered via `SharedBuffer`;
     /// when `false` (headless tests / non-Windows fallback), inline Base64 is also included.
     pub use_shared_buffer_transport: bool,
@@ -703,7 +706,7 @@ impl IpcRouter {
     /// Creates a new [`IpcRouter`] rooted at `app_data_dir` (validated against `%TEMP%`).
     pub fn new(
         app_data_dir: &Path,
-        static_ui_dir: Option<PathBuf>,
+        lan_ui: Option<StaticAssetLookup>,
         use_shared_buffer_transport: bool,
     ) -> Result<Self, DocumentError> {
         let docs = DocumentManager::new(app_data_dir)?;
@@ -722,7 +725,7 @@ impl IpcRouter {
             lan: DesktopLanShare::new(),
             ui_theme: ActiveUiTheme::Light,
             ui_locale: "vi-VN".to_string(),
-            static_ui_dir,
+            lan_ui,
             use_shared_buffer_transport,
             async_file_open: false,
             tokio_rt,
@@ -2417,7 +2420,7 @@ impl IpcRouter {
                     xlsx_path: backing_xlsx,
                     initial_workbook: Some(wb),
                     initial_formulas: formulas,
-                    static_dir: self.static_ui_dir.clone(),
+                    static_assets: self.lan_ui,
                     save_interval_secs: 30,
                     room_timezone_offset_minutes,
                 };

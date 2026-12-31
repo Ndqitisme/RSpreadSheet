@@ -41,6 +41,16 @@ fn main() -> ExitCode {
             let _ = io::stdout().flush();
             ExitCode::SUCCESS
         }
+        CliAction::PrintLicenses => {
+            let _ = write!(
+                io::stdout(),
+                "{}\n{}",
+                include_str!("../../../LICENSE-MIT"),
+                include_str!("../../../LICENSE-APACHE")
+            );
+            let _ = io::stdout().flush();
+            ExitCode::SUCCESS
+        }
         CliAction::CheckEnv => match build_check_env_json() {
             Ok(json_str) => {
                 let _ = writeln!(io::stdout(), "{json_str}");
@@ -100,6 +110,8 @@ fn main() -> ExitCode {
                 attach_parent_console_for_cli();
                 let _ = writeln!(io::stderr(), "Lỗi khởi động RSpreadsheet Desktop: {err}");
                 let _ = io::stderr().flush();
+                #[cfg(windows)]
+                rspreadsheet_desktop::win_webview2::show_startup_error(&err);
                 ExitCode::from(1)
             }
         },

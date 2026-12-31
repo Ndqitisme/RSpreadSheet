@@ -1,9 +1,10 @@
 //! Build script for `rspreadsheet-desktop`:
 //! 1. Embeds `assets/rspreadsheet.ico` and `assets/app.manifest` (`PerMonitorV2` DPI + `longPathAware`)
 //!    into `rspreadsheet.exe` on Windows (`windows-gnu` via `windres`, or `windows-msvc` via `rc.exe`).
-//! 2. Copies `WebView2Loader.dll` from the `webview2-com-sys` Cargo cache next to the output
-//!    executable (`target/<profile>/WebView2Loader.dll`) so `x86_64-pc-windows-gnu` builds run
-//!    standalone out-of-the-box with zero external setup.
+//! 2. Stages Microsoft's static WebView2 loader for `windows-gnu` builds, which would otherwise need
+//!    `WebView2Loader.dll` next to the executable (`src/webview2_static_gnu.rs`).
+//! 3. Compresses `ui/` and the built `@rspreadsheet/*` modules into release builds
+//!    (`src/embedded_ui.rs`), so the executable is the whole application.
 
 use std::env;
 use std::fs;
@@ -15,18 +16,79 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=build.rs");
 
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
+    embed_ui(&manifest_dir, &out_dir);
+
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "windows" {
         return;
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     embed_windows_resources(&manifest_dir, &out_dir, &target_env);
-    copy_webview2_loader_dll(&out_dir, &target_arch);
+    if target_env == "gnu" {
+        stage_static_webview2_loader(&out_dir);
+    }
+}
+
+/// Packages under `packages/` whose built modules the user interface imports.
+const UI_PACKAGES: [&str; 6] = ["theme", "plugin-sdk", "collab", "core", "wasm", "wasm-xls"];
+
+/// Writes `embedded_ui.rs`: every UI file in release builds, nothing in debug builds.
+fn embed_ui(manifest_dir: &Path, out_dir: &Path) {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        let ui_dir = manifest_dir.join("ui");
+        let packages_dir = manifest_dir.join("../../packages");
+        println!("cargo:rerun-if-changed={}", ui_dir.display());
+        collect_ui_files(&ui_dir, "", &mut files);
+        for package in UI_PACKAGES {
+            let dist = packages_dir.join(package).join("dist");
+            println!("cargo:rerun-if-changed={}", dist.display());
+            let before = files.len();
+            collect_ui_files(&dist, &format!("assets/{package}/"), &mut files);
+            if files.len() == before {
+                println!(
+                    "cargo:warning=packages/{package}/dist is not built, so this executable has no user interface of its own. Run `pnpm -r run build` first."
+                );
+                files.clear();
+                break;
+            }
+        }
+        files.sort();
+    }
+
+    let mut table = String::from("static ENTRIES: &[Entry] = &[\n");
+    for (index, (name, path)) in files.iter().enumerate() {
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let packed = out_dir.join(format!("ui_{index}.deflate"));
+        fs::write(&packed, miniz_oxide::deflate::compress_to_vec(&bytes, 9))
+            .unwrap_or_else(|e| panic!("cannot write {}: {e}", packed.display()));
+        table.push_str(&format!(
+            "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/ui_{index}.deflate\")), {}),\n",
+            bytes.len()
+        ));
+    }
+    table.push_str("];\n");
+    fs::write(out_dir.join("embedded_ui.rs"), table).expect("cannot write embedded_ui.rs");
+}
+
+/// Adds the files below `dir`, without type declarations and source maps.
+fn collect_ui_files(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        if path.is_dir() {
+            collect_ui_files(&path, &format!("{name}/"), files);
+        } else if !name.ends_with(".d.ts") && !name.ends_with(".map") {
+            files.push((name, path));
+        }
+    }
 }
 
 fn escape_rc_path(path: &Path) -> String {
@@ -364,105 +426,25 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path, target_env: &str
     }
 }
 
-fn copy_webview2_loader_dll(out_dir: &Path, target_arch: &str) {
-    let wv2_arch = match target_arch {
-        "x86_64" | "arm64ec" => "x64",
-        "x86" => "x86",
-        "aarch64" => "arm64",
-        _ => return,
-    };
-
-    // Locate target/<profile>/ directory by finding the `build` ancestor of `OUT_DIR`.
-    // Handles both legacy Cargo (`target/<profile>/build/<crate>-<hash>/out`) and
-    // modern Cargo (`target/<profile>/build/<crate>/<hash>/out`).
-    let Some(build_root) = out_dir
-        .ancestors()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
-    else {
-        return;
-    };
-    let Some(profile_dir) = build_root.parent() else {
-        return;
-    };
-
-    // 1. Check sibling build-script outputs first
-    if let Some(src_dll) = find_dll_in_build_dir(build_root, wv2_arch) {
-        stage_loader_dll(&src_dll, profile_dir);
-        return;
-    }
-
-    // 2. Fallback: search Cargo registry cache (`~/.cargo/registry/src/*/webview2-com-sys-*/<arch>/WebView2Loader.dll`)
-    if let Some(cargo_home) = resolve_cargo_home() {
-        let reg_src = cargo_home.join("registry").join("src");
-        if let Some(src_dll) = find_dll_in_registry(&reg_src, wv2_arch) {
-            stage_loader_dll(&src_dll, profile_dir);
-        }
-    }
+/// Copies `WebView2LoaderStatic.lib` out of the `webview2-com-sys` sources under a name `ld` finds.
+fn stage_static_webview2_loader(out_dir: &Path) {
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    let library = resolve_cargo_home()
+        .and_then(|home| find_static_webview2_loader(&home.join("registry").join("src")))
+        .expect("WebView2LoaderStatic.lib of webview2-com-sys not found in the Cargo registry");
+    fs::copy(&library, out_dir.join("libwebview2_loader_static.a"))
+        .unwrap_or_else(|e| panic!("cannot copy {}: {e}", library.display()));
 }
 
-fn stage_loader_dll(src_dll: &Path, profile_dir: &Path) {
-    let dest = profile_dir.join("WebView2Loader.dll");
-    let _ = fs::copy(src_dll, &dest);
-    let deps_dest = profile_dir.join("deps").join("WebView2Loader.dll");
-    if let Some(parent) = deps_dest.parent() {
-        if parent.is_dir() {
-            let _ = fs::copy(src_dll, &deps_dest);
-        }
-    }
-}
-
-fn find_dll_in_build_dir(build_root: &Path, wv2_arch: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(build_root).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("webview2-com-sys-") {
-            let cand = entry
-                .path()
-                .join("out")
-                .join(wv2_arch)
-                .join("WebView2Loader.dll");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        } else if name_str == "webview2-com-sys" {
-            if let Ok(hashes) = fs::read_dir(entry.path()) {
-                for hash_entry in hashes.flatten() {
-                    let cand = hash_entry
-                        .path()
-                        .join("out")
-                        .join(wv2_arch)
-                        .join("WebView2Loader.dll");
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn find_dll_in_registry(reg_src: &Path, wv2_arch: &str) -> Option<PathBuf> {
-    let indices = fs::read_dir(reg_src).ok()?;
-    for idx in indices.flatten() {
-        let Ok(crates) = fs::read_dir(idx.path()) else {
-            continue;
-        };
-        for krate in crates.flatten() {
-            if krate
-                .file_name()
-                .to_string_lossy()
-                .starts_with("webview2-com-sys-")
-            {
-                let cand = krate.path().join(wv2_arch).join("WebView2Loader.dll");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
+fn find_static_webview2_loader(registry_src: &Path) -> Option<PathBuf> {
+    fs::read_dir(registry_src)
+        .ok()?
+        .flatten()
+        .filter_map(|index| fs::read_dir(index.path()).ok())
+        .flat_map(|crates| crates.flatten())
+        .filter(|krate| krate.file_name().to_string_lossy().starts_with("webview2-com-sys-"))
+        .map(|krate| krate.path().join("x64").join("WebView2LoaderStatic.lib"))
+        .find(|library| library.is_file())
 }
 
 fn resolve_cargo_home() -> Option<PathBuf> {

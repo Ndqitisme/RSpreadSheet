@@ -11,10 +11,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { dataDir, startApp } from './app.mjs';
 
-const exe = fileURLToPath(new URL('../../target/debug/rspreadsheet.exe', import.meta.url));
-const portableExe = fileURLToPath(
-  new URL('../../dist/RSpreadsheet-Desktop/rspreadsheet.exe', import.meta.url),
-);
+const exe =
+  process.env.RSPREADSHEET_EXE ?? fileURLToPath(new URL('../../target/debug/rspreadsheet.exe', import.meta.url));
 
 /** The tab bar updates before the tab's engine is attached to the grid. */
 const tabMounted = (page) =>
@@ -89,10 +87,9 @@ test('moving cells, Undo and Redo journal without a full snapshot, and a crash r
 });
 
 test('portable release desktop bundle verifies Bug 1 Ctrl+E, Bug 2 <5ms Multi-Tab, Bug 3 14px Google Sheets Scrollbars, and Bug 4 ClearType Studio UI in real WebView2', async (t) => {
-  const targetExe = existsSync(portableExe) ? portableExe : exe;
-  assert.ok(existsSync(targetExe), `expected desktop executable at ${targetExe}`);
+  assert.ok(existsSync(exe), `expected desktop executable at ${exe}`);
   const data = dataDir('desktop-bugs-1234');
-  const s = await startApp(t, `"${targetExe}"`, data);
+  const s = await startApp(t, `"${exe}"`, data);
   await s.page.waitForTimeout(400);
 
   // --- Bug 3 & Bug 4 baseline checks in real Windows WebView2 (DirectWrite / Skia) ---
@@ -342,13 +339,12 @@ test('opening a file twice reads it once, and opening an open file keeps its uns
 });
 
 test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent persistence, last-tab close, and CLI file open', async (t) => {
-  const targetExe = existsSync(portableExe) ? portableExe : exe;
-  assert.ok(existsSync(targetExe), `expected desktop executable at ${targetExe}`);
+  assert.ok(existsSync(exe), `expected desktop executable at ${exe}`);
   const data = dataDir('desktop-start-screen-r3');
   const savedSalesPath = `${data}\\BaoCaoDoanhSo_2026.xlsx`;
 
   // 1. Cold startup without CLI files: 0 tabs, 0 WASM engines loaded, Start Screen & 8 mini-grid cards visible
-  const s = await startApp(t, `"${targetExe}"`, data, { stayOnStartScreen: true });
+  const s = await startApp(t, `"${exe}"`, data, { stayOnStartScreen: true });
 
   const coldState = await s.page.evaluate(() => {
     const diag = window.__rsGetMultiTabDiagnostics();
@@ -472,7 +468,7 @@ test('0-tab Start Screen cold launch, 8 Workbook Templates live formulas, Recent
   await s.stop();
 
   // 7. Launching `rspreadsheet.exe <path>` from CLI bypasses Start Screen directly into Tab 1
-  const cliApp = await startApp(t, `"${targetExe}" "${savedSalesPath}"`, data, {
+  const cliApp = await startApp(t, `"${exe}" "${savedSalesPath}"`, data, {
     stayOnStartScreen: true,
   });
   await cliApp.page.waitForFunction(

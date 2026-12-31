@@ -212,6 +212,7 @@ async fn test_reg_01_cross_room_hmac_bypass_and_delayed_hello_expiry_blocked()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -377,6 +378,7 @@ async fn test_reg_02_readonly_credentials_cannot_reset_pin_bruteforce_counter()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -483,6 +485,7 @@ async fn test_reg_03_true_write_ahead_logging_recovers_100_percent_on_retry_afte
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -720,6 +723,7 @@ async fn test_reg_04_no_zombie_formula_resurrection_after_compact_wal_and_restar
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -865,6 +869,7 @@ async fn test_reg_05_reject_compacted_watermark_bootstrap_spoofing_and_seq_poiso
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1090,6 +1095,7 @@ async fn test_reg_06_pre_auth_ws_frame_cap_and_connection_handshake_semaphores()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig {
             max_ws_connections: 3,
             max_pending_handshakes: 2,
@@ -1252,6 +1258,7 @@ async fn test_reg_07_readonly_never_creates_rooms_and_idle_room_lru_eviction_pre
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1434,6 +1441,7 @@ async fn test_reg_08_presence_leaving_true_closes_cleanly_without_error_3002()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -1578,6 +1586,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                     ..RoomManagerConfig::default()
                 },
                 static_dir: None,
+                static_assets: None,
                 rate_limits: RateLimitConfig::default(),
                 save_interval_secs: 0,
                 allowed_origins: Vec::new(),
@@ -1694,6 +1703,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -1732,6 +1742,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -1765,6 +1776,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -1884,6 +1896,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: Some(web_root.clone()),
+            static_assets: None,
             ..ServerConfig::default()
         })
         .await;
@@ -1901,6 +1914,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: Some(web_root.clone()),
+            static_assets: None,
             ..ServerConfig::default()
         })
         .await;
@@ -1918,6 +1932,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: Some(sub_ui),
+            static_assets: None,
             ..ServerConfig::default()
         })
         .await;
@@ -1942,6 +1957,7 @@ async fn test_reg_09_10_wal_lock_nondestructive_limit_autocompact_and_static_iso
                 ..RoomManagerConfig::default()
             },
             static_dir: Some(web_root),
+            static_assets: None,
             ..ServerConfig::default()
         })
         .await;
@@ -2077,6 +2093,7 @@ async fn test_reg_14_insert_rows_clean_shutdown_and_autosave_restart_zero_row_du
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -2194,6 +2211,7 @@ async fn test_reg_14_insert_rows_clean_shutdown_and_autosave_restart_zero_row_du
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: save_secs,
             allowed_origins: Vec::new(),
@@ -2388,6 +2406,7 @@ async fn test_reg_15_delete_middle_row_clean_shutdown_restart_preserves_survivin
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -2579,6 +2598,7 @@ async fn test_reg_16_single_baseline_formula_survives_insert_delete_lru_eviction
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -2839,6 +2859,7 @@ async fn test_reg_17_multiple_baseline_formulas_never_swap_or_resurrect_across_e
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -3060,6 +3081,7 @@ async fn test_reg_18_eviction_refuses_cleanly_on_wal_compaction_quota_failure_wi
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -3201,6 +3223,7 @@ async fn test_reg_18_eviction_refuses_cleanly_on_wal_compaction_quota_failure_wi
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -3538,6 +3561,7 @@ async fn test_reg_19_xf0_normal_style_and_dynamic_array_metadata_survive_evictio
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -4018,6 +4042,7 @@ async fn test_reg_104_1_style_table_overflow_65600_ops_no_server_abort_and_wal_r
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -4174,6 +4199,7 @@ async fn test_reg_104_2_concurrent_eviction_and_reopen_no_orphaned_room_or_leake
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -4248,6 +4274,7 @@ async fn test_reg_104_3_graceful_shutdown_drains_ws_tasks_and_never_reopens_wal(
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),
@@ -4409,6 +4436,7 @@ async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_des
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -4499,6 +4527,7 @@ async fn test_reg_104_5_ws_origin_check_blocks_cross_origin_cswsh_and_allows_des
                 ..RoomManagerConfig::default()
             },
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: 0,
             allowed_origins: Vec::new(),
@@ -4596,6 +4625,7 @@ async fn test_bug2_ws_origin_winforms_and_lan_matrix() -> Result<(), Box<dyn std
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),

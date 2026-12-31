@@ -21,7 +21,7 @@ use rspreadsheet_desktop::ipc_router::{IpcRouter, encode_base64};
 use rspreadsheet_desktop::single_instance::SingleInstancePayload;
 use rspreadsheet_desktop::webview_host::{
     BINARY_RECOVERY_SAVE_PATH, DialogLifecycleGuard, IPC_TOKEN_HEADER, ProtocolAssetCache,
-    UiAssetRoots, is_binary_recovery_save_uri, normalize_protocol_path,
+    UiAssetRoots, UiSource, is_binary_recovery_save_uri, normalize_protocol_path,
     validate_binary_recovery_request,
 };
 use rspreadsheet_model::{CellValue, StyleId, Workbook};
@@ -396,12 +396,12 @@ fn r2_24_10_protocol_asset_cache_normalizes_query_caps_bytes_skips_wasm_and_bypa
         BINARY_RECOVERY_SAVE_PATH
     );
 
-    // Dev mode (`repo_packages_dir: Some(_)`) disables cache automatically
-    let dev_roots = UiAssetRoots {
+    // Files read from the repository are never cached
+    let dev_ui = UiSource::Workspace(UiAssetRoots {
         ui_dir: PathBuf::from("ui"),
         repo_packages_dir: Some(PathBuf::from("packages")),
-    };
-    let dev_cache = ProtocolAssetCache::for_roots(&dev_roots);
+    });
+    let dev_cache = ProtocolAssetCache::for_source(&dev_ui);
     assert!(!dev_cache.is_enabled());
 
     let js_resp = Response::builder()

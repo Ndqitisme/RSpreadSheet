@@ -86,7 +86,7 @@ async fn lan_share_default_off_pin_auth_ws_collab_and_clean_atomic_shutdown() {
         xlsx_path: xlsx_path.clone(),
         initial_workbook: Some(wb.clone()),
         initial_formulas: Vec::new(),
-        static_dir: None,
+        static_assets: None,
         save_interval_secs: 0,
         room_timezone_offset_minutes: 0,
     };
@@ -104,7 +104,7 @@ async fn lan_share_default_off_pin_auth_ws_collab_and_clean_atomic_shutdown() {
         xlsx_path: xlsx_path.clone(),
         initial_workbook: Some(wb.clone()),
         initial_formulas: Vec::new(),
-        static_dir: None,
+        static_assets: None,
         save_interval_secs: 0,
         room_timezone_offset_minutes: 0,
     };

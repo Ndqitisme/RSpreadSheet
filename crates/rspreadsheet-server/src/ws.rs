@@ -50,7 +50,7 @@ use tungstenite::protocol::{CloseFrame, Message, Role, WebSocket, WebSocketConfi
 use crate::auth::{AuthDenial, AuthManager, EndpointScope, extract_http_credential};
 use crate::error::{ServerError, StorageError};
 use crate::room::{JoinedPeerSession, OpDeltaReject, RoomHandle, RoomManager, unix_now_ms};
-use crate::static_files::{StaticDirServer, contains_raw_traversal_pattern, security_headers};
+use crate::static_files::{StaticFiles, contains_raw_traversal_pattern, security_headers};
 use crate::storage::validate_room_id;
 
 /// Minimum interval between processed `PRESENCE_UPDATE` frames (`50 ms` = max `20 packets/s/client`).
@@ -138,7 +138,7 @@ impl RateLimitConfig {
 pub(crate) struct AppState {
     pub auth: Arc<AuthManager>,
     pub rooms: Arc<RoomManager>,
-    pub static_server: Option<Arc<StaticDirServer>>,
+    pub static_files: Option<StaticFiles>,
     pub rate_limits: RateLimitConfig,
     pub allowed_origins: Arc<Vec<AllowedOrigin>>,
     pub ws_conn_semaphore: Arc<Semaphore>,
@@ -378,8 +378,8 @@ async fn handle_fallback(
     State(state): State<AppState>,
     OriginalUri(orig_uri): OriginalUri,
 ) -> Response {
-    if let Some(ref static_srv) = state.static_server {
-        return static_srv.serve_request(orig_uri.path()).await;
+    if let Some(ref files) = state.static_files {
+        return files.serve_request(orig_uri.path()).await;
     }
     json_error_response(
         StatusCode::NOT_FOUND,

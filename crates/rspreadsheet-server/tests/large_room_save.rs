@@ -212,6 +212,7 @@ async fn run_large_room_autosave_and_joiner_acceptance(
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 1,
         allowed_origins: Vec::new(),
@@ -368,6 +369,7 @@ async fn test_bug3_forced_snapshot_limit_failure_still_saves_xlsx_cleanly()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 1,
         allowed_origins: Vec::new(),
@@ -460,6 +462,7 @@ async fn test_bug3_xlsx_save_failure_notifies_all_connected_peers_in_room()
             ..RoomManagerConfig::default()
         },
         static_dir: None,
+        static_assets: None,
         rate_limits: RateLimitConfig::default(),
         save_interval_secs: 0,
         allowed_origins: Vec::new(),

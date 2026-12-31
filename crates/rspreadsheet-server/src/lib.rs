@@ -46,7 +46,8 @@ pub use room::{
     FixedRoomConfig, JoinedPeerSession, MAX_DISPLAY_NAME_BYTES, OpDeltaReject, RoomHandle,
     RoomInfoSnapshot, RoomManager, RoomManagerConfig, sanitize_display_name, unix_now_ms,
 };
-pub use static_files::StaticDirServer;
+pub use static_files::{StaticAssetLookup, StaticDirServer};
+use static_files::StaticFiles;
 pub use storage::{
     AtomicSaveReport, DEFAULT_MAX_DATA_DIR_BYTES, DEFAULT_MAX_WAL_FILE_BYTES,
     DEFAULT_MAX_WAL_SNAPSHOT_BYTES, DEFAULT_MAX_XLSX_FILE_BYTES, MAX_ROOM_ID_LEN, RSWAL_MAGIC,
@@ -202,6 +203,8 @@ pub struct ServerConfig {
     pub rooms: RoomManagerConfig,
     /// Optional local directory containing built web UI assets (`--static-dir`).
     pub static_dir: Option<PathBuf>,
+    /// Web UI assets held in memory, used when `static_dir` is not set.
+    pub static_assets: Option<StaticAssetLookup>,
     /// Per-connection WebSocket traffic limits (`PRESENCE_UPDATE` <= 20/s, `OP_DELTA` bucket).
     pub rate_limits: RateLimitConfig,
     /// Periodic background `.xlsx` atomic save interval in seconds (`0` = save on shutdown/manual only).
@@ -219,6 +222,7 @@ impl Default for ServerConfig {
             auth: AuthConfig::default(),
             rooms: RoomManagerConfig::default(),
             static_dir: None,
+            static_assets: None,
             rate_limits: RateLimitConfig::default(),
             save_interval_secs: DEFAULT_SAVE_INTERVAL_SECS,
             allowed_origins: Vec::new(),
@@ -293,11 +297,14 @@ impl CollabServer {
         let local_addr = listener.local_addr()?;
 
         let sanitized_limits = config.rate_limits.sanitized();
+        let static_files = static_server
+            .map(StaticFiles::Dir)
+            .or(config.static_assets.map(StaticFiles::Memory));
         let ws_tasks = TaskTracker::new();
         let app_state = ws::AppState {
             auth: Arc::clone(&auth),
             rooms: Arc::clone(&rooms),
-            static_server,
+            static_files,
             rate_limits: sanitized_limits,
             allowed_origins,
             ws_conn_semaphore: Arc::new(Semaphore::new(sanitized_limits.max_ws_connections)),

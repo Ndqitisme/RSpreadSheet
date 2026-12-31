@@ -1097,13 +1097,13 @@ fn r3_43_inno_setup_default_stage_dir_points_to_repo_target_release() {
 
     assert!(
         iss_src.contains(
-            r#"#define StageDir "..\..\..\target\release\dist-portable\RSpreadsheet-Portable""#
+            r#"#define StageDir "..\..\..\target\release\dist-portable""#
         ),
-        "windows-inno.iss default StageDir must walk 3 levels up to repo target\\release\\dist-portable\\RSpreadsheet-Portable"
+        "windows-inno.iss default StageDir must walk 3 levels up to repo target\\release\\dist-portable"
     );
     assert!(
         !iss_src.contains(
-            r#"#define StageDir "..\..\target\release\dist-portable\RSpreadsheet-Portable""#
+            r#"#define StageDir "..\..\target\release\dist-portable""#
         ),
         "broken 2-level StageDir path must be removed"
     );

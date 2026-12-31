@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, Method, Response, StatusCode, header};
+use rspreadsheet_server::StaticAssetLookup;
 use serde_json::json;
 use tao::dpi::{LogicalSize, Size};
 use tao::event::{Event, StartCause, WindowEvent};
@@ -30,6 +31,7 @@ use crate::document_manager::{
     prepare_file_for_open_hydrated, prepare_lan_reload_from_disk, resolve_default_app_data_dir,
     same_file_path,
 };
+use crate::embedded_ui;
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
     document_error_code_and_details,
@@ -163,37 +165,59 @@ pub const MAX_CACHEABLE_ASSET_BYTES: usize = 512 * 1024;
 /// Hard upper bound on total bytes stored across all entries in [`ProtocolAssetCache`] (`4 MiB`).
 pub const MAX_TOTAL_PROTOCOL_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Resolved filesystem roots for serving `/index.html`, `/desktop.css`, `/desktop-bridge.js`,
-/// and `/assets/{theme,plugin-sdk,collab,core,wasm,wasm-xls}/...` in both Portable/Installed and Dev layouts.
+/// Where the user interface comes from.
+#[derive(Clone, Debug)]
+pub enum UiSource {
+    /// Compiled into this executable (release builds).
+    Embedded,
+    /// Read from the repository (debug builds and tests).
+    Workspace(UiAssetRoots),
+}
+
+impl UiSource {
+    pub fn discover() -> Result<Self, String> {
+        if embedded_ui::is_available() {
+            Ok(Self::Embedded)
+        } else {
+            UiAssetRoots::discover().map(Self::Workspace)
+        }
+    }
+
+    /// Text for `--check-env`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Embedded => "embedded".to_string(),
+            Self::Workspace(roots) => roots.ui_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn read(&self, segments: &[&str]) -> Option<Vec<u8>> {
+        match self {
+            Self::Embedded => embedded_ui::read(&segments.join("/")),
+            Self::Workspace(roots) => fs::read(resolve_target_file(roots, segments)?).ok(),
+        }
+    }
+}
+
+/// Directories of the repository that hold `/index.html`, `/desktop.css`, `/desktop-bridge.js`,
+/// and `/assets/{theme,plugin-sdk,collab,core,wasm,wasm-xls}/...`.
 #[derive(Clone, Debug)]
 pub struct UiAssetRoots {
-    /// Directory containing `index.html`, `desktop.css`, `desktop-bridge.js` (and `assets/*` when packaged).
+    /// Directory containing `index.html`, `desktop.css`, `desktop-bridge.js`.
     pub ui_dir: PathBuf,
     /// Optional monorepo `packages/` root used in local `cargo run` / `cargo test` dev mode.
     pub repo_packages_dir: Option<PathBuf>,
 }
 
 impl UiAssetRoots {
-    /// Automatically discovers the UI assets directory relative to `current_exe()` (Portable / Installed),
-    /// runtime relative workspace paths, or (in debug builds only) `CARGO_MANIFEST_DIR`.
+    /// Finds the UI directory of the repository through `CARGO_MANIFEST_DIR` (debug builds only) or
+    /// relative to the working directory and `current_exe()`.
     pub fn discover() -> Result<Self, String> {
         let exe_dir_opt = env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
 
-        // 1. Packaged Portable / Installed layout (`<exe_dir>/ui/index.html`)
-        if let Some(ref exe_dir) = exe_dir_opt {
-            let packaged_ui = exe_dir.join("ui");
-            if packaged_ui.join("index.html").is_file() {
-                let repo_pkgs = find_repo_packages_ancestor(exe_dir);
-                return Ok(Self {
-                    ui_dir: packaged_ui,
-                    repo_packages_dir: repo_pkgs,
-                });
-            }
-        }
-
-        // 2. Debug-only compile-time workspace fallback (strictly compiled OUT of `--release` binaries so
+        // 1. Debug-only compile-time workspace fallback (strictly compiled OUT of `--release` binaries so
         // zero developer machine paths ever leak into `rspreadsheet.exe`!).
         #[cfg(debug_assertions)]
         {
@@ -208,7 +232,7 @@ impl UiAssetRoots {
             }
         }
 
-        // 3. Zero-hardcoded-path runtime relative discovery (supports `cargo test --release` & local workspace runs)
+        // 2. Zero-hardcoded-path runtime relative discovery (supports `cargo test --release` & local workspace runs)
         let mut search_bases: Vec<PathBuf> = Vec::with_capacity(8);
         if let Ok(cwd) = env::current_dir() {
             search_bases.push(cwd);
@@ -233,23 +257,7 @@ impl UiAssetRoots {
             }
         }
 
-        let expected = exe_dir_opt
-            .map(|d| d.join("ui").join("index.html"))
-            .unwrap_or_else(|| PathBuf::from("ui/index.html"));
-        Err(format!(
-            "Không tìm thấy thư mục tài nguyên giao diện tại {:?}. Giữ thư mục 'ui/' nằm cạnh rspreadsheet.exe.",
-            expected
-        ))
-    }
-
-    /// Returns a self-contained static directory suitable for `CollabServer` (`--static-dir`) when
-    /// `ui_dir/assets/core/index.js` exists (Portable / Installed layout).
-    pub fn packaged_static_dir(&self) -> Option<PathBuf> {
-        if self.ui_dir.join("assets").join("core").join("index.js").is_file() {
-            Some(self.ui_dir.clone())
-        } else {
-            None
-        }
+        Err("Tệp rspreadsheet.exe này không chứa giao diện ứng dụng. Tải lại bản phát hành để sử dụng.".to_string())
     }
 }
 
@@ -601,7 +609,7 @@ pub fn build_binary_stage_payload_http_response(
 /// Pure, headless-testable HTTP responder for `rspreadsheet://localhost/<path>` requests.
 /// Enforces strict path-traversal protection (`..`, `%2e%2e`, `\`, NUL, drive prefixes) and exact MIME types.
 pub fn resolve_custom_protocol_asset(
-    roots: &UiAssetRoots,
+    ui: &UiSource,
     raw_uri: &str,
 ) -> Response<Vec<u8>> {
     let raw_path = normalize_protocol_path(raw_uri);
@@ -653,28 +661,20 @@ pub fn resolve_custom_protocol_asset(
         clean_segments
     };
 
-    // Map either into `<ui_dir>/<rel>` OR (in dev workspace mode) `/assets/<pkg>/<rest>` -> `<repo>/packages/<pkg>/dist/<rest>`
-    let candidate_file = resolve_target_file(roots, &rel_segments);
-    let Some(file_path) = candidate_file else {
+    let Some(bytes) = ui.read(&rel_segments) else {
         return build_http_response(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             b"Asset not found.".to_vec(),
         );
     };
-
-    match fs::read(&file_path) {
-        Ok(bytes) => {
-            let mime = mime_for_path(&file_path);
-            let cache_ctrl = cache_control_for_path(&file_path);
-            build_http_response_with_cache(StatusCode::OK, mime, cache_ctrl, bytes)
-        }
-        Err(_) => build_http_response(
-            StatusCode::NOT_FOUND,
-            "text/plain; charset=utf-8",
-            b"Asset unreadable.".to_vec(),
-        ),
-    }
+    let name = Path::new(rel_segments[rel_segments.len() - 1]);
+    build_http_response_with_cache(
+        StatusCode::OK,
+        mime_for_path(name),
+        cache_control_for_path(name),
+        bytes,
+    )
 }
 
 /// Shared immutable asset entry stored in [`ProtocolAssetCache`] using `Arc<[u8]>` so cache
@@ -714,7 +714,7 @@ struct ProtocolAssetCacheInner {
 /// served over `rspreadsheet://localhost/`:
 /// - Keyed by normalized path stripped of `?query` / `#hash` (preventing query-string cache-busting leaks).
 /// - Stores `Arc<[u8]>` with a hard per-asset & total-bytes cap (skipping multi-MB `.wasm` already cached by WebView2 HTTP cache).
-/// - Disabled automatically in dev workspace mode (`roots.repo_packages_dir.is_some()`) so rebuilds never serve stale assets.
+/// - Disabled when the files come from the repository, so rebuilds never serve stale assets.
 #[derive(Clone)]
 pub struct ProtocolAssetCache {
     enabled: bool,
@@ -724,10 +724,10 @@ pub struct ProtocolAssetCache {
 }
 
 impl ProtocolAssetCache {
-    /// Creates a cache configured from discovered [`UiAssetRoots`] (bypassed automatically in dev mode).
-    pub fn for_roots(roots: &UiAssetRoots) -> Self {
+    /// Creates a cache for `ui`, disabled when it is read from the repository.
+    pub fn for_source(ui: &UiSource) -> Self {
         Self::with_limits(
-            roots.repo_packages_dir.is_none(),
+            matches!(ui, UiSource::Embedded),
             MAX_CACHEABLE_ASSET_BYTES,
             MAX_TOTAL_PROTOCOL_CACHE_BYTES,
         )
@@ -1533,12 +1533,15 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         };
 
     let app_data_dir = resolve_default_app_data_dir().map_err(|e| e.to_string())?;
-    let asset_roots = UiAssetRoots::discover()?;
-    let static_ui_dir = asset_roots.packaged_static_dir();
+    let ui_source = UiSource::discover()?;
+    let lan_ui: Option<StaticAssetLookup> = match ui_source {
+        UiSource::Embedded => Some(embedded_ui::read),
+        UiSource::Workspace(_) => None,
+    };
     let use_shared_buffer = cfg!(windows);
 
     let mut router =
-        IpcRouter::new(&app_data_dir, static_ui_dir, use_shared_buffer).map_err(|e| e.to_string())?;
+        IpcRouter::new(&app_data_dir, lan_ui, use_shared_buffer).map_err(|e| e.to_string())?;
     router.async_file_open = true;
 
     // Cold launch without CLI files starts in 0-tab Start Screen mode (`0` blank tabs and `0` WASM
@@ -1610,8 +1613,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
     let protocol_proxy = proxy.clone();
-    let protocol_roots = asset_roots.clone();
-    let protocol_cache = ProtocolAssetCache::for_roots(&asset_roots);
+    let protocol_cache = ProtocolAssetCache::for_source(&ui_source);
     let protocol_ipc_token = router.ipc_token().to_string();
     let protocol_rt = router.tokio_handle();
 
@@ -1699,10 +1701,10 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
                     responder.respond(cached.into_http_response());
                     return;
                 }
-                let roots = protocol_roots.clone();
+                let ui = ui_source.clone();
                 let cache = protocol_cache.clone();
                 protocol_rt.spawn_blocking(move || {
-                    let resp = resolve_custom_protocol_asset(&roots, &uri_str);
+                    let resp = resolve_custom_protocol_asset(&ui, &uri_str);
                     cache.insert_if_cacheable(&uri_str, &resp);
                     responder.respond(resp);
                 });
