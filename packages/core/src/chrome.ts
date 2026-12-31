@@ -2270,6 +2270,7 @@ export function buildSpreadsheetShadowCss(): string {
   height: 28px;
   padding: 0 12px 0 10px;
   gap: 6px;
+  white-space: nowrap;
   background: var(--rs-accent-strong);
   color: var(--rs-on-accent);
 }
@@ -2584,6 +2585,23 @@ export function buildSpreadsheetShadowCss(): string {
   gap: 4px;
 }
 
+.rs-toolbar[data-ribbon-tight="true"] :is(.rs-ribbon-group, .rs-rb-row) {
+  gap: 2px;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-rb-sep {
+  min-width: 7px;
+  flex-basis: 7px;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-grid {
+  gap: 2px;
+}
+
+.rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-grid > .rs-btn.rs-rb-menu-pill {
+  padding: 0 4px;
+}
+
 .rs-toolbar[data-ribbon-tight="true"] .rs-rb-menu-pill-chev {
   display: none;
 }
@@ -2609,6 +2627,25 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-toolbar[data-ribbon-density="compact"] .rs-qat-secondary {
+  display: none;
+}
+
+/* Under 1080px the tabs stand closer and Share is an icon, on every tab alike. */
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-tab {
+  padding: 0 10px;
+}
+
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-tab::after {
+  left: 10px;
+  right: 10px;
+}
+
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-share {
+  width: 32px;
+  padding: 0;
+}
+
+.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-share > span {
   display: none;
 }
 
@@ -2658,8 +2695,8 @@ export function buildSpreadsheetShadowCss(): string {
   height: 32px;
 }
 
-/* No room for the word beside the other buttons; the File menu still names it. */
-.rs-toolbar[data-ribbon-density="compact"] .rs-ribbon-share {
+/* The File menu still has it. */
+.rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-share {
   display: none;
 }
 
