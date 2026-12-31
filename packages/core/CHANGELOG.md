@@ -6,6 +6,7 @@
 
 - LAN Share is hidden by default. Turn it on with `isShareLan: true` in `RSpreadsheetEditor.init`, the `isShareLan` prop of `<RSpreadsheet />`, or the `is-share-lan` attribute of `<r-spreadsheet>`; the Ribbon button and the File menu entry then appear, also together with `hide-app-actions`. The single-`<script>` editor now includes the LAN client, loaded only when the user connects.
 - Files of up to 512 MiB open, four times the previous limit of 128 MiB. Loading grows the WebAssembly memory in larger steps, and cells and strings written with a namespace prefix, as the Open XML SDK writes them, take the fast path: a 361 MiB workbook of 951,774 rows loads about three times faster.
+- Redo of an added or duplicated sheet opens that sheet again.
 - Save, Export XLSX and Export CSV download the file when the page does not handle `rs-export`. A page that saves the file itself calls `preventDefault()` on the event, or uses `onExport` in React.
 - The examples in the number format list match what the cell shows, in all 32 languages. Hide Sheet, Clear Column Filter and Ungroup are disabled when there is nothing to act on. Menus and dialogs scrolled past their end no longer move the page.
 - Updated dependencies

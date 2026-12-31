@@ -17,6 +17,7 @@ import {
   getChromeMessages,
   isOle2MagicBytes,
   isZipMagicBytes,
+  loadLocalePack,
   normalizeSupportedLocale,
   normalizeUnsupportedContentReport,
   resolveInitialLocale,
@@ -32,6 +33,11 @@ import {
   lazyConvertXlsToXlsx,
   resetEditorWasmRuntime,
 } from './editor-wasm-loader.js';
+import {
+  editorErrorMessage,
+  editorReasonMessage,
+  type EditorErrorReason,
+} from './error-messages.js';
 import type {
   EditorError,
   EditorErrorCode,
@@ -159,161 +165,18 @@ function isUnsupportedBinaryFormat(bytes: Uint8Array): boolean {
   return false;
 }
 
-function localizedErrorMessage(code: EditorErrorCode, locale: SupportedLocaleId, rawMsg?: string): string {
-  const isVi = locale === 'vi-VN';
-  const isZh = locale === 'zh-CN';
-  switch (code) {
-    case 'EMPTY_FILE':
-      return isZh
-        ? '文件为空，无法打开。'
-        : isVi
-          ? 'Tệp trống, không thể mở.'
-          : 'The file is empty and cannot be opened.';
-    case 'ENCRYPTED_FILE':
-      return isZh
-        ? '文件受密码保护或已加密，请先取消密码保护后再打开。'
-        : isVi
-          ? 'Tệp có mật khẩu bảo vệ hoặc đã mã hóa. Gỡ mật khẩu trước khi mở lại.'
-          : 'This file is password-protected or encrypted. Remove password protection and reopen.';
-    case 'FILE_TOO_LARGE':
-      return isZh
-        ? '文件过大，超出最大限制 512 MiB。请将工作簿拆分为较小的文件，或删除未使用的工作表/行后重新打开。'
-        : isVi
-          ? 'Tệp quá lớn, vượt giới hạn tối đa 512 MiB. Tách bảng tính thành các tệp nhỏ hơn hoặc xóa bớt trang tính/dòng không dùng, sau đó mở lại.'
-          : 'File is too large, exceeding the 512 MiB maximum limit. Split the workbook into smaller files or remove unused sheets/rows and reopen.';
-    case 'BUDGET_EXCEEDED':
-      return isZh
-        ? '文件解压后的数据超出安全上限，请拆分工作簿或删除未使用的工作表/空行后重新打开。'
-        : isVi
-          ? 'Dữ liệu giải nén của tệp vượt giới hạn an toàn. Tách bảng tính hoặc xóa bớt trang tính/dòng trống, sau đó mở lại.'
-          : 'Unpacked workbook data exceeds the safe limit. Split the workbook or remove unused sheets/rows and reopen.';
-    case 'CORRUPT_ZIP':
-      return isZh
-        ? '文件已损坏或不是有效的 Excel 工作簿。'
-        : isVi
-          ? 'Tệp bị hỏng hoặc không phải tệp Excel hợp lệ.'
-          : 'The file is corrupted or not a valid Excel workbook.';
-    case 'UNSUPPORTED_FORMAT':
-      return isZh
-        ? '不支持的文件格式，请使用 .xlsx、.xls 或 .csv 文件。'
-        : isVi
-          ? 'Định dạng tệp không được hỗ trợ. Sử dụng tệp .xlsx, .xls hoặc .csv.'
-          : 'Unsupported file format. Please use an .xlsx, .xls, or .csv file.';
-    case 'WASM_TRAPPED':
-      return isZh
-        ? '计算引擎发生异常并已自动重置，请重试打开文件。'
-        : isVi
-          ? 'Lõi tính toán gặp sự cố và đã tự động đặt lại. Thử mở lại tệp.'
-          : 'The spreadsheet engine encountered an internal error and was reset. Please try opening the file again.';
-    case 'WASM_LOAD_FAILED':
-      return isZh
-        ? '无法加载表格计算引擎（.wasm），请检查静态资源路径与服务器 MIME 配置。'
-        : isVi
-          ? 'Không tải được lõi tính toán bảng tính (.wasm). Kiểm tra đường dẫn tệp tĩnh và cấu hình MIME máy chủ.'
-          : 'Failed to load the spreadsheet engine (.wasm). Check static asset paths and server MIME configuration.';
-    case 'FETCH_FAILED':
-      return isZh
-        ? '无法下载工作簿文件，请检查网络连接或文件地址。'
-        : isVi
-          ? 'Không tải được tệp bảng tính. Kiểm tra kết nối mạng hoặc đường dẫn tệp.'
-          : 'Failed to download the workbook file. Check network connectivity or URL.';
-    case 'SAVE_CANCELLED':
-      return isZh ? '已取消保存。' : isVi ? 'Đã hủy lưu tệp.' : 'Save cancelled.';
-    case 'SAVE_FAILED': {
-      const lower = (rawMsg ?? '').toLowerCase();
-      if (lower.includes('destroyed')) {
-        return isZh
-          ? '编辑器实例已销毁，无法保存。'
-          : isVi
-            ? 'Phiên trình chỉnh sửa đã đóng, không thể lưu tệp.'
-            : 'Editor instance has been destroyed and cannot save.';
-      }
-      if (lower.includes('still in progress')) {
-        return isZh
-          ? '工作簿仍在加载中，请等待加载完成后再保存。'
-          : isVi
-            ? 'Bảng tính đang được nạp, chờ nạp xong rồi lưu lại.'
-            : 'Workbook load is still in progress. Wait for loading to finish before saving.';
-      }
-      if (lower.includes('no workbook')) {
-        return isZh
-          ? '尚未加载任何工作簿，无法保存。'
-          : isVi
-            ? 'Chưa có bảng tính nào được mở để lưu.'
-            : 'No workbook has been loaded.';
-      }
-      if (lower.includes('changed while save confirmation')) {
-        return isZh
-          ? '保存确认期间工作簿已变更，请重新保存。'
-          : isVi
-            ? 'Bảng tính đã thay đổi trong lúc chờ xác nhận lưu; lưu lại.'
-            : 'Workbook changed while save confirmation was open. Please save again.';
-      }
-      if (lower.includes('invalid active cell') || lower.includes('uncommitted edit')) {
-        return isZh
-          ? '当前编辑的单元格公式无效或未通过数据验证，请修正后再保存。'
-          : isVi
-            ? 'Ô đang sửa chứa công thức lỗi cú pháp hoặc không đạt kiểm tra dữ liệu. Sửa ô đang gõ trước khi lưu.'
-            : 'Cannot save while the active cell edit has a formula error or fails data validation. Fix the cell edit before saving.';
-      }
-      return isZh
-        ? '保存工作簿失败，请重试。'
-        : isVi
-          ? 'Không lưu được tệp bảng tính. Thử lại sau.'
-          : 'Failed to save the workbook. Please try again.';
-    }
-    case 'INVALID_SOURCE':
-      return isZh
-        ? '不支持的工作簿数据来源类型，请传入文件、字节数组或有效地址。'
-        : isVi
-          ? 'Nguồn dữ liệu bảng tính không hợp lệ. Truyền tệp, mảng byte hoặc đường dẫn hợp lệ.'
-          : 'Unsupported workbook source type. Provide a file, byte array, or valid URL.';
-    case 'XLS_CONVERSION_FAILED':
-      return isZh
-        ? '无法转换旧版 .xls 文件，请确认文件完整且 .xls 转换模块可用。'
-        : isVi
-          ? 'Không chuyển đổi được tệp .xls cổ điển. Kiểm tra tệp nguồn và mô-đun tải lười .xls.'
-          : 'Failed to convert legacy .xls workbook. Verify the file and lazy .xls converter.';
-    case 'EDITOR_ERROR': {
-      const lower = (rawMsg ?? '').toLowerCase();
-      if (lower.includes('destroyed')) {
-        return isZh
-          ? '编辑器实例已销毁，无法执行操作。'
-          : isVi
-            ? 'Phiên trình chỉnh sửa đã đóng, không thể thực hiện thao tác.'
-            : 'Editor instance has been destroyed.';
-      }
-      return isZh
-        ? '表格操作失败。'
-        : isVi
-          ? 'Không thực hiện được thao tác bảng tính.'
-          : rawMsg && rawMsg.trim().length > 0
-            ? rawMsg
-            : 'Spreadsheet operation failed.';
-    }
-    default:
-      return isZh
-        ? '表格操作失败。'
-        : isVi
-          ? 'Không thực hiện được thao tác bảng tính.'
-          : rawMsg && rawMsg.trim().length > 0
-            ? rawMsg
-            : 'Spreadsheet operation failed.';
-  }
-}
-
 function classifyError(err: unknown, locale: SupportedLocaleId): EditorError {
   if (isWasmTrapError(err)) {
     return {
       code: 'WASM_TRAPPED',
-      message: localizedErrorMessage('WASM_TRAPPED', locale),
+      message: editorErrorMessage('WASM_TRAPPED', locale),
       cause: err instanceof CodedEditorError ? (err.cause ?? err) : err,
     };
   }
   if (err instanceof CodedEditorError) {
     return {
       code: err.code,
-      message: localizedErrorMessage(err.code, locale, err.message),
+      message: editorErrorMessage(err.code, locale, err.message),
       cause: err.cause ?? err,
     };
   }
@@ -341,7 +204,7 @@ function classifyError(err: unknown, locale: SupportedLocaleId): EditorError {
 
   return {
     code,
-    message: localizedErrorMessage(code, locale, rawMsg),
+    message: editorErrorMessage(code, locale, rawMsg),
     cause: err,
   };
 }
@@ -640,12 +503,12 @@ export function init(
     el.resizeViewport?.();
   };
 
-  const localizedCodedError = (code: EditorErrorCode, reason?: string): CodedEditorError =>
-    new CodedEditorError(code, localizedErrorMessage(code, locale, reason));
+  const refusal = (code: EditorErrorCode, reason: EditorErrorReason): CodedEditorError =>
+    new CodedEditorError(code, editorReasonMessage(reason, locale));
 
   const load = async (source: EditorSource): Promise<void> => {
     if (destroyed) {
-      throw localizedCodedError('EDITOR_ERROR', 'Editor instance has been destroyed.');
+      throw refusal('EDITOR_ERROR', 'DESTROYED');
     }
     const gen = ++loadGeneration;
     activeLoadGen = gen;
@@ -679,6 +542,7 @@ export function init(
       if (isWasmTrapError(err)) {
         resetEditorWasmRuntime();
       }
+      await loadLocalePack(locale);
       const editorErr = classifyError(err, locale);
       if (!destroyed && gen === loadGeneration) {
         el.showErrorMessage?.(editorErr.message);
@@ -783,6 +647,7 @@ export function init(
       if (isWasmTrapError(err)) {
         resetEditorWasmRuntime();
       }
+      await loadLocalePack(locale);
       const editorErr = classifyError(err, locale);
       emit('error', editorErr);
       throw new CodedEditorError('SAVE_FAILED', editorErr.message, err);
@@ -797,19 +662,19 @@ export function init(
 
   const commitActiveEditOrThrow = (): void => {
     if (!el.commitActiveEdit({ keepEditing: true })) {
-      throw localizedCodedError('SAVE_FAILED', 'Invalid active cell edit.');
+      throw refusal('SAVE_FAILED', 'INVALID_ACTIVE_CELL');
     }
   };
 
   const saveBytes = async (saveOptions?: EditorSaveOptions): Promise<Uint8Array> => {
     if (destroyed) {
-      throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+      throw refusal('SAVE_FAILED', 'DESTROYED');
     }
     if (activeLoadGen !== null) {
-      throw localizedCodedError('SAVE_FAILED', 'Workbook load is still in progress.');
+      throw refusal('SAVE_FAILED', 'LOAD_IN_PROGRESS');
     }
     if (!hasLoadedWorkbook) {
-      throw localizedCodedError('SAVE_FAILED', 'No workbook has been loaded.');
+      throw refusal('SAVE_FAILED', 'NO_WORKBOOK');
     }
     commitActiveEditOrThrow();
     const saveLoadGen = loadGeneration;
@@ -818,29 +683,29 @@ export function init(
       if (report.hasUnsupported) {
         const choice = await confirmSaveWithWarning(report);
         if (destroyed) {
-          throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+          throw refusal('SAVE_FAILED', 'DESTROYED');
         }
         if (saveLoadGen !== loadGeneration || activeLoadGen !== null || !hasLoadedWorkbook) {
-          throw localizedCodedError('SAVE_FAILED', 'Workbook changed while save confirmation was open.');
+          throw refusal('SAVE_FAILED', 'CHANGED_DURING_CONFIRMATION');
         }
         if (choice === 'save-as') {
           if (typeof options.onSaveAs === 'function') {
             commitActiveEditOrThrow();
             const bytes = await exportXlsxBytesRaw();
             if (destroyed) {
-              throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+              throw refusal('SAVE_FAILED', 'DESTROYED');
             }
             await options.onSaveAs(toXlsxBlob(bytes), report);
           }
           throw new SaveCancelledError(
-            localizedErrorMessage('SAVE_CANCELLED', locale),
+            editorErrorMessage('SAVE_CANCELLED', locale),
             report,
             'save-as',
           );
         }
         if (choice !== 'continue') {
           throw new SaveCancelledError(
-            localizedErrorMessage('SAVE_CANCELLED', locale),
+            editorErrorMessage('SAVE_CANCELLED', locale),
             report,
             'cancel',
           );
@@ -848,7 +713,7 @@ export function init(
       }
     }
     if (destroyed) {
-      throw localizedCodedError('SAVE_FAILED', 'Editor instance has been destroyed.');
+      throw refusal('SAVE_FAILED', 'DESTROYED');
     }
     commitActiveEditOrThrow();
     return exportXlsxBytesRaw();

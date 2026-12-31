@@ -136,7 +136,6 @@ export interface ChromeMessages {
   readonly statusCount: string;
   readonly statusNumericCount: string;
   readonly statusSum: string;
-  readonly statusAvg: string;
   readonly statusAvgShort: string;
   readonly statusMin: string;
   readonly statusMax: string;
@@ -522,7 +521,6 @@ export const VI_VN_MESSAGES: ChromeMessages = Object.freeze({
   statusCount: 'Đếm',
   statusNumericCount: 'Đếm số',
   statusSum: 'Tổng',
-  statusAvg: 'Trung bình',
   statusAvgShort: 'TB',
   statusMin: 'Min',
   statusMax: 'Max',
@@ -944,7 +942,6 @@ export const EN_US_MESSAGES: ChromeMessages = Object.freeze({
   statusCount: 'Count',
   statusNumericCount: 'Count numbers',
   statusSum: 'Sum',
-  statusAvg: 'Average',
   statusAvgShort: 'Avg',
   statusMin: 'Min',
   statusMax: 'Max',
@@ -1367,7 +1364,6 @@ export const ZH_CN_MESSAGES: ChromeMessages = Object.freeze({
   statusCount: '计数',
   statusNumericCount: '数值计数',
   statusSum: '求和',
-  statusAvg: '平均值',
   statusAvgShort: '平均值',
   statusMin: '最小值',
   statusMax: '最大值',

@@ -20,6 +20,8 @@ import {
 } from '../dist/index.js';
 import { readGitVersionInfo } from '../../../scripts/build-embed.mjs';
 
+import { loadLocalePack, SUPPORTED_LOCALES } from '../../core/dist/index.js';
+
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '..', '..', '..');
 const WASM_PKG_DIR = path.join(REPO_ROOT, 'packages', 'wasm', 'dist', 'pkg');
@@ -1059,7 +1061,9 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       for (const [loc, expectRe] of [
         ['vi-VN', /Chưa có bảng tính|không hợp lệ|đã đóng/i],
         ['zh-CN', /[\u4E00-\u9FFF]/],
+        ['de-DE', /Arbeitsmappe|geschlossen/],
       ]) {
+        await loadLocalePack(loc);
         const hostLoc = dom.createHost();
         const edLoc = init(hostLoc, { locale: loc, theme: 'light', wasmUrl: rawWasm });
         await assert.rejects(
@@ -1194,4 +1198,18 @@ describe('@rspreadsheet/embed — RSpreadsheetEditor API, multi-instance, lazy .
       );
     }
   });
+});
+
+test('every editor error message is translated in every locale', async () => {
+  const source = fs.readFileSync(path.join(THIS_DIR, '..', 'src', 'error-messages.ts'), 'utf8');
+  const english = [...source.matchAll(/^    en: '(.+)',\r?$/gm)].map((m) => m[1]);
+  assert.equal(english.length, 19);
+  const packs = SUPPORTED_LOCALES.map((l) => l.code).filter((code) => !['vi-VN', 'en-US', 'zh-CN'].includes(code));
+  assert.equal(packs.length, 29);
+  for (const code of packs) {
+    const { features } = await loadLocalePack(code);
+    for (const text of english) {
+      assert.ok(features[text] && features[text] !== text, `${code}: ${text}`);
+    }
+  }
 });

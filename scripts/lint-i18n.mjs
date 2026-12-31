@@ -260,7 +260,8 @@ function checkUnusedChromeKeys(rootDir, chromeKeys, chromeRel, warnings) {
   });
   const haystack = combinedSources.join('\n');
   for (const [key, entry] of chromeKeys.entries()) {
-    if (!new RegExp(`(?:\\.${key}\\b|\\['${key}'\\]|\\["${key}"\\])`).test(haystack)) {
+    // `messages.key`, a key passed by name ('key'), or destructured from the messages.
+    if (!new RegExp(`(?:\\.${key}\\b|['"]${key}['"]|^\\s+${key},$)`, 'm').test(haystack)) {
       warnings.push({
         severity: 'warn',
         rule: 'I18N-UNUSED-KEY',
