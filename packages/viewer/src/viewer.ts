@@ -49,11 +49,13 @@ import {
   SCROLLBAR_REPEAT_INTERVAL_MS,
   computeViewerScrollbarLayout,
   hitTestViewerScrollbar,
+  type ViewerScrollbarHit,
   paintViewerFrame,
   type ViewerScrollAxis,
   type ViewerScrollbarLayout,
   type ViewerSelectionRect,
 } from './renderer-lite.js';
+import { bindTouchGestures } from '@rspreadsheet/theme';
 import { writeClipboardPayload, type ClipboardPayload } from './clipboard-http.js';
 
 const EXCEL_MAX_ROWS = 1_048_576;
@@ -112,6 +114,7 @@ const VIEWER_CSS = `
 .rsv-toast[data-open="true"]{display:block;animation:rsv-up .2s cubic-bezier(.2,.8,.2,1)}
 @keyframes rsv-in{from{opacity:0;transform:scale(.97)}}
 @keyframes rsv-up{from{opacity:0;transform:translate(-50%,6px)}}
+@media (pointer:coarse){.rsv-footer{height:46px}.rsv-btn{height:40px;min-width:40px}.rsv-tab{padding:0 14px;font-size:14px}.rsv-menu-item{min-height:44px;font-size:14px}.rsv-find{left:8px;right:8px}.rsv-find-input{flex:1 1 0;width:0;height:40px;font-size:16px}}
 @media (prefers-reduced-motion:reduce){.rsv-root *{animation-duration:1ms!important;transition-duration:1ms!important}}
 `;
 
@@ -1139,7 +1142,7 @@ export function mount(
     const ev = rawEv as PointerEvent;
     closeMenu();
     root.focus({ preventScroll: true });
-    if (!engine) return;
+    if (!engine || ev.pointerType === 'touch') return;
     const { xCss, yCss } = pointerToCss(ev);
     const sb = getScrollbarLayout();
     const sbHit = hitTestViewerScrollbar(sb, xCss, yCss);
@@ -1150,23 +1153,8 @@ export function mount(
       clearTrackRepeatTimers();
       if ((ev.button ?? 0) !== 0) return;
       if (sbHit.zone === 'thumb') {
-        const axis = sbHit.axis;
-        const al = sbHit.axisLayout;
-        const cur = axis === 'y' ? scrollY : scrollX;
-        thumbDragState = {
-          axis,
-          grabOffsetCss: sbHit.grabOffsetCss,
-          trackStartCss: al.trackStart,
-          trackLenCss: al.trackLen,
-          thumbLenCss: al.thumbLen,
-          maxScrollPx: al.maxScrollPx,
-          startPosCss: axis === 'y' ? yCss : xCss,
-          startedAtEnd: al.maxScrollPx > 0 && cur >= al.maxScrollPx - 0.5,
-        };
-        hoverScrollAxis = axis;
-        activeScrollAxis = axis;
+        grabThumb(sbHit, xCss, yCss);
         tryViewerOp(() => canvas.setPointerCapture?.(ev.pointerId));
-        scheduleRender();
         return;
       }
       if (sbHit.zone === 'track') {
@@ -1185,8 +1173,17 @@ export function mount(
       return;
     }
 
-    const pt = pointerToLogical(ev);
-    const hit = engine.hit_test(activeSheet, pt.x, pt.y, scrollX, scrollY, sb.gridLogicalW, sb.gridLogicalH);
+    if (pressCell(xCss, yCss, ev.button, ev.shiftKey) && ev.button === 0) {
+      dragging = true;
+      canvas.setPointerCapture?.(ev.pointerId);
+    }
+  });
+
+  /** Selects the cell, row or column at a point; `true` for a cell, from which a drag goes on selecting. */
+  function pressCell(xCss: number, yCss: number, button: number, extend: boolean): boolean {
+    if (!engine) return false;
+    const sb = getScrollbarLayout();
+    const hit = engine.hit_test(activeSheet, xCss / zoom, yCss / zoom, scrollX, scrollY, sb.gridLogicalW, sb.gridLogicalH);
     const kind = hit[0] ?? -1;
     const r = hit[1] ?? -1;
     const c = hit[2] ?? -1;
@@ -1194,24 +1191,21 @@ export function mount(
     if (kind === 0 && r >= 0 && c >= 0) {
       // Right-click inside existing selection keeps selection intact for Copy!
       if (
-        ev.button === 2 &&
+        button === 2 &&
         selection &&
         r >= selection.r1 &&
         r <= selection.r2 &&
         c >= selection.c1 &&
         c <= selection.c2
       ) {
-        return;
+        return true;
       }
-      if (ev.shiftKey && anchorCell) {
+      if (extend && anchorCell) {
         extendSelectionTo(r, c);
       } else {
         selectSingleCell(r, c);
       }
-      if (ev.button === 0) {
-        dragging = true;
-        canvas.setPointerCapture?.(ev.pointerId);
-      }
+      return true;
     } else if (kind === 1 && c >= 0) {
       activeCell = { row: 0, col: c };
       anchorCell = { row: 0, col: c };
@@ -1231,38 +1225,64 @@ export function mount(
       syncEngineSelection();
       scheduleRender();
     }
-  });
+    return false;
+  }
+
+  /** Takes hold of the thumb of a scrollbar, which `dragThumb` then moves. */
+  function grabThumb(sbHit: Extract<ViewerScrollbarHit, { zone: 'thumb' }>, xCss: number, yCss: number): void {
+    const axis = sbHit.axis;
+    const al = sbHit.axisLayout;
+    const cur = axis === 'y' ? scrollY : scrollX;
+    thumbDragState = {
+      axis,
+      grabOffsetCss: sbHit.grabOffsetCss,
+      trackStartCss: al.trackStart,
+      trackLenCss: al.trackLen,
+      thumbLenCss: al.thumbLen,
+      maxScrollPx: al.maxScrollPx,
+      startPosCss: axis === 'y' ? yCss : xCss,
+      startedAtEnd: al.maxScrollPx > 0 && cur >= al.maxScrollPx - 0.5,
+    };
+    hoverScrollAxis = axis;
+    activeScrollAxis = axis;
+    scheduleRender();
+  }
+
+  function dragThumb(xCss: number, yCss: number): void {
+    if (!thumbDragState) return;
+    const d = thumbDragState;
+    const posCss = d.axis === 'y' ? yCss : xCss;
+    if (d.startedAtEnd && posCss - d.startPosCss > 8) {
+      const grew =
+        d.axis === 'y'
+          ? tryExpandGrid(metrics.rowCount + 100, metrics.colCount)
+          : tryExpandGrid(metrics.rowCount, metrics.colCount + 10);
+      if (grew) {
+        const al2 = d.axis === 'y' ? getScrollbarLayout().vertical : getScrollbarLayout().horizontal;
+        d.maxScrollPx = al2.maxScrollPx;
+        d.trackStartCss = al2.trackStart;
+        d.trackLenCss = al2.trackLen;
+        d.thumbLenCss = al2.thumbLen;
+        d.grabOffsetCss = posCss - al2.thumbStart;
+        d.startPosCss = posCss;
+      }
+    }
+    const travel = Math.max(1, d.trackLenCss - d.thumbLenCss);
+    const ratio = Math.min(1, Math.max(0, (posCss - d.grabOffsetCss - d.trackStartCss) / travel));
+    if (d.axis === 'y') scrollY = ratio * d.maxScrollPx;
+    else scrollX = ratio * d.maxScrollPx;
+    clampScroll();
+    if (canvas.style) canvas.style.cursor = 'default';
+    scheduleRender();
+  }
 
   listen(canvas, 'pointermove', (rawEv) => {
     const ev = rawEv as PointerEvent;
-    if (!engine) return;
+    if (!engine || ev.pointerType === 'touch') return;
     const { xCss, yCss } = pointerToCss(ev);
 
     if (thumbDragState) {
-      const d = thumbDragState;
-      const posCss = d.axis === 'y' ? yCss : xCss;
-      if (d.startedAtEnd && posCss - d.startPosCss > 8) {
-        const grew =
-          d.axis === 'y'
-            ? tryExpandGrid(metrics.rowCount + 100, metrics.colCount)
-            : tryExpandGrid(metrics.rowCount, metrics.colCount + 10);
-        if (grew) {
-          const al2 = d.axis === 'y' ? getScrollbarLayout().vertical : getScrollbarLayout().horizontal;
-          d.maxScrollPx = al2.maxScrollPx;
-          d.trackStartCss = al2.trackStart;
-          d.trackLenCss = al2.trackLen;
-          d.thumbLenCss = al2.thumbLen;
-          d.grabOffsetCss = posCss - al2.thumbStart;
-          d.startPosCss = posCss;
-        }
-      }
-      const travel = Math.max(1, d.trackLenCss - d.thumbLenCss);
-      const ratio = Math.min(1, Math.max(0, (posCss - d.grabOffsetCss - d.trackStartCss) / travel));
-      if (d.axis === 'y') scrollY = ratio * d.maxScrollPx;
-      else scrollX = ratio * d.maxScrollPx;
-      clampScroll();
-      if (canvas.style) canvas.style.cursor = 'default';
-      scheduleRender();
+      dragThumb(xCss, yCss);
       return;
     }
 
@@ -1333,6 +1353,63 @@ export function mount(
     }
   });
 
+  /** Moves the sheet by CSS pixels, adding rows and columns past the last one; `false` at its edge. */
+  function scrollGridBy(dxCss: number, dyCss: number): boolean {
+    const [dx, dy] = [dxCss / zoom, dyCss / zoom];
+    let sb = getScrollbarLayout();
+    const pushRight = dx > 0 && scrollX + dx > sb.horizontal.maxScrollPx && metrics.colCount < EXCEL_MAX_COLS;
+    const pushBottom = dy > 0 && scrollY + dy > sb.vertical.maxScrollPx && metrics.rowCount < EXCEL_MAX_ROWS;
+    if (pushRight || pushBottom) {
+      const extraR = pushBottom
+        ? Math.max(40, Math.ceil((scrollY + dy - sb.vertical.maxScrollPx) / Math.max(1, metrics.defaultRowHeightPx)) + 20)
+        : 0;
+      const extraC = pushRight
+        ? Math.max(6, Math.ceil((scrollX + dx - sb.horizontal.maxScrollPx) / Math.max(1, metrics.defaultColWidthPx)) + 4)
+        : 0;
+      if (tryExpandGrid(metrics.rowCount + extraR, metrics.colCount + extraC)) {
+        sb = getScrollbarLayout();
+      }
+    }
+    const prevX = scrollX;
+    const prevY = scrollY;
+    scrollX = Math.max(0, Math.min(sb.horizontal.maxScrollPx, scrollX + dx));
+    scrollY = Math.max(0, Math.min(sb.vertical.maxScrollPx, scrollY + dy));
+    if (scrollX === prevX && scrollY === prevY) return false;
+    scheduleRender();
+    return true;
+  }
+
+  cleanups.push(
+    bindTouchGestures(canvas, {
+      scrollBy: scrollGridBy,
+      zoomPercent: () => Math.round(zoom * 100),
+      zoomTo: (percent, at) => {
+        const before = zoom;
+        setZoom(percent / 100);
+        scrollGridBy(at.x * (zoom / before - 1), at.y * (zoom / before - 1));
+      },
+      tap: (at) => {
+        pressCell(at.x, at.y, 0, false);
+      },
+      hold: (at) => {
+        if (pressCell(at.x, at.y, 2, false)) openMenuAt(at.x, at.y);
+      },
+      grab: (at) => {
+        const sbHit = hitTestViewerScrollbar(getScrollbarLayout(), at.x, at.y);
+        if (sbHit?.zone !== 'thumb') return null;
+        grabThumb(sbHit, at.x, at.y);
+        return { move: (p) => dragThumb(p.x, p.y), end: () => endDrag(), cancel: () => endDrag() };
+      },
+    }),
+  );
+
+  function openMenuAt(xCss: number, yCss: number): void {
+    const rect = stage.getBoundingClientRect();
+    menu.style.left = `${Math.min(Math.max(4, xCss), Math.max(4, rect.width - 156))}px`;
+    menu.style.top = `${Math.min(Math.max(4, yCss), Math.max(4, rect.height - 76))}px`;
+    menu.dataset['open'] = 'true';
+  }
+
   listen(
     canvas,
     'wheel',
@@ -1344,30 +1421,7 @@ export function mount(
         return;
       }
       const sideways = ev.shiftKey && ev.deltaX === 0;
-      const dx = (sideways ? ev.deltaY : ev.deltaX) / zoom;
-      const dy = (sideways ? 0 : ev.deltaY) / zoom;
-      let sb = getScrollbarLayout();
-      const pushRight = dx > 0 && scrollX + dx > sb.horizontal.maxScrollPx && metrics.colCount < EXCEL_MAX_COLS;
-      const pushBottom = dy > 0 && scrollY + dy > sb.vertical.maxScrollPx && metrics.rowCount < EXCEL_MAX_ROWS;
-      if (pushRight || pushBottom) {
-        const extraR = pushBottom
-          ? Math.max(40, Math.ceil((scrollY + dy - sb.vertical.maxScrollPx) / Math.max(1, metrics.defaultRowHeightPx)) + 20)
-          : 0;
-        const extraC = pushRight
-          ? Math.max(6, Math.ceil((scrollX + dx - sb.horizontal.maxScrollPx) / Math.max(1, metrics.defaultColWidthPx)) + 4)
-          : 0;
-        if (tryExpandGrid(metrics.rowCount + extraR, metrics.colCount + extraC)) {
-          sb = getScrollbarLayout();
-        }
-      }
-      const prevX = scrollX;
-      const prevY = scrollY;
-      scrollX = Math.max(0, Math.min(sb.horizontal.maxScrollPx, scrollX + dx));
-      scrollY = Math.max(0, Math.min(sb.vertical.maxScrollPx, scrollY + dy));
-      if (scrollX !== prevX || scrollY !== prevY) {
-        ev.preventDefault();
-        scheduleRender();
-      }
+      if (scrollGridBy(sideways ? ev.deltaY : ev.deltaX, sideways ? 0 : ev.deltaY)) ev.preventDefault();
     },
     { passive: false },
   );
@@ -1379,12 +1433,7 @@ export function mount(
     if (hitTestViewerScrollbar(getScrollbarLayout(), xCss, yCss) !== null) {
       return;
     }
-    const rect = stage.getBoundingClientRect();
-    const x = Math.min(Math.max(4, ev.clientX - rect.left), Math.max(4, rect.width - 156));
-    const y = Math.min(Math.max(4, ev.clientY - rect.top), Math.max(4, rect.height - 76));
-    menu.style.left = `${x}px`;
-    menu.style.top = `${y}px`;
-    menu.dataset['open'] = 'true';
+    openMenuAt(xCss, yCss);
   });
 
   // Native `copy` event handler ensures Ctrl+C ALWAYS works even in strict HTTP iframes!

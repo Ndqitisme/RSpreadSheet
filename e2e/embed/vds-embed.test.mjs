@@ -309,10 +309,11 @@ for (const channel of resolveBrowserChannels()) {
       if (browser) await browser.close();
     });
 
-    async function newTrackedPage(t, { allowErrors = false, timezoneId } = {}) {
+    async function newTrackedPage(t, { allowErrors = false, timezoneId, context = {} } = {}) {
       const ctx = await browser.newContext({
         viewport: { width: 1280, height: 800 },
         ...(timezoneId ? { timezoneId } : {}),
+        ...context,
       });
       ctx.setDefaultTimeout(20_000);
       const page = await ctx.newPage();
@@ -1561,6 +1562,54 @@ for (const channel of resolveBrowserChannels()) {
         'the LAN client must come from the lazy extras file',
       );
       await page.evaluate(() => window.lanOn.destroy());
+    });
+
+    test('Scenario 9: on a phone the viewer scrolls with one finger, zooms with two, and a tap selects', async (t) => {
+      const { ctx, page } = await newTrackedPage(t, {
+        context: { viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true },
+      });
+      await page.goto(`${mockServer.origin}/show-file-form.html`);
+      await page.evaluate(async () => {
+        const mount = document.createElement('div');
+        mount.id = 'phoneViewer';
+        mount.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#fff';
+        document.body.append(mount);
+        document.head.insertAdjacentHTML('beforeend', '<meta name="viewport" content="width=device-width, initial-scale=1">');
+        window.phoneViewer = window.RSpreadsheetViewer.init(mount, { locale: 'en-US' });
+        await window.phoneViewer.preview(await (await fetch('/api/files/rich-edit.xlsx')).blob());
+      });
+      const box = await page.locator('#phoneViewer canvas').first().boundingBox();
+      const cdp = await ctx.newCDPSession(page);
+      const swipe = async (from, to) => {
+        const points = (i) => from.map((p, id) => ({ id, x: box.x + p[0] + ((to[id][0] - p[0]) * i) / 8, y: box.y + p[1] + ((to[id][1] - p[1]) * i) / 8 }));
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(0) });
+        for (let i = 1; i <= 8; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(i) });
+        await page.waitForTimeout(150);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      };
+      const textAt = async (x, y) => {
+        await page.touchscreen.tap(box.x + x, box.y + y);
+        return page.evaluate(() => {
+          const event = new ClipboardEvent('copy', { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+          document.querySelector('#phoneViewer .rsv-root').dispatchEvent(event);
+          return event.clipboardData.getData('text/plain');
+        });
+      };
+
+      const lower = await textAt(80, 190);
+      const upper = await textAt(80, 100);
+      assert.ok(lower && upper && lower !== upper, `two cells with text: ${upper} / ${lower}`);
+      await swipe([[200, 400]], [[200, 310]]);
+      assert.equal(await textAt(80, 100), lower, 'the sheet moved up by the 90px of the finger');
+
+      await swipe([[150, 300], [230, 300]], [[110, 300], [270, 300]]);
+      assert.equal(await page.locator('#phoneViewer .rsv-btn', { hasText: '%' }).textContent(), '200%');
+      const small = await page.locator('#phoneViewer .rsv-footer button').evaluateAll((all) =>
+        all.filter((b) => b.getBoundingClientRect().height < 36).map((b) => b.textContent),
+      );
+      assert.deepEqual(small, [], 'every button is large enough for a finger');
+      if (SCREENSHOT_DIR) await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${channel}-phone-viewer.png`) });
+      await page.evaluate(() => window.phoneViewer.destroy());
     });
   });
 }

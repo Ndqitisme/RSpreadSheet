@@ -5,6 +5,7 @@
 ### Patch Changes
 
 - Files of up to 512 MiB open, four times the previous limit of 128 MiB. Loading grows the WebAssembly memory in larger steps, and cells and strings written with a namespace prefix, as the Open XML SDK writes them, take the fast path: a 361 MiB workbook of 951,774 rows loads about three times faster.
+- On touch screens one finger scrolls, two zoom, a tap selects and a held finger offers Copy; the buttons are large enough for a finger. Before, a swipe selected cells.
 - The Vue components follow the browser language when neither the `locale` prop nor `options.locale` is set, as the plain viewer does; before, they were always Vietnamese. Set `locale="vi-VN"` to keep that. `theme` and `zoom` in `options` now apply when their props are not set.
 
 ## 0.1.2

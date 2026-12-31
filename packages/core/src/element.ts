@@ -154,6 +154,7 @@ import {
 } from './ribbon-builder.js';
 import {
   bindRibbonScrollableStrip,
+  hasCoarsePointer,
   fitRibbonDensity,
 } from './ribbon-overflow.js';
 import {
@@ -166,7 +167,9 @@ import {
   tabPositions,
   turnIcon,
 } from './motion.js';
-import { loadCollab, loadExtras, withExtras } from './lazy-extras.js';
+import type { GridPointerEventLike } from './input-controller.js';
+import { bindTouchGestures, type TouchPoint } from '@rspreadsheet/theme';
+import { loadCollab, loadedExtras, loadExtras, withExtras } from './lazy-extras.js';
 import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
@@ -1159,6 +1162,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private readonly recentSwatchColors: string[] = [];
   private ribbonActiveTab: RibbonTabId = 'home';
   private ribbonCollapsedState = false;
+  /** The page or the user opened or closed the ribbon: its room no longer decides. */
+  private ribbonCollapseChosen = false;
   private hostLanState: HostLanState = { active: false, peers: 0 };
   private customHostFileMenuItems: readonly HostFileMenuItem[] = [];
   private lastRenderedHideAppActions = false;
@@ -1777,6 +1782,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (this.ribbonActiveTab === tab && !this.ribbonCollapsedState) return;
     const wasCollapsed = this.ribbonCollapsedState;
     this.ribbonActiveTab = tab;
+    this.ribbonCollapseChosen = true;
     this.ribbonCollapsedState = false;
     if (this.rootEl) {
       this.rootEl.dataset['ribbonCollapsed'] = 'false';
@@ -1795,7 +1801,11 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   set ribbonCollapsed(collapsed: boolean) {
-    const next = Boolean(collapsed);
+    this.ribbonCollapseChosen = true;
+    this.applyRibbonCollapsed(Boolean(collapsed));
+  }
+
+  private applyRibbonCollapsed(next: boolean): void {
     if (this.ribbonCollapsedState === next) return;
     this.ribbonCollapsedState = next;
     if (this.rootEl) {
@@ -3192,6 +3202,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           this.notifySelectionListeners();
         },
         onEditDraftChange: (draftText, isEditing, caretPos) => {
+          this.renderer?.setHandleHidden(isEditing);
           if (!this.formulaInputEl) return;
           if (isEditing) {
             const effectiveCaret = caretPos ?? draftText.length;
@@ -3965,6 +3976,85 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     return Boolean(btn && btn.title !== this.controller.messages.close);
   }
 
+  private currentZoomPercent(): number {
+    return Math.round((this.renderer?.viewport.zoom ?? 1) * 100);
+  }
+
+  /** Shows or hides the keyboard of a phone; a hardware keyboard types either way. */
+  private setSoftKeyboard(shown: boolean): void {
+    const mirror = this.mirrorEl;
+    const mode = shown ? 'text' : 'none';
+    if (!mirror || mirror.inputMode === mode) return;
+    const hadFocus = this.shadowRoot?.activeElement === mirror;
+    // A phone reads the mode when the field gets the focus.
+    if (hadFocus) mirror.blur();
+    mirror.inputMode = mode;
+    if (hadFocus) mirror.focus({ preventScroll: true });
+  }
+
+  /** Moves the sheet by CSS pixels, adding rows and columns past the last one; `false` at its edge. */
+  private scrollGridBy(dxCss: number, dyCss: number): boolean {
+    if (!this.renderer) return false;
+    const vp = this.renderer.viewport;
+    const zoom = vp.zoom ?? 1;
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    let metrics = this.backend.getSheetMetrics(sheetIdx);
+    const [dx, dy] = [dxCss / zoom, dyCss / zoom];
+    let boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
+    let maxScrollX = boundary.maxScrollX;
+    let maxScrollY = boundary.maxScrollY;
+
+    // Google Sheets elastic virtual scroll-space expansion when wheeling past bottom/right boundary
+    // (only expands once the viewport has already reached the current sheet boundary).
+    const pushRight =
+      dx > 0 &&
+      vp.scrollX >= maxScrollX - 2 &&
+      vp.scrollX + dx > maxScrollX &&
+      metrics.colCount < EXCEL_MAX_COLS;
+    const pushBottom =
+      dy > 0 &&
+      vp.scrollY >= maxScrollY - 2 &&
+      vp.scrollY + dy > maxScrollY &&
+      metrics.rowCount < EXCEL_MAX_ROWS;
+    if ((pushRight || pushBottom) && typeof this.backend.ensureGridSize === 'function') {
+      const extraRows = pushBottom
+        ? Math.max(
+            40,
+            Math.ceil((vp.scrollY + dy - maxScrollY) / Math.max(1, metrics.defaultRowHeightPx)) + 20,
+          )
+        : 0;
+      const extraCols = pushRight
+        ? Math.max(
+            6,
+            Math.ceil((vp.scrollX + dx - maxScrollX) / Math.max(1, metrics.defaultColWidthPx)) + 4,
+          )
+        : 0;
+      if (
+        this.backend.ensureGridSize(
+          sheetIdx,
+          Math.min(EXCEL_MAX_ROWS, metrics.rowCount + extraRows),
+          Math.min(EXCEL_MAX_COLS, metrics.colCount + extraCols),
+        )
+      ) {
+        metrics = this.backend.getSheetMetrics(sheetIdx);
+        boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
+        maxScrollX = boundary.maxScrollX;
+        maxScrollY = boundary.maxScrollY;
+      }
+    }
+
+    const scrollX = Math.min(maxScrollX, Math.max(0, vp.scrollX + dx));
+    const scrollY = Math.min(maxScrollY, Math.max(0, vp.scrollY + dy));
+    if (scrollX === vp.scrollX && scrollY === vp.scrollY) return false;
+    this.renderer.setViewport({ scrollX, scrollY });
+    this.inputController?.repositionTextareaMirror();
+    this.positionFormulaPopups();
+    this.fillOptionsEl?.remove();
+    this.hoveredCell = null;
+    this.syncNote();
+    return true;
+  }
+
   private bindCanvasPointerAndWheel(canvas: HTMLCanvasElement, stage: HTMLDivElement): void {
     canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     canvas.addEventListener('mousedown', (e) => {
@@ -4047,6 +4137,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     canvas.addEventListener('pointerdown', (e) => {
       if (!this.openDialogUsesGrid()) this.closeFloatingMenus();
+      this.renderer?.setTouchHandle(e.pointerType === 'touch');
+      if (e.pointerType === 'touch') return;
       const pev = toCanvasPointerEvent(e);
       if (e.button === 0) {
         e.preventDefault();
@@ -4100,6 +4192,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (cell && link) this.openLink(link, cell);
     });
     canvas.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
       const pev = toCanvasPointerEvent(e);
       this.inputController?.handlePointerMove(pev);
       const cell = this.inputController?.cellAt(pev) ?? null;
@@ -4117,15 +4210,65 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       canvas.style.cursor = '';
       this.syncNote();
     });
-    canvas.addEventListener('pointerup', onPointerEnd);
-    canvas.addEventListener('pointercancel', onPointerCancel);
-    canvas.addEventListener('lostpointercapture', () => {
+    canvas.addEventListener('pointerup', (e) => {
+      if (e.pointerType !== 'touch') onPointerEnd(e);
+    });
+    canvas.addEventListener('pointercancel', (e) => {
+      if (e.pointerType !== 'touch') onPointerCancel();
+    });
+    canvas.addEventListener('lostpointercapture', (e) => {
+      if (e.pointerType === 'touch') return;
       if (!primaryDragging) {
         this.inputController?.handlePointerUp();
         return;
       }
       onPointerCancel();
     });
+
+    this.cleanupFns.push(
+      bindTouchGestures(canvas, {
+        scrollBy: (dx, dy) => this.scrollGridBy(dx, dy),
+        zoomPercent: () => this.currentZoomPercent(),
+        zoomTo: (percent, at) => {
+          const ratio = percent / this.currentZoomPercent();
+          if (ratio === 1) return;
+          this.setZoomPercent(percent);
+          this.scrollGridBy(at.x * (ratio - 1), at.y * (ratio - 1));
+        },
+        tap: (at, isDouble) => {
+          const input = this.inputController;
+          if (!input) return;
+          const ev = { offsetX: at.x, offsetY: at.y, button: 0, detail: isDouble ? 2 : 1 };
+          pressed = input.cellAt(ev);
+          // The keyboard of the phone covers half the sheet: it comes for typing, not for selecting.
+          if (isDouble) this.setSoftKeyboard(true);
+          input.handlePointerDown(ev);
+          input.handlePointerUp();
+          if (!input.isEditing) this.setSoftKeyboard(false);
+        },
+        hold: (at) => this.inputController?.handlePointerDown({ offsetX: at.x, offsetY: at.y, button: 2 }),
+        grab: (at) => {
+          const input = this.inputController;
+          const grip = input?.touchGripAt(at.x, at.y, this.openDialogUsesGrid());
+          if (!input || !grip) return null;
+          const eventAt = (p: TouchPoint): GridPointerEventLike => ({
+            offsetX: p.x + grip.dx,
+            offsetY: p.y + grip.dy,
+            button: 0,
+            shiftKey: grip.extends,
+          });
+          input.handlePointerDown(eventAt(at));
+          return {
+            move: (p) => input.handlePointerMove(eventAt(p)),
+            end: (p) => {
+              input.handlePointerUp(eventAt(p));
+              if (!input.isEditing) this.setSoftKeyboard(false);
+            },
+            cancel: () => this.cancelActivePointerInteraction(),
+          };
+        },
+      }),
+    );
 
     stage.addEventListener(
       'wheel',
@@ -4134,75 +4277,18 @@ export class RSpreadsheetElement extends SafeHTMLElement {
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           if (e.deltaY !== 0) {
-            const curPct = Math.round((this.renderer.viewport.zoom ?? 1) * 100);
             const deltaPct = e.deltaY < 0 ? 10 : -10;
-            this.setZoomPercent(Math.round((curPct + deltaPct) / 10) * 10);
+            this.setZoomPercent(Math.round((this.currentZoomPercent() + deltaPct) / 10) * 10);
           }
           return;
         }
-        const vp = this.renderer.viewport;
-        const zoom = vp.zoom ?? 1;
         // Firefox reports lines for a mouse wheel, everyone else pixels.
-        const unit = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? vp.viewportHeight : 1;
-        const sheetIdx = this.backend.getActiveSheetIndex();
-        let metrics = this.backend.getSheetMetrics(sheetIdx);
+        const unit = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? this.renderer.viewport.viewportHeight : 1;
         const sideways = e.shiftKey && e.deltaX === 0;
-        const dx = ((sideways ? e.deltaY : e.deltaX) * unit) / zoom;
-        const dy = ((sideways ? 0 : e.deltaY) * unit) / zoom;
-        let boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
-        let maxScrollX = boundary.maxScrollX;
-        let maxScrollY = boundary.maxScrollY;
-
-        // Google Sheets elastic virtual scroll-space expansion when wheeling past bottom/right boundary
-        // (only expands once the viewport has already reached the current sheet boundary).
-        const pushRight =
-          dx > 0 &&
-          vp.scrollX >= maxScrollX - 2 &&
-          vp.scrollX + dx > maxScrollX &&
-          metrics.colCount < EXCEL_MAX_COLS;
-        const pushBottom =
-          dy > 0 &&
-          vp.scrollY >= maxScrollY - 2 &&
-          vp.scrollY + dy > maxScrollY &&
-          metrics.rowCount < EXCEL_MAX_ROWS;
-        if ((pushRight || pushBottom) && typeof this.backend.ensureGridSize === 'function') {
-          const extraRows = pushBottom
-            ? Math.max(
-                40,
-                Math.ceil((vp.scrollY + dy - maxScrollY) / Math.max(1, metrics.defaultRowHeightPx)) + 20,
-              )
-            : 0;
-          const extraCols = pushRight
-            ? Math.max(
-                6,
-                Math.ceil((vp.scrollX + dx - maxScrollX) / Math.max(1, metrics.defaultColWidthPx)) + 4,
-              )
-            : 0;
-          if (
-            this.backend.ensureGridSize(
-              sheetIdx,
-              Math.min(EXCEL_MAX_ROWS, metrics.rowCount + extraRows),
-              Math.min(EXCEL_MAX_COLS, metrics.colCount + extraCols),
-            )
-          ) {
-            metrics = this.backend.getSheetMetrics(sheetIdx);
-            boundary = this.renderer.getSheetBoundaryMaxScroll(metrics);
-            maxScrollX = boundary.maxScrollX;
-            maxScrollY = boundary.maxScrollY;
-          }
-        }
-
-        const scrollX = Math.min(maxScrollX, Math.max(0, vp.scrollX + dx));
-        const scrollY = Math.min(maxScrollY, Math.max(0, vp.scrollY + dy));
         // At the edge of the sheet the wheel scrolls the page around the grid.
-        if (scrollX === vp.scrollX && scrollY === vp.scrollY && !e.ctrlKey) return;
-        e.preventDefault();
-        this.renderer.setViewport({ scrollX, scrollY });
-        this.inputController?.repositionTextareaMirror();
-        this.positionFormulaPopups();
-        this.fillOptionsEl?.remove();
-        this.hoveredCell = null;
-        this.syncNote();
+        if (this.scrollGridBy((sideways ? e.deltaY : e.deltaX) * unit, (sideways ? 0 : e.deltaY) * unit)) {
+          e.preventDefault();
+        }
       },
       { passive: false },
     );
@@ -4340,6 +4426,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     this.renderer.renderNow();
   }
 
+  /** As narrow as a phone, or as low as one on its side: the ribbon would leave little of the sheet. */
+  private hasPhoneRoom(width: number): boolean {
+    const height = this.rootEl?.getBoundingClientRect?.().height ?? 0;
+    return width < 640 || (height > 0 && height < 480 && hasCoarsePointer());
+  }
+
   private syncRibbonResponsiveLayout(fallbackWidthPx?: number): void {
     if (!this.toolbarEl) return;
     const rectW = this.toolbarEl.getBoundingClientRect?.().width ?? 0;
@@ -4351,6 +4443,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (this.toolbarEl.dataset['ribbonNarrow'] !== nextNarrow) {
         this.toolbarEl.dataset['ribbonNarrow'] = nextNarrow;
       }
+      if (!this.ribbonCollapseChosen) this.applyRibbonCollapsed(this.hasPhoneRoom(width));
     }
     this.ribbonOverflowHandle?.sync();
     this.tabsOverflowHandle?.sync();
@@ -5068,6 +5161,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       onSelectRibbonTab: (tab) => {
         const wasCollapsed = this.ribbonCollapsedState;
         this.ribbonActiveTab = tab;
+        this.ribbonCollapseChosen = true;
         this.ribbonCollapsedState = false;
         if (this.rootEl) {
           this.rootEl.dataset['ribbonCollapsed'] = 'false';
@@ -7674,6 +7768,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       const maxTop = this.rootEl.clientHeight - menu.offsetHeight - 8;
       top = Math.max(8, Math.min(maxTop, point.y));
     }
+    if (menu.scrollHeight > menu.clientHeight) {
+      // Cut through an item, which shows that the menu goes on.
+      const items = Array.from(menu.querySelectorAll<HTMLElement>('.rs-menu-item'));
+      const middles = items.map((item) => item.offsetTop + item.offsetHeight / 2);
+      const cut = middles.filter((y) => y <= menu.clientHeight).at(-1);
+      if (cut) menu.style.maxHeight = `${Math.round(cut)}px`;
+    }
     const left = Math.max(8, Math.min(this.rootEl.clientWidth - menu.offsetWidth - 8, point.x));
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
@@ -8304,7 +8405,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (!this.readOnly) {
       const toggleReplaceBtn = document.createElement('button');
       toggleReplaceBtn.type = 'button';
-      toggleReplaceBtn.className = 'rs-btn';
+      toggleReplaceBtn.className = 'rs-btn rs-find-more';
       toggleReplaceBtn.title = msg.findToggleReplace;
       toggleReplaceBtn.setAttribute('aria-label', msg.findToggleReplace);
       toggleReplaceBtn.setAttribute('aria-expanded', replaceExpanded ? 'true' : 'false');

@@ -2047,7 +2047,9 @@ export function buildSpreadsheetShadowCss(): string {
   box-sizing: border-box;
 }
 
+/* What fits depends on the room the editor has inside its page, not on the size of the screen. */
 .rs-root {
+  container: rs-root / inline-size;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -2323,7 +2325,7 @@ export function buildSpreadsheetShadowCss(): string {
 
 .rs-locale-popover {
   width: 248px;
-  max-width: calc(100vw - 16px);
+  max-width: calc(100cqw - 16px);
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -2456,6 +2458,14 @@ export function buildSpreadsheetShadowCss(): string {
   z-index: 2;
   background: var(--rs-bar);
   box-shadow: -8px 0 8px var(--rs-bar);
+}
+
+.rs-ribbon-collapse-btn > span {
+  display: inline-flex;
+}
+
+.rs-ribbon-collapse-btn > .rs-ribbon-collapse-format {
+  display: none;
 }
 
 .rs-compact-spacer {
@@ -5254,7 +5264,7 @@ export function buildSpreadsheetShadowCss(): string {
   pointer-events: none;
 }
 
-@media (max-width: 780px) {
+@container rs-root (max-width: 780px) {
   .rs-dialog-print .rs-dialog-body {
     flex-direction: column;
     overflow-y: auto;
@@ -5669,9 +5679,49 @@ export function buildSpreadsheetShadowCss(): string {
     min-width: 44px;
     min-height: 44px;
   }
+  /* Two rows of buttons share the ribbon, and stay large enough for a finger. */
+  .rs-toolbar[data-ribbon-density] :is(.rs-ribbon-group, .rs-rb-pair-stack, .rs-rb-text-stack, .rs-rb-matrix) {
+    height: 78px;
+  }
+  .rs-toolbar[data-ribbon-density] .rs-rb-row {
+    height: 38px;
+  }
+  .rs-toolbar[data-ribbon-density] .rs-swatch-split {
+    height: 38px;
+  }
+  .rs-toolbar[data-ribbon-density] .rs-swatch-split .rs-btn {
+    align-self: center;
+  }
+  .rs-find-bar {
+    width: min(560px, calc(100% - 28px));
+  }
+  .rs-toolbar[data-ribbon-density] .rs-ribbon-track :is(.rs-btn, .rs-select) {
+    min-width: 40px;
+    min-height: 38px;
+    height: 38px;
+  }
+  .rs-toolbar[data-ribbon-density] .rs-ribbon-track :not(.rs-folded) > .rs-btn.rs-rb-tile {
+    height: 78px;
+    padding: 9px 8px;
+  }
+  .rs-ribbon-bar .rs-btn {
+    min-width: 40px;
+    min-height: 36px;
+  }
+  .rs-footer {
+    height: 46px;
+  }
+  .rs-footer .rs-btn.rs-view-mode-btn {
+    width: 40px;
+    min-height: 38px;
+  }
+  .rs-footer .rs-zoom-select {
+    min-height: 42px;
+  }
 }
 
-@media (max-width: 768px) and (pointer: coarse) {
+/* Phones zoom into a field with smaller text. */
+@media (pointer: coarse) {
   .rs-root input,
   .rs-root textarea,
   .rs-root select {
@@ -5679,110 +5729,165 @@ export function buildSpreadsheetShadowCss(): string {
     line-height: 24px;
   }
   .rs-formula-input {
-    min-height: 36px;
     white-space: nowrap;
     overflow-x: auto;
   }
+  .rs-menu-shortcut:not(.rs-filter-current) {
+    display: none;
+  }
+}
+
+/* A phone on its side: the fields of a dialog get the height. */
+@media (pointer: coarse) and (max-height: 480px) {
+  .rs-dialog-head,
+  .rs-dialog-foot {
+    padding: 2px 16px;
+  }
+  .rs-dialog-body {
+    padding: 10px 16px;
+  }
+}
+
+@media (max-width: 768px) and (pointer: coarse) {
   .rs-status-right .rs-agg-group,
   .rs-status-right .rs-agg-text {
     display: none;
   }
 }
 
-@media (max-width: 640px) {
-  .rs-ribbon-bar {
-    height: 44px;
-    min-height: 44px;
-    padding: 0 8px;
+/*
+ * The room of a phone, laid out as Google Sheets does there: one row of buttons, the formula, the sheet, its
+ * tabs. The format button opens the ribbon, whose tabs and buttons are swiped sideways.
+ */
+@container rs-root (max-width: 640px) {
+  .rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    min-height: 48px;
+    padding: 0 4px;
+    gap: 0;
   }
-  .rs-ribbon-card {
-    margin: 0 8px 4px 8px;
-    padding: 6px 8px;
+  .rs-toolbar[data-ribbon-narrow="true"] .rs-ribbon-tabs-shell {
+    grid-column: 1 / -1;
+  }
+  .rs-qat {
+    min-width: 0;
+  }
+  .rs-qat,
+  .rs-ribbon-right {
+    gap: 0;
   }
   .rs-root[data-compact="true"] .rs-toolbar {
-    flex-wrap: nowrap;
-    height: 52px;
-    min-height: 52px;
-    padding: 4px 8px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+    height: 48px;
+    min-height: 48px;
+    padding: 0 8px;
   }
-  .rs-toolbar::-webkit-scrollbar {
+  .rs-qat-sep,
+  .rs-qat-secondary,
+  .rs-ribbon-locale-label,
+  .rs-root[data-ribbon-collapsed="true"] .rs-ribbon-tabs-shell,
+  .rs-formula-refs-bar,
+  .rs-status-right > .rs-status-divider,
+  .rs-view-mode-group,
+  .rs-root:not([data-viewer="true"]) .rs-zoom-select {
     display: none;
   }
-  .rs-tb-group {
-    flex: 0 0 auto;
+  .rs-ribbon-collapse-btn > .rs-ribbon-collapse-format {
+    display: inline-flex;
   }
-  .rs-root[data-compact="true"] .rs-btn {
-    min-width: 44px;
-    min-height: 44px;
+  .rs-ribbon-collapse-btn > .rs-ribbon-collapse-chevron {
+    display: none;
+  }
+  .rs-ribbon-bar .rs-btn {
+    width: 42px;
+    min-width: 36px;
     height: 44px;
-    flex: 0 0 auto;
-  }
-  .rs-root[data-compact="true"] .rs-select,
-  .rs-zoom-select {
-    min-width: 44px;
     min-height: 44px;
-    height: 44px;
+    padding: 0;
+    flex: 0 1 auto;
   }
-  .rs-zoom-select {
-    padding: 0 4px;
+  .rs-ribbon-bar .rs-qat-file-btn {
+    width: auto;
+    padding: 0 10px;
+  }
+  .rs-ribbon-collapse-btn[aria-expanded="true"] {
+    background: var(--rs-bar-hover);
+    color: var(--rs-accent-text);
+  }
+  .rs-toolbar[data-ribbon-narrow="true"] :is(.rs-ribbon-tabs-shell, .rs-ribbon-tabs, .rs-ribbon-tab) {
+    height: 40px;
+  }
+  .rs-toolbar .rs-ribbon-tab {
+    padding: 0 12px;
+    font-size: 14px;
+  }
+  .rs-ribbon-tabs-shell .rs-btn {
+    height: 40px;
+    min-height: 40px;
+  }
+  .rs-toolbar .rs-ribbon-card {
+    min-height: 0;
+    margin: 0 6px 6px;
+    padding: 4px;
   }
   .rs-formula-bar {
-    min-height: 56px;
-    padding: 6px 10px;
+    min-height: 48px;
+    padding: 4px 8px;
+    gap: 6px;
     align-items: center;
   }
   .rs-name-box {
-    width: 76px;
+    width: 68px;
     min-width: 44px;
-    min-height: 44px;
-    height: 44px;
+    height: 40px;
+    padding: 0 4px;
   }
   .rs-fx-badge {
-    height: 44px;
+    height: 40px;
   }
   .rs-formula-input {
-    min-height: 44px;
-    padding: 9px 10px;
+    height: 40px;
+    min-height: 40px;
+    border-width: 8px 0;
+    line-height: 24px;
+    white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .rs-formula-input::placeholder {
+    font-family: var(--rs-font-ui);
+    font-size: 13px;
   }
   .rs-footer {
-    height: 52px;
-    min-height: 52px;
-    padding: 4px 6px;
-    gap: 4px;
+    height: 48px;
+    min-height: 48px;
+    padding: 0 4px;
+    gap: 2px;
   }
   .rs-tabs-strip {
     gap: 2px;
   }
+  .rs-footer .rs-btn,
   .rs-sheet-tab {
     flex: 0 0 auto;
-    white-space: nowrap;
     min-width: 44px;
-    min-height: 44px;
     height: 44px;
+    min-height: 44px;
+  }
+  .rs-sheet-tab {
     max-width: none;
-    padding: 0 8px;
+    padding: 0 12px;
+    white-space: nowrap;
   }
-  .rs-status-right {
-    gap: 4px;
-  }
-  .rs-sync-chip {
-    padding: 0 6px;
-  }
-  .rs-input {
+  .rs-zoom-select,
+  .rs-input,
+  .rs-menu-item,
+  .rs-filter-row {
     min-height: 44px;
     height: 44px;
   }
   .rs-textarea {
     height: auto;
-  }
-  .rs-menu-item,
-  .rs-filter-row {
-    min-height: 44px;
-    height: 44px;
   }
   .rs-filter-clear-btn {
     width: 44px;
@@ -5792,8 +5897,45 @@ export function buildSpreadsheetShadowCss(): string {
     top: 8px;
     right: 12px;
   }
+  .rs-find-row {
+    flex-wrap: wrap;
+  }
+  .rs-find-input-shell {
+    flex: 1 1 0;
+  }
+  /* The options go to a line of their own. */
+  .rs-find-row:not([data-replace-only])::before {
+    content: '';
+    flex: 0 0 100%;
+    order: 1;
+  }
+  .rs-find-row > :is(.rs-find-opt-btn, .rs-find-more) {
+    order: 2;
+  }
+  .rs-find-row > .rs-input {
+    flex: 1 0 100% !important;
+  }
+  .rs-find-row > .rs-btn-secondary {
+    flex: 1 1 0;
+  }
+  .rs-find-drag-grip {
+    display: none;
+  }
+  .rs-find-bar {
+    right: 8px;
+    width: calc(100% - 16px);
+  }
+  .rs-locale-item {
+    min-height: 44px;
+  }
+  .rs-field-row {
+    flex-wrap: wrap;
+  }
+  .rs-field-row > :not(.rs-btn, .rs-check) {
+    flex: 1 1 116px;
+  }
   .rs-swatch-popover {
-    width: min(296px, calc(100vw - 24px));
+    width: min(296px, calc(100cqw - 24px));
   }
   .rs-swatch-grid {
     grid-template-columns: repeat(5, 1fr);
@@ -5804,7 +5946,7 @@ export function buildSpreadsheetShadowCss(): string {
   }
 }
 
-@media (max-width: 480px) {
+@container rs-root (max-width: 480px) {
   .rs-status-right .rs-sync-chip[data-state="disconnected"],
   .rs-status-right .rs-sync-chip[data-state="disconnected"] ~ .rs-status-divider {
     display: none;
@@ -5812,7 +5954,7 @@ export function buildSpreadsheetShadowCss(): string {
 }
 
 .rs-save-warning-dialog {
-  width: min(500px, calc(100vw - 32px));
+  width: min(500px, calc(100cqw - 32px));
 }
 .rs-save-warning-lead,
 .rs-save-warning-list {

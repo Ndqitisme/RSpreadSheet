@@ -113,10 +113,16 @@ function makeCollapseToggleNode(
   toggle.title = label;
   toggle.setAttribute('aria-label', label);
   toggle.setAttribute('aria-expanded', compact ? 'false' : 'true');
-  toggle.innerHTML = renderIconSvg(compact ? 'chevron-down' : 'chevron-up', {
-    size: 15,
-    strokeWidth: 1.5,
-  });
+  // On a phone, where the tabs hide with the ribbon, the icon says what the button brings.
+  for (const [icon, size, className] of [
+    [compact ? 'chevron-down' : 'chevron-up', 15, 'rs-ribbon-collapse-chevron'],
+    ['text-format', 20, 'rs-ribbon-collapse-format'],
+  ] as const) {
+    const part = document.createElement('span');
+    part.className = className;
+    part.innerHTML = renderIconSvg(icon, { size, strokeWidth: 1.5 });
+    toggle.append(part);
+  }
   const trigger = (): void => onToggle(!compact);
   toggle.addEventListener('click', trigger);
   toggle.addEventListener('keydown', (e) => {

@@ -369,6 +369,9 @@ export interface GridInputEventLike {
   preventDefault?(): void;
 }
 
+/** How far from a handle a finger still holds it, in CSS pixels. */
+const TOUCH_REACH_PX = 22;
+
 export interface GridPointerEventLike {
   /** X coordinate relative to canvas top-left in CSS px. */
   readonly offsetX: number;
@@ -3212,24 +3215,7 @@ export class SpreadsheetInputController {
     const pageHandle: Handle | null = grip && { kind: 'page', grip };
     const range = this.currentPrimaryRange;
     if (!range) return pageHandle;
-    const left =
-      headerW +
-      this.backend.getColOffsetPx(sheetIdx, range.startCol) -
-      (range.startCol < m.frozenCols ? 0 : scrollX);
-    const top =
-      headerH +
-      this.backend.getRowOffsetPx(sheetIdx, range.startRow) -
-      (range.startRow < m.frozenRows ? 0 : scrollY);
-    const right =
-      headerW +
-      this.backend.getColOffsetPx(sheetIdx, range.endCol) +
-      this.backend.getColWidthPx(sheetIdx, range.endCol) -
-      (range.endCol < m.frozenCols ? 0 : scrollX);
-    const bottom =
-      headerH +
-      this.backend.getRowOffsetPx(sheetIdx, range.endRow) +
-      this.backend.getRowHeightPx(sheetIdx, range.endRow) -
-      (range.endRow < m.frozenRows ? 0 : scrollY);
+    const { left, top, right, bottom } = this.rangeBox(range, m, scrollX, scrollY);
     if (Math.abs(x - right) <= 5.5 && Math.abs(y - bottom) <= 5.5) {
       return { kind: 'fill', range };
     }
@@ -3250,6 +3236,66 @@ export class SpreadsheetInputController {
       return { kind: 'move', range };
     }
     return null;
+  }
+
+  /**
+   * What a finger that starts to move at a point takes along: a scrollbar, the corner or edge of the
+   * selection, a selected drawing, or the reference being picked. `dx` and `dy` lead from the finger to the
+   * spot it holds. `null` when it scrolls the sheet.
+   */
+  touchGripAt(
+    offsetX: number,
+    offsetY: number,
+    picksRange: boolean,
+  ): { readonly dx: number; readonly dy: number; readonly extends: boolean } | null {
+    const whereItIs = { dx: 0, dy: 0, extends: false };
+    if (hitTestDockedScrollbar(this.getCurrentScrollbarLayout(), offsetX, offsetY)) return whereItIs;
+    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const [x, y] = [offsetX / zoom, offsetY / zoom];
+    const m = this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
+    const inCells = x >= m.rowHeaderWidthPx && y >= m.colHeaderHeightPx;
+    if (inCells && (picksRange || this.isPickingReference())) return whereItIs;
+    if (this.editing) return null;
+    const drawing = this.drawingUnder({ offsetX, offsetY });
+    if (drawing) return drawing.item.id === this.currentDrawing?.id ? whereItIs : null;
+    if (inCells && this.handleAt(x, y)?.kind === 'page') return whereItIs;
+
+    const range = this.currentPrimaryRange;
+    if (!range) return null;
+    const reach = TOUCH_REACH_PX / zoom;
+    const { right, bottom } = this.rangeBox(range, m, scrollX, scrollY);
+    const [toRight, toBottom] = [right - x, bottom - y];
+    if (this.selectionScope === 'whole-cols') {
+      if (y >= m.colHeaderHeightPx || Math.abs(toRight) > reach || this.readOnly) return null;
+      return { dx: (toRight - 1) * zoom, dy: 0, extends: false };
+    }
+    if (this.selectionScope === 'whole-rows') {
+      if (x >= m.rowHeaderWidthPx || Math.abs(toBottom) > reach || this.readOnly) return null;
+      return { dx: 0, dy: (toBottom - 1) * zoom, extends: false };
+    }
+    if (!inCells || Math.abs(toRight) > reach || Math.abs(toBottom) > reach) return null;
+    this.selectRange(range, { row: range.startRow, col: range.startCol });
+    return { dx: (toRight - 4) * zoom, dy: (toBottom - 4) * zoom, extends: true };
+  }
+
+  /** The box of a range on screen, in sheet pixels from the corner of the grid. */
+  private rangeBox(
+    range: CellRange,
+    m: ReturnType<SheetBackend['getSheetMetrics']>,
+    scrollX: number,
+    scrollY: number,
+  ): { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number } {
+    const sheetIdx = this.backend.getActiveSheetIndex();
+    const xOf = (col: number): number =>
+      m.rowHeaderWidthPx + this.backend.getColOffsetPx(sheetIdx, col) - (col < m.frozenCols ? 0 : scrollX);
+    const yOf = (row: number): number =>
+      m.colHeaderHeightPx + this.backend.getRowOffsetPx(sheetIdx, row) - (row < m.frozenRows ? 0 : scrollY);
+    return {
+      left: xOf(range.startCol),
+      top: yOf(range.startRow),
+      right: xOf(range.endCol) + this.backend.getColWidthPx(sheetIdx, range.endCol),
+      bottom: yOf(range.endRow) + this.backend.getRowHeightPx(sheetIdx, range.endRow),
+    };
   }
 
   /** The page break or edge of the printed area at a point of the page break preview. */
@@ -3523,6 +3569,31 @@ export class SpreadsheetInputController {
     };
   }
 
+  /** The formula being typed and whether a cell pressed now becomes a reference in it. */
+  private pickingState() {
+    const fbState = this.callbacks.getFormulaBarState?.() ?? null;
+    const source: 'mirror' | 'formula-bar' =
+      fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
+        ? 'formula-bar'
+        : 'mirror';
+    const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
+    const selStart =
+      source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
+    const selEnd =
+      source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
+    const continuingSpan =
+      this.pointModeSpan !== null &&
+      selStart === this.pointModeSpan.end &&
+      selEnd === this.pointModeSpan.end &&
+      this.pointModeSpan.end <= draft.length;
+    const picks = canInsertFormulaReferenceAt(draft, selStart) || continuingSpan;
+    return { source, draft, selStart, selEnd, continuingSpan, picks };
+  }
+
+  private isPickingReference(): boolean {
+    return this.editing && this.pickingState().picks;
+  }
+
   handlePointerDown(ev: GridPointerEventLike): void {
     // Read now: the offsets of an event change once it has been handled.
     const { offsetX, offsetY, button, ctrlKey, metaKey, shiftKey, detail } = ev;
@@ -3625,17 +3696,7 @@ export class SpreadsheetInputController {
     // Point Mode: clicking/dragging grid cells while editing a formula after an operator/delimiter
     // inserts or replaces a cell/range reference at the caret instead of committing the edit!
     if (this.editing && (button ?? 0) === 0) {
-      const fbState = this.callbacks.getFormulaBarState?.() ?? null;
-      const source: 'mirror' | 'formula-bar' =
-        fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
-          ? 'formula-bar'
-          : 'mirror';
-      const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
-      const selStart =
-        source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
-      const selEnd =
-        source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
-
+      const { source, draft, selStart, selEnd, continuingSpan, picks } = this.pickingState();
       const sheetIdx = this.backend.getActiveSheetIndex();
       const metrics = this.backend.getSheetMetrics(sheetIdx);
       const vp = this.renderer?.viewport ?? {
@@ -3650,13 +3711,7 @@ export class SpreadsheetInputController {
       const y = offsetY / (vp.zoom ?? 1);
       const inCellBody = x >= metrics.rowHeaderWidthPx && y >= metrics.colHeaderHeightPx;
 
-      const continuingSpan =
-        this.pointModeSpan !== null &&
-        selStart === this.pointModeSpan.end &&
-        selEnd === this.pointModeSpan.end &&
-        this.pointModeSpan.end <= draft.length;
-
-      if (inCellBody && (canInsertFormulaReferenceAt(draft, selStart) || continuingSpan)) {
+      if (inCellBody && picks) {
         ev.preventDefault?.();
         this.lastPrimaryDownMs = 0;
         const rawHit = this.hitTestGridCoord(sheetIdx, metrics, x, y, vp.scrollX, vp.scrollY);
@@ -3921,7 +3976,7 @@ export class SpreadsheetInputController {
     }
 
     // 4. Fill Handle (8x8px corner of primary selection); a double-click fills down beside the data
-    if (handle?.kind === 'fill') {
+    if (handle?.kind === 'fill' && !ev.shiftKey) {
       this.textarea.focus({ preventScroll: true });
       if (isSyntheticDouble) {
         const endRow = this.backend.fillDownEnd?.(sheetIdx, handle.range) ?? handle.range.endRow;

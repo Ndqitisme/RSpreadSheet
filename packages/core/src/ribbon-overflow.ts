@@ -142,6 +142,11 @@ function setOverflowButtonDisabled(btn: HTMLElement | null, disabled: boolean): 
   btn.dataset['disabled'] = val;
 }
 
+/** Whether a finger is the main pointer: strips are swiped then, and need no arrows. */
+export function hasCoarsePointer(): boolean {
+  return typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+}
+
 function syncRibbonStripGeometry(
   track: HTMLElement,
   prevBtn: HTMLElement | null,
@@ -149,7 +154,7 @@ function syncRibbonStripGeometry(
 ): void {
   const vw = track.clientWidth || 0;
   const sw = track.scrollWidth || 0;
-  if (vw <= 0 || sw <= vw + 2) {
+  if (vw <= 0 || sw <= vw + 2 || hasCoarsePointer()) {
     if (prevBtn) prevBtn.hidden = true;
     if (nextBtn) nextBtn.hidden = true;
     track.style.clipPath = '';

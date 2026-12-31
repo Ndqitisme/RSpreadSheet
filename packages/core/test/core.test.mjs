@@ -1711,7 +1711,7 @@ test('Regression #5, #6, #7 & #9: en-US locale number parsing/F2, mobile CSS inv
 
   // #6: Mobile Shadow CSS (`@media (max-width: 640px)`) single-row toolbar, 44px touch targets & agg-group hiding
   const shadowCss = buildSpreadsheetShadowCss();
-  assert.match(shadowCss, /@media\s*\(max-width:\s*640px\)/);
+  assert.match(shadowCss, /@container rs-root \(max-width:\s*640px\)/);
   assert.match(shadowCss, /\.rs-agg-group/);
   assert.match(shadowCss, /min-height:\s*44px/);
 
@@ -4295,8 +4295,14 @@ test('R3 P2 #45-1: buildSpreadsheetShadowCss scopes narrow-viewport 16px/36px to
   const shadowCss = buildSpreadsheetShadowCss();
   assert.match(
     shadowCss,
-    /@media\s*\(max-width:\s*768px\)\s+and\s+\(pointer:\s*coarse\)\s*\{[\s\S]*?font-size:\s*max\(16px,\s*1rem\);[\s\S]*?\.rs-formula-input\s*\{[\s\S]*?min-height:\s*36px;[\s\S]*?\.rs-status-right\s+\.rs-agg-group/,
-    '768px touch inflation & aggregate hiding must be scoped to (pointer: coarse)',
+    /@media \(pointer: coarse\) \{\s*\.rs-root input,[^}]*font-size:\s*max\(16px,\s*1rem\);/,
+    'touch inflation must be scoped to (pointer: coarse)',
+  );
+  assert.equal(shadowCss.split('max(16px, 1rem)').length, 2, 'and stand nowhere else');
+  assert.match(
+    shadowCss,
+    /@media\s*\(max-width:\s*768px\)\s+and\s+\(pointer:\s*coarse\)\s*\{\s*\.rs-status-right\s+\.rs-agg-group/,
+    'aggregate hiding must be scoped to (pointer: coarse)',
   );
   assert.doesNotMatch(
     shadowCss,

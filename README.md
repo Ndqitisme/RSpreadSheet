@@ -44,6 +44,7 @@ RSpreadsheet is an embeddable spreadsheet engine and grid component written in R
 
 **Data tools**
 
+- **Phones**: in a place up to 640px wide the editor has one row of buttons, the formula bar, the sheet and its tabs; one finger scrolls, two zoom, a held finger opens the menu. The page that embeds it needs `<meta name="viewport" content="width=device-width, initial-scale=1">`.
 - **Flash Fill (`Ctrl+E`)**: learns from one or more examples how to split, join and reorder columns, change case, drop Vietnamese accents, and rewrite dates, numbers and phone numbers, with conditions where needed. From two examples it also rounds times and numbers, converts units and moves dates. It skips rows that do not fit and tells which filled cells to check.
 - **Smart Data Cleanup**: Trim Whitespace, Cleanup Suggestions, Convert Text to Numbers, Change Case (Unicode and Vietnamese-aware), and Remove Blank Rows.
 - **Column Stats and Randomize Range**: summary metrics and top values per column, plus Fisher-Yates range shuffling.

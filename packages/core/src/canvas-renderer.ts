@@ -498,6 +498,8 @@ export class CanvasViewportRenderer {
   private windowFocused = true;
   private externalPaused = false;
   private hoverScrollAxis: ScrollbarAxis | null = null;
+  private touchHandle = false;
+  private handleHidden = false;
   private activeScrollAxis: ScrollbarAxis | null = null;
   private focusCrosshairEnabled = false;
   private formulaRefHighlights: readonly FormulaRefHighlight[] = [];
@@ -691,6 +693,20 @@ export class CanvasViewportRenderer {
     } else if (this.canRunMarchingAnts()) {
       this.ensureMarchingAntsTimer();
     }
+    this.invalidateOverlay();
+  }
+
+  /** A finger gets a round handle to drag the corner of the selection by, a mouse the small fill handle. */
+  setTouchHandle(touch: boolean): void {
+    if (this.touchHandle === touch) return;
+    this.touchHandle = touch;
+    this.invalidateOverlay();
+  }
+
+  /** A cell being typed has no handle: it would stick out from under the text box. */
+  setHandleHidden(hidden: boolean): void {
+    if (this.handleHidden === hidden) return;
+    this.handleHidden = hidden;
     this.invalidateOverlay();
   }
 
@@ -3783,9 +3799,20 @@ export class CanvasViewportRenderer {
     // Fill Handle (8x8px with 1px fillHandleBorder)
     for (const ov of overlays) {
       if (
+        !this.handleHidden &&
         ov.kind === Rsf1OverlayKind.Selection &&
         (ov.flags & Rsf1SelectionOverlayFlags.HasFillHandle) !== 0
       ) {
+        if (this.touchHandle) {
+          ctx.beginPath();
+          ctx.arc(ov.xPx + ov.wPx - 1, ov.yPx + ov.hPx - 1, 7, 0, 2 * Math.PI);
+          ctx.fillStyle = tokens.accent;
+          ctx.fill();
+          ctx.strokeStyle = tokens.fillHandleBorder;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          continue;
+        }
         const hx = Math.round(ov.xPx + ov.wPx - 4);
         const hy = Math.round(ov.yPx + ov.hPx - 4);
         ctx.fillStyle = tokens.fillHandleBorder;

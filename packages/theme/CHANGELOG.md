@@ -2,6 +2,10 @@
 
 ## 0.1.3
 
+### Patch Changes
+
+- Add `bindTouchGestures`, the swipe, pinch, tap and hold of a grid drawn on a canvas, and the icon `text-format`.
+
 ## 0.1.2
 
 ### Patch Changes

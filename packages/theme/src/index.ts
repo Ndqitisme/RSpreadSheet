@@ -56,3 +56,5 @@ export {
   type RenderBrandLogoOptions,
   type RenderIconSvgOptions,
 } from './icons.js';
+
+export { bindTouchGestures, type TouchDrag, type TouchGrid, type TouchPoint } from './touch-gestures.js';

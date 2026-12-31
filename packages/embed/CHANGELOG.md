@@ -6,6 +6,8 @@
 
 - LAN Share is hidden by default. Turn it on with `isShareLan: true` in `RSpreadsheetEditor.init`, the `isShareLan` prop of `<RSpreadsheet />`, or the `is-share-lan` attribute of `<r-spreadsheet>`; the Ribbon button and the File menu entry then appear, also together with `hide-app-actions`. The single-`<script>` editor now includes the LAN client, loaded only when the user connects.
 - Files of up to 512 MiB open, four times the previous limit of 128 MiB. Loading grows the WebAssembly memory in larger steps, and cells and strings written with a namespace prefix, as the Open XML SDK writes them, take the fast path: a 361 MiB workbook of 951,774 rows loads about three times faster.
+- On phones, and in any place up to 640px wide, the editor has one row of buttons, the formula bar, the sheet and its tabs; the format button opens the Ribbon. One finger scrolls, two zoom, a tap selects, a second tap types, a held finger opens the menu, and the round handle extends the selection. The page needs `<meta name="viewport" content="width=device-width, initial-scale=1">`.
+- The viewer: on touch screens one finger scrolls, two zoom, a tap selects and a held finger offers Copy.
 - The messages of `editor.on('error')` and of the rejected calls are in the language of the editor for all 32 languages, not only Vietnamese, English and Chinese.
 - Updated dependencies
 - Updated dependencies
