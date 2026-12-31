@@ -7,7 +7,6 @@ use std::process::Command;
 use common::PersistentTestDir;
 use rspreadsheet_desktop::document_manager::execute_disk_save;
 use rspreadsheet_desktop::ipc_router::{HostSideEffect, IpcResponse, IpcRouter};
-use rspreadsheet_desktop::print_bridge::PrintBridgeError;
 use rspreadsheet_desktop::webview_host::UiAssetRoots;
 use rspreadsheet_desktop::win_webview2::dialog_strings_for_locale;
 use serde_json::{Value, json};
@@ -26,7 +25,7 @@ fn call_json(router: &mut IpcRouter, id: &str, method: &str, params: Value) -> I
 }
 
 #[test]
-fn desktop_lan_start_rejects_malformed_base64_and_print_error_uses_bang_tinh() {
+fn desktop_lan_start_rejects_malformed_base64() {
     let workspace = PersistentTestDir::new("desktop-harden-ipc");
     let app_data = workspace.path().join("AppData").join("RSpreadsheet");
     let mut router = IpcRouter::new(&app_data, None, false).expect("init IpcRouter");
@@ -56,13 +55,6 @@ fn desktop_lan_start_rejects_malformed_base64_and_print_error_uses_bang_tinh() {
     assert!(
         !router.lan.is_running(),
         "failed lan.start must not start the LAN server"
-    );
-
-    // Unified Vietnamese terminology: "Bảng tính" (never "Sổ tính").
-    let empty_err = PrintBridgeError::EmptyWorkbook.to_string();
-    assert!(
-        empty_err.contains("Bảng tính") && !empty_err.contains("Sổ tính"),
-        "PrintBridgeError::EmptyWorkbook must use 'Bảng tính', got: {empty_err}"
     );
 }
 
@@ -150,7 +142,7 @@ fn desktop_async_mode_offloads_lan_save_print_and_localizes_com_dialogs() {
         Some(HostSideEffect::FileSaveAsync { .. })
     ));
 
-    // `lan.status`, `lan.start`, `lan.stop`, and `print.generateHtml` all defer asynchronously.
+    // `lan.status`, `lan.start`, and `lan.stop` all defer asynchronously.
     let lan_st = router.handle_raw_json(
         &json!({ "requestId": "7", "method": "lan.status", "params": {} }).to_string(),
     );
@@ -183,16 +175,6 @@ fn desktop_async_mode_offloads_lan_save_print_and_localizes_com_dialogs() {
         Some(HostSideEffect::LanStopAsync { .. })
     ));
 
-    let print_out = router.handle_raw_json(
-        &json!({ "requestId": "10", "method": "print.generateHtml", "params": { "tabId": tab_id } })
-            .to_string(),
-    );
-    assert!(print_out.immediate_response.is_none());
-    assert!(matches!(
-        print_out.side_effect,
-        Some(HostSideEffect::PrintGenerateHtmlAsync { .. })
-    ));
-
     // `app.getEnv` responds immediately without invoking `block_on` on LAN status.
     let env_resp = call_json(&mut router, "11", "app.getEnv", json!({}));
     assert!(env_resp.ok);
@@ -202,7 +184,8 @@ fn desktop_async_mode_offloads_lan_save_print_and_localizes_com_dialogs() {
 #[test]
 fn desktop_bridge_tab_race_flush_error_lan_rollback_uri_and_clipboard_hardening() {
     let roots = UiAssetRoots::discover().expect("discover UI assets");
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     let harness = r#"
 import fs from 'node:fs';

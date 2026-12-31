@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { initWasm } from '@rspreadsheet/wasm';
+import { joinBridge } from '../../../apps/desktop/tests/common/join-bridge.mjs';
 import {
   RSpreadsheetController,
   SpreadsheetInputController,
@@ -203,8 +204,7 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
   seed.dispose();
 
   const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const bridgePath = path.resolve(testDir, '../../../apps/desktop/ui/desktop-bridge.js');
-  const rawBridgeSrc = fs.readFileSync(bridgePath, 'utf8');
+  const rawBridgeSrc = joinBridge(path.resolve(testDir, '../../../apps/desktop/ui'));
   const strippedSrc = rawBridgeSrc
     .replace(/^import\s+[\s\S]*?from\s+['"][^'"]+['"];\s*$/gm, '')
     .replace(/await\s+import\(['"]@rspreadsheet\/wasm['"]\)/g, 'globalThis.__rsWasmMod')
@@ -402,6 +402,9 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
     defineSpreadsheetElement: () => {},
     formatCollabProtocolMismatchError: coreMod.formatCollabProtocolMismatchError,
     getChromeMessages: coreMod.getChromeMessages,
+    normalizeSupportedLocale: coreMod.normalizeSupportedLocale,
+    detectBrowserLocale: coreMod.detectBrowserLocale,
+    formatRangeAddress: coreMod.formatRangeAddress,
     LanCollabClient,
     __rsWasmMod: {
       default: async () => wasmBinding,

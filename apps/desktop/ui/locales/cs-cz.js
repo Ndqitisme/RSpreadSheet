@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Nepodařilo se spustit server sdílení LAN.',
   lanStopped: 'Sdílení LAN bylo zastaveno a soubor .xlsx atomicky uložen.',
   errLanStop: 'Nepodařilo se zastavit server sdílení LAN.',
+  errLanReload: 'Sdílení LAN bylo ukončeno, ale sešit se nepodařilo znovu načíst. Restartujte aplikaci a poté vyberte „Obnovit jako novou kopii“, abyste získali změny z relace.',
   errGenericApp: 'Došlo k chybě aplikace.',
   errSharedBuf: 'Nepodařilo se načíst data sešitu ze sdílené vyrovnávací paměti.',
   copiedLanUrl: 'Adresa URL místnosti LAN byla zkopírována.',

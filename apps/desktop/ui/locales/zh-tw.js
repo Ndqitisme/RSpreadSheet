@@ -204,6 +204,7 @@ export default Object.freeze({
   errLanStart: '無法啟動 LAN 共用伺服器。',
   lanStopped: '已停止 LAN 共用並以原子方式儲存 .xlsx。',
   errLanStop: '無法停止 LAN 共用伺服器。',
+  errLanReload: 'LAN 共用已停止,但無法重新載入活頁簿。請重新啟動應用程式,然後選取「復原為新複本」以取得工作階段的變更。',
   errGenericApp: '發生應用程式錯誤。',
   errSharedBuf: '無法從共用緩衝區載入活頁簿資料。',
   copiedLanUrl: '已複製 LAN 協作室網址。',

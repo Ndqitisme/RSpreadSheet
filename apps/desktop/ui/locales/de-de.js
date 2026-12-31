@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'LAN-Freigabeserver konnte nicht gestartet werden.',
   lanStopped: 'LAN-Freigabe beendet und .xlsx atomar gespeichert.',
   errLanStop: 'LAN-Freigabeserver konnte nicht beendet werden.',
+  errLanReload: 'Die LAN-Freigabe wurde beendet, die Arbeitsmappe konnte jedoch nicht neu geladen werden. Starten Sie die App neu und wählen Sie dann „Als neue Kopie wiederherstellen“, um die Änderungen der Sitzung zu übernehmen.',
   errGenericApp: 'Ein Anwendungsfehler ist aufgetreten.',
   errSharedBuf: 'Arbeitsmappendaten konnten nicht aus dem gemeinsamen Puffer geladen werden.',
   copiedLanUrl: 'LAN-Raum-URL kopiert.',

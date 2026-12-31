@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Nu s-a putut porni serverul de partajare LAN.',
   lanStopped: 'Partajarea LAN a fost oprită și fișierul .xlsx a fost salvat atomic.',
   errLanStop: 'Nu s-a putut opri serverul de partajare LAN.',
+  errLanReload: 'Partajarea LAN s-a oprit, dar registrul de lucru nu a putut fi reîncărcat. Reporniți aplicația, apoi selectați „Restaurare ca o copie nouă” pentru a prelua modificările sesiunii.',
   errGenericApp: 'A apărut o eroare de aplicație.',
   errSharedBuf: 'Nu s-au putut încărca datele registrului de lucru din bufferul partajat.',
   copiedLanUrl: 'URL-ul camerei LAN a fost copiat.',

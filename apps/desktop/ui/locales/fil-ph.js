@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Hindi masimulan ang LAN sharing server.',
   lanStopped: 'Inihinto ang pagbabahagi sa LAN at ligtas na na-save ang .xlsx.',
   errLanStop: 'Hindi maihinto ang LAN sharing server.',
+  errLanReload: 'Huminto na ang LAN sharing, ngunit hindi ma-reload ang workbook. I-restart ang app, pagkatapos ay piliin ang "Ibalik bilang Bagong Kopya" para makuha ang mga pagbabago sa session.',
   errGenericApp: 'May naganap na error sa application.',
   errSharedBuf: 'Hindi ma-load ang data ng workbook mula sa shared buffer.',
   copiedLanUrl: 'Kinopya ang URL ng LAN room.',

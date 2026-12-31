@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Não foi possível iniciar o servidor de compartilhamento LAN.',
   lanStopped: 'Compartilhamento LAN encerrado e arquivo .xlsx salvo atomicamente.',
   errLanStop: 'Não foi possível encerrar o servidor de compartilhamento LAN.',
+  errLanReload: 'O compartilhamento LAN foi encerrado, mas não foi possível recarregar a pasta de trabalho. Reinicie o aplicativo e selecione "Restaurar como nova cópia" para obter as alterações da sessão.',
   errGenericApp: 'Ocorreu um erro no aplicativo.',
   errSharedBuf: 'Não foi possível carregar os dados da pasta de trabalho do buffer compartilhado.',
   copiedLanUrl: 'URL da sala LAN copiada.',

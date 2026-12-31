@@ -204,6 +204,7 @@ export default Object.freeze({
   errLanStart: 'LAN 共有サーバーを開始できませんでした。',
   lanStopped: 'LAN 共有を停止し、.xlsx を安全に保存しました。',
   errLanStop: 'LAN 共有サーバーを停止できませんでした。',
+  errLanReload: 'LAN 共有は停止しましたが、ブックを再読み込みできませんでした。アプリを再起動し、「新しいコピーとして復元」を選択してセッションの変更を取得してください。',
   errGenericApp: 'アプリケーション エラーが発生しました。',
   errSharedBuf: '共有バッファーからブック データを読み込めませんでした。',
   copiedLanUrl: 'LAN ルーム URL をコピーしました。',

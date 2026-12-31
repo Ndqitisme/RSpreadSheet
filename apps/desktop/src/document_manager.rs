@@ -1808,7 +1808,9 @@ impl DocumentManager {
 
     fn persist_recent_files_best_effort(&self) {
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.recent_files) {
-            let _ = atomic_write_file(&self.recent_files_json_path(), &bytes);
+            if let Err(err) = atomic_write_file(&self.recent_files_json_path(), &bytes) {
+                eprintln!("[rspreadsheet-desktop] recent file list not saved: {err}");
+            }
         }
     }
 
@@ -2255,7 +2257,7 @@ impl DocumentManager {
 
         let mut count = 0usize;
         for id in dirty_ids {
-            if self.write_recovery_for_tab(id).is_ok() {
+            if self.write_recovery_or_report(id) {
                 count += 1;
             }
         }
@@ -2719,6 +2721,17 @@ impl DocumentManager {
         Ok(pending.manifest)
     }
 
+    /// [`Self::write_recovery_for_tab`] for callers that go on without the checkpoint. `true` when it is on disk.
+    fn write_recovery_or_report(&self, tab_id: TabId) -> bool {
+        match self.write_recovery_for_tab(tab_id) {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("[rspreadsheet-desktop] recovery write failed for {tab_id}: {err}");
+                false
+            }
+        }
+    }
+
     /// Prepares a validated save plan for `tab_id` (`Ctrl+S`) without performing blocking disk I/O
     /// so the GUI host can run [`execute_disk_save`] on `spawn_blocking`. Preserves the tab's exact
     /// opened container format (e.g. `.txt`/`.csv`/`.tsv` as `DocumentFormat::Csv`), original
@@ -2940,7 +2953,7 @@ impl DocumentManager {
         };
 
         if has_unsaved_mutations {
-            let _ = self.write_recovery_for_tab(tab_id);
+            self.write_recovery_or_report(tab_id);
         } else {
             self.discard_owned_tab_recovery(tab_id);
         }
@@ -3674,11 +3687,12 @@ impl DocumentManager {
     }
 
     /// Commits a pre-read & parsed LAN-stop `.xlsx` reload back into `tab_id` on the UI thread.
+    /// The flag tells whether the merged workbook is safe on disk: in its own file or as a recovery copy.
     pub fn commit_lan_reload_into_tab(
         &mut self,
         tab_id: TabId,
         prepared: PreparedLanReload,
-    ) -> Result<OpenedTabPayload, DocumentError> {
+    ) -> Result<(OpenedTabPayload, bool), DocumentError> {
         let abs_saved = prepared.abs_saved;
         let xlsx_bytes = prepared.xlsx_bytes;
         let wb = prepared.workbook;
@@ -3731,36 +3745,26 @@ impl DocumentManager {
             entry.to_info()
         };
 
+        let safe_on_disk = is_in_place_xlsx || self.write_recovery_or_report(tab_id);
         if is_in_place_xlsx {
             self.discard_owned_tab_recovery(tab_id);
         } else {
-            let _ = self.write_recovery_for_tab(tab_id);
-            // Clean up temporary `lan-tab-<id>.xlsx` staging file inside `recovery/` once safely merged & checkpointed
+            // The staging file `lan-tab-<id>.xlsx` holds the edits of the colleagues until the checkpoint does.
             let staged_expected = self.recovery_dir.join(format!("lan-tab-{}.xlsx", tab_id.0));
-            if normalize_path_for_compare(&abs_saved)
-                == normalize_path_for_compare(&staged_expected)
+            if safe_on_disk
+                && normalize_path_for_compare(&abs_saved)
+                    == normalize_path_for_compare(&staged_expected)
             {
                 let _ = fs::remove_file(&abs_saved);
             }
         }
 
-        Ok(OpenedTabPayload {
+        let opened = OpenedTabPayload {
             info,
             transfer_xlsx_bytes: xlsx_bytes,
             journal_ops: Vec::new(),
-        })
-    }
-
-    /// Reloads the atomic `.xlsx` saved by `CollabServer::shutdown()` back into `tab_id`'s
-    /// in-memory `OpenTabEntry` (`workbook`, `formulas`, `cached_xlsx_bytes`) so subsequent tab switches
-    /// (`tab.switch`) preserve 100% of colleague edits made during a LAN collaboration session.
-    pub fn reload_tab_after_lan_stop(
-        &mut self,
-        tab_id: TabId,
-        saved_xlsx_path: &Path,
-    ) -> Result<OpenedTabPayload, DocumentError> {
-        let prepared = prepare_lan_reload_from_disk(saved_xlsx_path)?;
-        self.commit_lan_reload_into_tab(tab_id, prepared)
+        };
+        Ok((opened, safe_on_disk))
     }
 
     /// Ensures a stable `.xlsx` backing path exists for `tab_id` when launching 1-click LAN sharing

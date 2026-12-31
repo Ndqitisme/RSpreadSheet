@@ -26,7 +26,7 @@ use wry::{
 
 use crate::document_manager::{
     CompletedDiskSave, CompletedLanRecovery, CompletedRecoveryRestore, DocumentError,
-    MAX_DESKTOP_OPEN_FILE_BYTES, PreparedFileOpen, PreparedLanReload, TabId, execute_disk_save,
+    MAX_DESKTOP_OPEN_FILE_BYTES, PreparedFileOpen, TabId, execute_disk_save,
     execute_lan_session_restore, execute_recovery_restore, prepare_file_for_open,
     prepare_file_for_open_hydrated, prepare_lan_reload_from_disk, resolve_default_app_data_dir,
     same_file_path,
@@ -34,13 +34,10 @@ use crate::document_manager::{
 use crate::embedded_ui;
 use crate::ipc_router::{
     BinaryRecoveryOutcome, HostSideEffect, IpcDispatchOutcome, IpcResponse, IpcRouter,
-    document_error_code_and_details,
+    PreparedTabReload, document_error_code_and_details,
 };
 use crate::lan_server::{LanShareError, LanShareStatus};
-use crate::print_bridge::{
-    ActiveUiTheme, DesktopPrintSetup, GeneratedPrintDocument, PrintBridgeError,
-    generate_vector_print_document,
-};
+use crate::print_bridge::{ActiveUiTheme, DesktopPrintSetup};
 use crate::single_instance::{
     SingleInstanceOutcome, SingleInstancePayload, default_pipe_name, try_acquire_or_forward,
 };
@@ -1325,13 +1322,13 @@ pub enum AsyncHostOpOutcome {
     LanStart {
         request_id: String,
         session_wal_dir: PathBuf,
-        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_reload: Option<PreparedTabReload>,
         prev_wal_dir: Option<PathBuf>,
         result: Result<Box<LanShareStatus>, LanShareError>,
     },
     LanStop {
         request_id: String,
-        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_reload: Option<PreparedTabReload>,
         prev_wal_dir: Option<PathBuf>,
         result: Result<usize, LanShareError>,
     },
@@ -1340,7 +1337,7 @@ pub enum AsyncHostOpOutcome {
         tab_id: u64,
         discard_recovery: bool,
         client_loaded_tabs: Vec<TabId>,
-        prev_reload: Option<(u64, Box<PreparedLanReload>)>,
+        prev_reload: Option<PreparedTabReload>,
         prev_wal_dir: Option<PathBuf>,
     },
     LanRecoveryRestore {
@@ -1357,10 +1354,6 @@ pub enum AsyncHostOpOutcome {
         snapshot_seq: Option<u64>,
         from_save_dialog: bool,
         result: Result<CompletedDiskSave, DocumentError>,
-    },
-    PrintGenerateHtml {
-        request_id: String,
-        result: Result<GeneratedPrintDocument, PrintBridgeError>,
     },
 }
 
@@ -1730,7 +1723,7 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     event_loop.run(move |event, _, control_flow| {
         let keep_recovery_and_exit = || {
             router_rc.borrow_mut().drain_pending_recovery_writes();
-            let _ = router_rc.borrow().docs.flush_dirty_tabs_recovery();
+            router_rc.borrow().docs.flush_dirty_tabs_recovery();
             shared_buffers_rc.borrow_mut().close_all();
             *shared_buffer_next_reap_rc.borrow_mut() = None;
             router_rc.borrow_mut().shutdown();
@@ -2604,22 +2597,10 @@ fn apply_dispatch_outcome(
             let rt = router_rc.borrow().tokio_handle();
             let cb_proxy = proxy.clone();
             rt.spawn(async move {
-                match lan.start_for_tab_replacing(Some(tab_id), opts).await {
+                match lan.start_for_tab_replacing(Some(tab_id), *opts).await {
                     Ok((status, prev_stopped)) => {
                         let (prev_reload, prev_wal_dir) = if let Some(prev) = prev_stopped {
-                            let reload = match prev.prev_target {
-                                Some((Some(prev_tid), saved_path)) => {
-                                    tokio::task::spawn_blocking(move || {
-                                        prepare_lan_reload_from_disk(&saved_path)
-                                            .ok()
-                                            .map(|r| (prev_tid, Box::new(r)))
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                }
-                                _ => None,
-                            };
+                            let reload = read_lan_reload(prev.prev_target).await;
                             (reload, prev.prev_wal_dir)
                         } else {
                             (None, None)
@@ -2657,19 +2638,7 @@ fn apply_dispatch_outcome(
                 match lan.stop_with_target().await {
                     Ok(stopped) => {
                         let saved_rooms = stopped.reports.len();
-                        let prev_reload = match stopped.prev_target {
-                            Some((Some(prev_tid), saved_path)) => {
-                                tokio::task::spawn_blocking(move || {
-                                    prepare_lan_reload_from_disk(&saved_path)
-                                        .ok()
-                                        .map(|r| (prev_tid, Box::new(r)))
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                            }
-                            _ => None,
-                        };
+                        let prev_reload = read_lan_reload(stopped.prev_target).await;
                         let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(
                             Box::new(AsyncHostOpOutcome::LanStop {
                                 request_id,
@@ -2705,19 +2674,7 @@ fn apply_dispatch_outcome(
             rt.spawn(async move {
                 let (prev_reload, prev_wal_dir) = match lan.stop_with_target().await {
                     Ok(stopped) => {
-                        let reload = match stopped.prev_target {
-                            Some((Some(prev_tid), saved_path)) => {
-                                tokio::task::spawn_blocking(move || {
-                                    prepare_lan_reload_from_disk(&saved_path)
-                                        .ok()
-                                        .map(|r| (prev_tid, Box::new(r)))
-                                })
-                                .await
-                                .ok()
-                                .flatten()
-                            }
-                            _ => None,
-                        };
+                        let reload = read_lan_reload(stopped.prev_target).await;
                         (reload, stopped.prev_wal_dir)
                     }
                     Err(_) => (None, None),
@@ -2765,23 +2722,6 @@ fn apply_dispatch_outcome(
                 let result = execute_recovery_restore(plan).map(Box::new);
                 let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
                     AsyncHostOpOutcome::RecoveryRestore { request_id, result },
-                )));
-            });
-        }
-
-        HostSideEffect::PrintGenerateHtmlAsync {
-            request_id,
-            title,
-            workbook,
-            setup,
-            theme,
-        } => {
-            let rt = router_rc.borrow().tokio_handle();
-            let cb_proxy = proxy.clone();
-            rt.spawn_blocking(move || {
-                let result = generate_vector_print_document(&workbook, &title, &setup, theme);
-                let _ = cb_proxy.send_event(DesktopUserEvent::AsyncHostOpCompleted(Box::new(
-                    AsyncHostOpOutcome::PrintGenerateHtml { request_id, result },
                 )));
             });
         }
@@ -3042,17 +2982,9 @@ fn handle_async_host_op_completed(
             prev_wal_dir,
             result,
         } => {
-            if let Some((prev_tid, prepared)) = prev_reload {
-                let _ = router_rc
-                    .borrow_mut()
-                    .docs
-                    .commit_lan_reload_into_tab(TabId(prev_tid), *prepared);
-            }
-            if prev_wal_dir.is_some() {
-                router_rc
-                    .borrow()
-                    .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
-            }
+            router_rc
+                .borrow_mut()
+                .finish_lan_reload(prev_reload, prev_wal_dir);
             let resp = match result {
                 Ok(status) => IpcResponse::ok(request_id, json!(*status)),
                 Err(err) => {
@@ -3072,16 +3004,9 @@ fn handle_async_host_op_completed(
         } => {
             let outcome = match result {
                 Ok(saved_rooms) => {
-                    let reloaded = prev_reload.and_then(|(prev_tid, prepared)| {
-                        router_rc
-                            .borrow_mut()
-                            .docs
-                            .commit_lan_reload_into_tab(TabId(prev_tid), *prepared)
-                            .ok()
-                    });
-                    router_rc
-                        .borrow()
-                        .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                    let reloaded = router_rc
+                        .borrow_mut()
+                        .finish_lan_reload(prev_reload, prev_wal_dir);
                     router_rc
                         .borrow()
                         .build_lan_stop_outcome_for_host(request_id, saved_rooms, reloaded)
@@ -3116,17 +3041,9 @@ fn handle_async_host_op_completed(
             prev_reload,
             prev_wal_dir,
         } => {
-            if let Some((prev_tid, prepared)) = prev_reload {
-                let _ = router_rc
-                    .borrow_mut()
-                    .docs
-                    .commit_lan_reload_into_tab(TabId(prev_tid), *prepared);
-            }
-            if prev_wal_dir.is_some() {
-                router_rc
-                    .borrow()
-                    .remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
-            }
+            router_rc
+                .borrow_mut()
+                .finish_lan_reload(prev_reload, prev_wal_dir);
             let outcome = router_rc
                 .borrow_mut()
                 .finish_tab_close_for_host_with_client(
@@ -3278,19 +3195,24 @@ fn handle_async_host_op_completed(
             };
             respond(webview, &resp);
         }
-        AsyncHostOpOutcome::PrintGenerateHtml { request_id, result } => {
-            let resp = match result {
-                Ok(doc) => IpcResponse::ok(request_id, json!(doc)),
-                Err(err) => IpcResponse::err(
-                    request_id,
-                    "PRINT_GENERATE_FAILED",
-                    err.to_string(),
-                    false,
-                ),
-            };
-            respond(webview, &resp);
-        }
     }
+}
+
+/// Reads the workbook that a stopped LAN session saved, off the UI thread.
+async fn read_lan_reload(prev_target: Option<(Option<u64>, PathBuf)>) -> Option<PreparedTabReload> {
+    let (Some(tab_id), saved_path) = prev_target? else {
+        return None;
+    };
+    let read_path = saved_path.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare_lan_reload_from_disk(&read_path))
+        .await
+        .unwrap_or_else(|err| {
+            Err(DocumentError::Io {
+                path: saved_path,
+                detail: err.to_string(),
+            })
+        });
+    Some((tab_id, prepared.map(Box::new)))
 }
 
 fn start_pdf_export_to_path(

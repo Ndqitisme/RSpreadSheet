@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
-use rspreadsheet_model::Workbook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,20 +15,15 @@ use rspreadsheet_server::StaticAssetLookup;
 use crate::document_manager::{
     CompletedRecoveryRestore, DocumentError, DocumentFormat, DocumentManager, LanSessionMetadata,
     OpenedTabPayload, PendingDiskSavePlan, PendingRecoveryWrite, PreparedLanRecoveryPlan,
+    PreparedLanReload,
     PreparedRecoveryRestorePlan, RecoveryManifest, TabCloseOutcome, TabDocumentInfo, TabId,
-    clean_display_path_str, convert_xls_to_xlsx_bytes, remove_recovery_files_at,
-};
-use crate::file_assoc::{
-    RegistryBackend, register_current_user_file_associations,
-    register_file_associations_with_backend, unregister_current_user_file_associations,
-    unregister_file_associations_with_backend,
+    clean_display_path_str, convert_xls_to_xlsx_bytes, prepare_lan_reload_from_disk,
+    remove_recovery_files_at,
 };
 use crate::lan_server::{
     DesktopLanShare, LanShareStartOptions, sanitize_room_id_from_title,
 };
-use crate::print_bridge::{
-    ActiveUiTheme, DesktopPrintPaperSize, DesktopPrintSetup, generate_vector_print_document,
-};
+use crate::print_bridge::{ActiveUiTheme, DesktopPrintPaperSize, DesktopPrintSetup};
 
 /// Incoming JSON-RPC request envelope sent from `window.ipc.postMessage(JSON.stringify(...))`.
 #[derive(Clone, Debug, Deserialize)]
@@ -256,7 +250,7 @@ pub enum HostSideEffect {
     LanStartAsync {
         request_id: String,
         tab_id: u64,
-        opts: LanShareStartOptions,
+        opts: Box<LanShareStartOptions>,
         session_wal_dir: PathBuf,
     },
     /// Stop the embedded LAN server and reload its saved `.xlsx` off the GUI thread.
@@ -281,14 +275,6 @@ pub enum HostSideEffect {
         request_id: String,
         plan: PreparedRecoveryRestorePlan,
     },
-    /// Generate paginated Vector Print HTML off the GUI thread (`spawn_blocking`).
-    PrintGenerateHtmlAsync {
-        request_id: String,
-        title: String,
-        workbook: Workbook,
-        setup: DesktopPrintSetup,
-        theme: ActiveUiTheme,
-    },
     /// Trigger WebView2 `PrintToPdf` (optionally prompting for destination `.pdf` path if `target_path` is `None`).
     ExportPdf {
         request_id: String,
@@ -309,6 +295,17 @@ pub enum HostSideEffect {
     CancelCloseRequest,
     /// All dirty snapshots are flushed/confirmed; host should shut down cleanly and exit the event loop.
     ExitApplication,
+}
+
+/// Tab id with the workbook that its stopped LAN session saved.
+pub type PreparedTabReload = (u64, Result<Box<PreparedLanReload>, DocumentError>);
+
+/// How taking the workbook of a stopped LAN session back into its tab ended.
+pub enum LanReload {
+    /// The session was not started from a tab.
+    None,
+    Done(Box<OpenedTabPayload>),
+    Failed,
 }
 
 /// Result of routing one JSON-RPC message through [`IpcRouter`].
@@ -682,8 +679,8 @@ pub struct IpcRouter {
     /// When `true` (Windows WebView2 runtime), large workbook bytes are delivered via `SharedBuffer`;
     /// when `false` (headless tests / non-Windows fallback), inline Base64 is also included.
     pub use_shared_buffer_transport: bool,
-    /// When `true` (live Desktop GUI host), blocking disk/network/Tokio operations (`file.openPath`,
-    /// `file.save`, `file.saveAs`, `lan.*`, `lanRecovery.restore`, `print.generateHtml`, and
+    /// When `true` (live Desktop GUI host), blocking disk/network/Tokio operations (`file.openRecent`,
+    /// `file.save`, `file.saveAs`, `lan.*`, `lanRecovery.restore`, and
     /// `tab.close` of an active LAN tab) are offloaded to Tokio via async [`HostSideEffect`]s so
     /// the Win32 UI thread never stalls; headless tests keep it `false` for synchronous dispatch.
     pub async_file_open: bool,
@@ -906,7 +903,7 @@ impl IpcRouter {
     }
 
     /// Records a committed snapshot for `tab_id` (e.g. after `file.save`, `SaveFileDialog`,
-    /// `app.prepareClose`, `lan.start`, or `print.generateHtml`), syncing both the internal FIFO
+    /// `app.prepareClose`, or `lan.start`), syncing both the internal FIFO
     /// queue sequence and the per-tab client monotonic sequence high-water mark.
     pub fn record_tab_snapshot_commit(&mut self, tab_id: TabId, snapshot_seq: Option<u64>) {
         self.recovery_queue.advance_seq_for_tab(tab_id);
@@ -1076,12 +1073,48 @@ impl IpcRouter {
             let prev_target = self.lan.active_session_target();
             let prev_wal_dir = self.lan.active_session_wal_dir();
             if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
-                if let Some((Some(tid), saved_path)) = prev_target {
-                    let _ = self.docs.reload_tab_after_lan_stop(TabId(tid), &saved_path);
-                }
-                self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                self.reload_after_lan_stop(prev_target, prev_wal_dir);
             }
         }
+    }
+
+    /// Takes the workbook of a stopped LAN session back into its tab, then removes the log of the session.
+    fn reload_after_lan_stop(
+        &mut self,
+        prev_target: Option<(Option<u64>, PathBuf)>,
+        prev_wal_dir: Option<PathBuf>,
+    ) -> LanReload {
+        let prepared = prev_target.and_then(|(tid, saved_path)| {
+            Some((tid?, prepare_lan_reload_from_disk(&saved_path).map(Box::new)))
+        });
+        self.finish_lan_reload(prepared, prev_wal_dir)
+    }
+
+    /// Commits a workbook read by [`prepare_lan_reload_from_disk`]. When it cannot be taken back or has no
+    /// copy on disk, the log of the session stays, so that the next start offers to restore the session.
+    pub fn finish_lan_reload(
+        &mut self,
+        prepared: Option<PreparedTabReload>,
+        prev_wal_dir: Option<PathBuf>,
+    ) -> LanReload {
+        let (outcome, log_needed) = match prepared {
+            None => (LanReload::None, false),
+            Some((tid, prepared)) => {
+                match prepared.and_then(|p| self.docs.commit_lan_reload_into_tab(TabId(tid), *p)) {
+                    Ok((opened, safe_on_disk)) => (LanReload::Done(Box::new(opened)), !safe_on_disk),
+                    Err(err) => {
+                        eprintln!(
+                            "[rspreadsheet-desktop] could not reload tab {tid} after LAN sharing, its session log is kept: {err}"
+                        );
+                        (LanReload::Failed, true)
+                    }
+                }
+            }
+        };
+        if !log_needed {
+            self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+        }
+        outcome
     }
 
     pub fn remove_lan_session_wal_dir_if_scoped(&self, wal_dir: Option<PathBuf>) {
@@ -1161,9 +1194,10 @@ impl IpcRouter {
         &self,
         rid: String,
         saved_rooms: usize,
-        reloaded: Option<OpenedTabPayload>,
+        reloaded: LanReload,
     ) -> IpcDispatchOutcome {
-        if let Some(reloaded) = reloaded {
+        let reload_failed = matches!(reloaded, LanReload::Failed);
+        if let LanReload::Done(reloaded) = reloaded {
             let tid = reloaded.info.tab_id;
             let tabs = self.docs.list_tabs();
             let active_id = self.docs.active_tab_id().map(|t| t.0);
@@ -1215,6 +1249,7 @@ impl IpcRouter {
                 "savedRooms": saved_rooms,
                 "tabs": self.docs.list_tabs(),
                 "activeTabId": self.docs.active_tab_id().map(|t| t.0),
+                "reloadFailed": reload_failed,
             }),
         ))
     }
@@ -1328,45 +1363,6 @@ impl IpcRouter {
                 )
             }
 
-            "app.registerFiles" => {
-                let exe = match std::env::current_exe() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return IpcDispatchOutcome::respond(IpcResponse::err(
-                            rid,
-                            "EXE_PATH_ERROR",
-                            format!("Không xác định được đường dẫn ứng dụng: {e}"),
-                            false,
-                        ));
-                    }
-                };
-                match register_current_user_file_associations(&exe) {
-                    Ok(()) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                        rid,
-                        json!({ "registered": true, "exePath": exe.to_string_lossy() }),
-                    )),
-                    Err(e) => IpcDispatchOutcome::respond(IpcResponse::err(
-                        rid,
-                        "FILE_ASSOC_FAILED",
-                        e.to_string(),
-                        false,
-                    )),
-                }
-            }
-
-            "app.unregisterFiles" => match unregister_current_user_file_associations() {
-                Ok(()) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                    rid,
-                    json!({ "unregistered": true }),
-                )),
-                Err(e) => IpcDispatchOutcome::respond(IpcResponse::err(
-                    rid,
-                    "FILE_ASSOC_FAILED",
-                    e.to_string(),
-                    false,
-                )),
-            },
-
             "app.prepareClose" => {
                 self.drain_pending_recovery_writes();
                 let target_tab =
@@ -1434,7 +1430,9 @@ impl IpcRouter {
                                         Err(err) => return self.map_doc_error(rid, err),
                                     }
                                 } else {
-                                    let _ = self.docs.refresh_clean_tab_snapshot(tid, &bytes);
+                                    if let Err(err) = self.docs.refresh_clean_tab_snapshot(tid, &bytes) {
+                                        eprintln!("[rspreadsheet-desktop] snapshot of {tid} not refreshed: {err}");
+                                    }
                                 }
                                 self.record_tab_snapshot_commit(tid, snapshot_seq);
                             }
@@ -1492,14 +1490,6 @@ impl IpcRouter {
                     )
                 }
             }
-
-            "tab.list" => IpcDispatchOutcome::respond(IpcResponse::ok(
-                rid,
-                json!({
-                    "tabs": self.docs.list_tabs(),
-                    "activeTabId": self.docs.active_tab_id().map(|t| t.0),
-                }),
-            )),
 
             "tab.new" => {
                 let title = req.params.get("title").and_then(Value::as_str);
@@ -1644,8 +1634,10 @@ impl IpcRouter {
                         }
                         let prev_wal_dir = self.lan.active_session_wal_dir();
                         if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
-                            let _ = self.docs.reload_tab_after_lan_stop(tab_id, &saved_path);
-                            self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                            self.reload_after_lan_stop(
+                                Some((Some(tab_id.0), saved_path)),
+                                prev_wal_dir,
+                            );
                         }
                     }
                 }
@@ -1713,13 +1705,6 @@ impl IpcRouter {
                     locale: self.ui_locale.clone(),
                 })
             }
-
-            "file.listRecent" => IpcDispatchOutcome::respond(IpcResponse::ok(
-                rid,
-                json!({
-                    "recentFiles": self.docs.list_recent_files(),
-                }),
-            )),
 
             "file.removeRecent" => {
                 let Some(path_str) = req.params.get("path").and_then(Value::as_str) else {
@@ -1798,22 +1783,6 @@ impl IpcRouter {
                     });
                 }
                 match self.docs.open_file(target_path) {
-                    Ok(opened) => self.build_opened_tab_outcome(rid, opened),
-                    Err(err) => self.map_doc_error(rid, err),
-                }
-            }
-
-            "file.openPath" => {
-                let Some(path_str) = req.params.get("path").and_then(Value::as_str) else {
-                    return missing_param_outcome(rid, "path");
-                };
-                if self.async_file_open {
-                    return IpcDispatchOutcome::defer_to_host(HostSideEffect::OpenFilePathAsync {
-                        request_id: rid,
-                        path: PathBuf::from(path_str),
-                    });
-                }
-                match self.docs.open_file(Path::new(path_str)) {
                     Ok(opened) => self.build_opened_tab_outcome(rid, opened),
                     Err(err) => self.map_doc_error(rid, err),
                 }
@@ -2014,21 +1983,6 @@ impl IpcRouter {
                 }
             }
 
-            "recovery.list" => {
-                self.drain_pending_recovery_writes();
-                let write_errors = self.recovery_queue.all_errors();
-                match self.docs.list_recoverable_sessions() {
-                    Ok(list) => IpcDispatchOutcome::respond(IpcResponse::ok(
-                        rid,
-                        json!({
-                            "sessions": list,
-                            "writeErrors": write_errors,
-                        }),
-                    )),
-                    Err(err) => self.map_doc_error(rid, err),
-                }
-            }
-
             "recovery.restore" => {
                 let Some(tab_id) = extract_tab_id(&req.params) else {
                     return missing_param_outcome(rid, "tabId");
@@ -2217,13 +2171,11 @@ impl IpcRouter {
                 // LAN session before constructing the new snapshot; in async GUI mode, the Tokio
                 // task stops the prior session atomically inside `start_for_tab_replacing`.
                 if !self.async_file_open {
-                    if let Some((Some(prev_tid), prev_path)) = self.lan.active_session_target() {
+                    let prev_target = self.lan.active_session_target();
+                    if matches!(prev_target, Some((Some(_), _))) {
                         let prev_wal_dir = self.lan.active_session_wal_dir();
                         if self.tokio_rt.block_on(self.lan.stop()).is_ok() {
-                            let _ = self
-                                .docs
-                                .reload_tab_after_lan_stop(TabId(prev_tid), &prev_path);
-                            self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                            self.reload_after_lan_stop(prev_target, prev_wal_dir);
                         }
                     }
                 }
@@ -2279,9 +2231,12 @@ impl IpcRouter {
                     started_unix_ms: rspreadsheet_server::unix_now_ms(),
                     owner_pid: Some(std::process::id()),
                 };
-                let _ = self
+                if let Err(err) = self
                     .docs
-                    .write_lan_session_metadata(&session_wal_dir, &lan_meta);
+                    .write_lan_session_metadata(&session_wal_dir, &lan_meta)
+                {
+                    eprintln!("[rspreadsheet-desktop] LAN session details not saved: {err}");
+                }
 
                 let opts = LanShareStartOptions {
                     bind_addr: SocketAddr::new(bind_ip, port),
@@ -2299,7 +2254,7 @@ impl IpcRouter {
                     return IpcDispatchOutcome::defer_to_host(HostSideEffect::LanStartAsync {
                         request_id: rid,
                         tab_id: tab_id.0,
-                        opts,
+                        opts: Box::new(opts),
                         session_wal_dir,
                     });
                 }
@@ -2332,13 +2287,7 @@ impl IpcRouter {
                 let prev_wal_dir = self.lan.active_session_wal_dir();
                 match self.tokio_rt.block_on(self.lan.stop()) {
                     Ok(reports) => {
-                        let reloaded = prev_target.and_then(|(tid_opt, saved_path)| {
-                            let tid = tid_opt?;
-                            self.docs
-                                .reload_tab_after_lan_stop(TabId(tid), &saved_path)
-                                .ok()
-                        });
-                        self.remove_lan_session_wal_dir_if_scoped(prev_wal_dir);
+                        let reloaded = self.reload_after_lan_stop(prev_target, prev_wal_dir);
                         self.build_lan_stop_outcome_for_host(rid, reports.len(), reloaded)
                     }
                     Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
@@ -2346,68 +2295,6 @@ impl IpcRouter {
                         "LAN_STOP_FAILED",
                         err.to_string(),
                         true,
-                    )),
-                }
-            }
-
-            "print.generateHtml" => {
-                // Drain in-flight FIFO recovery disk writes before any synchronous snapshot write
-                // so concurrent writes can never interleave `.recovery.xlsx` / `.recovery.json` CRC-32.
-                self.drain_pending_recovery_writes();
-                let Some(tab_id) = extract_tab_id(&req.params).or_else(|| self.docs.active_tab_id())
-                else {
-                    return missing_param_outcome(rid, "tabId");
-                };
-                let snapshot_seq = extract_snapshot_seq(&req.params);
-                match self.take_request_payload_bytes(tab_id, &req.params, "xlsxBase64") {
-                    Ok(Some(latest_bytes)) if !latest_bytes.is_empty() => {
-                        if let Err(err) = self
-                            .docs
-                            .sync_tab_snapshot_and_autosave(tab_id, &latest_bytes)
-                        {
-                            return self.map_doc_error(rid, err);
-                        }
-                        self.recovery_queue.clear_error_for_tab(tab_id);
-                        self.record_tab_snapshot_commit(tab_id, snapshot_seq);
-                    }
-                    Ok(_) => {
-                        if snapshot_seq.is_some() {
-                            self.record_tab_snapshot_commit(tab_id, snapshot_seq);
-                        }
-                    }
-                    Err(msg) => return invalid_base64_outcome(rid, msg),
-                }
-                let setup: DesktopPrintSetup = req
-                    .params
-                    .get("setup")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-
-                let (wb, _, _, title) = match self.docs.tab_workbook_snapshot(tab_id) {
-                    Ok(t) => t,
-                    Err(err) => return self.map_doc_error(rid, err),
-                };
-
-                if self.async_file_open {
-                    return IpcDispatchOutcome::defer_to_host(
-                        HostSideEffect::PrintGenerateHtmlAsync {
-                            request_id: rid,
-                            title,
-                            workbook: wb,
-                            setup,
-                            theme: self.ui_theme,
-                        },
-                    );
-                }
-
-                match generate_vector_print_document(&wb, &title, &setup, self.ui_theme) {
-                    Ok(doc) => IpcDispatchOutcome::respond(IpcResponse::ok(rid, json!(doc))),
-                    Err(err) => IpcDispatchOutcome::respond(IpcResponse::err(
-                        rid,
-                        "PRINT_GENERATE_FAILED",
-                        err.to_string(),
-                        false,
                     )),
                 }
             }
@@ -2479,24 +2366,6 @@ impl IpcRouter {
                 format!("Lệnh IPC không được hỗ trợ: {unknown}"),
                 false,
             )),
-        }
-    }
-
-    /// Test helper routing `app.registerFiles` / `app.unregisterFiles` against an in-memory [`RegistryBackend`].
-    pub fn handle_file_assoc_with_backend<B: RegistryBackend>(
-        &self,
-        backend: &mut B,
-        register: bool,
-        exe_path: &Path,
-    ) -> IpcResponse {
-        let res = if register {
-            register_file_associations_with_backend(backend, exe_path)
-        } else {
-            unregister_file_associations_with_backend(backend)
-        };
-        match res {
-            Ok(()) => IpcResponse::ok("assoc", json!({ "ok": true, "registered": register })),
-            Err(e) => IpcResponse::err("assoc", "FILE_ASSOC_FAILED", e.to_string(), false),
         }
     }
 

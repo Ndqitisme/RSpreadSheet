@@ -1,6 +1,8 @@
 //! Stage 2 regression tests for Desktop `RSWB\x01` hydrated open/save, unpinned disk `.xlsx` tabs,
 //! binary payload staging (`/__ipc/stage-payload`), and `< 1 ms` incremental crash-recovery delta journals.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -578,7 +580,8 @@ fn desktop_bridge_multitab_live_sessions_zero_reload_and_exact_wasm_free() {
     use std::process::Command;
 
     let roots = UiAssetRoots::discover().expect("discover UI assets");
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     let harness = r#"
 import fs from 'node:fs';
@@ -1325,7 +1328,8 @@ fn desktop_bridge_undo_redo_wal_journal_zero_snapshot_and_bug1_bug4c_guards() {
     use std::process::Command;
 
     let roots = UiAssetRoots::discover().expect("discover UI assets");
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     let harness = r#"
 import fs from 'node:fs';

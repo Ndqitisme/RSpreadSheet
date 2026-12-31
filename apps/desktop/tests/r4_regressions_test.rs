@@ -15,7 +15,6 @@ use rspreadsheet_desktop::document_manager::{DocumentError, DocumentManager, Tab
 use rspreadsheet_desktop::ipc_router::{
     HostSideEffect, IpcResponse, IpcRouter, document_error_code_and_details, encode_base64,
 };
-use rspreadsheet_desktop::print_bridge::{DesktopPrintSetup, default_footer_template_for_locale};
 use rspreadsheet_desktop::webview_host::{AsyncOpenTracker, is_manual_tab_focus_ipc_method};
 use rspreadsheet_model::{CellValue, SheetId, StyleId, Workbook};
 use rspreadsheet_xlsx::{EmptyFormulaSource, LoadOptions, read_xlsx_bytes, write_xlsx_bytes};
@@ -167,7 +166,7 @@ fn l4_1_lan_share_never_bleeds_across_files_or_wipes_single_user_edits() {
         let open_a = rpc_call(
             &mut router1,
             "1",
-            "file.openPath",
+            "file.openRecent",
             json!({ "path": proj_a_file.to_string_lossy() }),
         );
         assert!(open_a.ok);
@@ -205,7 +204,7 @@ fn l4_1_lan_share_never_bleeds_across_files_or_wipes_single_user_edits() {
         let open_b = rpc_call(
             &mut router2,
             "10",
-            "file.openPath",
+            "file.openRecent",
             json!({ "path": proj_b_file.to_string_lossy() }),
         );
         assert!(open_b.ok);
@@ -453,127 +452,6 @@ fn l4_5_async_open_tracker_and_background_commit_prevent_stale_focus_steal() {
 }
 
 // ============================================================================
-// L4-7: Print bridge localizes default footer (`Trang` / `Page` / `第 ... 页`)
-//       and `<html lang="...">` across `vi-VN`, `en-US`, and `zh-CN`.
-// ============================================================================
-#[test]
-fn l4_7_print_bridge_localizes_default_footer_for_vi_en_zh() {
-    assert_eq!(default_footer_template_for_locale(""), "Page &P / &N");
-    assert_eq!(
-        default_footer_template_for_locale("vi-VN"),
-        "Trang &P / &N"
-    );
-    assert_eq!(
-        default_footer_template_for_locale("en-US"),
-        "Page &P / &N"
-    );
-    assert_eq!(
-        default_footer_template_for_locale("zh-CN"),
-        "第 &P / &N 页"
-    );
-    assert_eq!(
-        default_footer_template_for_locale("ja-JP"),
-        "&P / &N ページ"
-    );
-    assert_eq!(
-        default_footer_template_for_locale("de-DE"),
-        "Seite &P / &N"
-    );
-
-    let workspace = PersistentTestDir::new("l4-7-print-locale");
-    let app_data = workspace.path().join("AppData");
-    let files_dir = workspace.path().join("Files");
-    fs::create_dir_all(&files_dir).unwrap();
-    let sample = files_dir.join("PrintLocale.xlsx");
-    fs::write(&sample, make_text_xlsx("HELLO_PRINT")).unwrap();
-
-    let mut router = IpcRouter::new(&app_data, None, false).unwrap();
-    let opened = rpc_call(
-        &mut router,
-        "1",
-        "file.openPath",
-        json!({ "path": sample.to_string_lossy() }),
-    );
-    let tab_id = opened.result.unwrap()["tab"]["tabId"].as_u64().unwrap();
-
-    for (locale, expected_footer, expected_lang) in [
-        ("vi-VN", "Trang 1 / 1", "<html lang=\"vi\" data-rs-print=\"light-only\">"),
-        ("en-US", "Page 1 / 1", "<html lang=\"en\" data-rs-print=\"light-only\">"),
-        ("zh-CN", "第 1 / 1 页", "<html lang=\"zh-CN\" data-rs-print=\"light-only\">"),
-    ] {
-        // 1. Default setup (no headerTemplate/footerTemplate) MUST default to "Không in" (no header/footer rendered)
-        let res_default = rpc_call(
-            &mut router,
-            locale,
-            "print.generateHtml",
-            json!({
-                "tabId": tab_id,
-                "setup": { "locale": locale },
-            }),
-        );
-        assert!(res_default.ok, "default print.generateHtml failed for {locale}: {res_default:?}");
-        let default_html = res_default.result.as_ref().unwrap()["html"].as_str().unwrap();
-        assert!(
-            !default_html.contains(expected_footer),
-            "default setup for {locale} must NOT emit footer {expected_footer:?}"
-        );
-        assert!(
-            default_html.contains(expected_lang),
-            "expected {expected_lang} for {locale}"
-        );
-
-        // 2. Selecting the built-in page-number footer preset localizes cleanly across vi-VN / en-US / zh-CN
-        let res = rpc_call(
-            &mut router,
-            locale,
-            "print.generateHtml",
-            json!({
-                "tabId": tab_id,
-                "setup": {
-                    "locale": locale,
-                    "footerTemplate": "Trang &P / &N",
-                },
-            }),
-        );
-        assert!(res.ok, "print.generateHtml failed for {locale}: {res:?}");
-        let html = res.result.as_ref().unwrap()["html"].as_str().unwrap();
-        assert!(
-            html.contains(expected_footer),
-            "expected localized footer {expected_footer:?} for {locale}, got HTML snippet: {}",
-            &html[html.len().saturating_sub(400)..]
-        );
-        assert!(
-            html.contains(expected_lang),
-            "expected {expected_lang} for {locale}"
-        );
-    }
-
-    // Explicit custom `footerTemplate` override still wins over locale default
-    let custom_setup = DesktopPrintSetup {
-        locale: Some("en-US".to_string()),
-        footer_template: Some("Confidential &P/&N".to_string()),
-        ..DesktopPrintSetup::default()
-    };
-    assert_eq!(
-        custom_setup.resolved_footer_template(),
-        Some("Confidential &P/&N")
-    );
-    // And both `None` (default) and `Some("")` ("Không in") normalize to `None` so 0 mm is reserved
-    let none_setup = DesktopPrintSetup {
-        locale: Some("en-US".to_string()),
-        footer_template: None,
-        ..DesktopPrintSetup::default()
-    };
-    assert_eq!(none_setup.resolved_footer_template(), None);
-    let empty_setup = DesktopPrintSetup {
-        locale: Some("en-US".to_string()),
-        footer_template: Some(String::new()),
-        ..DesktopPrintSetup::default()
-    };
-    assert_eq!(empty_setup.resolved_footer_template(), None);
-}
-
-// ============================================================================
 // L4-8: Structured `DocumentError` / IPC error codes & sub-reasons for 3-locale UI
 // ============================================================================
 #[test]
@@ -591,7 +469,7 @@ fn l4_8_document_error_codes_include_structured_subreasons() {
     let r_empty = rpc_call(
         &mut router,
         "1",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": empty_path.to_string_lossy() }),
     );
     assert!(!r_empty.ok);
@@ -608,7 +486,7 @@ fn l4_8_document_error_codes_include_structured_subreasons() {
     let r_corrupt = rpc_call(
         &mut router,
         "2",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": corrupt_path.to_string_lossy() }),
     );
     let err_corrupt = r_corrupt.error.unwrap();
@@ -630,7 +508,7 @@ fn l4_8_document_error_codes_include_structured_subreasons() {
     let r_enc = rpc_call(
         &mut router,
         "3",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": enc_path.to_string_lossy() }),
     );
     let err_enc = r_enc.error.unwrap();
@@ -640,18 +518,14 @@ fn l4_8_document_error_codes_include_structured_subreasons() {
         Some("encrypted")
     );
 
-    // 4. Missing file -> FILE_IO_ERROR + details.fileName
-    let missing_path = files_dir.join("DoesNotExist.xlsx");
-    let r_io = rpc_call(
-        &mut router,
-        "4",
-        "file.openPath",
-        json!({ "path": missing_path.to_string_lossy() }),
-    );
-    let err_io = r_io.error.unwrap();
-    assert_eq!(err_io.code, "FILE_IO_ERROR");
+    // 4. Unreadable file -> FILE_IO_ERROR + details.fileName
+    let (code_io, details_io) = document_error_code_and_details(&DocumentError::Io {
+        path: files_dir.join("DoesNotExist.xlsx"),
+        detail: "not found".to_string(),
+    });
+    assert_eq!(code_io, "FILE_IO_ERROR");
     assert_eq!(
-        err_io.details.as_ref().and_then(|d| d["fileName"].as_str()),
+        details_io.as_ref().and_then(|d| d["fileName"].as_str()),
         Some("DoesNotExist.xlsx")
     );
 

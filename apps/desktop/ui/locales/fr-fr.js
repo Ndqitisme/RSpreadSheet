@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Impossible de démarrer le serveur de partage LAN.',
   lanStopped: 'Partage LAN arrêté et fichier .xlsx enregistré de manière atomique.',
   errLanStop: 'Impossible d\'arrêter le serveur de partage LAN.',
+  errLanReload: 'Le partage LAN est arrêté, mais le classeur n\'a pas pu être rechargé. Redémarrez l\'application, puis sélectionnez « Restaurer comme nouvelle copie » pour récupérer les modifications de la session.',
   errGenericApp: 'Une erreur d\'application s\'est produite.',
   errSharedBuf: 'Impossible de charger les données du classeur depuis la mémoire tampon partagée.',
   copiedLanUrl: 'URL de la salle LAN copiée.',

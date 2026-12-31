@@ -204,6 +204,7 @@ export default Object.freeze({
   errLanStart: 'Tidak dapat memulai server berbagi LAN.',
   lanStopped: 'Berbagi LAN dihentikan dan .xlsx disimpan secara atomik.',
   errLanStop: 'Tidak dapat menghentikan server berbagi LAN.',
+  errLanReload: 'Berbagi LAN telah dihentikan, tetapi buku kerja tidak dapat dimuat ulang. Mulai ulang aplikasi, lalu pilih "Pulihkan sebagai Salinan Baru" untuk mendapatkan perubahan dari sesi.',
   errGenericApp: 'Terjadi kesalahan aplikasi.',
   errSharedBuf: 'Tidak dapat memuat data buku kerja dari buffer bersama.',
   copiedLanUrl: 'URL ruang LAN disalin.',

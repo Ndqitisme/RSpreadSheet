@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'No se pudo iniciar el servidor de uso compartido LAN.',
   lanStopped: 'Uso compartido LAN detenido y archivo .xlsx guardado de forma atómica.',
   errLanStop: 'No se pudo detener el servidor de uso compartido LAN.',
+  errLanReload: 'El uso compartido LAN se detuvo, pero no se pudo volver a cargar el libro. Reinicie la aplicación y, a continuación, seleccione "Restaurar como copia nueva" para recuperar los cambios de la sesión.',
   errGenericApp: 'Se produjo un error en la aplicación.',
   errSharedBuf: 'No se pudieron cargar los datos del libro desde el búfer compartido.',
   copiedLanUrl: 'URL de la sala LAN copiada.',

@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Nie można uruchomić serwera udostępniania LAN.',
   lanStopped: 'Zatrzymano udostępnianie LAN i zapisano plik .xlsx atomowo.',
   errLanStop: 'Nie można zatrzymać serwera udostępniania LAN.',
+  errLanReload: 'Udostępnianie LAN zostało zatrzymane, ale nie można ponownie załadować skoroszytu. Uruchom ponownie aplikację, a następnie wybierz „Przywróć jako nową kopię”, aby uzyskać zmiany z sesji.',
   errGenericApp: 'Wystąpił błąd aplikacji.',
   errSharedBuf: 'Nie można wczytać danych skoroszytu ze współdzielonego bufora.',
   copiedLanUrl: 'Skopiowano adres URL pokoju LAN.',

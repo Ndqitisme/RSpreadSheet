@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Kan LAN-deelserver niet starten.',
   lanStopped: 'LAN delen gestopt en .xlsx atomair opgeslagen.',
   errLanStop: 'Kan LAN-deelserver niet stoppen.',
+  errLanReload: 'LAN delen is gestopt, maar de werkmap kan niet opnieuw worden geladen. Start de app opnieuw en selecteer daarna \'Herstellen als nieuwe kopie\' om de wijzigingen van de sessie op te halen.',
   errGenericApp: 'Er is een toepassingsfout opgetreden.',
   errSharedBuf: 'Kan werkmapgegevens niet laden vanuit gedeelde buffer.',
   copiedLanUrl: 'LAN-ruimte-URL gekopieerd.',

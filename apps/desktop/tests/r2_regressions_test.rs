@@ -299,16 +299,16 @@ fn r2_24_4_fifo_recovery_writer_preserves_latest_order_and_surfaces_disk_errors(
 
     let list_resp = router
         .handle_raw_json(
-            &json!({ "requestId": "list-err", "method": "recovery.list", "params": {} }).to_string(),
+            &json!({ "requestId": "list-err", "method": "app.getEnv", "params": {} }).to_string(),
         )
         .immediate_response
         .unwrap();
     assert!(
-        list_resp.result.as_ref().unwrap()["writeErrors"]
+        list_resp.result.as_ref().unwrap()["recoveryWriteErrors"]
             .get(tab1_id.to_string())
             .and_then(Value::as_str)
             .is_some(),
-        "recovery.list must surface recorded writeErrors per tab"
+        "app.getEnv must surface recorded recovery write errors per tab"
     );
 
     // Clear obstacle -> subsequent write succeeds and clears the tab's recorded error!
@@ -571,7 +571,8 @@ fn r2_26_desktop_ui_html_css_copy_and_bridge_regressions() {
     let roots = UiAssetRoots::discover().expect("discover UI assets");
     let html_src = fs::read_to_string(roots.ui_dir.join("index.html")).unwrap();
     let css_src = fs::read_to_string(roots.ui_dir.join("desktop.css")).unwrap();
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     // 1. Desktop HTML mounts `<r-spreadsheet id="rs-host" ... hide-app-actions host-actions is-share-lan flat>`
     //    with 0 duplicate Save/Open/Print/LAN buttons inside `#rs-desktop-topbar`.

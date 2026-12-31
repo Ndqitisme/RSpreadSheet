@@ -8,7 +8,6 @@ use std::process::Command;
 
 use common::{PersistentTestDir, build_valid_vietnamese_biff8_xls};
 use http::StatusCode;
-use rspreadsheet_desktop::file_assoc::InMemoryRegistryBackend;
 use rspreadsheet_desktop::ipc_router::{
     HostSideEffect, IpcResponse, IpcRouter, decode_base64, encode_base64,
 };
@@ -80,13 +79,13 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
     let (conv_wb, _) = read_xlsx_bytes(&conv_xlsx, &LoadOptions::default()).unwrap();
     assert_eq!(conv_wb.sheets[0].name, "Tổng hợp kế toán");
 
-    // 3. `file.openPath` (`.xls` + `.csv`) & `tab.switch` & `file.save` / `file.saveAs`
+    // 3. `file.openRecent` (`.xls` + `.csv`) & `tab.switch` & `file.save` / `file.saveAs`
     let xls_file = docs_dir.join("KeToan97.xls");
     fs::write(&xls_file, &xls_bytes).unwrap();
     let r_open_xls = call_json(
         &mut router,
         "5",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": xls_file.to_string_lossy() }),
     );
     assert!(r_open_xls.ok);
@@ -130,7 +129,7 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
     );
     assert!(r_save_ok.ok);
 
-    // `tab.switch` back to `tab1_id`, `tab.markDirty`, `recovery.save`, `recovery.list`
+    // `tab.switch` back to `tab1_id`, `tab.markDirty`, `recovery.save`
     let r_sw = call_json(&mut router, "9", "tab.switch", json!({ "tabId": tab1_id }));
     assert!(r_sw.ok);
     let r_dirty = call_json(
@@ -142,29 +141,16 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
     assert!(r_dirty.ok);
     let r_rec = call_json(&mut router, "11", "recovery.save", json!({ "tabId": tab1_id }));
     assert!(r_rec.ok);
-    let r_rec_list = call_json(&mut router, "12", "recovery.list", json!({}));
+    let r_rec_list = call_json(&mut router, "12", "app.getEnv", json!({}));
     assert_eq!(
-        r_rec_list.result.as_ref().unwrap()["sessions"]
+        r_rec_list.result.as_ref().unwrap()["recoverableSessions"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
 
-    // 4. `print.generateHtml` while router is in Dark Mode -> still emits `#FFFFFF` Light Paper!
-    let r_print = call_json(
-        &mut router,
-        "13",
-        "print.generateHtml",
-        json!({ "tabId": xls_tab_id }),
-    );
-    assert!(r_print.ok);
-    let print_html = r_print.result.as_ref().unwrap()["html"].as_str().unwrap();
-    assert!(print_html.contains("data-rs-print=\"light-only\""));
-    assert!(print_html.contains("background:#FFFFFF !important"));
-    assert!(print_html.contains("Công ty TNHH Đại Việt — ệộữẳ"));
-
-    // Deferred host effects: `print.exportPdf`, `print.showSystemDialog`, `file.ackSharedBuffer`
+    // 4. Deferred host effects: `print.exportPdf`, `print.showSystemDialog`, `file.ackSharedBuffer`
     let pdf_eff = router.handle_raw_json(
         &json!({ "requestId": "13b", "method": "print.exportPdf", "params": { "tabId": xls_tab_id } })
             .to_string(),
@@ -213,18 +199,9 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
     assert!(r_lan_stop.ok);
     assert_eq!(r_lan_stop.result.as_ref().unwrap()["active"], json!(false));
 
-    // 6. `tab.close` & safe in-memory `file_assoc` routing
+    // 6. `tab.close`
     let r_close = call_json(&mut router, "17", "tab.close", json!({ "tabId": tab1_id }));
     assert!(r_close.ok);
-
-    let mut mem_reg = InMemoryRegistryBackend::new();
-    let assoc_resp = router.handle_file_assoc_with_backend(
-        &mut mem_reg,
-        true,
-        std::path::Path::new(r"C:\Apps\rspreadsheet.exe"),
-    );
-    assert!(assoc_resp.ok);
-    assert!(mem_reg.has_key(r"Software\Classes\RSpreadsheet.XLSX"));
 
     // 7. Error handling: malformed JSON, unknown method, missing parameter, missing file
     let bad_json = router
@@ -238,18 +215,18 @@ fn ipc_router_handles_all_commands_tabs_open_save_xls_convert_lan_print_and_erro
     assert!(!unk.ok);
     assert_eq!(unk.error.unwrap().code, "UNKNOWN_METHOD");
 
-    let miss_param = call_json(&mut router, "19", "file.openPath", json!({}));
+    let miss_param = call_json(&mut router, "19", "file.openRecent", json!({}));
     assert!(!miss_param.ok);
     assert_eq!(miss_param.error.unwrap().code, "MISSING_PARAM");
 
     let miss_file = call_json(
         &mut router,
         "20",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": docs_dir.join("khong-ton-tai.xlsx").to_string_lossy() }),
     );
     assert!(!miss_file.ok);
-    assert_eq!(miss_file.error.unwrap().code, "FILE_IO_ERROR");
+    assert_eq!(miss_file.error.unwrap().code, "RECENT_FILE_MISSING");
 }
 
 #[test]
@@ -531,7 +508,7 @@ fn bug5_desktop_prechecks_oversized_file_before_read_and_emits_structured_error(
     let resp = call_json(
         &mut router,
         "bug5-big",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": big_path.to_string_lossy() }),
     );
     assert!(!resp.ok);

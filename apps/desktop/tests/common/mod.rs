@@ -9,6 +9,7 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -271,4 +272,16 @@ fn write_dir(buf: &mut [u8], name: &str, obj_type: u8, child: u32, start_sector:
     buf[76..80].copy_from_slice(&child.to_le_bytes());
     buf[116..120].copy_from_slice(&start_sector.to_le_bytes());
     buf[120..128].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Joins `desktop-bridge.js` and its modules into one script for the Node harnesses (`join-bridge.mjs`).
+pub fn bundle_bridge(ui_dir: &Path, out_dir: &Path) -> PathBuf {
+    let script = out_dir.join("desktop-bridge.bundle.js");
+    let joined = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/join-bridge.mjs"))
+        .args([ui_dir, &script])
+        .status()
+        .expect("run node");
+    assert!(joined.success(), "join-bridge.mjs failed");
+    script
 }

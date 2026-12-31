@@ -1,5 +1,5 @@
 //! Integration tests for `R3` 0-Tab Start Screen, Persistent `recent-files.json` (`MAX_RECENT_FILES = 15`),
-//! `file.listRecent` / `file.openRecent` / `file.removeRecent`, and last-tab close returning `"no-tabs"`.
+//! `file.openRecent` / `file.removeRecent`, and last-tab close returning `"no-tabs"`.
 
 use std::fs;
 use std::path::PathBuf;

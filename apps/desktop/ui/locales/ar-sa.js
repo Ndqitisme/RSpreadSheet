@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'تعذر بدء خادم مشاركة LAN.',
   lanStopped: 'تم إيقاف مشاركة LAN وحفظ ملف .xlsx بشكل ذري.',
   errLanStop: 'تعذر إيقاف خادم مشاركة LAN.',
+  errLanReload: 'توقفت مشاركة LAN، لكن تعذرت إعادة تحميل المصنف. أعد تشغيل التطبيق، ثم اختر "استعادة كنسخة جديدة" لاسترداد تغييرات الجلسة.',
   errGenericApp: 'حدث خطأ في التطبيق.',
   errSharedBuf: 'تعذر تحميل بيانات المصنف من المخزن المؤقت المشترك.',
   copiedLanUrl: 'تم نسخ رابط غرفة LAN.',

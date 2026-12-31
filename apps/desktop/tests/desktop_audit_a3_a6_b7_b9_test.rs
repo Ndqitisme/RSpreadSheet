@@ -606,7 +606,8 @@ fn b9_externally_modified_source_file_never_vanishes_and_supports_safe_draft_res
 #[test]
 fn desktop_bridge_a3_a4_a5_a6_b9_and_ux_focus_regressions() {
     let roots = UiAssetRoots::discover().expect("discover UI assets");
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     let harness = r#"
 import fs from 'node:fs';

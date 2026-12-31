@@ -2,7 +2,7 @@
 //! - `#44-3`: `DialogLifecycleGuard` + `CloseRequested` permanent close deadlock & 100% CPU watchdog busy-loop.
 //! - `#44-4`: Cross-channel race between `POST /__ipc/recovery-save?tabId=...&seq=...` and `file.save` / `app.prepareClose` / `tab.switch`,
 //!   plus in-flight upload abort/await and strictly monotonic `tabSavedContentVersion`.
-//! - `#44-5`: `print.generateHtml` drains `RecoveryWriteQueue` before synchronous snapshot writes, preserving CRC-32.
+//! - `#44-5`: `app.prepareClose` drains `RecoveryWriteQueue` before synchronous snapshot writes, preserving CRC-32.
 //! - `#44-8`: Closed tab on `POST /__ipc/recovery-save` returns HTTP `410` + `error.code: "TAB_NOT_FOUND"` and stops wasted Base64 fallback.
 //! - `#44-9a`: Explicit-`outputPath` `ExportPdf` busy gating, `pdf_export_in_flight` refcount (`usize`), and `FileDialogCompletionGuard` panic unwind safety.
 //! - `#45-2`: Narrow Desktop (`700x500`) multi-tab strip auto-scroll (`scrollIntoView`) + compact CSS rules.
@@ -373,27 +373,27 @@ fn r3_44_4_and_44_8_binary_recovery_seq_validation_stale_rejection_and_410_gone(
 }
 
 // ============================================================================
-// #44-5: `print.generateHtml` Drains `RecoveryWriteQueue` & Preserves CRC-32
+// #44-5: `app.prepareClose` Drains `RecoveryWriteQueue` & Preserves CRC-32
 // ============================================================================
 
 #[test]
-fn r3_44_5_print_generate_html_drains_recovery_queue_and_preserves_crc32() {
-    let workspace = PersistentTestDir::new("r3-44-5-print-drain");
+fn r3_44_5_prepare_close_drains_recovery_queue_and_preserves_crc32() {
+    let workspace = PersistentTestDir::new("r3-44-5-close-drain");
     let app_data = workspace.path().join("AppData").join("RSpreadsheet");
     let mut router = IpcRouter::new(&app_data, None, false).unwrap();
 
     let created = router
         .handle_raw_json(
-            &json!({ "requestId": "new-1", "method": "tab.new", "params": { "title": "PrintRace.xlsx" } })
+            &json!({ "requestId": "new-1", "method": "tab.new", "params": { "title": "CloseRace.xlsx" } })
                 .to_string(),
         )
         .immediate_response
         .unwrap();
     let tab_id = TabId(created.result.unwrap()["tab"]["tabId"].as_u64().unwrap());
 
-    // Flood 20 async FIFO recovery writes immediately before `print.generateHtml` with a newer snapshot!
-    // Without `drain_pending_recovery_writes()` at the start of `print.generateHtml`, the background
-    // worker could overwrite the printed snapshot or interleave `.recovery.xlsx` / `.recovery.json` CRC-32.
+    // Flood 20 async FIFO recovery writes immediately before `app.prepareClose` with a newer snapshot!
+    // Without `drain_pending_recovery_writes()` at the start of `app.prepareClose`, the background
+    // worker could overwrite the closing snapshot or interleave `.recovery.xlsx` / `.recovery.json` CRC-32.
     for v in 1..=20u64 {
         let old_bytes = make_xlsx(v as f64, &format!("AsyncQueued-{v}"));
         router
@@ -401,15 +401,16 @@ fn r3_44_5_print_generate_html_drains_recovery_queue_and_preserves_crc32() {
             .unwrap();
     }
 
-    let printed_bytes = make_xlsx(9999.0, "FinalPrintedSnapshot");
-    let print_resp = router
+    let closing_bytes = make_xlsx(9999.0, "FinalClosingSnapshot");
+    let close_resp = router
         .handle_raw_json(
             &json!({
-                "requestId": "print-21",
-                "method": "print.generateHtml",
+                "requestId": "close-21",
+                "method": "app.prepareClose",
                 "params": {
                     "tabId": tab_id.0,
-                    "xlsxBase64": encode_base64(&printed_bytes),
+                    "dirty": true,
+                    "xlsxBase64": encode_base64(&closing_bytes),
                     "snapshotSeq": 21
                 }
             })
@@ -417,13 +418,7 @@ fn r3_44_5_print_generate_html_drains_recovery_queue_and_preserves_crc32() {
         )
         .immediate_response
         .unwrap();
-    assert!(print_resp.ok);
-    assert!(
-        print_resp.result.unwrap()["html"]
-            .as_str()
-            .unwrap()
-            .contains("FinalPrintedSnapshot")
-    );
+    assert!(close_resp.ok);
 
     // Wait for worker idle & verify recovery files on disk pass strict CRC-32 AND match `9999.0`!
     router
@@ -436,7 +431,7 @@ fn r3_44_5_print_generate_html_drains_recovery_queue_and_preserves_crc32() {
         "recovery checkpoint must pass CRC-32 verification and never be corrupted by concurrent writes"
     );
     assert_eq!(sessions[0].tab_id, tab_id.0);
-    assert_eq!(sessions[0].xlsx_byte_len, printed_bytes.len());
+    assert_eq!(sessions[0].xlsx_byte_len, closing_bytes.len());
 
     let disk_xlsx = fs::read(
         router
@@ -449,14 +444,14 @@ fn r3_44_5_print_generate_html_drains_recovery_queue_and_preserves_crc32() {
     assert_eq!(
         wb.sheets[0].get_value_at(0, 0),
         CellValue::Number(9999.0),
-        "older async FIFO writes must NEVER overwrite the newer print.generateHtml snapshot"
+        "older async FIFO writes must NEVER overwrite the newer app.prepareClose snapshot"
     );
 
-    // Stale async binary upload seq=20 arriving after print.generateHtml (seq=21) is rejected!
-    let stale_after_print = make_xlsx(1.0, "LateAfterPrint");
+    // Stale async binary upload seq=20 arriving after app.prepareClose (seq=21) is rejected!
+    let stale_after_close = make_xlsx(1.0, "LateAfterClose");
     assert_eq!(
         router
-            .handle_binary_recovery_save_with_seq(tab_id, &stale_after_print, Some(20))
+            .handle_binary_recovery_save_with_seq(tab_id, &stale_after_close, Some(20))
             .unwrap(),
         BinaryRecoveryOutcome::StaleIgnored {
             received_seq: 20,
@@ -633,7 +628,8 @@ fn r3_44_9a_pdf_export_gating_refcount_and_dialog_thread_unwind_guard() {
 fn r3_44_4_44_8_45_2_desktop_bridge_races_tab_not_found_and_narrow_tab_autoscroll() {
     let roots = UiAssetRoots::discover().expect("discover UI assets");
     let css_src = fs::read_to_string(roots.ui_dir.join("desktop.css")).unwrap();
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
 
     // `#45-2` CSS verification: scrollable `.rs-doc-tabs` with `min-width: 0` + narrow `<= 760px` collapse
     assert!(

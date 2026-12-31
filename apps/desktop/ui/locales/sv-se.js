@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Kunde inte starta LAN-delningsserver.',
   lanStopped: 'Stoppade LAN-delning och sparade .xlsx atomiskt.',
   errLanStop: 'Kunde inte stoppa LAN-delningsserver.',
+  errLanReload: 'LAN-delningen har stoppats, men arbetsboken kunde inte läsas in på nytt. Starta om appen och välj sedan "Återställ som ny kopia" för att hämta ändringarna från sessionen.',
   errGenericApp: 'Ett programfel inträffade.',
   errSharedBuf: 'Kunde inte ladda arbetsboksdata från delad buffert.',
   copiedLanUrl: 'Kopierade LAN-rummets URL.',

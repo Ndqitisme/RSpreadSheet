@@ -11,7 +11,8 @@ use rspreadsheet_collab::{
     ClientHelloFrame, CollabReplica, CrdtValue, LocalMutation, OpDeltaFrame, RSWS_PROTOCOL_VERSION,
     RswsFrame, decode_rsws_frame, encode_rsws_frame,
 };
-use rspreadsheet_desktop::ipc_router::{IpcResponse, IpcRouter};
+use rspreadsheet_desktop::document_manager::prepare_lan_reload_from_disk;
+use rspreadsheet_desktop::ipc_router::{IpcResponse, IpcRouter, LanReload, encode_base64};
 use rspreadsheet_model::{CellValue, SheetId, StyleId, Workbook};
 use rspreadsheet_server::{StorageLimits, WalFile, WalRecordKind};
 use rspreadsheet_xlsx::{EmptyFormulaSource, LoadOptions, read_xlsx_bytes, write_xlsx_bytes};
@@ -195,10 +196,10 @@ fn leftover_lan_session_wal_is_listed_restored_to_new_tab_without_overwriting_or
         let opened = rpc_call(
             &mut router,
             "open-1",
-            "file.openPath",
+            "file.openRecent",
             json!({ "path": orig_xlsx.to_string_lossy() }),
         );
-        assert!(opened.ok, "file.openPath failed: {:?}", opened.error);
+        assert!(opened.ok, "file.openRecent failed: {:?}", opened.error);
         let tab_id = opened.result.unwrap()["tab"]["tabId"].as_u64().unwrap();
 
         let started = rpc_call(
@@ -510,4 +511,72 @@ fn readonly_stale_lan_session_lock_does_not_block_recovery() {
         !rspreadsheet_desktop::document_manager::is_lan_session_locked(&sess_dir),
         "stale ReadOnly lock file without an active holder must not block crash recovery"
     );
+}
+
+/// Starts sharing an untitled workbook on this computer and returns its tab.
+fn share_untitled_tab(router: &mut IpcRouter) -> u64 {
+    let created = rpc_call(router, "new", "tab.new", json!({ "title": "Chung.xlsx" }));
+    let tab_id = created.result.unwrap()["tab"]["tabId"].as_u64().unwrap();
+    let started = rpc_call(
+        router,
+        "lan-start",
+        "lan.start",
+        json!({ "tabId": tab_id, "loopbackOnly": true, "xlsxBase64": encode_base64(&make_text_xlsx("Chung")) }),
+    );
+    assert!(started.ok, "lan.start failed: {:?}", started.error);
+    tab_id
+}
+
+#[test]
+fn staged_lan_workbook_is_kept_until_its_recovery_checkpoint_is_on_disk() {
+    let workspace = PersistentTestDir::new("lan-staged-kept");
+    let app_data = workspace.path().join("AppData");
+    let mut router = IpcRouter::new(&app_data, None, false).unwrap();
+
+    for checkpoint_fails in [false, true] {
+        let tab_id = share_untitled_tab(&mut router);
+        let recovery_dir = router.docs.recovery_dir().to_path_buf();
+        let staged = recovery_dir.join(format!("lan-tab-{tab_id}.xlsx"));
+        assert!(staged.is_file());
+        let checkpoint = recovery_dir.join(format!("tab-{tab_id}.recovery.xlsx"));
+        if checkpoint_fails {
+            // A folder in the place of the checkpoint makes its write fail.
+            let _ = fs::remove_file(&checkpoint);
+            fs::create_dir_all(&checkpoint).unwrap();
+        }
+        let stopped = rpc_call(&mut router, "lan-stop", "lan.stop", json!({}));
+        assert!(stopped.ok);
+        assert_eq!(stopped.result.unwrap()["tab"]["tabId"], json!(tab_id));
+        assert_eq!(staged.is_file(), checkpoint_fails);
+
+        // Without a checkpoint, only the log of the session can bring the workbook back.
+        let next_start = IpcRouter::new(&app_data, None, false).unwrap();
+        assert_eq!(next_start.docs.list_recoverable_lan_sessions(None).unwrap().len(), usize::from(checkpoint_fails));
+    }
+}
+
+#[test]
+fn lan_session_log_is_kept_when_its_workbook_cannot_be_reloaded() {
+    let workspace = PersistentTestDir::new("lan-reload-failed");
+    let mut router = IpcRouter::new(&workspace.path().join("AppData"), None, false).unwrap();
+    let log_dir = router.docs.lan_collab_dir().join("sess-test");
+
+    for (reload_fails, tab_id) in [(true, 9999), (false, 1)] {
+        fs::create_dir_all(&log_dir).unwrap();
+        let saved = workspace.path().join("saved.xlsx");
+        if reload_fails {
+            fs::write(&saved, b"not a workbook").unwrap();
+        } else {
+            fs::write(&saved, make_text_xlsx("OK")).unwrap();
+            rpc_call(&mut router, "new", "tab.new", json!({}));
+        }
+        let prepared = prepare_lan_reload_from_disk(&saved).map(Box::new);
+        let outcome = router.finish_lan_reload(Some((tab_id, prepared)), Some(log_dir.clone()));
+        assert_eq!(matches!(outcome, LanReload::Failed), reload_fails);
+        assert_eq!(log_dir.is_dir(), reload_fails);
+
+        let answer = router.build_lan_stop_outcome_for_host("stop".into(), 1, outcome);
+        let result = answer.immediate_response.unwrap().result.unwrap();
+        assert_eq!(result["reloadFailed"] == json!(true), reload_fails);
+    }
 }

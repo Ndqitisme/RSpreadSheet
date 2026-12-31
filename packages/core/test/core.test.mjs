@@ -109,10 +109,13 @@ import {
   splitCjkTextRuns,
   toggleFormulaReferenceLock,
   tryParseLocaleNumber,
+  detectBrowserLocale,
+  normalizeSupportedLocale,
 } from '../dist/index.js';
 import { CellPrompt } from '../dist/cell-prompt.js';
 import { loadExtras } from '../dist/lazy-extras.js';
 import { EngineStub } from './engine-stub.mjs';
+import { joinBridge } from '../../../apps/desktop/tests/common/join-bridge.mjs';
 
 // The commands that load on demand are here from the start, so that they open at once.
 await loadExtras();
@@ -7220,7 +7223,7 @@ test('Phase 4 Part D2: Complete zh-CN locale audit across chrome, status aggrega
   assert.equal(ZH_CN_MESSAGES.statusCount, '计数');
   assert.equal(ZH_CN_MESSAGES.statusNumericCount, '数值计数');
   assert.equal(ZH_CN_MESSAGES.statusSum, '求和');
-  assert.equal(ZH_CN_MESSAGES.statusAvg, '平均值');
+  assert.equal(ZH_CN_MESSAGES.statusAvgShort, '平均值');
   assert.equal(ZH_CN_MESSAGES.statusMin, '最小值');
   assert.equal(ZH_CN_MESSAGES.statusMax, '最大值');
 
@@ -8623,7 +8626,7 @@ test('Loop 4 (L4-6, L4-7, L4-10): confirmOverwriteSave respondWith, all 28 [WASM
 
 test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning tab-switch lock, unshifted survival, rs-view-change dirty, fromAsyncOpen balance & 3-locale i18n', async () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-  const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'desktop-bridge.js'), 'utf8');
+  const bridgeSrc = joinBridge(path.join(repoRoot, 'apps', 'desktop', 'ui'));
   const indexHtml = fs.readFileSync(path.join(repoRoot, 'apps', 'desktop', 'ui', 'index.html'), 'utf8');
 
   // Verify index.html declares all close-dialog / region IDs localized via applyLocale()
@@ -8915,6 +8918,7 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
       },
     },
   };
+  Object.assign(sandbox, { normalizeSupportedLocale, detectBrowserLocale, formatRangeAddress });
   sandbox.globalThis = sandbox;
 
   vm.runInNewContext(runnableSrc, sandbox, { filename: 'desktop-bridge.js' });

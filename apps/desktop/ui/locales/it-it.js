@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Impossibile avviare il server di condivisione LAN.',
   lanStopped: 'Condivisione LAN interrotta e file .xlsx salvato in modo atomico.',
   errLanStop: 'Impossibile interrompere il server di condivisione LAN.',
+  errLanReload: 'La condivisione LAN è terminata, ma non è stato possibile ricaricare la cartella di lavoro. Riavviare l\'app, quindi selezionare "Ripristina come nuova copia" per recuperare le modifiche della sessione.',
   errGenericApp: 'Si è verificato un errore dell\'applicazione.',
   errSharedBuf: 'Impossibile caricare i dati della cartella di lavoro dal buffer condiviso.',
   copiedLanUrl: 'URL della stanza LAN copiato.',

@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Kunne ikke starte LAN-delingsserver.',
   lanStopped: 'Stoppede LAN-deling og gemte .xlsx atomisk.',
   errLanStop: 'Kunne ikke stoppe LAN-delingsserver.',
+  errLanReload: 'LAN-delingen er stoppet, men projektmappen kunne ikke genindlæses. Genstart appen, og vælg derefter "Gendan som ny kopi" for at hente ændringerne fra sessionen.',
   errGenericApp: 'Der opstod en programfejl.',
   errSharedBuf: 'Kunne ikke indlæse projektmappedata fra delt buffer.',
   copiedLanUrl: 'Kopierede LAN-rummets URL.',

@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'Nem sikerült elindítani a LAN megosztási kiszolgálót.',
   lanStopped: 'A LAN megosztás leállt, az .xlsx fájl atomi módon mentve.',
   errLanStop: 'Nem sikerült leállítani a LAN megosztási kiszolgálót.',
+  errLanReload: 'A LAN-megosztás leállt, de a munkafüzet nem tölthető be újra. Indítsa újra az alkalmazást, majd válassza a „Helyreállítás új másolatként” lehetőséget a munkamenet módosításainak eléréséhez.',
   errGenericApp: 'Alkalmazáshiba történt.',
   errSharedBuf: 'Nem sikerült betölteni a munkafüzet adatait a megosztott pufferből.',
   copiedLanUrl: 'LAN szoba URL másolva.',

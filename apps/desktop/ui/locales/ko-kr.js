@@ -204,6 +204,7 @@ export default Object.freeze({
   errLanStart: 'LAN 공유 서버를 시작할 수 없습니다.',
   lanStopped: 'LAN 공유를 중지하고 .xlsx를 안전하게 저장했습니다.',
   errLanStop: 'LAN 공유 서버를 중지할 수 없습니다.',
+  errLanReload: 'LAN 공유가 중지되었지만 통합 문서를 다시 로드할 수 없습니다. 앱을 다시 시작한 후 "새 복사본으로 복원"을(를) 선택하여 세션의 변경 내용을 가져오십시오.',
   errGenericApp: '응용 프로그램 오류가 발생했습니다.',
   errSharedBuf: '공유 버퍼에서 통합 문서 데이터를 불러올 수 없습니다.',
   copiedLanUrl: 'LAN 회의실 URL을 복사했습니다.',

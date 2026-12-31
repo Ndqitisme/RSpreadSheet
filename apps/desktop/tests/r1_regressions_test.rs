@@ -322,7 +322,7 @@ fn critical_2_lan_stop_reloads_colleague_edits_into_document_manager_across_tab_
     let open1 = rpc_ok(
         &mut router,
         "1",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": lan_xlsx_path.to_string_lossy() }),
     );
     let tab1_id = open1.result.as_ref().unwrap()["tab"]["tabId"]
@@ -430,7 +430,7 @@ fn critical_2_lan_stop_reloads_colleague_edits_into_document_manager_across_tab_
     let _ = rpc_ok(
         &mut router,
         "11",
-        "file.openPath",
+        "file.openRecent",
         json!({ "path": xls_path.to_string_lossy() }),
     );
     let back_to_2 = rpc_ok(&mut router, "12", "tab.switch", json!({ "tabId": tab2_id }));
@@ -612,7 +612,8 @@ fn medium_1_named_pipe_enforces_user_only_dacl_sddl_and_defeats_silent_client_do
 #[test]
 fn medium_2_browser_colleague_system_print_populates_print_dom_and_supports_escape_recovery() {
     let roots = UiAssetRoots::discover().expect("discover UI assets");
-    let js_path = roots.ui_dir.join("desktop-bridge.js");
+    let bundle_dir = common::PersistentTestDir::new("bridge");
+    let js_path = common::bundle_bridge(&roots.ui_dir, bundle_dir.path());
     let css_path = roots.ui_dir.join("desktop.css");
 
     let css_src = fs::read_to_string(&css_path).expect("read desktop.css");

@@ -150,6 +150,7 @@ export default Object.freeze({
   errLanStart: 'LAN paylaşım sunucusu başlatılamadı.',
   lanStopped: 'LAN paylaşımı durduruldu ve .xlsx dosyası atomik olarak kaydedildi.',
   errLanStop: 'LAN paylaşım sunucusu durdurulamadı.',
+  errLanReload: 'LAN paylaşımı durduruldu ancak çalışma kitabı yeniden yüklenemedi. Uygulamayı yeniden başlatın, ardından oturumdaki değişiklikleri almak için "Yeni Kopya Olarak Geri Yükle" öğesini seçin.',
   errGenericApp: 'Bir uygulama hatası oluştu.',
   errSharedBuf: 'Çalışma kitabı verileri paylaşılan arabellekten yüklenemedi.',
   copiedLanUrl: 'LAN oda URL\'si kopyalandı.',
