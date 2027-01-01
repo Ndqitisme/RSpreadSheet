@@ -197,6 +197,14 @@ function wrapTrappableError(err: unknown): Error {
  * Wraps a raw wasm-bindgen `WorkbookEngine` with generation tracking and trap recovery so a trap
  * resets the WASM module cleanly and older-generation handles become safe no-ops on `free()`.
  */
+/** Frees an object of the engine. One of an earlier engine only lets go of its memory, which is gone. */
+function release(object: { free(): void }, gen: number): void {
+  tryEditorWasmCleanup(() => {
+    if (gen === runtimeGeneration) object.free();
+    else (object as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
+  });
+}
+
 function createGuardedEngineProxy(
   raw: WasmWorkbookEngineInstance,
   gen: number,
@@ -211,13 +219,7 @@ function createGuardedEngineProxy(
           const live = inner;
           inner = null;
           if (!live) return;
-          if (gen === runtimeGeneration) {
-            tryEditorWasmCleanup(() => live.free());
-          } else {
-            tryEditorWasmCleanup(() => {
-              (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            });
-          }
+          release(live, gen);
         };
       }
       const cached = methodCache.get(prop);
@@ -228,11 +230,7 @@ function createGuardedEngineProxy(
         if (!inner || gen !== runtimeGeneration) {
           const stale = inner;
           inner = null;
-          if (stale) {
-            tryEditorWasmCleanup(() => {
-              (stale as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-            });
-          }
+          if (stale) release(stale, gen);
           throw Object.assign(new Error('WASM engine was reset or freed.'), {
             code: 'WASM_NOT_INITIALIZED',
           });
@@ -324,13 +322,7 @@ function createGuardedSessionProxy(
       const live = inner;
       inner = null;
       if (!live) return;
-      if (gen === runtimeGeneration) {
-        tryEditorWasmCleanup(() => live.free());
-      } else {
-        tryEditorWasmCleanup(() => {
-          (live as { __destroy_into_raw?: () => number }).__destroy_into_raw?.();
-        });
-      }
+      release(live, gen);
     },
   };
 }

@@ -372,6 +372,7 @@ test('Bug 2 Regressions B2.1 & B2.2: setBackend(..., false) emits 0 phantom sele
     localStorage: mockWindow.localStorage,
     setTimeout,
     clearTimeout,
+    performance,
     setInterval,
     clearInterval,
     queueMicrotask,

@@ -964,68 +964,28 @@ async function bootstrap() {
     );
   }
 
-  function createUnmountedTabExportError(tabId) {
-    const err = new Error(`Tab #${tabId ?? 'none'} is not hydrated on the grid yet.`);
-    err.code = 'TAB_HYDRATING';
-    return err;
-  }
-
-  async function exportCurrentXlsxBytes(tabId = mountedTabId) {
-    if (typeof tabId !== 'number') {
-      throw createUnmountedTabExportError(tabId);
-    }
-    const now =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? () => performance.now()
-        : () => Date.now();
-    const t0 = now();
-    const targetBackend = getBackendForTab(tabId);
-    let bytes;
-    if (targetBackend && typeof targetBackend.saveXlsx === 'function') {
-      bytes = await targetBackend.saveXlsx();
-    } else if (
+  /** The bytes that `read` takes from the workbook of a tab. */
+  async function exportTabBytes(tabId, read) {
+    const isOnGrid =
+      typeof tabId === 'number' &&
       mountedTabId === tabId &&
       tabSessions.size === 0 &&
-      el?.backend?.kind !== 'standalone-light' &&
-      typeof el?.saveXlsx === 'function'
-    ) {
-      bytes = await el.saveXlsx();
-    } else {
-      throw createUnmountedTabExportError(tabId);
+      el?.backend?.kind !== 'standalone-light';
+    const source = [getBackendForTab(tabId), isOnGrid ? el : null].find((s) => typeof s?.saveXlsx === 'function');
+    if (!source) {
+      const err = new Error(`Tab #${tabId ?? 'none'} is not hydrated on the grid yet.`);
+      err.code = 'TAB_HYDRATING';
+      throw err;
     }
-    lastExportMs = Math.max(0, now() - t0);
+    const startedAt = performance.now();
+    const bytes = await read(source);
+    lastExportMs = performance.now() - startedAt;
     return bytes;
   }
 
-  async function exportCurrentRswbOrXlsxBytes(tabId = mountedTabId) {
-    if (typeof tabId !== 'number') {
-      throw createUnmountedTabExportError(tabId);
-    }
-    const now =
-      typeof performance !== 'undefined' && typeof performance.now === 'function'
-        ? () => performance.now()
-        : () => Date.now();
-    const t0 = now();
-    const targetBackend = getBackendForTab(tabId);
-    let bytes;
-    if (targetBackend && (typeof targetBackend.exportRswb === 'function' || typeof targetBackend.saveXlsx === 'function')) {
-      bytes =
-        typeof targetBackend.exportRswb === 'function'
-          ? await targetBackend.exportRswb()
-          : await targetBackend.saveXlsx();
-    } else if (
-      mountedTabId === tabId &&
-      tabSessions.size === 0 &&
-      el?.backend?.kind !== 'standalone-light'
-    ) {
-      bytes =
-        typeof el.exportRswb === 'function' ? await el.exportRswb() : await el.saveXlsx();
-    } else {
-      throw createUnmountedTabExportError(tabId);
-    }
-    lastExportMs = Math.max(0, now() - t0);
-    return bytes;
-  }
+  const exportCurrentXlsxBytes = (tabId = mountedTabId) => exportTabBytes(tabId, (source) => source.saveXlsx());
+  const exportCurrentRswbOrXlsxBytes = (tabId = mountedTabId) =>
+    exportTabBytes(tabId, (source) => (source.exportRswb ? source.exportRswb() : source.saveXlsx()));
 
   async function exportCurrentXlsxBase64(tabId = mountedTabId) {
     const bytes = await exportCurrentXlsxBytes(tabId);

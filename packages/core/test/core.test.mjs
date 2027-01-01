@@ -8841,6 +8841,7 @@ test('Loop 4 Desktop Bridge (L4-2, L4-3, L4-4, L4-5, L4-7, L4-8): save-warning t
     console,
     setTimeout,
     clearTimeout,
+    performance,
     setInterval: () => 0,
     clearInterval: () => {},
     requestAnimationFrame: (cb) => { cb(); return 1; },

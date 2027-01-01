@@ -181,53 +181,25 @@ export class MemoryOpStore implements OfflineOpStore {
     if (!Number.isFinite(maxSeqInclusive) || maxSeqInclusive < 1) {
       return 0;
     }
-    const list = this.pendingByRoom.get(key);
-    if (!list || list.length === 0) {
-      return 0;
-    }
-    const remaining: PendingDeltaRecord[] = [];
-    let removed = 0;
-    for (const rec of list) {
-      if (rec.seq <= maxSeqInclusive) {
-        removed += 1;
-      } else {
-        remaining.push(rec);
-      }
-    }
-    if (remaining.length === 0) {
-      this.pendingByRoom.delete(key);
-    } else {
-      this.pendingByRoom.set(key, remaining);
-    }
-    return removed;
+    return this.dropPending(key, (rec) => rec.seq <= maxSeqInclusive);
   }
 
   async removePendingDeltas(roomId: string, seqs: readonly number[]): Promise<number> {
     this.assertOpen();
-    const key = normalizeRoomId(roomId);
-    if (seqs.length === 0) {
-      return 0;
-    }
-    const list = this.pendingByRoom.get(key);
-    if (!list || list.length === 0) {
-      return 0;
-    }
     const toRemove = new Set(seqs);
-    const remaining: PendingDeltaRecord[] = [];
-    let removed = 0;
-    for (const rec of list) {
-      if (toRemove.has(rec.seq)) {
-        removed += 1;
-      } else {
-        remaining.push(rec);
-      }
-    }
+    return this.dropPending(normalizeRoomId(roomId), (rec) => toRemove.has(rec.seq));
+  }
+
+  /** Returns how many were dropped. */
+  private dropPending(key: string, isDropped: (rec: PendingDeltaRecord) => boolean): number {
+    const list = this.pendingByRoom.get(key) ?? [];
+    const remaining = list.filter((rec) => !isDropped(rec));
     if (remaining.length === 0) {
       this.pendingByRoom.delete(key);
     } else {
       this.pendingByRoom.set(key, remaining);
     }
-    return removed;
+    return list.length - remaining.length;
   }
 
   async getPendingCount(roomId: string): Promise<number> {

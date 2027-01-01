@@ -195,7 +195,10 @@ const rgbOf = (hex: string): Rgb => {
   return [n >> 16, (n >> 8) & 255, n & 255];
 };
 
-const mix = (a: Rgb, b: Rgb, t: number): Rgb => [0, 1, 2].map((i) => a[i]! + (b[i]! - a[i]!) * t) as unknown as Rgb;
+const mix = (a: Rgb, b: Rgb, t: number): Rgb => {
+  const at = (i: 0 | 1 | 2): number => a[i] + (b[i] - a[i]) * t;
+  return [at(0), at(1), at(2)];
+};
 
 /** Lightness from 0 to 1 times `by` plus `add`, hue and saturation kept. */
 function relight(rgb: Rgb, by: number, add: number): Rgb {
@@ -204,7 +207,8 @@ function relight(rgb: Rgb, by: number, add: number): Rgb {
   const now = Math.min(1, Math.max(0, was * by + add));
   const spread = (l: number): number => 1 - Math.abs(2 * l - 1);
   const chroma = spread(was) > 0 ? spread(now) / spread(was) : 0;
-  return rgb.map((c) => Math.min(255, Math.max(0, (now + (c / 255 - was) * chroma) * 255))) as unknown as Rgb;
+  const lit = (c: number): number => Math.min(255, Math.max(0, (now + (c / 255 - was) * chroma) * 255));
+  return [lit(rgb[0]), lit(rgb[1]), lit(rgb[2])];
 }
 
 const css = (rgb: Rgb, alpha = 1): string => {

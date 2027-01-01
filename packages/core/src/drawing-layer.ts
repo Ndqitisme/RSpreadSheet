@@ -1201,6 +1201,21 @@ export class DrawingLayer {
     ctx.restore();
   }
 
+  /** Turns the canvas about the centre of a box. Returns the corner from which the box is then drawn. */
+  private turnAboutCentre(
+    ctx: Canvas2DContextLike,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+    rotDeg: number,
+  ): [number, number] {
+    if (rotDeg % 360 === 0) return [dx, dy];
+    ctx.translate(dx + dw / 2, dy + dh / 2);
+    ctx.rotate?.(rotDeg * DEG_TO_RAD);
+    return [-dw / 2, -dh / 2];
+  }
+
   private paintLoadingFrame(
     ctx: Canvas2DContextLike,
     dx: number,
@@ -1213,14 +1228,7 @@ export class DrawingLayer {
   ): void {
     const hairline = 1 / Math.max(1, dpr);
     ctx.save();
-    let x = dx;
-    let y = dy;
-    if ((rotDeg % 360) !== 0) {
-      ctx.translate(dx + dw / 2, dy + dh / 2);
-      ctx.rotate?.(rotDeg * DEG_TO_RAD);
-      x = -dw / 2;
-      y = -dh / 2;
-    }
+    const [x, y] = this.turnAboutCentre(ctx, dx, dy, dw, dh, rotDeg);
     ctx.fillStyle =
       tokens.mode === 'dark' ? 'rgba(50, 46, 41, 0.65)' : 'rgba(246, 243, 239, 0.72)';
     ctx.fillRect(x, y, dw, dh);
@@ -1253,14 +1261,7 @@ export class DrawingLayer {
     const { badge, title } = resolvePlaceholderBadge(mime, label);
 
     ctx.save();
-    let x = dx;
-    let y = dy;
-    if ((rotDeg % 360) !== 0) {
-      ctx.translate(dx + dw / 2, dy + dh / 2);
-      ctx.rotate?.(rotDeg * DEG_TO_RAD);
-      x = -dw / 2;
-      y = -dh / 2;
-    }
+    const [x, y] = this.turnAboutCentre(ctx, dx, dy, dw, dh, rotDeg);
 
     // Clip everything strictly inside the placeholder bounds
     ctx.beginPath();
