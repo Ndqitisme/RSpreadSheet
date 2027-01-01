@@ -51,6 +51,18 @@ test('an edit marks the workbook as unsaved and survives a crash', async (t) => 
   assert.equal(await again.show(1, 0), '42');
 });
 
+test('a file opened with the application takes the typing at once', async (t) => {
+  const data = dataDir('desktop-open-typing');
+  const file = `${data}/opened.csv`;
+  writeFileSync(file, 'a,b\n1,2\n');
+  const s = await startApp(t, `"${exe}" "${file}"`, data, { stayOnStartScreen: true });
+  await tabMounted(s.page);
+  await s.page.waitForFunction(() => document.activeElement?.tagName === 'R-SPREADSHEET', null, { timeout: 5000 });
+  await s.page.keyboard.type('typed');
+  await s.page.keyboard.press('Enter');
+  assert.equal(await s.show(0, 0), 'typed');
+});
+
 test('moving cells, Undo and Redo journal without a full snapshot, and a crash restores them', async (t) => {
   const data = dataDir('desktop-move-undo');
   const s = await startApp(t, `"${exe}"`, data);

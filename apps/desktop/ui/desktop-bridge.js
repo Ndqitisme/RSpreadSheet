@@ -289,6 +289,9 @@ async function bootstrap() {
         hydratingTabId = null;
       }
       syncGridHydrationLock();
+      if (tabId === mountedTabId) {
+        focusMountedSpreadsheetGrid();
+      }
     };
     promise.then(cleanup, cleanup);
     return promise;
@@ -1515,7 +1518,6 @@ async function bootstrap() {
   async function finishTabLoad() {
     startScreenOverlayOpen = false;
     syncWorkspaceChromeState();
-    focusMountedSpreadsheetGrid();
     await reconnectLanIfActiveSharedTab();
   }
 
