@@ -220,8 +220,9 @@ test('edits far down the sheet, undo and leaving behave as each user expects', a
   await a.type([0, 0, 'giữ'], [1, 0, 'bỏ']);
   await converge(a, b, ([s]) => assert.equal(s.cells[1][0], 'bỏ'));
   for (const u of [a, b]) {
-    assert.equal((await u.call('getCellSnapshot', 0, 499, 30)).displayText, 'xa A');
-    assert.equal((await u.call('getCellSnapshot', 0, 499, 31)).displayText, 'xa B');
+    // `converge` only compares the top of the sheet.
+    await u.waitFor(499, 30, 'xa A');
+    await u.waitFor(499, 31, 'xa B');
   }
   await b.type([2, 0, 'của Bình']);
   await converge(a, b, ([s]) => assert.equal(s.cells[2][0], 'của Bình'));
