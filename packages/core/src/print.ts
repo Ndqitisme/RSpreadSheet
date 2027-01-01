@@ -17,6 +17,8 @@ import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import { isAxisFitted } from './page-breaks.js';
 import { colIndexToLetters, normalizeRange } from './clipboard.js';
 import { escapeHtml } from './html-escape.js';
+import { localize } from './locales/loader.js';
+import { normalizeSupportedLocale } from './locales/registry.js';
 import type {
   MediaAsset,
   PrintCellSnapshot,
@@ -276,10 +278,7 @@ export function mergePrintPageSetup(
 }
 
 export function defaultPrintFooterTemplate(locale?: string): string {
-  const lc = String(locale ?? '').trim().toLowerCase();
-  if (lc.startsWith('zh')) return '第 &P / &N 页';
-  if (lc.startsWith('en')) return 'Page &P / &N';
-  return 'Trang &P / &N';
+  return localize({ vi: 'Trang &P / &N', en: 'Page &P / &N', zh: '第 &P / &N 页' }, locale?.trim() || 'vi-VN');
 }
 
 export const DEFAULT_PRINT_PAGE_SETUP: PrintPageSetup = Object.freeze({
@@ -1732,13 +1731,7 @@ export function generatePrintDocumentHtml(
     );
   });
 
-  const docLang = options.locale
-    ? options.locale.toLowerCase().startsWith('zh')
-      ? 'zh-CN'
-      : options.locale.toLowerCase().startsWith('en')
-        ? 'en-US'
-        : 'vi'
-    : 'vi';
+  const docLang = normalizeSupportedLocale(options.locale || 'vi-VN');
 
   return (
     `<!DOCTYPE html><html lang="${docLang}" data-rs-print="light-only"><head><meta charset="utf-8">` +

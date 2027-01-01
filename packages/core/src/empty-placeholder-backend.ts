@@ -26,6 +26,7 @@ import type {
 } from './backend.js';
 import type { ClipboardGridBlock, ParsedClipboardGrid, SupportedLocaleId } from './clipboard.js';
 import { escapeHtml } from './html-escape.js';
+import { normalizeSupportedLocale } from './locales/registry.js';
 import {
   DEFAULT_PRINT_PAGE_SETUP,
   EMPTY_PRINT_PLAN_SUMMARY,
@@ -363,8 +364,7 @@ export class EmptyPlaceholderBackend implements SheetBackend {
   renderPrintPagesHtml(_s: number, _lo: number, _hi: number, workbookTitle = 'RSpreadsheet', override?: PrintRenderOverride): string {
     const plan = this.computePrintPlan(0, override);
     const m = override?.marginsMm ?? this.pageSetup.marginsMm;
-    const lc = (override?.locale ?? this.localeId).toLowerCase();
-    const lang = lc.startsWith('zh') ? 'zh-CN' : lc.startsWith('en') ? 'en-US' : 'vi';
+    const lang = normalizeSupportedLocale(override?.locale ?? this.localeId);
     const sheetName = defaultSheetNameForLocale(this.localeId);
     const ftrTpl = override?.footerTemplate ?? this.pageSetup.footerTemplate ?? '';
     const ftr = (ftrTpl ?? '').replace(/&[PN]/g, '1').replace(/&F/g, workbookTitle).replace(/&A/g, sheetName);
