@@ -7,7 +7,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,7 +20,7 @@ const shots = process.env.SHOTS;
 const work = mkdtempSync(join(homedir(), 'rspreadsheet-e2e-'));
 const BUNDLE_ID = 'io.github.ndqitisme.rspreadsheet';
 
-const run = (command, ...args) => execFileSync(command, args, { encoding: 'utf8', timeout: 60_000 }).trim();
+const run = (command, ...args) => execFileSync(command, args, { encoding: 'utf8', timeout: 60_000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }).trim();
 const events = (script) =>
   run('osascript', '-e', `tell application "System Events" to tell process "rspreadsheet"\n${script}\nend tell`);
 const running = () => {
@@ -263,16 +263,94 @@ test('the macOS application', async (t) => {
     await until('the tab to close', () => !title().startsWith('big'));
   });
 
-  await t.test('Quit asks about unsaved changes, then ends the application', async () => {
+  await t.test('Vietnamese is typed with the input method of macOS', async (t) => {
+    const source = join(work, 'input-source.swift');
+    writeFileSync(
+      source,
+      `import Carbon
+let wanted = CommandLine.arguments[1]
+let all = TISCreateInputSourceList(nil, true).takeRetainedValue() as! [TISInputSource]
+func id(_ s: TISInputSource) -> String {
+  Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(s, kTISPropertyInputSourceID)).takeUnretainedValue() as String
+}
+let matches = all.filter { id($0).contains(wanted) }
+for s in matches { print(id(s), TISEnableInputSource(s), TISSelectInputSource(s)) }
+let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+print("current", id(current))
+`,
+    );
+    const chosen = run('swift', source, 'VietnameseTelex');
+    console.log('input source:', chosen);
+    if (!/current .*VietnameseTelex/.test(chosen)) return t.skip('this Mac does not offer the Telex input method');
+    events('set frontmost to true');
+    key(HOME_CELL, 'command');
+    for (let i = 0; i < 7; i++) key(DOWN);
+    for (const letter of 'tieengs vieetj') {
+      keys(letter);
+      await sleep(60);
+    }
+    await sleep(300);
+    shot('telex');
+    key(RETURN);
+    await sleep(300);
+    key(UP);
+    keys('c', 'command');
+    run('swift', source, 'com.apple.keylayout.US');
+    await until('the word with its marks', () => run('pbpaste').normalize('NFC') === 'tiếng việt');
+  });
+
+  await t.test('a workbook is shared on the local network', async () => {
+    press('/Chia sẻ/');
+    await sleep(1500);
+    press('/^Bật chia sẻ LAN/');
+    await sleep(4000);
+    console.log('local network:', refuseLocalNetwork());
+    shot('lan');
+    const listening = run('lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-p', run('pgrep', '-x', 'rspreadsheet'));
+    const port = /:(\d+) \(LISTEN\)/.exec(listening)?.[1];
+    assert.ok(port, listening);
+    const page = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /<html/i);
+    press('/^Dừng chia sẻ/');
+    await sleep(3000);
+    shot('lan-stopped');
+    key(ESCAPE);
+  });
+
+  await t.test('quitting asks about unsaved changes, and macOS hears the answer', async () => {
+    const question = () => act('AXButton', '/^Đóng ứng dụng/', '0');
     key(UP);
     keys('chua luu');
     key(RETURN);
     await sleep(500);
     keys('q', 'command');
-    await sleep(2500);
+    await until('the question', question);
+    await sleep(500);
     shot('quit-question');
-    assert.ok(running(), 'it quit without asking');
-    press('/^Đóng ứng dụng/');
+    key(ESCAPE);
+    await sleep(1000);
+    assert.ok(running(), 'it quit although the user refused');
+
+    // Logging out sends the same request and waits for the answer.
+    const requestQuit = () =>
+      new Promise((resolve) => {
+        execFile('osascript', ['-e', `tell application "${app}" to quit`], { timeout: 60_000 }, (error, _, stderr) =>
+          resolve(error ? stderr.trim() : 'quit'),
+        );
+      });
+    const refused = requestQuit();
+    await until('the question again', question);
+    await sleep(500);
+    key(ESCAPE);
+    assert.match(await refused, /-128/, 'macOS hears that the user refused');
+    assert.ok(running());
+
+    const accepted = requestQuit();
+    await until('the question for the last time', question);
+    await sleep(500);
+    key(RETURN);
+    assert.equal(await accepted, 'quit');
     await until('the end of the process', () => !running());
   });
 });

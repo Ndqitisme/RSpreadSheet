@@ -475,3 +475,37 @@ jobs:
           name: rspreadsheet-desktop-macos
           path: artifacts/macos/*.dmg
           if-no-files-found: error
+
+  desktop-macos-intel:
+    name: Standalone Desktop for macOS on Intel (Beta)
+    needs: [desktop-macos]
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the disk image
+        uses: actions/download-artifact@v4
+        with:
+          name: rspreadsheet-desktop-macos
+          path: artifacts/macos
+
+      - name: Install the application from the disk image
+        run: |
+          hdiutil attach artifacts/macos/*.dmg -mountpoint /tmp/rspreadsheet -nobrowse
+          cp -R /tmp/rspreadsheet/RSpreadsheet.app /Applications/
+          hdiutil detach /tmp/rspreadsheet
+
+      - name: Drive the application
+        env:
+          RSPREADSHEET_APP: /Applications/RSpreadsheet.app
+          SHOTS: ${{ github.workspace }}/artifacts/macos-shots
+        run: node --test --test-reporter=spec e2e/macos/desktop.test.mjs
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-screenshots
+          path: artifacts/macos-shots
+          if-no-files-found: ignore
