@@ -177,15 +177,27 @@ pub fn on_menu_key(on_key: impl Fn(String) + Send + Sync + 'static) {
 static ON_QUIT: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: &AnyObject) -> usize {
-    const NS_TERMINATE_CANCEL: usize = 0;
+    const NS_TERMINATE_LATER: usize = 2;
     if let Some(on_quit) = ON_QUIT.get() {
         on_quit();
     }
-    NS_TERMINATE_CANCEL
+    NS_TERMINATE_LATER
+}
+
+/// Tells macOS whether the application ends, after `on_quit` of [`intercept_quit`] ran. Logging out and
+/// shutting down wait for it, and stop when the answer is no.
+pub fn answer_quit(quit: bool) {
+    // AppKit may end the process inside the call, which runs the event handler this is called from.
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(quit);
+        }
+    });
 }
 
 /// Runs `on_quit` in place of ending the process when the user quits from the menu bar, the Dock or by
-/// logging out, so that unsaved changes are asked about. `tao` has no event for it.
+/// logging out, so that unsaved changes are asked about. `tao` has no event for it. [`answer_quit`] must
+/// follow.
 ///
 /// Call it once the event loop exists, which installs the application delegate.
 pub fn intercept_quit(on_quit: impl Fn() + Send + Sync + 'static) {

@@ -1783,6 +1783,9 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     // `Some(None)` while JS is displaying a dirty-tab confirmation dialog, `None` during normal work.
     let close_state_rc: Rc<RefCell<Option<Option<Instant>>>> = Rc::new(RefCell::new(None));
     let should_exit_rc = Rc::new(RefCell::new(false));
+    // macOS waits for an answer to its request to quit.
+    #[cfg(target_os = "macos")]
+    let mut quit_unanswered = false;
 
     #[cfg(target_os = "macos")]
     {
@@ -1973,7 +1976,10 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
             Event::UserEvent(user_ev) => match user_ev {
                 #[cfg(target_os = "macos")]
-                DesktopUserEvent::QuitRequested => request_close(),
+                DesktopUserEvent::QuitRequested => {
+                    quit_unanswered = true;
+                    request_close();
+                }
 
                 #[cfg(target_os = "macos")]
                 DesktopUserEvent::MenuKey(key) => {
@@ -2338,6 +2344,12 @@ pub fn run_desktop_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             {
                 keep_recovery_and_exit();
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        if quit_unanswered && (*should_exit_rc.borrow() || close_state_rc.borrow().is_none()) {
+            quit_unanswered = false;
+            crate::macos::answer_quit(*should_exit_rc.borrow());
         }
 
         if *should_exit_rc.borrow() {
