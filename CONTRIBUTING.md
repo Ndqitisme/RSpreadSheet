@@ -106,7 +106,7 @@ dotnet build examples/winforms-net10/RSpreadsheetSample.csproj -c Release
 ## 3. Chuẩn Mã nguồn Mở Bắt buộc
 
 1. **An toàn bộ nhớ tuyệt đối (`#![forbid(unsafe_code)]`):**
-   - Toàn bộ 11 crate trong `crates/` đều phải giữ `#![forbid(unsafe_code)]` (chỉ ngoại lệ Win32/WebView2 COM trong `apps/desktop/src/win_webview2.rs` khi gọi FFI hệ điều hành).
+   - Toàn bộ 11 crate trong `crates/` đều phải giữ `#![forbid(unsafe_code)]` (chỉ ngoại lệ Win32/WebView2 COM trong `apps/desktop/src/win_webview2.rs` và AppKit trong `apps/desktop/src/macos.rs` khi gọi FFI hệ điều hành).
 2. **Không panic trên dữ liệu người dùng / mạng (`0` `.unwrap()` / `.expect()`):**
    - Các crate lõi, máy chủ và WASM cấm sử dụng `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()` trong `src/` (đã khóa `#![deny(clippy::unwrap_used, clippy::expect_used)]` ở server/WASM). Mọi lỗi đầu vào phải trả về `Result` kèm mã lỗi tường minh.
 3. **Không phát tán bí mật xác thực:**
