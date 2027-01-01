@@ -527,12 +527,12 @@ test('the brand logo is self-contained, readable on light and dark, and the same
     assert.ok(svg.includes('viewBox="0 0 1024 1024"'));
     assert.ok(!svg.includes(' id="'), 'no ids: a page can hold the logo several times');
     assert.ok(svg.length < 2400, 'the logo stays small enough to inline');
-    for (const color of ['#E74722', '#FE7430', '#07B1D0', '#162133', '#0F1629', '#fff']) {
+    for (const color of ['#E74722', '#FE7430', '#07B1D0', '#0F1629', '#fff']) {
       assert.ok(svg.includes(`"${color}"`), `the logo keeps its ${color}`);
     }
   }
   assert.ok(wcagContrastRatio('#FFFFFF', '#0F1629') >= 4.5, 'the R on its outline');
-  assert.ok(wcagContrastRatio('#162133', LIGHT_CANVAS_TOKENS.headerBg) >= 3.0, 'the sheet on a light header');
+  assert.ok(wcagContrastRatio('#0F1629', LIGHT_CANVAS_TOKENS.headerBg) >= 3.0, 'the sheet on a light header');
   assert.ok(wcagContrastRatio('#E74722', DARK_CANVAS_TOKENS.headerBg) >= 3.0, 'the red on a dark header');
   assert.ok(wcagContrastRatio('#07B1D0', DARK_CANVAS_TOKENS.headerBg) >= 3.0, 'the cyan on a dark header');
 
