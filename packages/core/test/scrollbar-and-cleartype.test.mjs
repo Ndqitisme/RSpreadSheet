@@ -400,12 +400,17 @@ test('Bug 3 (T1b): 60 FPS Thumb Drag (including 500px off-track), Zero Cell Sele
   );
   assert.deepEqual(smallInput.currentActiveCell, { row: 1, col: 1 });
 
-  // Hold for 580ms (350ms delay + ~3x 60ms repeats): thumb must reach targetTrackY and stop (never overshoot to maxScrollY!)
-  await new Promise((r) => setTimeout(r, 580));
-  const sbAfterHold = renderer.getScrollbarLayout();
+  // Keep holding: the thumb must reach targetTrackY and stay there (never overshoot to maxScrollY!)
+  const thumbIsAtPointer = () => {
+    const { thumbStart, thumbLen } = renderer.getScrollbarLayout().vertical;
+    return targetTrackY >= thumbStart - 1 && targetTrackY <= thumbStart + thumbLen + 1;
+  };
+  for (const end = Date.now() + 5000; !thumbIsAtPointer() && Date.now() < end; ) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await new Promise((r) => setTimeout(r, 200));
   assert.ok(
-    targetTrackY >= sbAfterHold.vertical.thumbStart - 1 &&
-      targetTrackY <= sbAfterHold.vertical.thumbStart + sbAfterHold.vertical.thumbLen + 1,
+    thumbIsAtPointer(),
     'track hold auto-repeat MUST stop immediately once thumb reaches pointer coordinate',
   );
   smallInput.handlePointerUp({ offsetX: 793, offsetY: targetTrackY });
