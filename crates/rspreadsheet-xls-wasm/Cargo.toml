@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rspreadsheet-io-xls = { path = "../rspreadsheet-io-xls" }
 rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
+rspreadsheet-wasm-heap = { path = "../../bindings/wasm-heap" }
 wasm-bindgen = "0.2.131"
 
 [dev-dependencies]

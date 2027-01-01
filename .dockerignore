@@ -44,7 +44,7 @@ rspreadsheet-data
 tmp-collab-data
 e2e/.data
 
-# Non-server directories (builder only needs Cargo.toml, Cargo.lock, crates/, apps/desktop/Cargo.toml)
+# Non-server directories (builder only needs Cargo.toml, Cargo.lock, crates/, bindings/wasm-heap/ and the Cargo.toml of each app)
 docs
 dotnet
 e2e
@@ -55,6 +55,9 @@ packages/*
 packages/server/*
 !packages/server/Dockerfile
 apps/*
+!apps/cli
+apps/cli/*
+!apps/cli/Cargo.toml
 !apps/desktop
 apps/desktop/*
 !apps/desktop/Cargo.toml

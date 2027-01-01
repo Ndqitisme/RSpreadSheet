@@ -4,17 +4,18 @@
 //! `RSOP v1` message deliveries, producing bit-for-bit identical [`Workbook`] projections
 //! across all peers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
-    AutoFilterState, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
+    AutoFilterState, AxisIndex, AxisMetric, CellComment, CellCoord, CellError, CellExtra, CellStyle,
     CellValue, ColId, DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, DataBarExt, EXCEL_MAX_COLS,
-    EXCEL_MAX_ROWS, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
+    EXCEL_MAX_ROWS, GridBoundsError, Hyperlink, MAX_PEER_ID, MAX_SHEET_NAME_CHARS, MergeError, MergedRegion,
     PageSetup, RowId, RuleId, SheetDrawing, SheetId, SheetStore, SheetVisibility, StableAxisId, StableRange,
     StyleId, TableDef, UnknownPartsStore, VisualRect, Workbook, WorkbookError,
-    excel_names_eq_ignore_case, truncate_utf16, validate_sheet_name,
+    excel_names_eq_ignore_case, first_of_overlapping, truncate_utf16, validate_sheet_name,
 };
 
 use crate::error::CollabError;
@@ -2561,46 +2562,7 @@ impl CrdtCoreState {
                 }
             }
 
-            // Resolve active merged regions deterministically: newer HLC wins on overlap!
-            let mut candidate_merges: Vec<(Hlc, MergedRegion, VisualRect)> = Vec::new();
-            for (&mkey, reg) in &sc.merges {
-                if !reg.value {
-                    continue;
-                }
-                let region = MergedRegion::from(mkey);
-                if let Some(rect) = region.resolve_visual(&store.rows, &store.cols) {
-                    if !rect.is_single_cell() {
-                        candidate_merges.push((reg.hlc, region, rect));
-                    }
-                }
-            }
-            // Highest HLC first; tie-break deterministically by visual coordinates.
-            candidate_merges.compact_sort_by(|a, b| {
-                b.0.cmp(&a.0).then_with(|| {
-                    (
-                        a.2.top_row,
-                        a.2.left_col,
-                        a.2.bottom_row,
-                        a.2.right_col,
-                    )
-                        .cmp(&(
-                            b.2.top_row,
-                            b.2.left_col,
-                            b.2.bottom_row,
-                            b.2.right_col,
-                        ))
-                })
-            });
-            let mut accepted: Vec<(MergedRegion, VisualRect)> = Vec::new();
-            for (_, region, rect) in candidate_merges {
-                if !accepted.iter().any(|(_, prev)| prev.intersects(rect)) {
-                    accepted.push((region, rect));
-                }
-            }
-            accepted.compact_sort_by_key(|&(_, rect)| {
-                (rect.top_row, rect.left_col, rect.bottom_row, rect.right_col)
-            });
-            store.merges = accepted.into_iter().map(|(m, _)| m).collect();
+            store.set_merges(live_merges(sc, &store));
 
             let _ = wb.push_sheet(store);
         }
@@ -2803,6 +2765,8 @@ pub struct CollabReplica {
     wb_canonicalized: bool,
     projection_deferrals: u32,
     projection_stale: bool,
+    /// Sheets whose merged cells changed since [`Self::defer_projection`].
+    stale_merges: BTreeSet<SheetId>,
     projection_epoch: u64,
     incremental_rule_epoch: u64,
     chunk_reassembler: AttachmentChunkReassembler,
@@ -2828,6 +2792,7 @@ impl CollabReplica {
             wb_canonicalized: false,
             projection_deferrals: 0,
             projection_stale: false,
+            stale_merges: BTreeSet::new(),
             projection_epoch: 0,
             incremental_rule_epoch: 0,
             chunk_reassembler: AttachmentChunkReassembler::default(),
@@ -3368,6 +3333,10 @@ impl CollabReplica {
 
         // Check whether this local mutation can update `wb` in-place in O(1)/O(rows).
         let fast_patch = self.plan_fast_wb_patch(wb, &mut_cmd);
+        let remerged = match fast_patch {
+            FastWbPatch::SetMerges(sheet) => Some(sheet),
+            _ => None,
+        };
 
         let mut dirty = BTreeSet::new();
         // Group multi-op local mutations (such as `InsertRows` + automatic `rebalance_window`)
@@ -3385,13 +3354,15 @@ impl CollabReplica {
             if self.projection_deferrals == 0 {
                 self.project_if_stale(wb);
             }
+        } else if self.projection_deferrals > 0 {
+            self.stale_merges.extend(remerged);
         }
         Ok(dirty.into_iter().collect())
     }
 
     /// Starts postponing full projections of the CRDT state into `wb`, so a bulk edit rebuilds the
     /// workbook once in [`Self::flush_projection`] instead of once per cell. Until then `wb` keeps
-    /// its row/column IDs but may hold stale cell contents. Calls nest.
+    /// its row/column IDs but may hold stale cell contents and merged cells. Calls nest.
     pub fn defer_projection(&mut self) {
         self.projection_deferrals += 1;
     }
@@ -3404,10 +3375,15 @@ impl CollabReplica {
 
     /// Shows in `wb` what was changed since [`Self::defer_projection`].
     pub fn project_if_stale(&mut self, wb: &mut Workbook) {
+        let remerged = std::mem::take(&mut self.stale_merges);
         if std::mem::take(&mut self.projection_stale) {
             *wb = self.state.materialize_workbook();
             self.wb_canonicalized = true;
             self.projection_epoch += 1;
+        } else {
+            for sheet in remerged {
+                self.project_merges(sheet, wb);
+            }
         }
     }
 
@@ -3571,7 +3547,7 @@ impl CollabReplica {
                 let total = (live_len as u64).saturating_add(count as u64);
                 if total > EXCEL_MAX_ROWS as u64 {
                     return Err(CollabError::GridBounds(
-                        rspreadsheet_model::GridBoundsError::RowOutOfBounds {
+                        GridBoundsError::RowOutOfBounds {
                             requested: total,
                             max: EXCEL_MAX_ROWS,
                         },
@@ -3632,7 +3608,7 @@ impl CollabReplica {
                 let total = live.len() as u64 + at.len() as u64;
                 if total > EXCEL_MAX_ROWS as u64 {
                     return Err(CollabError::GridBounds(
-                        rspreadsheet_model::GridBoundsError::RowOutOfBounds {
+                        GridBoundsError::RowOutOfBounds {
                             requested: total,
                             max: EXCEL_MAX_ROWS,
                         },
@@ -3690,9 +3666,12 @@ impl CollabReplica {
             LocalMutation::DeleteRows { sheet, rows } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                let axes = self.axes_with_merges(wb, sheet)?;
                 for rid in rows {
                     // Shrink or dissolve any active merges referencing `rid` before tombstoning `rid`.
-                    self.adjust_merges_for_deleted_axis(sheet, rid, now_ms, dirty)?;
+                    if let Some(axes) = &axes {
+                        self.adjust_merges_for_deleted_axis(axes, sheet, rid, now_ms, dirty)?;
+                    }
                     let Some((was_alive, prev_hlc)) = self
                         .state
                         .sheets
@@ -3863,7 +3842,7 @@ impl CollabReplica {
                 let total = (live_len as u64).saturating_add(count as u64);
                 if total > EXCEL_MAX_COLS as u64 {
                     return Err(CollabError::GridBounds(
-                        rspreadsheet_model::GridBoundsError::ColOutOfBounds {
+                        GridBoundsError::ColOutOfBounds {
                             requested: total,
                             max: EXCEL_MAX_COLS,
                         },
@@ -3917,8 +3896,11 @@ impl CollabReplica {
             LocalMutation::DeleteCols { sheet, cols } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
+                let axes = self.axes_with_merges(wb, sheet)?;
                 for cid in cols {
-                    self.adjust_merges_for_deleted_axis(sheet, cid, now_ms, dirty)?;
+                    if let Some(axes) = &axes {
+                        self.adjust_merges_for_deleted_axis(axes, sheet, cid, now_ms, dirty)?;
+                    }
                     let Some((was_alive, prev_hlc)) = self
                         .state
                         .sheets
@@ -4183,7 +4165,7 @@ impl CollabReplica {
                     now_ms,
                     dirty,
                 )?;
-                let canonical = self.validate_and_canonicalize_merge(sheet, region)?;
+                let canonical = self.validate_and_canonicalize_merge(wb, sheet, region)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
                 let (prev_alive, prev_hlc) = self
                     .state
@@ -4199,7 +4181,7 @@ impl CollabReplica {
             LocalMutation::RemoveMerge { sheet, region } => {
                 self.ensure_sheet_exists(sheet)?;
                 self.heal_survivor_sheet_if_needed(now_ms, dirty)?;
-                let target_regions = self.find_matching_live_merges(sheet, region);
+                let target_regions = self.find_matching_live_merges(wb, sheet, region)?;
                 for target in target_regions {
                     let (prev_alive, prev_hlc) = self
                         .state
@@ -5496,7 +5478,7 @@ impl CollabReplica {
             let seq32 = *entry;
             if seq32 > u32::MAX as u64 {
                 return Err(CollabError::GridBounds(
-                    rspreadsheet_model::GridBoundsError::Axis(
+                    GridBoundsError::Axis(
                         rspreadsheet_model::AxisError::SequenceExhausted { peer_id: p24 },
                     ),
                 ));
@@ -5733,15 +5715,38 @@ impl CollabReplica {
             .collect()
     }
 
-    /// Ids of the rows and of the columns that are not deleted, in the order they are shown.
-    fn live_axis_ids(&self, sheet: SheetId) -> (Vec<RowId>, Vec<ColId>) {
-        let Some(sc) = self.state.sheets.get(&sheet) else {
-            return (Vec::new(), Vec::new());
-        };
-        (
-            live_in_order(&sc.rows).into_iter().map(|e| e.id).collect(),
-            live_in_order(&sc.cols).into_iter().map(|e| e.id).collect(),
-        )
+    fn live_count<Id: ReplicaAxis>(&self, sheet: SheetId) -> usize {
+        self.state.sheets.get(&sheet).map_or(0, |sc| {
+            Id::entries(sc).values().filter(|e| e.alive.value).count()
+        })
+    }
+
+    /// The rows and the columns that are not deleted, in the order they are shown.
+    fn live_axes(&self, sheet: SheetId) -> Result<(AxisIndex<RowId>, AxisIndex<ColId>), CollabError> {
+        fn axis<Id: ReplicaAxis>(sc: Option<&SheetCrdt>) -> Result<AxisIndex<Id>, CollabError> {
+            let live = sc.map_or_else(Vec::new, |sc| live_in_order(Id::entries(sc)));
+            AxisIndex::try_from_raw_order(0, live.into_iter().map(|e| e.id).collect())
+                .map_err(|e| CollabError::GridBounds(GridBoundsError::Axis(e)))
+        }
+        let sc = self.state.sheets.get(&sheet);
+        Ok((axis(sc)?, axis(sc)?))
+    }
+
+    /// [`Self::live_axes`], taken from `wb` when it shows the shared state: it orders them the same,
+    /// with some blank rows and columns in addition.
+    fn shown_axes<'w>(
+        &self,
+        wb: &'w Workbook,
+        sheet: SheetId,
+    ) -> Result<ShownAxes<'w>, CollabError> {
+        let current = self.wb_canonicalized && !self.projection_stale;
+        match wb.sheet(sheet).filter(|_| current && self.state.survivor_sheet_id().is_none()) {
+            Some(store) => Ok((Cow::Borrowed(&store.rows), Cow::Borrowed(&store.cols))),
+            None => {
+                let (rows, cols) = self.live_axes(sheet)?;
+                Ok((Cow::Owned(rows), Cow::Owned(cols)))
+            }
+        }
     }
 
     /// Zero-clone neighbor lookup returning `(total_live, left_key, right_key, tied_neighbors)`
@@ -5874,6 +5879,9 @@ impl CollabReplica {
             LocalMutation::SetFreeze { sheet, .. } | LocalMutation::SetAutoFilter { sheet, .. } => {
                 FastWbPatch::SetView(*sheet)
             }
+            LocalMutation::AddMerge { sheet, .. } | LocalMutation::RemoveMerge { sheet, .. } => {
+                FastWbPatch::SetMerges(*sheet)
+            }
             LocalMutation::SetRecord {
                 key: RecordKey::Hyperlink(at),
                 ..
@@ -5902,10 +5910,10 @@ impl CollabReplica {
         }
         last_row.map_or(true, |(sheet, row)| {
             let shown = wb.sheet(sheet).and_then(|s| s.rows.index_of(row));
-            shown.is_some_and(|i| i as usize + 1 == self.live_axis::<RowId>(sheet).len())
+            shown.is_some_and(|i| i as usize + 1 == self.live_count::<RowId>(sheet))
         }) && last_col.map_or(true, |(sheet, col)| {
             let shown = wb.sheet(sheet).and_then(|s| s.cols.index_of(col));
-            shown.is_some_and(|i| i as usize + 1 == self.live_axis::<ColId>(sheet).len())
+            shown.is_some_and(|i| i as usize + 1 == self.live_count::<ColId>(sheet))
         })
     }
 
@@ -5920,7 +5928,7 @@ impl CollabReplica {
     /// Returns `false` (leaving `wb` completely untouched) if `wb` is uncanonicalized/empty, a
     /// survivor sheet fallback is active, or any winning op touches structure (`Upsert*`,
     /// `Set*Alive`, `Set*Pos`, `SetSheetName/Visible/TabColor`, `SetDefaultStyle`,
-    /// `SetMergeAlive`, `DefinedName`), or references a sheet/row/col not live in `wb`.
+    /// `DefinedName`), or references a sheet/row/col not live in `wb`.
     fn try_apply_ops_incrementally(&mut self, wb: &mut Workbook, op_indices: &[usize]) -> bool {
         if !self.wb_canonicalized
             || self.state.survivor_sheet_id().is_some()
@@ -5978,7 +5986,8 @@ impl CollabReplica {
                     }
                 }
                 OpPayload::SetSheetFreeze { sheet, .. }
-                | OpPayload::SetAutoFilter { sheet, .. } => {
+                | OpPayload::SetAutoFilter { sheet, .. }
+                | OpPayload::SetMergeAlive { sheet, .. } => {
                     if wb.sheet(*sheet).is_none()
                         || !self
                             .state
@@ -6011,6 +6020,7 @@ impl CollabReplica {
         // Phase 2: Apply ONLY currently-winning LWW register values from `self.state` into `wb`.
         let mut needs_project_rules = false;
         let mut touched_non_cell_rules = false;
+        let mut remerged = BTreeSet::new();
         for &idx in op_indices {
             let op = &self.oplog[idx];
             match &op.payload {
@@ -6143,17 +6153,32 @@ impl CollabReplica {
                     }
                     touched_non_cell_rules = true;
                 }
+                OpPayload::SetMergeAlive { sheet, .. } => {
+                    remerged.insert(*sheet);
+                    touched_non_cell_rules = true;
+                }
                 OpPayload::CompactedWatermark { .. } => {}
                 _ => unreachable!("validated in phase 1"),
             }
         }
 
+        for sheet in remerged {
+            self.project_merges(sheet, wb);
+        }
         if needs_project_rules {
             project_rules(&self.state.records, &self.state.sheets, wb);
         }
         if touched_non_cell_rules {
             self.incremental_rule_epoch = self.incremental_rule_epoch.wrapping_add(1);
         }
+        true
+    }
+
+    fn project_merges(&self, sheet: SheetId, wb: &mut Workbook) -> bool {
+        let (Some(sc), Some(store)) = (self.state.sheets.get(&sheet), wb.sheet_mut(sheet)) else {
+            return false;
+        };
+        store.set_merges(live_merges(sc, store));
         true
     }
 
@@ -6230,6 +6255,14 @@ impl CollabReplica {
                 store.auto_filter = sc.auto_filter.value.clone();
                 true
             }
+            FastWbPatch::SetMerges(sheet) => {
+                if !self.only_registers_axes_of(wb, emitted_ops, |op| {
+                    matches!(op, OpPayload::SetMergeAlive { .. })
+                }) {
+                    return false;
+                }
+                self.projection_deferrals > 0 || self.project_merges(sheet, wb)
+            }
             FastWbPatch::SetHyperlink(coord) => {
                 if !self.only_registers_axes_of(wb, emitted_ops, |op| {
                     matches!(op, OpPayload::SetRecord { .. })
@@ -6257,7 +6290,7 @@ impl CollabReplica {
                 let Some(store) = wb.sheet_mut(sheet) else {
                     return false;
                 };
-                let mut idx = at_visual_idx.min(store.rows.len());
+                let mut added = Vec::with_capacity(emitted_ops.len());
                 for op in emitted_ops {
                     match &op.payload {
                         OpPayload::UpsertRow {
@@ -6265,15 +6298,17 @@ impl CollabReplica {
                             row,
                             metric,
                             ..
-                        } if *op_s == sheet => {
-                            store.rows.insert_with_id(idx, *row);
-                            store.rows.set_metric(*row, *metric);
-                            idx += 1;
-                        }
+                        } if *op_s == sheet => added.push((*row, *metric)),
                         // Window rebalance `SetRowPos` preserves exact visual row order, so `store.rows` needs no reorder!
                         OpPayload::SetRowPos { sheet: op_s, .. } if *op_s == sheet => {}
                         _ => return false,
                     }
+                }
+                let ids: Vec<RowId> = added.iter().map(|&(id, _)| id).collect();
+                store.rows.insert_raw_ids(at_visual_idx, &ids);
+                for (id, metric) in added {
+                    store.rows.reserve_id(id);
+                    store.rows.set_metric(id, metric);
                 }
                 project_rules(&self.state.records, &self.state.sheets, wb);
                 true
@@ -6285,7 +6320,7 @@ impl CollabReplica {
                 let Some(store) = wb.sheet_mut(sheet) else {
                     return false;
                 };
-                let mut idx = at_visual_idx.min(store.cols.len());
+                let mut added = Vec::with_capacity(emitted_ops.len());
                 for op in emitted_ops {
                     match &op.payload {
                         OpPayload::UpsertCol {
@@ -6293,14 +6328,16 @@ impl CollabReplica {
                             col,
                             metric,
                             ..
-                        } if *op_s == sheet => {
-                            store.cols.insert_with_id(idx, *col);
-                            store.cols.set_metric(*col, *metric);
-                            idx += 1;
-                        }
+                        } if *op_s == sheet => added.push((*col, *metric)),
                         OpPayload::SetColPos { sheet: op_s, .. } if *op_s == sheet => {}
                         _ => return false,
                     }
+                }
+                let ids: Vec<ColId> = added.iter().map(|&(id, _)| id).collect();
+                store.cols.insert_raw_ids(at_visual_idx, &ids);
+                for (id, metric) in added {
+                    store.cols.reserve_id(id);
+                    store.cols.set_metric(id, metric);
                 }
                 project_rules(&self.state.records, &self.state.sheets, wb);
                 true
@@ -6464,29 +6501,15 @@ impl CollabReplica {
 
     fn validate_and_canonicalize_merge(
         &self,
+        wb: &Workbook,
         sheet: SheetId,
         region: MergedRegion,
     ) -> Result<MergedRegion, CollabError> {
-        let (rows, cols) = self.live_axis_ids(sheet);
-
-        let r1 = rows
-            .iter()
-            .position(|&r| r == region.top_row)
-            .ok_or(CollabError::Merge(MergeError::MissingAnchorAxis))? as u32;
-        let r2 = rows
-            .iter()
-            .position(|&r| r == region.bottom_row)
-            .ok_or(CollabError::Merge(MergeError::MissingAnchorAxis))? as u32;
-        let c1 = cols
-            .iter()
-            .position(|&c| c == region.left_col)
-            .ok_or(CollabError::Merge(MergeError::MissingAnchorAxis))? as u32;
-        let c2 = cols
-            .iter()
-            .position(|&c| c == region.right_col)
-            .ok_or(CollabError::Merge(MergeError::MissingAnchorAxis))? as u32;
-
-        let rect = VisualRect::normalized(r1, c1, r2, c2);
+        let (rows, cols) = self.shown_axes(wb, sheet)?;
+        let missing = CollabError::Merge(MergeError::MissingAnchorAxis);
+        let Some(rect) = region.resolve_endpoints_normalized(&rows, &cols) else {
+            return Err(missing);
+        };
         if rect.is_single_cell() {
             return Err(CollabError::Merge(MergeError::SingleCellRegion));
         }
@@ -6497,9 +6520,7 @@ impl CollabReplica {
                     continue;
                 }
                 let existing = MergedRegion::from(existing_key);
-                if let Some((er1, er2, ec1, ec2)) = merge_corners(&rows, &cols, &existing) {
-                    let erect =
-                        VisualRect::normalized(er1 as u32, ec1 as u32, er2 as u32, ec2 as u32);
+                if let Some(erect) = existing.resolve_endpoints_normalized(&rows, &cols) {
                     if !erect.is_single_cell() && rect.intersects(erect) {
                         // Allow idempotent re-merge of exact same normalized rect.
                         if rect == erect {
@@ -6513,92 +6534,93 @@ impl CollabReplica {
             }
         }
 
-        Ok(MergedRegion {
-            top_row: rows[rect.top_row as usize],
-            left_col: cols[rect.left_col as usize],
-            bottom_row: rows[rect.bottom_row as usize],
-            right_col: cols[rect.right_col as usize],
-        })
+        region_at(&rows, &cols, rect).ok_or(missing)
     }
 
-    fn find_matching_live_merges(&self, sheet: SheetId, region: MergedRegion) -> Vec<MergedRegion> {
+    fn find_matching_live_merges(
+        &self,
+        wb: &Workbook,
+        sheet: SheetId,
+        region: MergedRegion,
+    ) -> Result<Vec<MergedRegion>, CollabError> {
         let Some(sc) = self.state.sheets.get(&sheet) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if sc
             .merges
             .get(&MergeKey::from(region))
             .is_some_and(|r| r.value)
         {
-            return vec![region];
+            return Ok(vec![region]);
         }
-        let (rows, cols) = self.live_axis_ids(sheet);
-        let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &region) else {
-            return Vec::new();
+        let (rows, cols) = self.shown_axes(wb, sheet)?;
+        let Some(target) = region.resolve_endpoints_normalized(&rows, &cols) else {
+            return Ok(Vec::new());
         };
-        let target_rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
-        let mut matches = Vec::new();
-        for (&existing_key, reg) in &sc.merges {
-            if !reg.value {
-                continue;
-            }
-            let existing = MergedRegion::from(existing_key);
-            if let Some((er1, er2, ec1, ec2)) = merge_corners(&rows, &cols, &existing) {
-                let erect =
-                    VisualRect::normalized(er1 as u32, ec1 as u32, er2 as u32, ec2 as u32);
-                if erect.intersects(target_rect) {
-                    matches.push(existing);
-                }
-            }
-        }
-        matches
+        let alive = sc.merges.iter().filter(|(_, reg)| reg.value);
+        Ok(alive
+            .map(|(&key, _)| MergedRegion::from(key))
+            .filter(|existing| {
+                existing
+                    .resolve_endpoints_normalized(&rows, &cols)
+                    .is_some_and(|rect| rect.intersects(target))
+            })
+            .collect())
     }
 
+    fn axes_with_merges<'w>(
+        &self,
+        wb: &'w Workbook,
+        sheet: SheetId,
+    ) -> Result<Option<ShownAxes<'w>>, CollabError> {
+        if self.active_merges(sheet).is_empty() {
+            return Ok(None);
+        }
+        self.shown_axes(wb, sheet).map(Some)
+    }
+
+    /// Shrinks or dissolves the merges that start or end at `deleted`. `axes` may still hold what was
+    /// deleted before it in the same edit.
     fn adjust_merges_for_deleted_axis<Id: ReplicaAxis>(
         &mut self,
+        (rows, cols): &ShownAxes,
         sheet: SheetId,
         deleted: Id,
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        // Finding the neighbour orders every row and column of the sheet.
-        let merged = self.state.sheets.get(&sheet).is_some_and(|s| s.merges.values().any(|m| m.value));
-        if !merged {
-            return Ok(());
-        }
-        let (rows, cols) = self.live_axis_ids(sheet);
-        let Some(at) = Id::pick(&rows, &cols).iter().position(|&id| id == deleted) else {
-            return Ok(());
-        };
-        let at = at as u32;
-
         for (m, prev_hlc) in self.active_merges(sheet) {
-            let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &m) else {
+            let (first, last) = Id::ends(&m);
+            if first != deleted && last != deleted {
+                continue;
+            }
+            let Some(mut rect) = m.resolve_endpoints_normalized(rows, cols) else {
                 continue;
             };
-            let mut rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
+            let axis = Id::pick(rows, cols);
+            let live = |i: u32| {
+                let id = axis.id_at(i);
+                let entries = self.state.sheets.get(&sheet).map(Id::entries);
+                id.zip(entries).and_then(|(id, e)| e.get(&id)).is_some_and(|e| e.alive.value)
+            };
             let (start, end) = Id::span_mut(&mut rect);
-            if at != *start && at != *end {
-                continue;
+            let at = if axis.id_at(*start) == Some(deleted) { *start } else { *end };
+            if !live(at) {
+                return Ok(());
             }
+            let left = if at == *start {
+                (*start + 1..=*end).find(|&i| live(i)).map(|i| (i, *end))
+            } else {
+                (*start..*end).rev().find(|&i| live(i)).map(|i| (*start, i))
+            };
             self.set_merge_alive(sheet, m, false, prev_hlc, now_ms, dirty)?;
 
-            if *start == *end {
+            let Some(left) = left else {
                 continue;
-            }
-            if at == *start {
-                *start += 1;
-            } else {
-                *end -= 1;
-            }
-            if rect.is_single_cell() {
+            };
+            (*start, *end) = left;
+            let Some(shrunk) = region_at(rows, cols, rect).filter(|_| !rect.is_single_cell()) else {
                 continue;
-            }
-            let shrunk = MergedRegion {
-                top_row: rows[rect.top_row as usize],
-                left_col: cols[rect.left_col as usize],
-                bottom_row: rows[rect.bottom_row as usize],
-                right_col: cols[rect.right_col as usize],
             };
             let (alive, hlc) = self
                 .state
@@ -6621,15 +6643,15 @@ impl CollabReplica {
         now_ms: u64,
         dirty: &mut BTreeSet<CellCoord>,
     ) -> Result<(), CollabError> {
-        let (rows, cols) = self.live_axis_ids(sheet);
-        for (m, prev_hlc) in self.active_merges(sheet) {
-            let Some((r1, r2, c1, c2)) = merge_corners(&rows, &cols, &m) else {
+        let merges = self.active_merges(sheet);
+        if merges.is_empty() {
+            return Ok(());
+        }
+        let (rows, cols) = self.live_axes(sheet)?;
+        for (m, prev_hlc) in merges {
+            let Some(mut rect) = m.resolve_visual(&rows, &cols) else {
                 continue;
             };
-            if r1 > r2 || c1 > c2 {
-                continue;
-            }
-            let mut rect = VisualRect::normalized(r1 as u32, c1 as u32, r2 as u32, c2 as u32);
             let (start, end) = Id::span_mut(&mut rect);
             let new_start = map_moved_index(*start, from, to);
             let new_end = map_moved_index(*end, from, to);
@@ -7000,6 +7022,7 @@ enum FastWbPatch {
     SetComment(CellCoord),
     /// Freeze Panes and AutoFilter of one sheet.
     SetView(SheetId),
+    SetMerges(SheetId),
     SetHyperlink(CellCoord),
     /// Conditional formats, data validations and defined names of the whole workbook.
     SetRule,
@@ -7509,7 +7532,8 @@ trait ReplicaAxis: StableAxisId {
     /// Wire tag of the upsert operation, followed by those for alive, position and metric.
     const OP_TAGS: u8;
     fn entries(sheet: &SheetCrdt) -> &BTreeMap<Self, AxisEntry<Self>>;
-    fn pick<'a>(rows: &'a [RowId], cols: &'a [ColId]) -> &'a [Self];
+    fn pick<'a>(rows: &'a AxisIndex<RowId>, cols: &'a AxisIndex<ColId>) -> &'a AxisIndex<Self>;
+    fn ends(region: &MergedRegion) -> (Self, Self);
     fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32);
     fn upsert_op(self, sheet: SheetId, pos: FracKey, metric: AxisMetric) -> OpPayload;
     fn pos_op(self, sheet: SheetId, pos: FracKey) -> OpPayload;
@@ -7525,8 +7549,12 @@ impl ReplicaAxis for RowId {
         &sheet.rows
     }
 
-    fn pick<'a>(rows: &'a [RowId], _cols: &'a [ColId]) -> &'a [Self] {
+    fn pick<'a>(rows: &'a AxisIndex<RowId>, _cols: &'a AxisIndex<ColId>) -> &'a AxisIndex<Self> {
         rows
+    }
+
+    fn ends(region: &MergedRegion) -> (Self, Self) {
+        (region.top_row, region.bottom_row)
     }
 
     fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32) {
@@ -7561,8 +7589,12 @@ impl ReplicaAxis for ColId {
         &sheet.cols
     }
 
-    fn pick<'a>(_rows: &'a [RowId], cols: &'a [ColId]) -> &'a [Self] {
+    fn pick<'a>(_rows: &'a AxisIndex<RowId>, cols: &'a AxisIndex<ColId>) -> &'a AxisIndex<Self> {
         cols
+    }
+
+    fn ends(region: &MergedRegion) -> (Self, Self) {
+        (region.left_col, region.right_col)
     }
 
     fn span_mut(rect: &mut VisualRect) -> (&mut u32, &mut u32) {
@@ -7671,17 +7703,62 @@ fn push_axis_ops<Id: ReplicaAxis>(
 }
 
 /// Where the first row, last row, first column and last column of `region` are shown.
-fn merge_corners(
-    rows: &[RowId],
-    cols: &[ColId],
-    region: &MergedRegion,
-) -> Option<(usize, usize, usize, usize)> {
-    Some((
-        rows.iter().position(|&r| r == region.top_row)?,
-        rows.iter().position(|&r| r == region.bottom_row)?,
-        cols.iter().position(|&c| c == region.left_col)?,
-        cols.iter().position(|&c| c == region.right_col)?,
-    ))
+/// The merged regions of a sheet, by position: of two that overlap, the newer one.
+fn live_merges(sc: &SheetCrdt, store: &SheetStore) -> Vec<MergedRegion> {
+    let mut candidate_merges: Vec<(Hlc, MergedRegion, VisualRect)> = Vec::new();
+    for (&mkey, reg) in &sc.merges {
+        if !reg.value {
+            continue;
+        }
+        let region = MergedRegion::from(mkey);
+        if let Some(rect) = region.resolve_visual(&store.rows, &store.cols) {
+            if !rect.is_single_cell() {
+                candidate_merges.push((reg.hlc, region, rect));
+            }
+        }
+    }
+    // Highest HLC first; tie-break deterministically by visual coordinates.
+    candidate_merges.compact_sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            (
+                a.2.top_row,
+                a.2.left_col,
+                a.2.bottom_row,
+                a.2.right_col,
+            )
+                .cmp(&(
+                    b.2.top_row,
+                    b.2.left_col,
+                    b.2.bottom_row,
+                    b.2.right_col,
+                ))
+        })
+    });
+    let rects: Vec<VisualRect> = candidate_merges.iter().map(|&(_, _, rect)| rect).collect();
+    let mut accepted: Vec<(MergedRegion, VisualRect)> = candidate_merges
+        .into_iter()
+        .zip(first_of_overlapping(&rects))
+        .filter_map(|((_, region, rect), stays)| stays.then_some((region, rect)))
+        .collect();
+    accepted.compact_sort_by_key(|&(_, rect)| {
+        (rect.top_row, rect.left_col, rect.bottom_row, rect.right_col)
+    });
+    accepted.into_iter().map(|(m, _)| m).collect()
+}
+
+type ShownAxes<'w> = (Cow<'w, AxisIndex<RowId>>, Cow<'w, AxisIndex<ColId>>);
+
+fn region_at(
+    rows: &AxisIndex<RowId>,
+    cols: &AxisIndex<ColId>,
+    rect: VisualRect,
+) -> Option<MergedRegion> {
+    Some(MergedRegion {
+        top_row: rows.id_at(rect.top_row)?,
+        left_col: cols.id_at(rect.left_col)?,
+        bottom_row: rows.id_at(rect.bottom_row)?,
+        right_col: cols.id_at(rect.right_col)?,
+    })
 }
 
 /// Rows or columns that are not deleted, in the order they are shown.

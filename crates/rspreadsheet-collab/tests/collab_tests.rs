@@ -3600,8 +3600,8 @@ fn round2_incremental_undo_redo_and_remote_delta_match_full_materialization() {
         mat_a_redone.sheets[0].conditional_formats
     );
 
-    // Structural ops (`MergeCells`, `SetRecord(DefinedName)`, `InsertRows`) MUST fall back cleanly
-    // and bump `projection_epoch`.
+    // Merging cells moves no row, column or formula: both sides show it without a rebuild, and so does
+    // undoing it.
     let sv_b1 = rep_b.encode_state_vector();
     rep_a
         .try_apply_local_mutation(
@@ -3615,11 +3615,18 @@ fn round2_incremental_undo_redo_and_remote_delta_match_full_materialization() {
         .unwrap();
     let d_merge = rep_a.export_delta_since(&sv_b1).unwrap();
     rep_b.import_remote_delta(&mut wb_b, &d_merge, 505).unwrap();
-    assert!(
-        rep_b.projection_epoch() > epoch_b0,
-        "structural MergeCells delta must bump projection_epoch"
-    );
+    let merged = [MergedRegion::new(r0, c0, r1, c1)];
+    assert_eq!(wb_a.sheets[0].merges(), merged);
+    assert_eq!(wb_b.sheets[0].merges(), merged);
+    assert_eq!(rep_b.checkout_at(rep_b.current_hlc()).sheets[0].merges(), merged);
+    rep_a.undo(&mut wb_a, 506);
+    assert!(wb_a.sheets[0].merges().is_empty());
+    rep_a.redo(&mut wb_a, 507);
+    assert_eq!(wb_a.sheets[0].merges(), merged);
+    assert_eq!(rep_a.projection_epoch(), epoch_a0);
+    assert_eq!(rep_b.projection_epoch(), epoch_b0);
 
+    // `SetRecord(DefinedName)` MUST fall back cleanly and bump `projection_epoch`.
     let ep_before_dn = rep_b.projection_epoch();
     let sv_b2 = rep_b.encode_state_vector();
     rep_a

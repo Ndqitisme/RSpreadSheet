@@ -3051,6 +3051,7 @@ fn finalize_worksheet_post_xml(
 
     // Apply merged regions & manual page breaks under the workbook axis-slot budget.
     let max_slots = opts.effective_max_total_axis_slots();
+    let mut merges = Vec::with_capacity(raw_merge_refs.len());
     for rect in raw_merge_refs {
         if rect.bottom_row < EXCEL_MAX_ROWS && rect.right_col < EXCEL_MAX_COLS {
             ensure_grid_size_budgeted(
@@ -3060,17 +3061,20 @@ fn finalize_worksheet_post_xml(
                 rect.right_col + 1,
                 max_slots,
             )?;
-            if let Some(sh) = wb.sheet_mut(sheet_id) {
+            if let Some(sh) = wb.sheet(sheet_id) {
                 if let (Some(tr), Some(lc), Some(br), Some(rc)) = (
                     sh.rows.id_at(rect.top_row),
                     sh.cols.id_at(rect.left_col),
                     sh.rows.id_at(rect.bottom_row),
                     sh.cols.id_at(rect.right_col),
                 ) {
-                    let _ = sh.add_merge(MergedRegion::new(tr, lc, br, rc));
+                    merges.push(MergedRegion::new(tr, lc, br, rc));
                 }
             }
         }
+    }
+    if let Some(sh) = wb.sheet_mut(sheet_id) {
+        sh.add_merges(merges);
     }
 
     for r_break in raw_row_breaks {

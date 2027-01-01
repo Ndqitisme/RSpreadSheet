@@ -2339,6 +2339,7 @@ dependencies = [
  "rspreadsheet-layout",
  "rspreadsheet-locale",
  "rspreadsheet-model",
+ "rspreadsheet-wasm-heap",
  "rspreadsheet-xlsx",
  "wasm-bindgen",
 ]
@@ -2353,9 +2354,14 @@ dependencies = [
  "rspreadsheet-layout",
  "rspreadsheet-locale",
  "rspreadsheet-model",
+ "rspreadsheet-wasm-heap",
  "rspreadsheet-xlsx",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "rspreadsheet-wasm-heap"
+version = "0.1.3"
 
 [[package]]
 name = "rspreadsheet-xls-wasm"
@@ -2364,6 +2370,7 @@ dependencies = [
  "rspreadsheet-io-xls",
  "rspreadsheet-locale",
  "rspreadsheet-model",
+ "rspreadsheet-wasm-heap",
  "rspreadsheet-xlsx",
  "wasm-bindgen",
 ]

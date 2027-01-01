@@ -907,7 +907,7 @@ pub(crate) fn project_rules(
         }
     }
 
-    wb.defined_names = names;
+    wb.defined_names = names.into();
     for sheet in &mut wb.sheets {
         sheet.conditional_formats = formats.remove(&sheet.id).unwrap_or_default();
         sheet.data_validations = ready.remove(&sheet.id).unwrap_or_default();

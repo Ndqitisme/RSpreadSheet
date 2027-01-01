@@ -715,9 +715,7 @@ impl WorkbookEngine {
         self.reserve_cell_edits(records.len(), formulas);
         self.edit_cells(now_ms, |engine, now| {
             let mut touched = Vec::with_capacity(moves.len());
-            let mut heap = HeapAhead::default();
             for (&(to, from), rec) in moves.iter().zip(records) {
-                heap.before(1);
                 let coord = engine.write_record(sheet, to, &rec, from.unwrap_or(to), now)?;
                 let store = &engine.wb.sheets[sheet as usize];
                 let relinked = store.get_hyperlink(coord.row, coord.col) != rec.link.as_ref();
@@ -1159,26 +1157,14 @@ impl WorkbookEngine {
 
     /// Inserts one blank row before each of the given positions (ascending) in a single pass.
     fn insert_rows_at(&mut self, sheet: u16, at: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {
-        #[cfg(feature = "collab")]
-        if self.use_collab_for_mutation() {
-            let now = sanitize_now_ms(now_ms);
-            let sheet_id = self.require_sheet_id(sheet)?;
-            self.register_row(sheet, at.last().map_or(0, |r| r.saturating_sub(1)), now)?;
-            self.collab.try_apply_local_mutation(
-                &mut self.wb,
-                LocalMutation::InsertRowsAt {
-                    sheet: sheet_id,
-                    at: at.to_vec(),
-                },
-                now,
-            )?;
-            self.show_moved_rows();
-            return Ok(());
+        let mut runs: Vec<IndexRun> = Vec::new();
+        for row in (0..).zip(at).map(|(above, row)| row + above) {
+            match runs.last_mut() {
+                Some((_, end)) if *end == row => *end += 1,
+                _ => runs.push((row, row + 1)),
+            }
         }
-        for row in at.iter().rev() {
-            self.insert_rows_plain(sheet, *row, 1, now_ms);
-        }
-        Ok(())
+        self.insert_row_runs(sheet, &runs, now_ms)
     }
 
     fn delete_row_set(&mut self, sheet: u16, rows: &[u32], now_ms: f64) -> Result<(), WasmEngineError> {

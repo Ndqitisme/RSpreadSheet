@@ -23,7 +23,6 @@ mod filter;
 mod flash_fill;
 pub use rspreadsheet_calc::formula_codec;
 mod goal_seek;
-mod heap;
 #[cfg(feature = "collab")]
 mod local_undo;
 mod print_wasm;
@@ -63,12 +62,15 @@ use rspreadsheet_locale::{
     has_significant_leading_zero, round_15_significant,
 };
 use rspreadsheet_model::CompactSort;
+use rspreadsheet_model::IndexRun;
+#[cfg(feature = "collab")]
+use rspreadsheet_model::index_after_insert;
 use rspreadsheet_model::{
     CellCoord, CellError, CellStyle, CellValue, ColId, CoordHashMap, CoordHashSet, EXCEL_MAX_COLS,
     EXCEL_MAX_ROWS, FormulaId, RowId, SheetId, SheetStore, SheetVisibility, VisualRect, Workbook,
 };
 #[cfg(feature = "collab")]
-use rspreadsheet_model::{CellExtra, DrawingEdit, StableRange, StyleId, resolve_stable_range};
+use rspreadsheet_model::{CellExtra, DrawingEdit, StyleId};
 use rspreadsheet_xlsx::{
     DeferredFormula, FormulaExport, FormulaExportSource, LoadOptions, RSWB_MAGIC,
     RswbStreamDecoder, SpreadsheetFileFormat, UnsupportedContentReport, XlsxLoadPhase,
@@ -94,12 +96,12 @@ use formula_codec::{
     CollabProjectionCtx, decode_anchored_formula, detach_ast_for_collab, encode_anchored_formula,
     find_unregistered_live_axes, is_bound_as_anchored, sync_wb_axis_watermarks_with_collab,
 };
-use heap::HeapAhead;
+use rspreadsheet_wasm_heap as _;
 #[cfg(feature = "collab")]
 use local_undo::{
     swap_rule_texts, SheetFeatures, DeletedCellSnapshot, DeletedColsSnapshot, DeletedRowsSnapshot,
     DeletedSheetSnapshot, LocalDeltaUndo, LocalUndoEntry, LocalUndoTx, RuleOwner, RuleTexts,
-    SavedCellContent,
+    SavedCellContent, UndoTargetKey,
 };
 pub use tsv::parse_tsv_rows;
 
@@ -473,6 +475,34 @@ fn default_first_sheet_name(locale_id: &str) -> String {
 }
 
 #[inline]
+/// Where the last of `runs` goes in without the rows the others add above it, and how many rows they
+/// all add.
+fn last_insert(runs: &[IndexRun]) -> (u32, u32) {
+    let (mut at, mut added) = (0, 0);
+    for &(start, end) in runs {
+        at = start - added;
+        added += end - start;
+    }
+    (at, added)
+}
+
+#[cfg(feature = "collab")]
+fn insert_rows_mutation(sheet: SheetId, runs: &[IndexRun]) -> LocalMutation {
+    if let &[(start, end)] = runs {
+        return LocalMutation::InsertRows {
+            sheet,
+            at_visual_idx: start,
+            count: end - start,
+        };
+    }
+    let mut at = Vec::new();
+    for &(start, end) in runs {
+        let above = at.len() as u32;
+        at.resize((above + end - start) as usize, start - above);
+    }
+    LocalMutation::InsertRowsAt { sheet, at }
+}
+
 fn sanitize_now_ms(now_ms: f64) -> u64 {
     if now_ms.is_finite() && now_ms >= 0.0 {
         if now_ms >= (u64::MAX as f64) {
@@ -792,31 +822,38 @@ impl WorkbookEngine {
     }
 
     fn insert_rows_plain(&mut self, sheet: u16, at_row: u32, count: u32, now_ms: f64) {
-        if count == 0 || at_row > EXCEL_MAX_ROWS {
-            return;
+        if count > 0 {
+            let _ = self.insert_row_runs(sheet, &[(at_row, at_row.saturating_add(count))], now_ms);
         }
-        let Some(sheet_id) = self.sheet_id_at(sheet) else {
-            return;
-        };
-        let Some((cur_rows, cur_cols)) = self
-            .wb
-            .sheet(sheet_id)
-            .map(|s| (s.rows.len(), s.cols.len()))
-        else {
-            return;
-        };
+    }
+
+    /// Inserts blank rows so that they fill `runs`, which count the rows added above them.
+    fn insert_row_runs(
+        &mut self,
+        sheet: u16,
+        runs: &[IndexRun],
+        now_ms: f64,
+    ) -> Result<(), WasmEngineError> {
+        let (at_row, count) = last_insert(runs);
+        if count == 0 || at_row > EXCEL_MAX_ROWS {
+            return Ok(());
+        }
+        let sheet_id = self.require_sheet_id(sheet)?;
+        let store = &self.wb.sheets[sheet as usize];
+        let (cur_rows, cur_cols) = (store.rows.len(), store.cols.len());
         let overflow = cur_rows
             .max(at_row)
             .saturating_add(count)
             .saturating_sub(EXCEL_MAX_ROWS);
         if overflow > 0 {
-            if let Ok(true) = self.end_can_give_way(sheet, false, at_row, count) {
-                self.begin_edit_group();
-                self.drop_blank_end(sheet, false, cur_rows - overflow, overflow, now_ms);
-                self.insert_rows_plain(sheet, at_row, count, now_ms);
-                self.end_edit_group();
+            if !self.end_can_give_way(sheet, false, at_row, count)? {
+                return Err(WasmEngineError::InsertDoesNotFit);
             }
-            return;
+            self.begin_edit_group();
+            self.drop_blank_end(sheet, false, cur_rows - overflow, overflow, now_ms);
+            let result = self.insert_row_runs(sheet, runs, now_ms);
+            self.end_edit_group();
+            return result;
         }
         let now_u64 = sanitize_now_ms(now_ms);
         self.update_calc_clock(now_ms);
@@ -824,9 +861,7 @@ impl WorkbookEngine {
         if at_row > cur_rows {
             let col_len = cur_cols.max(MIN_VIEWPORT_GRID_COLS);
             if let Some(store) = self.wb.sheet_mut(sheet_id) {
-                if store.ensure_grid_size(at_row, col_len).is_err() {
-                    return;
-                }
+                store.ensure_grid_size(at_row, col_len)?;
             }
         }
 
@@ -853,29 +888,23 @@ impl WorkbookEngine {
             }
             let res = self.collab.try_apply_local_mutation(
                 &mut self.wb,
-                LocalMutation::InsertRows {
-                    sheet: sheet_id,
-                    at_visual_idx: at_row,
-                    count,
-                },
+                insert_rows_mutation(sheet_id, runs),
                 now_u64,
             );
             self.collab.commit_transaction();
             self.collab.project_if_stale(&mut self.wb);
-            if res.is_err() {
+            if let Err(err) = res {
                 self.reconcile_formulas_if_rematerialized();
-                return;
+                return Err(err.into());
             }
             self.reconcile_formulas_from_collab(&[]);
         } else {
             let peer_id = self.collab.peer_id();
             let bases = self.rule_bases(sheet_id);
             let Some(inserted) = self.wb.sheet_mut(sheet_id).and_then(|store| {
-                store.insert_rows_at(at_row, count, peer_id).ok()?;
-                let end = (at_row + count).min(store.rows.len()) as usize;
-                Some(store.rows.as_slice()[at_row as usize..end].to_vec())
+                store.rows.try_insert_runs(runs, peer_id).ok()
             }) else {
-                return;
+                return Err(WasmEngineError::InsertDoesNotFit);
             };
             let seq = self.local_undo.alloc_structural_seq();
             self.local_undo.begin_group();
@@ -883,10 +912,10 @@ impl WorkbookEngine {
                 .record_entry(LocalUndoEntry::RemoveInsertedRows {
                     seq,
                     sheet: sheet_id,
-                    at_row,
+                    runs: runs.to_vec(),
                     rows: inserted,
                 });
-            let place = |i| (if i < at_row { i } else { i + count }, true);
+            let place = |i| (index_after_insert(runs, i), true);
             self.shift_rule_formulas(sheet_id, true, &bases, &place);
             self.local_undo.end_group();
             self.flush_pending_loaded_spill_ghosts(None);
@@ -900,8 +929,8 @@ impl WorkbookEngine {
             let _ = now_u64;
             let snap = self.capture_fallback_snapshot();
             if let Some(store) = self.wb.sheet_mut(sheet_id) {
-                if store.insert_rows_at(at_row, count, 0).is_err() {
-                    return;
+                if store.rows.try_insert_runs(runs, 0).is_err() {
+                    return Err(WasmEngineError::InsertDoesNotFit);
                 }
             }
             self.fallback_undo.record(snap);
@@ -910,6 +939,7 @@ impl WorkbookEngine {
 
         self.mark_verbatim_formulas_unshifted_for_axis_edit(sheet_id);
         self.rebuild_sheet_spatial(sheet as usize);
+        Ok(())
     }
 
     /// Deletes `count` rows starting at visual index `at_row` on `sheet`, shrinking formula ranges
@@ -2672,7 +2702,7 @@ impl WorkbookEngine {
             LocalUndoEntry::SheetMerges { sheet, .. } => {
                 let m = wb_cursor
                     .sheet(*sheet)
-                    .map_or_else(Vec::new, |s| s.merges.clone());
+                    .map_or_else(Vec::new, |s| s.merges().to_vec());
                 LocalUndoEntry::SheetMerges {
                     sheet: *sheet,
                     prev_merges: m,
@@ -2768,12 +2798,12 @@ impl WorkbookEngine {
             LocalUndoEntry::RemoveInsertedRows {
                 seq,
                 sheet,
-                at_row,
+                runs,
                 rows,
             } => LocalUndoEntry::ReinsertRows {
                 seq: *seq,
                 sheet: *sheet,
-                at_row: *at_row,
+                runs: runs.clone(),
                 rows: rows.clone(),
             },
             LocalUndoEntry::RestoreDeletedRows { seq, snapshot } => {
@@ -2973,7 +3003,7 @@ impl WorkbookEngine {
             }
             LocalUndoEntry::SheetMerges { sheet, prev_merges } => {
                 if let Some(store) = wb_cursor.sheet_mut(*sheet) {
-                    store.merges = prev_merges.clone();
+                    store.set_merges(prev_merges.clone());
                 }
             }
             LocalUndoEntry::ConditionalFormat {
@@ -3357,7 +3387,7 @@ impl WorkbookEngine {
                     Some(b) => b.to_vec(),
                     None => wb_base
                         .sheet(*sheet)
-                        .map_or_else(Vec::new, |s| s.merges.clone()),
+                        .map_or_else(Vec::new, |s| s.merges().to_vec()),
                 };
                 for old_m in &cur_in_base {
                     if !after_merges.contains(old_m) {
@@ -3520,14 +3550,14 @@ impl WorkbookEngine {
             }
             LocalUndoEntry::ReinsertRows {
                 sheet,
-                at_row,
-                rows,
+                runs,
                 ..
             } => {
                 replica.flush_projection(wb_base);
-                if *at_row > 0 {
+                let (at_row, _) = last_insert(runs);
+                if at_row > 0 {
                     if let Some((prev_rid, prev_m)) = wb_base.sheet(*sheet).and_then(|s| {
-                        let rid = s.rows.id_at(*at_row - 1)?;
+                        let rid = s.rows.id_at(at_row - 1)?;
                         Some((rid, s.rows.metric_of(rid)))
                     }) {
                         if replica.row_frackey(*sheet, prev_rid).is_none() {
@@ -3545,11 +3575,7 @@ impl WorkbookEngine {
                 }
                 let _ = replica.try_apply_local_mutation(
                     wb_base,
-                    LocalMutation::InsertRows {
-                        sheet: *sheet,
-                        at_visual_idx: *at_row,
-                        count: rows.len() as u32,
-                    },
+                    insert_rows_mutation(*sheet, runs),
                     now_u64,
                 );
                 replica.flush_projection(wb_base);
@@ -4347,10 +4373,8 @@ impl WorkbookEngine {
         let formulas = rows.iter().flatten().filter(|cell| cell.starts_with('=')).count();
         self.reserve_cell_edits(rows.iter().map(Vec::len).sum(), formulas);
 
-        let mut heap = HeapAhead::default();
         let batch_res = (|| -> Result<(), WasmEngineError> {
             for (r_off, cols) in rows.iter().enumerate() {
-                heap.before(cols.len());
                 let Some(target_row) = (r_off as u32).checked_add(start_row) else {
                     break;
                 };
@@ -5580,6 +5604,10 @@ impl WorkbookEngine {
     fn upgrade_bound_formulas_pending_tails_any_mode(&mut self) -> bool {
         let mut upgraded_coords: Vec<CellCoord> = Vec::new();
         for (&coord, rec) in &mut self.bound_formulas {
+            // Its AST can wait until something asks for it: it would be a copy without a pending tail.
+            if rec.anchored_ast.is_none() && !self.calc.is_pending_tail(rec.fid) {
+                continue;
+            }
             let anchored_ref = rec.ensure_anchored_ast(&self.wb, &self.calc);
             #[cfg(feature = "collab")]
             let upgraded =
@@ -5751,8 +5779,11 @@ impl WorkbookEngine {
             let _ = self.upgrade_bound_formulas_pending_tails_any_mode();
         }
 
+        // Blank rows and columns at the end, which typing near the end adds, leave every formula in
+        // its cell.
+        let displaced = rematerialized || !self.formula_axes_only_grew();
         let mut orphaned = Vec::new();
-        for (&coord, rec) in &self.bound_formulas {
+        for (&coord, rec) in displaced.then_some(&self.bound_formulas).into_iter().flatten() {
             match self.wb.sheet(coord.sheet) {
                 Some(store)
                     if store.rows.contains(coord.row) && store.cols.contains(coord.col) =>
@@ -5765,7 +5796,7 @@ impl WorkbookEngine {
             }
         }
         let mut orphaned_verbatim = Vec::new();
-        for (&coord, vrec) in &self.verbatim_formulas {
+        for (&coord, vrec) in displaced.then_some(&self.verbatim_formulas).into_iter().flatten() {
             match self.wb.sheet(coord.sheet) {
                 Some(store)
                     if store.rows.contains(coord.row) && store.cols.contains(coord.col) =>
@@ -5876,18 +5907,26 @@ impl WorkbookEngine {
 
     #[inline]
     fn formula_axes_unchanged(&self) -> bool {
+        self.formula_axes_only_grew()
+            && self
+                .wb
+                .sheets
+                .iter()
+                .zip(self.formula_axis_stamps.iter())
+                .all(|(s, &(_, _, _, rl, cl))| s.rows.len() == rl && s.cols.len() == cl)
+    }
+
+    /// Whether the sheets are the same, and have every row and column where it was: the layout epoch
+    /// of an axis stays when rows or columns are only added at its end.
+    fn formula_axes_only_grew(&self) -> bool {
         self.wb.sheets.len() == self.formula_axis_stamps.len()
             && self
                 .wb
                 .sheets
                 .iter()
                 .zip(self.formula_axis_stamps.iter())
-                .all(|(s, &(id, re, ce, rl, cl))| {
-                    s.id == id
-                        && s.rows.layout_epoch() == re
-                        && s.cols.layout_epoch() == ce
-                        && s.rows.len() == rl
-                        && s.cols.len() == cl
+                .all(|(s, &(id, re, ce, _, _))| {
+                    s.id == id && s.rows.layout_epoch() == re && s.cols.layout_epoch() == ce
                 })
     }
 
@@ -6626,7 +6665,7 @@ impl WorkbookEngine {
                 *s
             }
             ui::SheetEdit::BulkRowVisibility { sheet, .. } => {
-                if self.local_undo.needs_capture_row_visibility(*sheet) {
+                if self.local_undo.needs_capture(&UndoTargetKey::SheetRowVisibility(*sheet)) {
                     if let Some(store) = self.wb.sheet(*sheet) {
                         let prev_packed = ui::capture_sheet_row_visibility_packed(store);
                         self.local_undo
@@ -6671,11 +6710,13 @@ impl WorkbookEngine {
                 *s
             }
             ui::SheetEdit::Merge(s, _) | ui::SheetEdit::Unmerge(s, _) => {
-                if let Some(store) = self.wb.sheet(*s) {
-                    self.local_undo.record_entry(LocalUndoEntry::SheetMerges {
-                        sheet: *s,
-                        prev_merges: store.merges.clone(),
-                    });
+                if self.local_undo.needs_capture(&UndoTargetKey::SheetMerges(*s)) {
+                    if let Some(store) = self.wb.sheet(*s) {
+                        self.local_undo.record_entry(LocalUndoEntry::SheetMerges {
+                            sheet: *s,
+                            prev_merges: store.merges().to_vec(),
+                        });
+                    }
                 }
                 *s
             }
@@ -6818,12 +6859,7 @@ impl WorkbookEngine {
             ui::SheetEdit::Merge(_, region) => {
                 let _ = store.add_merge(region);
             }
-            ui::SheetEdit::Unmerge(_, m) => {
-                let range = StableRange::new(m.top_row, m.left_col, m.bottom_row, m.right_col);
-                if let Some(rect) = resolve_stable_range(&range, &store.rows, &store.cols) {
-                    store.unmerge_intersecting(rect);
-                }
-            }
+            ui::SheetEdit::Unmerge(_, regions) => store.remove_merges(&regions),
         }
         self.rule_cache.invalidate_sheet(sheet_id);
         Ok(())
@@ -6947,15 +6983,13 @@ impl WorkbookEngine {
                 }
                 LocalUndoEntry::SheetMerges { sheet, prev_merges } => {
                     if let Some(store) = self.wb.sheet_mut(sheet) {
-                        let cur = store.merges.clone();
+                        let cur = store.merges().to_vec();
                         inverse_entries.push(LocalUndoEntry::SheetMerges {
                             sheet,
                             prev_merges: cur,
                         });
-                        store.merges.clear();
-                        for m in prev_merges {
-                            let _ = store.add_merge(m);
-                        }
+                        store.set_merges(Vec::new());
+                        store.add_merges(prev_merges);
                         touched_sheets.insert(sheet);
                     }
                 }
@@ -7079,6 +7113,7 @@ impl WorkbookEngine {
         } else if !touched_sheets.is_empty() {
             self.rule_cache.invalidate_sheets(touched_sheets);
         }
+        self.refresh_arrays_after_merges();
         self.ensure_min_grid();
         self.ensure_spatials_synced();
 
@@ -7604,7 +7639,7 @@ impl WorkbookEngine {
             }
             LocalUndoEntry::RemoveInsertedRows {
                 sheet,
-                at_row,
+                runs,
                 rows,
                 ..
             } => {
@@ -7638,18 +7673,18 @@ impl WorkbookEngine {
                 Some(LocalUndoEntry::ReinsertRows {
                     seq,
                     sheet,
-                    at_row,
+                    runs,
                     rows,
                 })
             }
             LocalUndoEntry::ReinsertRows {
                 sheet,
-                at_row,
+                runs,
                 rows,
                 ..
             } => {
                 if let Some(store) = self.wb.sheet_mut(sheet) {
-                    store.rows.insert_raw_ids(at_row, &rows);
+                    store.rows.add_runs(&runs, &rows);
                 }
                 let _ = self.calc.recalculate_after_shift(&mut self.wb, sheet);
                 self.formula_axis_stamps = Self::capture_formula_axis_stamps(&self.wb);
@@ -7657,7 +7692,7 @@ impl WorkbookEngine {
                 Some(LocalUndoEntry::RemoveInsertedRows {
                     seq,
                     sheet,
-                    at_row,
+                    runs,
                     rows,
                 })
             }
@@ -7992,15 +8027,6 @@ enum LoadSessionKind {
 #[wasm_bindgen]
 pub struct WorkbookLoadSession {
     kind: LoadSessionKind,
-    /// Bytes [`heap::grow`] keeps free, in proportion to the file; 0 for a file of less than 16 MiB.
-    headroom: usize,
-}
-
-fn load_headroom(file_bytes: usize) -> usize {
-    if file_bytes < 16 << 20 {
-        return 0;
-    }
-    (file_bytes / 16).min(32 << 20)
 }
 
 #[wasm_bindgen]
@@ -8008,9 +8034,8 @@ impl WorkbookLoadSession {
     /// Validates headers and initializes an incremental load session for `bytes`.
     /// Takes over the copy the JavaScript glue made, so the file is in memory once.
     pub fn start(bytes: Vec<u8>, recalculate: bool) -> Result<WorkbookLoadSession, JsValue> {
-        let headroom = load_headroom(bytes.len());
         Self::kind_from_owned_bytes(bytes, recalculate)
-            .map(|kind| Self { kind, headroom })
+            .map(|kind| Self { kind })
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
@@ -8107,15 +8132,11 @@ impl WorkbookLoadSession {
                 expected_bytes: (expected_bytes as u64).max(1),
                 recalculate,
             },
-            headroom: load_headroom(expected_bytes),
         })
     }
 
     /// Pure-Rust native equivalent of [`Self::push_chunk`].
     pub fn push_chunk_native(&mut self, chunk: &[u8]) -> Result<(), WasmEngineError> {
-        if self.headroom > 0 {
-            heap::grow(self.headroom);
-        }
         match &mut self.kind {
             LoadSessionKind::RswbStreaming {
                 decoder,
@@ -8301,20 +8322,15 @@ impl WorkbookLoadSession {
                     engine: Some(Box::new(engine)),
                     total_bytes,
                 },
-                headroom: 0,
             });
         }
         Ok(Self {
             kind: Self::kind_from_owned_bytes(bytes.to_vec(), recalculate)?,
-            headroom: load_headroom(bytes.len()),
         })
     }
 
     /// Pure-Rust native equivalent of [`Self::step`].
     pub fn step_native(&mut self, max_items: usize) -> Result<bool, WasmEngineError> {
-        if self.headroom > 0 {
-            heap::grow(self.headroom);
-        }
         match &mut self.kind {
             LoadSessionKind::Accumulating { .. } => {
                 self.finish_chunks_native()?;

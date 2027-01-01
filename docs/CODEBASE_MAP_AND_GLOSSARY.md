@@ -4,7 +4,7 @@
 > Cập nhật ngay khi thêm module dùng chung, thay đổi ranh giới gói, hoặc bổ sung thuật ngữ nghiệp vụ.
 
 - **Tên dự án:** RSpreadsheet (Rust / WebAssembly Spreadsheet Engine, Headless Multi-Platform SDKs & CLI, Web/React/Viewer/Embed Components, Collaboration Server, WinForms & Desktop App)
-- **Ngôn ngữ / Stack:** Rust (`14` workspace crates + `bindings/ffi` độc lập, MSRV `1.75` / `1.89` / `1.92`) · TypeScript / ESM (`11` `@rspreadsheet/*` NPM packages gồm `@rspreadsheet/sdk`) · Python (`bindings/python`, `ctypes` 0 phụ thuộc) · C# / .NET 8 & .NET 10 (`RSpreadsheet.WinForms` + `bindings/dotnet-headless`) · Desktop (`wry` + `tao` + WebView2 COM)
+- **Ngôn ngữ / Stack:** Rust (`15` workspace crates + `bindings/ffi` độc lập, MSRV `1.75` / `1.89` / `1.92`) · TypeScript / ESM (`11` `@rspreadsheet/*` NPM packages gồm `@rspreadsheet/sdk`) · Python (`bindings/python`, `ctypes` 0 phụ thuộc) · C# / .NET 8 & .NET 10 (`RSpreadsheet.WinForms` + `bindings/dotnet-headless`) · Desktop (`wry` + `tao` + WebView2 COM)
 - **Cập nhật lần cuối:** 2026-12-31
 
 ---
@@ -53,6 +53,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 
 | Nhóm đối tượng | Đường dẫn gốc trong repo | Ghi chú sử dụng |
 |---|---|---|
+| Bộ cấp phát bộ nhớ của các tệp WASM | `bindings/wasm-heap/src/lib.rs` | `#[global_allocator]` của `rspreadsheet-wasm`, `rspreadsheet-viewer-wasm`, `rspreadsheet-xls-wasm`; nằm ngoài `crates/` vì cần `unsafe` |
 | Hình học & hit-test rãnh thanh cuộn neo cố định `14 CSS px` | `packages/core/src/scrollbar.ts` | Nguồn duy nhất cho `SCROLLBAR_GUTTER_PX = 14`, con trượt viên thuốc (`8 px -> 10 px`, tối thiểu `40 px` dọc / `48 px` ngang), ánh xạ kéo tuyến tính và cuộn nhảy trang |
 | Bộ vẽ Canvas đơn lớp đục (`alpha: false` ClearType) & chuẩn hóa font hiển thị | `packages/core/src/canvas-renderer.ts`, `packages/viewer/src/renderer-lite.ts` | Vẽ nền/lưới/chữ lên 1 `baseLayerCanvas` đục cho ClearType RGB Subpixel AA; hòa trộn `multiply` cho vùng chọn Light Mode; lọc font bitmap CJK cũ (`宋体`/`SimSun*`/`PMingLiU*`/`FangSong`/`KaiTi`) chỉ ở tầng hiển thị, giữ nguyên `CellStyle.font_name` trong dữ liệu gốc |
 | Rãnh nút nhóm dòng/cột cạnh lưới | `packages/core/src/outline-gutter.ts` (tải khi cần qua `extras.ts`), `packages/core/src/outline.ts` | Rãnh lấy chỗ bằng `margin` của `.rs-canvas-stage`, nên mọi toạ độ trong canvas giữ nguyên; chỉ dựng phần đang hiện trên màn hình |
@@ -87,7 +88,7 @@ Mọi nơi trong mã nguồn phải import từ đúng đường dẫn gốc dư
 | Nén / Giải nén OPC ZIP | `miniz_oxide` + `crc32fast` | Không kéo thêm thư viện ZIP thứ hai vào `rspreadsheet-xlsx` |
 | Giải mã `.xls` cổ điển | `rspreadsheet-io-xls` (`calamine` `default-features = false`) | **Cấm** đưa vào đồ thị phụ thuộc của `rspreadsheet-wasm` và `rspreadsheet-viewer-wasm` (luôn tải lười qua `@rspreadsheet/wasm-xls`) |
 | Đóng gói IIFE trình duyệt | `esbuild` qua `scripts/lib/build-common.mjs` | Không phát sinh tệp `.map` trong `dist/` và `artifacts/`; không để lọt `StandaloneLightBackend` vào `rspreadsheet-editor.iife.js`; giữ ngân sách khởi động Editor `<= 2.2 MiB` gzip-9 |
-| An toàn bộ nhớ Rust | `#![forbid(unsafe_code)]` ở toàn bộ 12 crate trong `crates/` và `apps/cli` | Chỉ `apps/desktop/src/win_webview2.rs` (Windows COM), `apps/desktop/src/macos.rs` (AppKit) và `bindings/ffi` (ràng buộc C-ABI độc lập ngoài `crates/`) dùng `unsafe` có phạm vi kiểm soát |
+| An toàn bộ nhớ Rust | `#![forbid(unsafe_code)]` ở toàn bộ 12 crate trong `crates/` và `apps/cli` | Chỉ `apps/desktop/src/win_webview2.rs` (Windows COM), `apps/desktop/src/macos.rs` (AppKit) `bindings/ffi` (ràng buộc C-ABI độc lập ngoài `crates/`) và `bindings/wasm-heap` (bộ cấp phát WASM) dùng `unsafe` có phạm vi kiểm soát |
 | Không panic ở mã nguồn sản xuất | `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` ở `rspreadsheet-server`, `rspreadsheet-wasm`, `rspreadsheet-viewer-wasm`, `rspreadsheet-xls-wasm` | Lỗi đầu vào/mạng/file luôn trả về `Result` có mã lỗi cấu trúc |
 
 ---

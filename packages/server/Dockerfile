@@ -10,8 +10,11 @@ ENV CARGO_TARGET_DIR=/app/target
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
+COPY bindings/wasm-heap ./bindings/wasm-heap
+COPY apps/cli/Cargo.toml ./apps/cli/Cargo.toml
 COPY apps/desktop/Cargo.toml ./apps/desktop/Cargo.toml
-RUN mkdir -p apps/desktop/src \
+RUN mkdir -p apps/cli/src apps/desktop/src \
+    && printf 'fn main() {}\n' > apps/cli/src/main.rs \
     && printf '' > apps/desktop/src/lib.rs \
     && printf 'fn main() {}\n' > apps/desktop/src/main.rs \
     && printf 'fn main() {}\n' > apps/desktop/build.rs

@@ -5,13 +5,13 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rspreadsheet_locale::NumberCulture;
 use rspreadsheet_model::CompactSort;
 use rspreadsheet_model::{
     format_a1, surviving_span, CellCoord, CellError, CellValue, ColId, CoordHashMap, CoordHashSet,
-    FormulaId, IndexRun, RowId, SheetId, VisualRect, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
+    FormulaId, IndexRun, MergedRegion, RowId, SheetId, SheetStore, VisualRect, Workbook, EXCEL_MAX_COLS, EXCEL_MAX_ROWS,
 };
 
 use crate::ast::{
@@ -24,6 +24,7 @@ use crate::eval::{
 };
 use crate::functions::math_stat::ast_calls_subtotal_or_aggregate;
 use crate::parser::{ParseError, parse_formula, parse_formula_with_culture};
+use crate::spread_index::SpreadIndex;
 use crate::value::{
     Array2D, CustomFunction, EvalScalar, EvalValue, LexicalEnv, TextInputLocaleScope,
 };
@@ -260,18 +261,25 @@ impl SpillEntry {
     }
 }
 
+type ActiveMerges = Arc<[(MergedRegion, VisualRect)]>;
+
 /// Spill state by anchor, with the few anchors that can touch other cells kept apart, so that questions
 /// about a range do not go through every single-value entry.
 #[derive(Default)]
 struct SpillTable {
     entries: CoordHashMap<CellCoord, SpillEntry>,
     spread: CoordHashSet<CellCoord>,
+    index: Mutex<SpreadIndex>,
 }
+
+/// Up to this many arrays are looked at one by one.
+const MAX_UNINDEXED_ARRAYS: usize = 32;
 
 impl SpillTable {
     fn insert(&mut self, anchor: CellCoord, entry: SpillEntry) {
         if entry.is_spread() {
             self.spread.insert(anchor);
+            self.index.get_mut().unwrap_or_else(PoisonError::into_inner).note(anchor);
         } else {
             self.spread.remove(&anchor);
         }
@@ -307,6 +315,30 @@ impl SpillTable {
     #[inline]
     fn has_spread(&self) -> bool {
         !self.spread.is_empty()
+    }
+
+    /// The anchors on `sheet` whose arrays may fill, or want to fill, a cell in `rect`.
+    fn near(&self, sheet: &SheetStore, rect: VisualRect) -> Vec<CellCoord> {
+        let all = self.spread.iter().copied().filter(|anchor| anchor.sheet == sheet.id);
+        if self.spread.len() <= MAX_UNINDEXED_ARRAYS {
+            return all.collect();
+        }
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        index.near(sheet, rect, all, |anchor| self.footprint(sheet, anchor))
+    }
+
+    /// The cells that the array of `anchor` fills, or wants to fill.
+    fn footprint(&self, sheet: &SheetStore, anchor: CellCoord) -> Option<VisualRect> {
+        let entry = self.entries.get(&anchor)?;
+        let mut bounds = entry.attempted_rect;
+        for cell in std::iter::once(anchor).chain(entry.ghost_cells.iter().map(|&(cell, _)| cell)) {
+            if let Some((row, col)) =
+                sheet.rows.index_of(cell.row).zip(sheet.cols.index_of(cell.col))
+            {
+                extend_bounds(&mut bounds, row, col);
+            }
+        }
+        bounds
     }
 }
 
@@ -898,6 +930,8 @@ pub struct CalcGraph {
     last_sheet_epochs: CoordHashMap<SheetId, (u64, u64)>,
     /// Observed `SheetStore::formula_clear_epoch()` per sheet to skip `O(ALL_FORMULAS)` overwrite scans.
     last_sheet_formula_clear_epochs: CoordHashMap<SheetId, u64>,
+    /// Observed merged cells per sheet: a merged cell blocks an array.
+    last_merges: CoordHashMap<SheetId, ActiveMerges>,
     /// Verified sparse populated-row index per local sheet (`O(populated_rows)` full-column scans).
     sheet_row_caches: std::sync::RwLock<CoordHashMap<SheetId, CachedPopulatedRows>>,
     /// Spatial bucket index over watched ranges per sheet, invalidated on static edge or axis changes.
@@ -960,6 +994,7 @@ impl CalcGraph {
             pending_wake_coords: CoordHashSet::default(),
             last_sheet_epochs: CoordHashMap::default(),
             last_sheet_formula_clear_epochs: CoordHashMap::default(),
+            last_merges: CoordHashMap::default(),
             sheet_row_caches: std::sync::RwLock::new(CoordHashMap::default()),
             watched_rects: std::sync::RwLock::new(CoordHashMap::default()),
             defined_name_asts: std::sync::RwLock::new(DefinedNameAstCache::default()),
@@ -1073,6 +1108,51 @@ impl CalcGraph {
             self.last_sheet_formula_clear_epochs
                 .insert(sheet.id, sheet.formula_clear_epoch());
         }
+        self.note_merges(wb);
+    }
+
+    fn note_merges(&mut self, wb: &Workbook) {
+        self.last_merges.retain(|&sheet, _| wb.sheet(sheet).is_some());
+        for sheet in &wb.sheets {
+            self.last_merges.insert(sheet.id, sheet.active_merges_shared());
+        }
+    }
+
+    /// The arrays that touch a cell merged or split since [`Self::note_merges`].
+    fn arrays_near_changed_merges(&self, wb: &Workbook) -> Vec<CellCoord> {
+        let mut found = Vec::new();
+        if !self.spills.has_spread() {
+            return found;
+        }
+        for sheet in &wb.sheets {
+            let Some(before) = self.last_merges.get(&sheet.id) else {
+                continue;
+            };
+            let after = sheet.active_merges_shared();
+            if Arc::ptr_eq(before, &after) || (before.is_empty() && after.is_empty()) {
+                continue;
+            }
+            for (one, other) in [(before, &after), (&after, before)] {
+                let other: HashSet<MergedRegion> = other.iter().map(|&(region, _)| region).collect();
+                for &(region, rect) in one.iter() {
+                    if !other.contains(&region) {
+                        found.extend(self.spills.near(sheet, rect).into_iter().filter(|&anchor| {
+                            self.spills.footprint(sheet, anchor).is_some_and(|f| f.intersects(rect))
+                        }));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether cells of an array were merged or split since the last recalculation.
+    pub fn merges_changed_near_arrays(&mut self, wb: &Workbook) -> bool {
+        let found = !self.arrays_near_changed_merges(wb).is_empty();
+        if !found {
+            self.note_merges(wb);
+        }
+        found
     }
 
     /// Re-queues a previously cached loaded formula cell for initial evaluation when its cached
@@ -2266,6 +2346,11 @@ impl CalcGraph {
             })
     }
 
+    /// Whether the formula refers to a cell beyond the grid, or to a sheet that does not exist.
+    pub fn is_pending_tail(&self, fid: FormulaId) -> bool {
+        self.pending_tail_fids.contains(&fid)
+    }
+
     /// Cells to calculate again because rows were hidden or shown since the last call.
     pub fn take_hidden_row_readers(&mut self, wb: &Workbook) -> Vec<(SheetId, RowId, ColId)> {
         if self.hidden_row_readers.is_empty() {
@@ -2564,7 +2649,10 @@ impl CalcGraph {
         // deleted sheets, or out-of-band `SheetStore` formula clears in `O(sheets)` BEFORE touching
         // any formula entries!
         let mut shifted_sheets = CoordHashSet::default();
-        let mut formula_cleared_sheets = CoordHashSet::default();
+        let remerged = self.arrays_near_changed_merges(wb);
+        self.note_merges(wb);
+        let mut cleared_coords: Vec<CellCoord> = Vec::new();
+        let mut cleared_unknown = false;
         for sheet in &wb.sheets {
             let cur_epochs = (sheet.rows.layout_epoch(), sheet.cols.layout_epoch());
             let prev = self.last_sheet_epochs.insert(sheet.id, cur_epochs);
@@ -2577,9 +2665,12 @@ impl CalcGraph {
             let prev_fc = self
                 .last_sheet_formula_clear_epochs
                 .insert(sheet.id, cur_fc_epoch);
-            if prev_fc.is_some_and(|p| p != cur_fc_epoch) || (prev_fc.is_none() && cur_fc_epoch > 1)
-            {
-                formula_cleared_sheets.insert(sheet.id);
+            if prev_fc.unwrap_or(1) != cur_fc_epoch {
+                match prev_fc.and_then(|p| sheet.formulas_cleared_since(p)) {
+                    Some(cells) => cleared_coords
+                        .extend(cells.iter().map(|&(r, c)| CellCoord::new(sheet.id, r, c))),
+                    None => cleared_unknown = true,
+                }
             }
         }
         let live_sheet_ids: CoordHashSet<SheetId> = wb.sheets.iter().map(|s| s.id).collect();
@@ -2606,16 +2697,16 @@ impl CalcGraph {
         }
 
         // Step 2: Detect formulas overwritten on `SheetStore` by plain constants or deleted rows/cols.
-        // Fast O(|dirty_seeds|) path when no sheet deleted rows/cols/sheets or cleared formulas out-of-band!
+        // Fast O(|dirty_seeds| + |cleared cells|) path when no sheet deleted rows/cols/sheets!
         let mut worklist: VecDeque<CellCoord> = VecDeque::new();
         let mut queued: CoordHashSet<CellCoord> = CoordHashSet::default();
         let mut queued_index = RefCell::new(QueuedSpatialIndex::default());
 
-        let candidates: Vec<CellCoord> =
-            if had_deleted_sheet || !shifted_sheets.is_empty() || !formula_cleared_sheets.is_empty() {
+        let candidates: CoordHashSet<CellCoord> =
+            if had_deleted_sheet || !shifted_sheets.is_empty() || cleared_unknown {
                 self.cell_to_fid.keys().copied().collect()
             } else {
-                seed_set.iter().copied().collect()
+                seed_set.iter().copied().chain(cleared_coords).collect()
             };
         let mut overwritten_formulas = Vec::new();
         for coord in candidates {
@@ -2644,6 +2735,11 @@ impl CalcGraph {
             let mut spill_work = VecDeque::new();
             self.reconcile_spill_edits(wb, &seed_set, &mut spill_work, &mut queued);
             init_work.extend(spill_work);
+            init_work.extend(
+                remerged
+                    .into_iter()
+                    .filter(|anchor| self.spills.contains_key(anchor) && queued.insert(*anchor)),
+            );
         }
 
         // Sync formula_clear_epochs after any `remove_formula` called above so the next edit stays on the fast path.
@@ -3177,10 +3273,8 @@ impl CalcGraph {
                                         }
                                     }
                                 }
-                                for &anchor in &self.spills.spread {
-                                    if anchor.sheet == dep.sheet
-                                        && self.active_cell_spills_into_rect(st, anchor, dep.rect)
-                                    {
+                                for anchor in self.spills.near(st, dep.rect) {
+                                    if self.active_cell_spills_into_rect(st, anchor, dep.rect) {
                                         record_dyn_fc(anchor);
                                     }
                                 }
@@ -5045,8 +5139,8 @@ impl CalcGraph {
                 }
             }
         }
-        for &anchor in &self.spills.spread {
-            if anchor.sheet == sheet.id && self.active_cell_spills_into_rect(sheet, anchor, rect) {
+        for anchor in self.spills.near(sheet, rect) {
+            if self.active_cell_spills_into_rect(sheet, anchor, rect) {
                 on_coord(anchor);
             }
         }
@@ -5126,14 +5220,14 @@ impl CalcGraph {
             }
 
             // Also check active or circular spill anchors that could spill into any precedent range
-            // from outside the range (O(|spills|) instead of O(|queued|)!).
+            // from outside the range.
             if self.spills.has_spread() || !self.circular_spill_ghosts.is_empty() {
-                for &anchor in self
-                    .spills
-                    .spread
-                    .iter()
-                    .chain(self.circular_spill_ghosts.keys())
-                {
+                let reads = ranges.iter().copied().chain(dyn_deps.iter().map(|d| (d.sheet, d.rect)));
+                let near: Vec<CellCoord> = reads
+                    .filter_map(|(sid, rect)| Some(self.spills.near(wb.sheet(sid)?, rect)))
+                    .flatten()
+                    .collect();
+                for &anchor in near.iter().chain(self.circular_spill_ghosts.keys()) {
                     if anchor == entry.owner
                         || !queued.contains(&anchor)
                         || evaluated.contains(&anchor)

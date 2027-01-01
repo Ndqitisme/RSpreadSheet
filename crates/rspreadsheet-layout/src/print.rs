@@ -320,7 +320,7 @@ pub fn compute_print_plan(
         0.0
     };
 
-    let active_merges: Vec<VisualRect> = if sheet.merges.is_empty() {
+    let active_merges: Vec<VisualRect> = if sheet.merges().is_empty() {
         Vec::new()
     } else {
         sheet

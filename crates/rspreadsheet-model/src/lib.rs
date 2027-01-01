@@ -21,7 +21,7 @@ pub mod workbook;
 pub mod xlfn;
 
 pub use axis::{
-    index_without_runs, surviving_span, AxisError, AxisIndex, AxisMetric, IndexRun,
+    index_after_insert, index_without_runs, surviving_span, AxisError, AxisIndex, AxisMetric, IndexRun,
     DEFAULT_COL_WIDTH_PX, DEFAULT_ROW_HEIGHT_PX, MIN_COL_WIDTH_PX, MIN_ROW_HEIGHT_PX,
     SHEET_COL_HEADER_HEIGHT_PX, SHEET_ROW_HEADER_WIDTH_PX, TABLE_COL_HEADER_HEIGHT_PX,
     TABLE_ROW_HEADER_WIDTH_PX,
@@ -63,7 +63,7 @@ pub use sheet::{
     DENSE_MIXED_PACKED_TEXT, DENSE_MIXED_TAG_ABSENT, DENSE_MIXED_TAG_BOOL, DENSE_MIXED_TAG_EMPTY,
     DENSE_MIXED_TAG_ERROR, DENSE_MIXED_TAG_NUMBER, DENSE_MIXED_TAG_TEXT,
     DENSE_MIXED_WORD_PAYLOAD_MASK, DENSE_MIXED_WORD_TAG_SHIFT, DenseMixedRow, DenseNumericRow,
-    GridBoundsError, RowView, SheetStore, SheetVisibility,
+    GridBoundsError, RowView, SheetStore, SheetVisibility, first_of_overlapping,
 };
 pub use style::{
     BorderEdge, BorderStyle, CellBorders, CellProtection, CellStyle, HorizontalAlign, RichTextRun,
@@ -71,7 +71,7 @@ pub use style::{
 };
 pub use value::{CellError, CellValue};
 pub use workbook::{
-    DefinedName, MAX_SHEET_NAME_CHARS, UnknownPartsStore, Workbook, WorkbookError,
+    DefinedName, DefinedNames, MAX_SHEET_NAME_CHARS, UnknownPartsStore, Workbook, WorkbookError,
     excel_names_eq_ignore_case, truncate_utf16, validate_sheet_name,
 };
 

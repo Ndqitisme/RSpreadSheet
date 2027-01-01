@@ -453,7 +453,7 @@ impl RswbStreamDecoder {
                             "RSWB defined_names count {count} exceeds limit"
                         )));
                     }
-                    self.wb.defined_names = Vec::with_capacity(count.min(4096));
+                    self.wb.defined_names = Vec::with_capacity(count.min(4096)).into();
                     if count == 0 {
                         self.state = DecodeState::MediaCount;
                     } else {
@@ -1597,8 +1597,8 @@ fn encode_sheet_tail(w: &mut Writer, sheet: &SheetStore) {
     }
 
     // Merges
-    w.write_u32(sheet.merges.len() as u32);
-    for m in &sheet.merges {
+    w.write_u32(sheet.merges().len() as u32);
+    for m in sheet.merges() {
         w.write_u64(m.top_row.0);
         w.write_u64(m.left_col.0);
         w.write_u64(m.bottom_row.0);
@@ -2058,15 +2058,16 @@ fn decode_sheet_tail(r: &mut Reader<'_>, sheet: &mut SheetStore) -> Result<(), I
     // Merges
     let merge_count = r.read_u32("Sheet.merges_count")? as usize;
     r.check_min_remaining(merge_count, 32, "Sheet.merges")?;
-    sheet.merges = Vec::with_capacity(merge_count);
+    let mut merges = Vec::with_capacity(merge_count);
     for _ in 0..merge_count {
-        sheet.merges.push(MergedRegion {
+        merges.push(MergedRegion {
             top_row: RowId(r.read_u64("Merge.top")?),
             left_col: ColId(r.read_u64("Merge.left")?),
             bottom_row: RowId(r.read_u64("Merge.bottom")?),
             right_col: ColId(r.read_u64("Merge.right")?),
         });
     }
+    sheet.set_merges(merges);
 
     // Conditional formats
     let cf_count = r.read_u32("Sheet.cf_count")? as usize;

@@ -591,7 +591,7 @@ pub fn remap_workbook_to_checkpoint(
             }
 
             let merges = old_sheet
-                .merges
+                .merges()
                 .iter()
                 .filter_map(|m| {
                     Some(MergedRegion::new(
@@ -631,7 +631,7 @@ pub fn remap_workbook_to_checkpoint(
             (merges, cfs, dvs, af, tables, drawings, ps)
         };
 
-        new_sheet.merges = remapped_merges;
+        new_sheet.set_merges(remapped_merges);
         new_sheet.conditional_formats = remapped_cfs;
         new_sheet.data_bar_exts = old_sheet.data_bar_exts.clone();
         new_sheet.data_validations = remapped_dvs;

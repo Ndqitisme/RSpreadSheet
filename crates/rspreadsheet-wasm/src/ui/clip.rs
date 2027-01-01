@@ -988,9 +988,7 @@ impl WorkbookEngine {
             };
             let mut touched = Vec::new();
             let mut tallest = BTreeMap::new();
-            let mut heap = HeapAhead::default();
             for row in top..=area.bottom_row {
-                heap.before((clip.cells.len() / lines as usize).min(cols as usize));
                 for col in left..=area.right_col {
                     if covered.contains(&(row, col)) {
                         continue;
@@ -1141,9 +1139,10 @@ impl WorkbookEngine {
             })
             .map(|(region, _)| region)
             .collect();
-        doomed
-            .into_iter()
-            .try_for_each(|region| self.apply_edit(SheetEdit::Unmerge(sheet_id, region), now))
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        self.apply_edit(SheetEdit::Unmerge(sheet_id, doomed), now)
     }
 
     /// Merges `range`, given relative to the cell `at`.

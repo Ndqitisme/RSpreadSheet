@@ -2,7 +2,7 @@
 //! and fast zero-mutation evaluator for worksheet `ConditionalFormatRule`s (`ColorScale`, `DataBar`,
 //! `IconSet`, and highlights by value, rank or formula).
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -473,6 +473,9 @@ struct PreparedCfRule {
     kind: PreparedRuleKind,
 }
 
+/// Rows that share one list of the rules near them.
+const RULE_BAND_ROWS: u32 = 64;
+
 /// Precomputed per-frame evaluator for built-in [`ConditionalFormatRule`]s on a worksheet.
 ///
 /// Pre-aggregates range min/max/percentiles once in `O(populated_cells_in_rules)` on construction,
@@ -481,6 +484,9 @@ pub struct SheetConditionalLookEvaluator<'a> {
     wb: &'a Workbook,
     sheet: &'a SheetStore,
     rules: Rc<Vec<PreparedCfRule>>,
+    /// The last band of rows asked about and the rules that touch it, in priority order. Cells are
+    /// asked about row by row, and a sheet can have a rule for each of its rows.
+    near: RefCell<Option<(u32, Vec<usize>)>>,
     context: Option<RuleContext<'a>>,
 }
 
@@ -554,8 +560,26 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
             wb,
             sheet,
             rules,
+            near: RefCell::new(None),
             context,
         }
+    }
+
+    /// The rules that touch the band of rows around `visual_row`.
+    fn rules_near(&self, visual_row: u32) -> Ref<'_, [usize]> {
+        let band = visual_row / RULE_BAND_ROWS;
+        if self.near.borrow().as_ref().map(|(at, _)| *at) != Some(band) {
+            let touches = |r: &VisualRect| {
+                (r.top_row / RULE_BAND_ROWS..=r.bottom_row / RULE_BAND_ROWS).contains(&band)
+            };
+            let near = (0..self.rules.len())
+                .filter(|&i| self.rules[i].rects.iter().any(touches))
+                .collect();
+            *self.near.borrow_mut() = Some((band, near));
+        }
+        Ref::map(self.near.borrow(), |near| {
+            near.as_ref().map_or(&[][..], |(_, rules)| rules)
+        })
     }
 
     /// Value of the `nth` formula of rule `index` at a cell.
@@ -665,7 +689,8 @@ impl<'a> SheetConditionalLookEvaluator<'a> {
         }
         let mut acc: Option<CellLook> = None;
 
-        for (index, rule) in self.rules.iter().enumerate() {
+        for &index in self.rules_near(visual_row).iter() {
+            let rule = &self.rules[index];
             if !rule
                 .rects
                 .iter()

@@ -654,6 +654,37 @@ impl<Id: StableAxisId> AxisIndex<Id> {
         Ok(created)
     }
 
+    /// [`Self::try_insert_at`] at several places in one pass: the new ids fill `runs`, which count
+    /// the ids added before them.
+    pub fn try_insert_runs(&mut self, runs: &[IndexRun], peer_id: u32) -> Result<Vec<Id>, AxisError> {
+        if peer_id > MAX_PEER_ID {
+            return Err(AxisError::PeerIdOutOfRange { peer_id });
+        }
+        let count: u64 = runs.iter().map(|&(start, end)| u64::from(end - start)).sum();
+        let total = (self.order.len() as u64).saturating_add(count);
+        if total > u32::MAX as u64 {
+            return Err(AxisError::LengthOverflow { requested: total });
+        }
+        let created = self.try_alloc_ids(peer_id, count as usize)?;
+        self.add_runs(runs, &created);
+        Ok(created)
+    }
+
+    /// Puts new `ids` in so that they fill `runs`. Formulas that point past the end of the axis work
+    /// out what happened to it from `layout_epoch`, which counts one step for every place where ids
+    /// went in between others.
+    pub fn add_runs(&mut self, runs: &[IndexRun], ids: &[Id]) {
+        let (len, epoch) = (self.len(), self.layout_epoch);
+        let mut added = 0;
+        let mut between = 0;
+        for &(start, end) in runs {
+            between += u64::from(start - added < len);
+            added += end - start;
+        }
+        self.insert_runs(runs, ids);
+        self.layout_epoch = epoch.wrapping_add(between);
+    }
+
     /// Inserts `count` newly minted IDs for `peer_id` at `visual_idx` (clamped to `0..=len`).
     ///
     /// # Panics
@@ -714,6 +745,18 @@ fn run_at(runs: &[IndexRun], index: u32) -> Option<IndexRun> {
     (run.0 <= index).then_some(run)
 }
 
+/// Index of the row or column `index` after new ones are put in so that they fill `runs`.
+pub fn index_after_insert(runs: &[IndexRun], index: u32) -> u32 {
+    let mut at = index;
+    for &(start, end) in runs {
+        if start > at {
+            break;
+        }
+        at += end - start;
+    }
+    at
+}
+
 /// What is left of `first..=last` once `runs` are removed, by the indices before the removal.
 pub fn surviving_span(runs: &[IndexRun], first: u32, last: u32) -> Option<(u32, u32)> {
     let first = run_at(runs, first).map_or(first, |(_, end)| end);
@@ -727,4 +770,30 @@ pub fn index_without_runs(runs: &[IndexRun], index: u32) -> (u32, bool) {
     let before = |&(start, end): &IndexRun| end.min(index).saturating_sub(start);
     let removed: u32 = runs.iter().map(before).sum();
     (index - removed, run_at(runs, index).is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RowId;
+
+    #[test]
+    fn rows_put_in_at_several_places_lie_as_when_put_in_one_place_at_a_time() {
+        let runs: [IndexRun; 3] = [(1, 3), (5, 6), (8, 9)];
+        let mut together = AxisIndex::<RowId>::with_len(20, 6);
+        let mut apart = together.clone();
+        let added = together.try_insert_runs(&runs, 4).unwrap();
+        for (at, ids) in [(1, &added[..2]), (5, &added[2..3]), (8, &added[3..])] {
+            apart.insert_raw_ids(at, ids);
+        }
+        assert_eq!(together.as_slice(), apart.as_slice());
+        assert_eq!(together.layout_epoch(), apart.layout_epoch());
+        for (i, &id) in together.as_slice().iter().enumerate() {
+            assert_eq!(together.index_of(id), Some(i as u32));
+        }
+        let moved: Vec<u32> = (0..6).map(|i| index_after_insert(&runs, i)).collect();
+        let old = AxisIndex::<RowId>::with_len(20, 6);
+        let expected: Vec<u32> = old.as_slice().iter().map(|&id| together.index_of(id).unwrap()).collect();
+        assert_eq!(moved, expected);
+    }
 }

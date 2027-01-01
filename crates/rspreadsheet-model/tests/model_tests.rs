@@ -671,11 +671,11 @@ fn n2_merged_region_boundary_shrink_dissolve_and_safe_axis_move() {
     sheet
         .add_merge(MergedRegion::new(r1, c1, r3, c3))
         .unwrap();
-    assert_eq!(sheet.merges.len(), 1);
+    assert_eq!(sheet.merges().len(), 1);
 
     // Delete `top_row` (`r1`): 3x3 B2:D4 shrinks to 2x3 anchored at `(r2, c1)`!
     assert_eq!(sheet.remove_row(r1), Some(1));
-    assert_eq!(sheet.merges, vec![MergedRegion::new(r2, c1, r3, c3)]);
+    assert_eq!(sheet.merges(), vec![MergedRegion::new(r2, c1, r3, c3)]);
     assert_eq!(
         sheet.merge_covering(r2, c2).unwrap().1,
         VisualRect {
@@ -688,15 +688,15 @@ fn n2_merged_region_boundary_shrink_dissolve_and_safe_axis_move() {
 
     // Delete `right_col` (`c3`): 2x3 shrinks to 2x2 `(r2..=r3, c1..=c2)`.
     assert_eq!(sheet.remove_col(c3), Some(3));
-    assert_eq!(sheet.merges, vec![MergedRegion::new(r2, c1, r3, c2)]);
+    assert_eq!(sheet.merges(), vec![MergedRegion::new(r2, c1, r3, c2)]);
 
     // Delete `bottom_row` (`r3`): 2x2 shrinks to 1x2 `(r2..=r2, c1..=c2)`.
     assert_eq!(sheet.remove_row(r3), Some(2));
-    assert_eq!(sheet.merges, vec![MergedRegion::new(r2, c1, r2, c2)]);
+    assert_eq!(sheet.merges(), vec![MergedRegion::new(r2, c1, r2, c2)]);
 
     // Delete `left_col` (`c1`): 1x2 shrinks to 1x1 -> automatically dissolved!
     assert_eq!(sheet.remove_col(c1), Some(1));
-    assert!(sheet.merges.is_empty());
+    assert!(sheet.merges().is_empty());
 
     // 2. Zombie purge guard even when raw `rows.remove_id` + `add_merge` + CRDT Undo `insert_with_id` occurs.
     let mut sheet2 = SheetStore::with_dimensions(SheetId(0), "ZombieGuard", 8, 8);
@@ -714,7 +714,7 @@ fn n2_merged_region_boundary_shrink_dissolve_and_safe_axis_move() {
         .add_merge(MergedRegion::new(sr2, sc1, sr3, sc3))
         .unwrap();
     sheet2.rows.insert_with_id(1, sr1);
-    assert_eq!(sheet2.merges.len(), 1);
+    assert_eq!(sheet2.merges().len(), 1);
     assert_eq!(sheet2.active_merges().len(), 1);
 
     // 3. Safe `move_row` / `move_col` vs `move_row_splitting_merges` vs raw `rows.move_id` anchor-inversion guard.
@@ -764,12 +764,12 @@ fn n2_merged_region_boundary_shrink_dissolve_and_safe_axis_move() {
 
     // CRDT splitting move dissolves only the torn first merge while keeping the second merge intact!
     assert!(sheet3.move_row_splitting_merges(mr1, 4));
-    assert_eq!(sheet3.merges.len(), 1);
-    assert_eq!(sheet3.merges[0], MergedRegion::new(mr3, mc0, mr4, mc1));
+    assert_eq!(sheet3.merges().len(), 1);
+    assert_eq!(sheet3.merges()[0], MergedRegion::new(mr3, mc0, mr4, mc1));
 
     // Direct raw `rows.move_id` inverting `top_row` below `bottom_row` returns `None` from `resolve_visual`.
     sheet3.rows.move_id(mr3, 5);
-    assert_eq!(sheet3.merges[0].resolve_visual(&sheet3.rows, &sheet3.cols), None);
+    assert_eq!(sheet3.merges()[0].resolve_visual(&sheet3.rows, &sheet3.cols), None);
 }
 
 #[test]

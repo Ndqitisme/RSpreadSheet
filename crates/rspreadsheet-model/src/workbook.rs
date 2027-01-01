@@ -1,8 +1,9 @@
 //! Workbook root container, defined names, and lossless OpenXML `UnknownPartsStore`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
 
 use crate::drawing::MediaStore;
 use crate::ids::SheetId;
@@ -48,6 +49,113 @@ impl DefinedName {
             comment: None,
             hidden: false,
         }
+    }
+}
+
+/// The defined names of a workbook: a list that finds a name without going through all of it, which
+/// every formula with a name does each time it is calculated.
+#[derive(Default)]
+pub struct DefinedNames {
+    list: Vec<DefinedName>,
+    /// Positions in `list` by lower-case name. Borrowing the list mutably drops it.
+    by_name: OnceLock<HashMap<String, Vec<u32>>>,
+}
+
+impl DefinedNames {
+    fn key(name: &str) -> String {
+        name.chars().flat_map(char::to_lowercase).collect()
+    }
+
+    fn position(&self, name: &str, scope: Option<SheetId>) -> Option<usize> {
+        if self.list.is_empty() {
+            return None;
+        }
+        let by_name = self.by_name.get_or_init(|| {
+            let mut by_name: HashMap<String, Vec<u32>> = HashMap::with_capacity(self.list.len());
+            for (i, d) in (0..).zip(&self.list) {
+                by_name.entry(Self::key(&d.name)).or_default().push(i);
+            }
+            by_name
+        });
+        let at = by_name.get(&Self::key(name))?;
+        at.iter().map(|&i| i as usize).find(|&i| self.list[i].scope == scope)
+    }
+
+    fn set(&mut self, def: DefinedName) {
+        if let Some(i) = self.position(&def.name, def.scope) {
+            self.list[i] = def;
+            return;
+        }
+        if let Some(by_name) = self.by_name.get_mut() {
+            by_name.entry(Self::key(&def.name)).or_default().push(self.list.len() as u32);
+        }
+        self.list.push(def);
+    }
+
+    /// The formula of `name` in exactly `scope`.
+    pub fn formula_mut(&mut self, name: &str, scope: Option<SheetId>) -> Option<&mut String> {
+        let i = self.position(name, scope)?;
+        Some(&mut self.list[i].formula)
+    }
+}
+
+impl Deref for DefinedNames {
+    type Target = Vec<DefinedName>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl DerefMut for DefinedNames {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.by_name.take();
+        &mut self.list
+    }
+}
+
+impl From<Vec<DefinedName>> for DefinedNames {
+    fn from(list: Vec<DefinedName>) -> Self {
+        Self {
+            list,
+            by_name: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for DefinedNames {
+    fn clone(&self) -> Self {
+        self.list.clone().into()
+    }
+}
+
+impl PartialEq for DefinedNames {
+    fn eq(&self, other: &Self) -> bool {
+        self.list == other.list
+    }
+}
+
+impl fmt::Debug for DefinedNames {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.list.fmt(f)
+    }
+}
+
+impl<'a> IntoIterator for &'a DefinedNames {
+    type Item = &'a DefinedName;
+    type IntoIter = std::slice::Iter<'a, DefinedName>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut DefinedNames {
+    type Item = &'a mut DefinedName;
+    type IntoIter = std::slice::IterMut<'a, DefinedName>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 
@@ -159,7 +267,7 @@ pub struct Workbook {
     pub active_sheet: SheetId,
     pub strings: StringInterner,
     pub styles: StyleTable,
-    pub defined_names: Vec<DefinedName>,
+    pub defined_names: DefinedNames,
     /// `false` by default (1900 date system standard on Excel Windows; `true` for 1904 Mac system).
     pub date_system_1904: bool,
     pub media: MediaStore,
@@ -183,7 +291,7 @@ impl Workbook {
             active_sheet: first_id,
             strings: StringInterner::new(),
             styles: StyleTable::new(),
-            defined_names: Vec::new(),
+            defined_names: DefinedNames::default(),
             date_system_1904: false,
             media: MediaStore::new(),
             unknown_parts: UnknownPartsStore::default(),
@@ -199,7 +307,7 @@ impl Workbook {
             active_sheet: SheetId(0),
             strings: StringInterner::new(),
             styles: StyleTable::new(),
-            defined_names: Vec::new(),
+            defined_names: DefinedNames::default(),
             date_system_1904: false,
             media: MediaStore::new(),
             unknown_parts: UnknownPartsStore::default(),
@@ -382,28 +490,13 @@ impl Workbook {
     /// Resolves a defined name, checking worksheet-local scope first (when `sheet_scope` is given)
     /// and falling back to global workbook scope, case-insensitively.
     pub fn defined_name(&self, name: &str, sheet_scope: Option<SheetId>) -> Option<&DefinedName> {
-        if let Some(sid) = sheet_scope {
-            if let Some(local) = self
-                .defined_names
-                .iter()
-                .find(|d| d.scope == Some(sid) && excel_names_eq_ignore_case(&d.name, name))
-            {
-                return Some(local);
-            }
-        }
-        self.defined_names
-            .iter()
-            .find(|d| d.scope.is_none() && excel_names_eq_ignore_case(&d.name, name))
+        let names = &self.defined_names;
+        let local = sheet_scope.and_then(|sid| names.position(name, Some(sid)));
+        local.or_else(|| names.position(name, None)).map(|i| &names[i])
     }
 
     /// Inserts or updates a [`DefinedName`] matching `(name, scope)` case-insensitively.
     pub fn set_defined_name(&mut self, def: DefinedName) {
-        if let Some(existing) = self.defined_names.iter_mut().find(|d| {
-            d.scope == def.scope && excel_names_eq_ignore_case(&d.name, &def.name)
-        }) {
-            *existing = def;
-        } else {
-            self.defined_names.push(def);
-        }
+        self.defined_names.set(def);
     }
 }

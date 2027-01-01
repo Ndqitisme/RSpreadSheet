@@ -228,7 +228,8 @@ pub(crate) enum SheetEdit {
     AutoFilter(SheetId, Option<AutoFilterState>),
     Comment(CellCoord, Option<CellComment>),
     Merge(SheetId, MergedRegion),
-    Unmerge(SheetId, MergedRegion),
+    /// Splits merged cells of the sheet.
+    Unmerge(SheetId, Vec<MergedRegion>),
     ConditionalFormat(SheetId, RuleId, Option<ConditionalFormatRule>),
     Validation(SheetId, RuleId, Option<DataValidationRule>),
     Hyperlink(CellCoord, Option<Hyperlink>),
@@ -2619,8 +2620,15 @@ impl WorkbookEngine {
         if self.collab_bootstrapped {
             self.reconcile_formulas_if_rematerialized();
         }
+        self.refresh_arrays_after_merges();
         self.ensure_min_grid();
         self.ensure_spatials_synced();
+    }
+
+    pub(crate) fn refresh_arrays_after_merges(&mut self) {
+        if self.calc.merges_changed_near_arrays(&self.wb) {
+            self.resync_formulas_and_recalc(&[]);
+        }
     }
 
     /// Applies `edits` as one Undo step.
@@ -2676,6 +2684,17 @@ impl WorkbookEngine {
             self.rule_cache.invalidate_sheet(sheet);
             return Ok(());
         }
+        if let SheetEdit::Unmerge(sheet, regions) = edit {
+            for region in regions {
+                self.collab.try_apply_local_mutation(
+                    &mut self.wb,
+                    LocalMutation::RemoveMerge { sheet, region },
+                    now,
+                )?;
+            }
+            self.rule_cache.invalidate_sheet(sheet);
+            return Ok(());
+        }
         let touched_sheet = match &edit {
             SheetEdit::Style(at, _) | SheetEdit::Comment(at, _) | SheetEdit::Hyperlink(at, _) => {
                 Some(at.sheet)
@@ -2702,7 +2721,7 @@ impl WorkbookEngine {
                 style,
             },
             SheetEdit::Row(sheet, row, metric) => LocalMutation::SetRowMetric { sheet, row, metric },
-            SheetEdit::BulkRowVisibility { .. } => return Ok(()),
+            SheetEdit::BulkRowVisibility { .. } | SheetEdit::Unmerge(..) => return Ok(()),
             SheetEdit::Col(sheet, col, metric) => LocalMutation::SetColMetric { sheet, col, metric },
             SheetEdit::Freeze(sheet, rows, cols) => LocalMutation::SetFreeze {
                 sheet,
@@ -2716,7 +2735,6 @@ impl WorkbookEngine {
                 comment,
             },
             SheetEdit::Merge(sheet, region) => LocalMutation::AddMerge { sheet, region },
-            SheetEdit::Unmerge(sheet, region) => LocalMutation::RemoveMerge { sheet, region },
             SheetEdit::ConditionalFormat(sheet, id, rule) => LocalMutation::SetRecord {
                 key: RecordKey::ConditionalFormat(sheet, id),
                 record: rule.map(Record::ConditionalFormat),
@@ -2842,12 +2860,7 @@ impl WorkbookEngine {
             SheetEdit::Merge(_, region) => {
                 let _ = store.add_merge(region);
             }
-            SheetEdit::Unmerge(_, m) => {
-                let range = StableRange::new(m.top_row, m.left_col, m.bottom_row, m.right_col);
-                if let Some(rect) = resolve_stable_range(&range, &store.rows, &store.cols) {
-                    store.unmerge_intersecting(rect);
-                }
-            }
+            SheetEdit::Unmerge(_, regions) => store.remove_merges(&regions),
         }
         self.rule_cache.invalidate_sheet(sheet_id);
         Ok(())
@@ -3572,15 +3585,17 @@ impl WorkbookEngine {
         let Some(rect) = rect_from(range) else {
             return Ok(false);
         };
-        let edits: Vec<_> = self.wb.sheets[sheet as usize]
+        let regions: Vec<MergedRegion> = self.wb.sheets[sheet as usize]
             .active_merges()
             .into_iter()
             .filter(|&(_, m)| m.intersects(rect))
-            .map(|(region, _)| SheetEdit::Unmerge(sheet_id, region))
+            .map(|(region, _)| region)
             .collect();
-        let found = !edits.is_empty();
-        self.apply_edits(edits, now_ms)?;
-        Ok(found)
+        if regions.is_empty() {
+            return Ok(false);
+        }
+        self.apply_edits(vec![SheetEdit::Unmerge(sheet_id, regions)], now_ms)?;
+        Ok(true)
     }
 
 

@@ -21,6 +21,7 @@ rspreadsheet-layout = { path = "../rspreadsheet-layout" }
 rspreadsheet-locale = { path = "../rspreadsheet-locale" }
 rspreadsheet-model = { path = "../rspreadsheet-model" }
 rspreadsheet-xlsx = { path = "../rspreadsheet-xlsx" }
+rspreadsheet-wasm-heap = { path = "../../bindings/wasm-heap" }
 js-sys = "0.3.108"
 wasm-bindgen = "0.2.131"
 

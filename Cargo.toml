@@ -13,6 +13,7 @@ members = [
     "crates/rspreadsheet-wasm",
     "crates/rspreadsheet-xls-wasm",
     "crates/rspreadsheet-viewer-wasm",
+    "bindings/wasm-heap",
     "apps/cli",
     "apps/desktop",
 ]

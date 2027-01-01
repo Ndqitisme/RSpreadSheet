@@ -25,6 +25,7 @@ pub mod formula_codec;
 pub mod functions;
 pub mod graph;
 pub mod parser;
+mod spread_index;
 pub mod typed_format;
 pub mod typed_input;
 pub mod value;

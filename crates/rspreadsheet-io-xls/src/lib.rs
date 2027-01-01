@@ -473,6 +473,7 @@ pub fn read_xls_bytes_with_axis_budget(
         }
 
         if !merges.is_empty() {
+            let mut regions = Vec::with_capacity(merges.len());
             for dim in merges {
                 let (r1, c1) = dim.start;
                 let (r2, c2) = dim.end;
@@ -487,7 +488,7 @@ pub fn read_xls_bytes_with_axis_budget(
                         max_total_axis_slots,
                     )?;
                     let sh = wb
-                        .sheet_mut(sid)
+                        .sheet(sid)
                         .ok_or_else(|| XlsError::Model("missing target XLS worksheet".to_string()))?;
                     if let (Some(tr), Some(lc), Some(br), Some(rc)) = (
                         sh.rows.id_at(r1.min(r2)),
@@ -495,9 +496,12 @@ pub fn read_xls_bytes_with_axis_budget(
                         sh.rows.id_at(bot),
                         sh.cols.id_at(right),
                     ) {
-                        let _ = sh.add_merge(MergedRegion::new(tr, lc, br, rc));
+                        regions.push(MergedRegion::new(tr, lc, br, rc));
                     }
                 }
+            }
+            if let Some(sh) = wb.sheet_mut(sid) {
+                sh.add_merges(regions);
             }
         }
     }

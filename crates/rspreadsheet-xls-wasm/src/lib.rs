@@ -11,6 +11,7 @@ use rspreadsheet_io_xls::{OLE2_MAGIC, XlsError, is_ole2_magic, read_xls_bytes};
 use rspreadsheet_xlsx::{
     FormulaExport, IoError, MapFormulaSource, ZIP_LOCAL_MAGIC, write_csv_bytes, write_xlsx_bytes,
 };
+use rspreadsheet_wasm_heap as _;
 use wasm_bindgen::prelude::*;
 
 /// Maximum accepted `.xls` input buffer size (`64 MiB`) to protect 32-bit WASM linear memory

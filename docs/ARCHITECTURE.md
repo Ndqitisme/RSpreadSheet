@@ -1,6 +1,6 @@
 # Kiến trúc Kỹ thuật RSpreadsheet
 
-Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **14 Rust workspace crates** (kèm `bindings/ffi`, `bindings/python`, `bindings/dotnet-headless`) và **12 NPM packages** (kèm `@rspreadsheet/sdk`), giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa 32 ngôn ngữ, bảo toàn OPC *Unknown Parts*, `XLRICHVALUE`, `x14:conditionalFormattings` & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
+Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadsheet: đồ thị phụ thuộc **15 Rust workspace crates** (kèm `bindings/ffi`, `bindings/python`, `bindings/dotnet-headless`) và **12 NPM packages** (kèm `@rspreadsheet/sdk`), giao thức khung vẽ nhị phân zero-copy `RSF1`, tầng ảnh & hình vẽ DrawingML (`MediaStore` lazy-DEFLATE + `DrawingLayer` LRU theo viewport), gói xem siêu nhẹ `rspreadsheet-viewer-wasm` / `@rspreadsheet/viewer`, gói nhúng đơn script `@rspreadsheet/embed`, an toàn chuỗi UTF-8 (`rspreadsheet_model::utf8`) & phục hồi bẫy WASM, động cơ dữ liệu thông minh (`smart_data.rs`), bộ 2D CRDT `RSOP`/`RSWS v2` (bắt tay kiểm tra tương thích phiên bản, múi giờ phòng, chia mảnh đính kèm và cách ly op bị từ chối), tầng hiển thị `CellInkMap` Dark Mode đạt chuẩn WCAG 2.1, bản địa hóa 32 ngôn ngữ, bảo toàn OPC *Unknown Parts*, `XLRICHVALUE`, `x14:conditionalFormattings` & `XLDAPR`, chiến lược tách chunk `.xls` tải lười, và cầu nối Desktop COM STA + khôi phục sự cố nhị phân. Xem thêm [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](CODEBASE_MAP_AND_GLOSSARY.md) để tra cứu bản đồ 1 nguồn chân lý và từ điển thuật ngữ.
 
 ---
 
@@ -8,7 +8,7 @@ Tài liệu này trình bày kiến trúc tổng thể của monorepo RSpreadshe
 
 ```mermaid
 flowchart TD
-    subgraph RustCore["Rust Workspace — 14 Crates (+ standalone bindings/ffi)"]
+    subgraph RustCore["Rust Workspace — 15 Crates (+ standalone bindings/ffi)"]
         MODEL["rspreadsheet-model (MSRV 1.75, utf8, drawing, DenseNumericRow)"]
         LOCALE["rspreadsheet-locale (MSRV 1.75, 32 ngôn ngữ)"]
         CALC["rspreadsheet-calc (506 Excel & Sheets fns)"]
@@ -112,9 +112,9 @@ flowchart TD
 
 ---
 
-## 2. Danh mục 14 Rust Workspace Crates (+ `bindings/ffi`)
+## 2. Danh mục 15 Rust Workspace Crates (+ `bindings/ffi`)
 
-Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM và `bindings/ffi` xuất C-ABI có phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
+Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(unsafe_code)]` (chỉ `apps/desktop` gọi FFI Windows COM, `bindings/ffi` xuất C-ABI và `bindings/wasm-heap` xin bộ nhớ WASM dùng `unsafe`, trong phạm vi rõ ràng). Các profile tối ưu tại `Cargo.toml` gốc:
 - `[profile.release]`: `opt-level = 3`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = "debuginfo"`.
 - `[profile.wasm-release]`: kế thừa `release` với `opt-level = "z"`, riêng `rspreadsheet-calc` và `rspreadsheet-model` ở mức `2`, `miniz_oxide` ở mức `3`: nhanh hơn khoảng 1,5 lần, đổi lại `.wasm` nén gzip lớn hơn khoảng 18% (mức `3` cho mọi crate lớn hơn 52%).
 - `[profile.wasm-compact]`: cùng engine với `opt-level = "z"` (trừ `miniz_oxide`), chỉ dùng cho `packages/embed` vì gói editor phải khởi động với tối đa 2,2 MiB. `build:wasm` của `@rspreadsheet/wasm` tạo cả hai bản (`packages/wasm/dist/pkg` và `packages/wasm/compact/pkg`) và kiểm tra glue JS của chúng giống hệt nhau. `wasm-opt` xếp hàm theo tên (`profile.custom` trong `crates/rspreadsheet-wasm/Cargo.toml`), nhờ vậy các hàm giống nhau nằm cạnh nhau và bản nén gzip nhỏ hơn khoảng 3%.
@@ -122,7 +122,15 @@ Toàn bộ **12 crate dưới `crates/`** và **`apps/cli`** bật `#![forbid(un
 
 Để `.wasm` không phình to, engine sắp xếp danh sách bằng `CompactSort` của `rspreadsheet-model` (một bản mã sắp xếp dùng chung) thay cho `slice::sort*`, vốn được biên dịch lại cho từng kiểu dữ liệu. Chỉ những danh sách rất dài và được sắp xếp thường xuyên mới dùng `slice::sort*`.
 
-Trong một lượt tính lại, các công thức cùng đọc một cột dùng chung chỉ mục và tổng dồn của cột đó (`crates/rspreadsheet-calc/src/column_index.rs`). Đo tốc độ trên bản build thật: `node scripts/bench/engine-bench.mjs`, thêm `--root <thư mục bản khác>` và `--compare <số đo cũ>.json` để so hai bản.
+Trong một lượt tính lại, các công thức cùng đọc một cột dùng chung chỉ mục và tổng dồn của cột đó (`crates/rspreadsheet-calc/src/column_index.rs`). Các quy tắc giữ cho thao tác trên sổ lớn có chi phí theo phần thay đổi:
+- `SheetStore::formulas_cleared_since` cho `CalcGraph` biết ô nào vừa mất công thức, để không quét lại toàn bộ công thức.
+- Ô gộp chỉ đổi qua `add_merge`, `add_merges`, `set_merges`. Thêm nhiều ô gộp thì gọi `add_merges` một lần với cả danh sách. `CollabReplica` ghi ô gộp vào sổ đang mở, không dựng lại sổ.
+- Chèn dòng ở nhiều chỗ gọi `insert_row_runs` một lần. `layout_epoch` tăng đúng một bước cho mỗi chỗ chèn giữa trục, vì AST neo dựa vào số bước này.
+- `Workbook::defined_name` tra tên qua chỉ mục của `DefinedNames`. Sửa danh sách tên trực tiếp sẽ bỏ chỉ mục, lần tra sau dựng lại.
+- `CalcGraph` tìm các mảng tràn gần một vùng qua `spread_index.rs`. Khi gộp hoặc bỏ gộp ô, chỉ những mảng chạm tới ô đó được tính lại.
+- Khung vẽ chỉ xét các quy tắc định dạng có điều kiện chạm tới dải dòng đang vẽ.
+
+Đo tốc độ trên bản build thật: `node scripts/bench/engine-bench.mjs`, thêm `--root <thư mục bản khác>` và `--compare <số đo cũ>.json` để so hai bản.
 
 | Crate | MSRV | Phụ thuộc nội bộ | Trách nhiệm cốt lõi |
 |---|---:|---|---|
@@ -136,6 +144,7 @@ Trong một lượt tính lại, các công thức cùng đọc một cột dùn
 | `rspreadsheet-wasm` | `1.89` | `model`, `locale`, `calc`, `layout`, `xlsx`, `collab` (optional) | Xuất `#[wasm_bindgen] WorkbookEngine`, `RSF1` zero-copy, động cơ dữ liệu thông minh `smart_data.rs` (Flash Fill, Smart Data Cleanup, Column Stats, Randomize, Local Filter Views), API vẽ ảnh/media (`get_sheet_drawings_json`, `get_media_bytes`, `get_media_mime`, `has_uncached_formulas`), hoàn toàn không chứa `calamine`/`encoding_rs`. |
 | `rspreadsheet-viewer-wasm` | `1.89` | `model`, `locale`, `layout`, `xlsx` | Xuất `#[wasm_bindgen] ViewerEngine` chỉ đọc siêu nhẹ: loại bỏ hoàn toàn `calc`, `collab`, `io-xls`, regex và bộ ghi/chỉnh sửa; hỗ trợ `RSF1`, định dạng có điều kiện phi công thức, DrawingML/media, sheet ẩn, tìm kiếm `Ctrl+F`, copy HTML/TSV, và mã lỗi có cấu trúc. |
 | `rspreadsheet-xls-wasm` | `1.89` | `model`, `io-xls`, `xlsx` | Chunk WASM tách rời chuyển đổi `.xls` OLE2 sang `.xlsx` hoặc TSV theo từng sheet. |
+| `rspreadsheet-wasm-heap` (`bindings/wasm-heap`) | `1.89` | *(không)* | `#[global_allocator]` chung của ba crate WASM: mỗi lần xin thêm một phần tư dung lượng đang có (từ 1 đến 16 MiB) thay vì 64 KiB. Mỗi lần `memory.grow` có chi phí theo toàn bộ dung lượng đang có, nên xin từng 64 KiB làm thời gian mở tệp lớn tăng theo bình phương kích thước. |
 | `rspreadsheet-server` | `1.89` | `model`, `locale`, `calc`, `collab`, `xlsx` | Máy chủ Axum/Tungstenite `RSWS v2` vừa nhúng in-process trong Desktop vừa chạy độc lập, xác thực PIN/Bearer/HMAC-SHA256 an toàn UTF-8, WAL `.rswal` CRC-32 và lưu `.xlsx` nguyên tử. |
 | `rspreadsheet` | `1.89` | `model`, `locale`, `calc`, `xlsx`, `io-xls` (optional) | Mặt tiền Rust không giao diện (`Spreadsheet`) chuẩn địa chỉ A1, kiểu hóa giá trị ô, kiểu định dạng/viền 10 chế độ, cảnh báo lưu và đọc/ghi `.xlsx`/`.xls`/`.csv`. |
 | `rspreadsheet-cli` (`apps/cli`) | `1.89` | `rspreadsheet` | Công cụ dòng lệnh xử lý hàng loạt (`inspect`, `eval`, `convert`, `recalc`) không cần giao diện đồ họa. |

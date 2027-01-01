@@ -31,6 +31,7 @@ use rspreadsheet_model::{
 use rspreadsheet_xlsx::{
     LoadOptions, OLE2_MAGIC, ZIP_EMPTY_MAGIC, ZIP_LOCAL_MAGIC, ZIP_SPANNED_MAGIC, read_xlsx_bytes,
 };
+use rspreadsheet_wasm_heap as _;
 use wasm_bindgen::prelude::*;
 
 use crate::clipboard::{cell_display_text, serialize_range_json};

@@ -64,7 +64,7 @@ impl SheetFeatures {
     pub(crate) fn of(store: &SheetStore) -> Self {
         Self {
             page_setup: store.page_setup.clone(),
-            merges: store.merges.clone(),
+            merges: store.merges().to_vec(),
             auto_filter: store.auto_filter.clone(),
             conditional_formats: store.conditional_formats.clone(),
             data_validations: store.data_validations.clone(),
@@ -75,10 +75,8 @@ impl SheetFeatures {
 
     pub(crate) fn restore(self, store: &mut SheetStore) {
         store.page_setup = self.page_setup;
-        store.merges.clear();
-        for merge in self.merges {
-            let _ = store.add_merge(merge);
-        }
+        store.set_merges(Vec::new());
+        store.add_merges(self.merges);
         store.auto_filter = self.auto_filter;
         store.conditional_formats = self.conditional_formats;
         store.data_validations = self.data_validations;
@@ -221,13 +219,13 @@ pub(crate) enum LocalUndoEntry {
     RemoveInsertedRows {
         seq: u64,
         sheet: SheetId,
-        at_row: u32,
+        runs: Vec<IndexRun>,
         rows: Vec<RowId>,
     },
     ReinsertRows {
         seq: u64,
         sheet: SheetId,
-        at_row: u32,
+        runs: Vec<IndexRun>,
         rows: Vec<RowId>,
     },
     RestoreDeletedRows {
@@ -287,9 +285,8 @@ pub(crate) fn swap_rule_texts(wb: &mut Workbook, texts: &mut RuleTexts) {
         let live = match owner {
             RuleOwner::Name(scope, name) => wb
                 .defined_names
-                .iter_mut()
-                .find(|n| n.scope == *scope && n.name == *name)
-                .map(|n| vec![&mut n.formula]),
+                .formula_mut(name, *scope)
+                .map(|formula| vec![formula]),
             RuleOwner::Format(sheet, id) => wb
                 .sheet_mut(*sheet)
                 .and_then(|s| s.conditional_formats.iter_mut().find(|r| r.id == *id))
@@ -521,13 +518,10 @@ impl LocalDeltaUndo {
                 .contains(&UndoTargetKey::CellContent(coord))
     }
 
-    /// Returns `true` if `SheetRowVisibility(sheet)` has NOT yet been captured in the active transaction.
+    /// Returns `true` if `target` has NOT yet been captured in the active transaction.
     #[inline]
-    pub(crate) fn needs_capture_row_visibility(&self, sheet: SheetId) -> bool {
-        self.group_depth == 0
-            || !self
-                .active_seen
-                .contains(&UndoTargetKey::SheetRowVisibility(sheet))
+    pub(crate) fn needs_capture(&self, target: &UndoTargetKey) -> bool {
+        self.group_depth == 0 || !self.active_seen.contains(target)
     }
 
     /// Records a pre-mutation [`LocalUndoEntry`]. If no group is currently open (`group_depth == 0`),

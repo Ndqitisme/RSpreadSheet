@@ -1,6 +1,7 @@
 //! Chunked sparse worksheet storage (`64` rows/chunk) with a **Dense Numeric Row** fast-path
 //! (`Vec<f64>` + 64-bit validity bitmask) for high-density numeric tables.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -1396,14 +1397,48 @@ impl Default for RowChunk {
     }
 }
 
-/// Cached resolved active merges validated against axis epochs and `self.merges`.
+/// The last cells that lost their formula, one per step of `epoch`.
+#[derive(Clone, Debug)]
+struct FormulaClears {
+    epoch: u64,
+    cells: Vec<(RowId, ColId)>,
+}
+
+impl Default for FormulaClears {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            cells: Vec::new(),
+        }
+    }
+}
+
+impl FormulaClears {
+    /// Past this many, looking at every formula of the sheet costs about as much.
+    const MAX_CELLS: usize = 4096;
+
+    fn note_cell(&mut self, row: RowId, col: ColId) {
+        if self.cells.len() == Self::MAX_CELLS {
+            self.cells.clear();
+        }
+        self.cells.push((row, col));
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn note_rows(&mut self) {
+        self.cells.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+
+/// Cached resolved active merges validated against axis epochs and `merges_epoch`.
 #[derive(Clone, Debug)]
 struct ActiveMergesCache {
     rows_epoch: u64,
     rows_len: u32,
     cols_epoch: u64,
     cols_len: u32,
-    source_merges: Vec<MergedRegion>,
+    merges_epoch: u64,
     active: Arc<[(MergedRegion, VisualRect)]>,
 }
 
@@ -1431,7 +1466,7 @@ impl fmt::Debug for ActiveMergesCacheSlot {
 struct UsedBoundsCache {
     rows_layout_epoch: u64,
     cols_layout_epoch: u64,
-    merges_fingerprint: u64,
+    merges_epoch: u64,
     bounds: Option<VisualRect>,
 }
 
@@ -1557,7 +1592,7 @@ pub struct SheetStore {
     pub show_gridlines: bool,
     /// Whether formula cells render raw formula text (`=...`) instead of evaluated values (`false` by default).
     pub show_formulas: bool,
-    pub merges: Vec<MergedRegion>,
+    merges: Vec<MergedRegion>,
     pub conditional_formats: Vec<ConditionalFormatRule>,
     /// Side-map of Excel 2010+ (`x14:dataBar`) extended formatting options keyed by [`RuleId`].
     pub data_bar_exts: CoordHashMap<RuleId, DataBarExt>,
@@ -1579,7 +1614,7 @@ pub struct SheetStore {
     active_merges_cache: ActiveMergesCacheSlot,
     used_bounds_cache: UsedBoundsCacheSlot,
     merges_epoch: u64,
-    formula_clear_epoch: u64,
+    formula_clears: FormulaClears,
 }
 
 impl PartialEq for SheetStore {
@@ -1650,7 +1685,7 @@ impl SheetStore {
             active_merges_cache: ActiveMergesCacheSlot::default(),
             used_bounds_cache: UsedBoundsCacheSlot::default(),
             merges_epoch: 1,
-            formula_clear_epoch: 1,
+            formula_clears: FormulaClears::default(),
         }
     }
 
@@ -2128,7 +2163,7 @@ impl SheetStore {
         if cells.is_empty() || (strictly_monotonic_cols && non_empty_count == 0) {
             self.release_row_slot(row);
             if had_formula {
-                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                self.formula_clears.note_rows();
             }
             return Ok(());
         }
@@ -2218,7 +2253,7 @@ impl SheetStore {
                 floats = compacted;
             }
             if had_formula {
-                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                self.formula_clears.note_rows();
             }
             if populated == 0 {
                 self.release_row_slot(row);
@@ -2312,7 +2347,7 @@ impl SheetStore {
         }
 
         if had_formula {
-            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            self.formula_clears.note_rows();
         }
 
         if sparse_cells.is_empty() {
@@ -2792,7 +2827,15 @@ impl SheetStore {
     /// workbook formulas on normal edits).
     #[inline]
     pub fn formula_clear_epoch(&self) -> u64 {
-        self.formula_clear_epoch
+        self.formula_clears.epoch
+    }
+
+    /// Cells whose formula was cleared or replaced since [`Self::formula_clear_epoch`] was `epoch`,
+    /// repeats included. `None` when they are too many to have been kept.
+    pub fn formulas_cleared_since(&self, epoch: u64) -> Option<&[(RowId, ColId)]> {
+        let cells = &self.formula_clears.cells;
+        let steps = usize::try_from(self.formula_clears.epoch.wrapping_sub(epoch)).ok()?;
+        cells.get(cells.len().checked_sub(steps)?..)
     }
 
     /// Fetches a single-row [`RowView`] accessor in `O(1)` so callers reading multiple columns
@@ -2966,7 +3009,7 @@ impl SheetStore {
                             self.release_row_slot(row);
                         }
                         if cleared_existing {
-                            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                            self.formula_clears.note_cell(row, col);
                         }
                         return;
                     }
@@ -2991,7 +3034,7 @@ impl SheetStore {
             sparse.remove_if_empty(col);
         });
         if cleared_existing {
-            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            self.formula_clears.note_cell(row, col);
         }
     }
 
@@ -3089,8 +3132,7 @@ impl SheetStore {
                                 self.release_row_slot(row);
                             }
                             if cleared_existing {
-                                self.formula_clear_epoch =
-                                    self.formula_clear_epoch.wrapping_add(1);
+                                self.formula_clears.note_cell(row, col);
                             }
                             return;
                         }
@@ -3111,7 +3153,7 @@ impl SheetStore {
                 sparse.remove(col);
             });
             if cleared_existing {
-                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                self.formula_clears.note_cell(row, col);
             }
             return;
         }
@@ -3127,7 +3169,7 @@ impl SheetStore {
             sparse.remove_if_empty(col);
         });
         if cleared_existing {
-            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            self.formula_clears.note_cell(row, col);
         }
     }
 
@@ -3195,7 +3237,7 @@ impl SheetStore {
                             self.release_row_slot(row);
                         }
                         if had_formula {
-                            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                            self.formula_clears.note_cell(row, col);
                         }
                         return;
                     }
@@ -3212,7 +3254,7 @@ impl SheetStore {
                 sparse.remove(col);
             });
             if cleared_existing {
-                self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+                self.formula_clears.note_cell(row, col);
             }
         }
     }
@@ -3227,7 +3269,7 @@ impl SheetStore {
         };
         self.release_row_slot(row);
         if had_formula {
-            self.formula_clear_epoch = self.formula_clear_epoch.wrapping_add(1);
+            self.formula_clears.note_rows();
         }
         if let Some(cols) = self.extra_cols_by_row.remove(&row) {
             for col in cols {
@@ -3369,21 +3411,25 @@ impl SheetStore {
     /// `self.merges`, returning all removed entries.
     pub fn sanitize_merges(&mut self) -> Vec<MergedRegion> {
         let mut removed = Vec::new();
-        let mut kept: Vec<MergedRegion> = Vec::with_capacity(self.merges.len());
-        let mut kept_rects: Vec<VisualRect> = Vec::with_capacity(self.merges.len());
-
+        let mut kept = Vec::with_capacity(self.merges.len());
+        let mut rects = Vec::with_capacity(self.merges.len());
         for m in self.merges.drain(..) {
-            let Some(rect) = m.resolve_visual(&self.rows, &self.cols) else {
-                removed.push(m);
-                continue;
-            };
-            if rect.is_single_cell() || kept_rects.iter().any(|r| r.intersects(rect)) {
-                removed.push(m);
-                continue;
+            match m.resolve_visual(&self.rows, &self.cols) {
+                Some(rect) if !rect.is_single_cell() => {
+                    kept.push(m);
+                    rects.push(rect);
+                }
+                _ => removed.push(m),
             }
-            kept.push(m);
-            kept_rects.push(rect);
         }
+        let mut stays = first_of_overlapping(&rects).into_iter();
+        kept.retain(|&m| {
+            let stay = stays.next() == Some(true);
+            if !stay {
+                removed.push(m);
+            }
+            stay
+        });
         self.merges = kept;
         if !removed.is_empty() {
             self.invalidate_active_merges_cache();
@@ -3415,21 +3461,6 @@ impl SheetStore {
     }
 
     #[inline]
-    fn compute_merges_fingerprint(&self) -> u64 {
-        if self.merges.is_empty() {
-            return 0;
-        }
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.merges.len() as u64);
-        for m in &self.merges {
-            for word in [m.top_row.0, m.left_col.0, m.bottom_row.0, m.right_col.0] {
-                h ^= word;
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        h
-    }
-
-    #[inline]
     fn invalidate_used_bounds_cache(&mut self) {
         if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
             *slot = None;
@@ -3442,13 +3473,12 @@ impl SheetStore {
     fn notify_used_bounds_cell_after_write(&mut self, row: RowId, col: ColId) {
         let rows_epoch = self.rows.layout_epoch();
         let cols_epoch = self.cols.layout_epoch();
-        let merges_fp = self.compute_merges_fingerprint();
         let Some(cached_opt) = self.used_bounds_cache.inner.get_mut().ok().and_then(|s| *s) else {
             return;
         };
         if cached_opt.rows_layout_epoch != rows_epoch
             || cached_opt.cols_layout_epoch != cols_epoch
-            || cached_opt.merges_fingerprint != merges_fp
+            || cached_opt.merges_epoch != self.merges_epoch
         {
             self.invalidate_used_bounds_cache();
             return;
@@ -3493,8 +3523,8 @@ impl SheetStore {
     }
 
     /// Returns all currently valid, non-overlapping merged regions with their visual rectangles,
-    /// served from an interior-mutable cache validated against axis epochs and `self.merges`
-    /// (`O(1)` when empty or cached, avoiding `O(M²)` pairwise checks on every 60 FPS frame).
+    /// served from an interior-mutable cache validated against axis epochs and `merges_epoch`
+    /// (`O(1)` when empty or cached).
     pub fn active_merges_shared(&self) -> Arc<[(MergedRegion, VisualRect)]> {
         if self.merges.is_empty() {
             return Arc::from([]);
@@ -3510,7 +3540,7 @@ impl SheetStore {
                     && cached.rows_len == rows_len
                     && cached.cols_epoch == cols_epoch
                     && cached.cols_len == cols_len
-                    && cached.source_merges == self.merges
+                    && cached.merges_epoch == self.merges_epoch
                 {
                     return Arc::clone(&cached.active);
                 }
@@ -3518,13 +3548,17 @@ impl SheetStore {
         }
 
         let mut out: Vec<(MergedRegion, VisualRect)> = Vec::with_capacity(self.merges.len());
+        let mut rects = Vec::with_capacity(self.merges.len());
         for &m in &self.merges {
             if let Some(rect) = m.resolve_visual(&self.rows, &self.cols) {
-                if !rect.is_single_cell() && !out.iter().any(|(_, r)| r.intersects(rect)) {
+                if !rect.is_single_cell() {
                     out.push((m, rect));
+                    rects.push(rect);
                 }
             }
         }
+        let mut stays = first_of_overlapping(&rects).into_iter();
+        out.retain(|_| stays.next() == Some(true));
         let active: Arc<[(MergedRegion, VisualRect)]> = Arc::from(out);
         if let Ok(mut guard) = self.active_merges_cache.inner.write() {
             *guard = Some(Arc::new(ActiveMergesCache {
@@ -3532,7 +3566,7 @@ impl SheetStore {
                 rows_len,
                 cols_epoch,
                 cols_len,
-                source_merges: self.merges.clone(),
+                merges_epoch: self.merges_epoch,
                 active: Arc::clone(&active),
             }));
         }
@@ -3547,7 +3581,10 @@ impl SheetStore {
     /// Registers a [`MergedRegion`] (canonicalizing top-left / bottom-right order and pruning any
     /// stale zombie merges) after verifying no overlap.
     pub fn add_merge(&mut self, region: MergedRegion) -> Result<MergedRegion, MergeError> {
-        self.sanitize_merges();
+        let active = self.active_merges_shared();
+        if active.len() != self.merges.len() {
+            self.sanitize_merges();
+        }
         let rect = self.validate_merge(region)?;
         let normalized = MergedRegion {
             top_row: self.rows.id_at(rect.top_row).unwrap(),
@@ -3559,7 +3596,20 @@ impl SheetStore {
         self.invalidate_active_merges_cache();
         let rows_epoch = self.rows.layout_epoch();
         let cols_epoch = self.cols.layout_epoch();
-        let next_fp = self.compute_merges_fingerprint();
+        if let Ok(slot) = self.active_merges_cache.inner.get_mut() {
+            let mut active = active.to_vec();
+            active.push((normalized, rect));
+            if active.len() == self.merges.len() {
+                *slot = Some(Arc::new(ActiveMergesCache {
+                    rows_epoch,
+                    rows_len: self.rows.len(),
+                    cols_epoch,
+                    cols_len: self.cols.len(),
+                    merges_epoch: self.merges_epoch,
+                    active: Arc::from(active),
+                }));
+            }
+        }
         if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
             if let Some(entry) = slot.as_mut() {
                 if entry.rows_layout_epoch == rows_epoch && entry.cols_layout_epoch == cols_epoch {
@@ -3572,13 +3622,46 @@ impl SheetStore {
                         },
                         None => rect,
                     });
-                    entry.merges_fingerprint = next_fp;
+                    entry.merges_epoch = self.merges_epoch;
                 } else {
                     *slot = None;
                 }
             }
         }
         Ok(normalized)
+    }
+
+    /// The merged regions as stored. [`Self::active_merges`] leaves out those that no longer hold.
+    #[inline]
+    pub fn merges(&self) -> &[MergedRegion] {
+        &self.merges
+    }
+
+    /// Replaces the merged regions with a list that was valid on this sheet.
+    pub fn set_merges(&mut self, merges: Vec<MergedRegion>) {
+        self.merges = merges;
+        self.invalidate_active_merges_cache();
+        self.invalidate_used_bounds_cache();
+    }
+
+    /// [`Self::add_merge`] for a whole list in `O(M log M)`. Regions that cannot be added are left out.
+    pub fn add_merges(&mut self, regions: Vec<MergedRegion>) {
+        for region in regions {
+            let corners = region
+                .resolve_endpoints_normalized(&self.rows, &self.cols)
+                .and_then(|rect| {
+                    Some(MergedRegion {
+                        top_row: self.rows.id_at(rect.top_row)?,
+                        left_col: self.cols.id_at(rect.left_col)?,
+                        bottom_row: self.rows.id_at(rect.bottom_row)?,
+                        right_col: self.cols.id_at(rect.right_col)?,
+                    })
+                });
+            self.merges.extend(corners);
+        }
+        self.sanitize_merges();
+        self.invalidate_active_merges_cache();
+        self.invalidate_used_bounds_cache();
     }
 
     /// Finds the active [`MergedRegion`] (and its [`VisualRect`]) covering `(row, col)`, if any.
@@ -3594,6 +3677,14 @@ impl SheetStore {
             }
         }
         None
+    }
+
+    /// Splits `regions`, which are some of [`Self::active_merges`]. Regions that no longer hold go too.
+    pub fn remove_merges(&mut self, regions: &[MergedRegion]) {
+        let removed: HashSet<&MergedRegion> = regions.iter().collect();
+        let active = self.active_merges_shared();
+        let kept = active.iter().map(|&(region, _)| region).filter(|region| !removed.contains(region));
+        self.set_merges(kept.collect());
     }
 
     /// Removes all merged regions intersecting `target_rect`, returning the removed regions.
@@ -3616,7 +3707,6 @@ impl SheetStore {
             self.invalidate_active_merges_cache();
             let rows_epoch = self.rows.layout_epoch();
             let cols_epoch = self.cols.layout_epoch();
-            let next_fp = self.compute_merges_fingerprint();
             if let Ok(slot) = self.used_bounds_cache.inner.get_mut() {
                 if let Some(entry) = slot.as_mut() {
                     let touches_edge = match entry.bounds {
@@ -3634,7 +3724,7 @@ impl SheetStore {
                     {
                         *slot = None;
                     } else {
-                        entry.merges_fingerprint = next_fp;
+                        entry.merges_epoch = self.merges_epoch;
                     }
                 }
             }
@@ -3847,7 +3937,8 @@ impl SheetStore {
             return Ok(true);
         }
 
-        let mut projected: Vec<(usize, VisualRect)> = Vec::with_capacity(self.merges.len());
+        let mut moved_at = Vec::with_capacity(self.merges.len());
+        let mut projected = Vec::with_capacity(self.merges.len());
         for (idx, m) in self.merges.iter().enumerate() {
             let Some(rect) = m.resolve_visual(&self.rows, &self.cols) else {
                 continue;
@@ -3859,18 +3950,19 @@ impl SheetStore {
                     existing_index: idx,
                 });
             }
-            let next_rect = VisualRect {
+            moved_at.push(idx);
+            projected.push(VisualRect {
                 top_row: new_top,
                 left_col: rect.left_col,
                 bottom_row: new_bot,
                 right_col: rect.right_col,
-            };
-            if projected.iter().any(|&(_, prev)| prev.intersects(next_rect)) {
-                return Err(MergeError::BrokenByAxisMove {
-                    existing_index: idx,
-                });
-            }
-            projected.push((idx, next_rect));
+            });
+        }
+        let stays = first_of_overlapping(&projected);
+        if let Some(torn) = stays.iter().position(|stay| !stay) {
+            return Err(MergeError::BrokenByAxisMove {
+                existing_index: moved_at[torn],
+            });
         }
 
         self.sanitize_merges();
@@ -3892,7 +3984,8 @@ impl SheetStore {
             return Ok(true);
         }
 
-        let mut projected: Vec<(usize, VisualRect)> = Vec::with_capacity(self.merges.len());
+        let mut moved_at = Vec::with_capacity(self.merges.len());
+        let mut projected = Vec::with_capacity(self.merges.len());
         for (idx, m) in self.merges.iter().enumerate() {
             let Some(rect) = m.resolve_visual(&self.rows, &self.cols) else {
                 continue;
@@ -3904,18 +3997,19 @@ impl SheetStore {
                     existing_index: idx,
                 });
             }
-            let next_rect = VisualRect {
+            moved_at.push(idx);
+            projected.push(VisualRect {
                 top_row: rect.top_row,
                 left_col: new_left,
                 bottom_row: rect.bottom_row,
                 right_col: new_right,
-            };
-            if projected.iter().any(|&(_, prev)| prev.intersects(next_rect)) {
-                return Err(MergeError::BrokenByAxisMove {
-                    existing_index: idx,
-                });
-            }
-            projected.push((idx, next_rect));
+            });
+        }
+        let stays = first_of_overlapping(&projected);
+        if let Some(torn) = stays.iter().position(|stay| !stay) {
+            return Err(MergeError::BrokenByAxisMove {
+                existing_index: moved_at[torn],
+            });
         }
 
         self.sanitize_merges();
@@ -4716,13 +4810,12 @@ impl SheetStore {
     pub fn used_visual_bounds(&self) -> Option<VisualRect> {
         let rows_epoch = self.rows.layout_epoch();
         let cols_epoch = self.cols.layout_epoch();
-        let merges_fp = self.compute_merges_fingerprint();
 
         if let Ok(guard) = self.used_bounds_cache.inner.read() {
             if let Some(cached) = *guard {
                 if cached.rows_layout_epoch == rows_epoch
                     && cached.cols_layout_epoch == cols_epoch
-                    && cached.merges_fingerprint == merges_fp
+                    && cached.merges_epoch == self.merges_epoch
                 {
                     return cached.bounds;
                 }
@@ -4734,7 +4827,7 @@ impl SheetStore {
             *guard = Some(UsedBoundsCache {
                 rows_layout_epoch: rows_epoch,
                 cols_layout_epoch: cols_epoch,
-                merges_fingerprint: merges_fp,
+                merges_epoch: self.merges_epoch,
                 bounds,
             });
         }
@@ -5154,6 +5247,41 @@ fn shrink_pair<Id: StableAxisId>(
     ))
 }
 
+/// For each rectangle, whether it stays when every one that overlaps an earlier one that stays is
+/// dropped.
+pub fn first_of_overlapping(rects: &[VisualRect]) -> Vec<bool> {
+    let mut stays = vec![true; rects.len()];
+    if are_disjoint(rects) {
+        return stays;
+    }
+    let mut kept: Vec<VisualRect> = Vec::with_capacity(rects.len());
+    for (stay, &rect) in stays.iter_mut().zip(rects) {
+        *stay = !kept.iter().any(|k| k.intersects(rect));
+        if *stay {
+            kept.push(rect);
+        }
+    }
+    stays
+}
+
+/// Goes down the sheet with the rectangles met last in each stretch of columns.
+fn are_disjoint(rects: &[VisualRect]) -> bool {
+    let mut by_top = rects.to_vec();
+    by_top.compact_sort_by_key(|r| r.top_row);
+    // Column spans here never overlap, so they are in order of both of their ends.
+    let mut front: Vec<VisualRect> = Vec::new();
+    for rect in by_top {
+        let from = front.partition_point(|f| f.right_col < rect.left_col);
+        let under = front[from..].partition_point(|f| f.left_col <= rect.right_col);
+        let above = from..from + under;
+        if front[above.clone()].iter().any(|f| f.bottom_row >= rect.top_row) {
+            return false;
+        }
+        front.splice(above, [rect]);
+    }
+    true
+}
+
 #[cfg(test)]
 mod bulk_load_cells_tests {
     use super::*;
@@ -5335,5 +5463,80 @@ mod bulk_load_cells_tests {
             &mut max,
         );
         assert_eq!((filled, numeric, sum, min, max), (4.0, 4.0, 70.0, 10.0, 30.0));
+    }
+}
+
+#[cfg(test)]
+mod merge_and_formula_clear_tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_rectangles_are_dropped_as_when_each_is_compared_with_all_before_it() {
+        let mut seed = 7u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % below
+        };
+        let (mut clean, mut mixed) = (0, 0);
+        for round in 0..4000 {
+            let span = 4 + round % 40;
+            let rects: Vec<VisualRect> = (0..1 + next(12))
+                .map(|_| {
+                    let (top_row, left_col) = (next(span), next(span));
+                    VisualRect {
+                        top_row,
+                        left_col,
+                        bottom_row: top_row + next(5),
+                        right_col: left_col + next(5),
+                    }
+                })
+                .collect();
+            let mut kept: Vec<VisualRect> = Vec::new();
+            let expected: Vec<bool> = rects
+                .iter()
+                .map(|&rect| {
+                    let stays = !kept.iter().any(|k| k.intersects(rect));
+                    kept.extend(stays.then_some(rect));
+                    stays
+                })
+                .collect();
+            if expected.contains(&false) {
+                mixed += 1;
+            } else {
+                clean += 1;
+            }
+            assert_eq!(first_of_overlapping(&rects), expected, "{rects:?}");
+        }
+        assert!(clean > 500 && mixed > 500, "{clean} {mixed}");
+    }
+
+    #[test]
+    fn cells_that_lost_their_formula_are_known_back_to_any_recent_epoch() {
+        let mut sheet = SheetStore::new(SheetId(0), "S");
+        sheet.ensure_grid_size(3, 3).unwrap();
+        let (rows, cols) = (sheet.rows.as_slice().to_vec(), sheet.cols.as_slice().to_vec());
+        for (i, &col) in cols.iter().enumerate() {
+            sheet.set_formula(rows[0], col, Some(FormulaId(i as u32)));
+            sheet.set_formula(rows[1], col, Some(FormulaId(10 + i as u32)));
+        }
+        let start = sheet.formula_clear_epoch();
+        assert_eq!(sheet.formulas_cleared_since(start), Some(&[][..]));
+        sheet.set_formula(rows[0], cols[0], None);
+        let middle = sheet.formula_clear_epoch();
+        sheet.set_cell(rows[0], cols[1], CellValue::Number(1.0), None, StyleId::DEFAULT);
+        let both = [(rows[0], cols[0]), (rows[0], cols[1])];
+        assert_eq!(sheet.formulas_cleared_since(start), Some(&both[..]));
+        assert_eq!(sheet.formulas_cleared_since(middle), Some(&both[1..]));
+
+        // A whole row is not listed cell by cell.
+        sheet.clear_row_data(rows[1]);
+        assert_eq!(sheet.formulas_cleared_since(middle), None);
+        let after = sheet.formula_clear_epoch();
+        for i in 0..=FormulaClears::MAX_CELLS as u32 {
+            sheet.set_formula(rows[2], cols[0], Some(FormulaId(100 + i)));
+            sheet.set_formula(rows[2], cols[0], None);
+        }
+        assert_eq!(sheet.formulas_cleared_since(after), None);
+        assert_eq!(sheet.formulas_cleared_since(sheet.formula_clear_epoch()), Some(&[][..]));
     }
 }
