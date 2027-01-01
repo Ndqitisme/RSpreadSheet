@@ -7,6 +7,8 @@
 
 RSpreadsheet is an embeddable spreadsheet engine and grid component written in Rust and compiled to WebAssembly. It is available as a Web Component, a React component, an ultra-light single-`<script>` + Vue 2.7/Vue 3 read-only viewer, a WinForms control, and a standalone desktop application.
 
+**[Help](docs/HELP.md)** · [Function reference](docs/FUNCTIONS.md) · [Downloads](https://github.com/Ndqitisme/RSpreadSheet/releases)
+
 ![RSpreadsheet running in the browser](docs/images/screenshot.png)
 
 > [!NOTE]
@@ -126,7 +128,7 @@ Install [`@rspreadsheet/embed`](packages/embed) instead for a page without a bun
 | [`RSpreadsheet.WinForms`](dotnet/RSpreadsheet.WinForms) | WinForms control for .NET 8 and .NET 10, based on WebView2 (atomic save + `vi-VN`/`en-US`/`zh-CN` dialogs) |
 | [`apps/desktop`](apps/desktop) | Standalone native desktop application (with leftover LAN WAL recovery to new tab) |
 
-The Rust crates (14 workspace members plus standalone [`bindings/ffi`](bindings/ffi)) are located in [`crates/`](crates), [`apps/cli`](apps/cli), [`apps/desktop`](apps/desktop), and [`bindings/`](bindings), and the 12 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
+The Rust crates (15 workspace members plus standalone [`bindings/ffi`](bindings/ffi)) are located in [`crates/`](crates), [`apps/cli`](apps/cli), [`apps/desktop`](apps/desktop), and [`bindings/`](bindings), and the 12 NPM packages live under [`packages/`](packages). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/CODEBASE_MAP_AND_GLOSSARY.md`](docs/CODEBASE_MAP_AND_GLOSSARY.md) for architecture boundaries and shared contracts.
 
 ## Building from source
 
@@ -213,6 +215,7 @@ Formulas in a file show the results saved with it. For files written by a librar
 | `rs-sheet-change` | A sheet is added, renamed, deleted, or activated, or a file is opened |
 | `rs-hyperlink-open` | The user follows a link. Call `preventDefault()` to handle it yourself. |
 | `rs-print-request` | The user triggers Print (`Ctrl+P` or toolbar). Call `preventDefault()` to handle printing in the host shell. |
+| `rs-save-request` | The user presses `Ctrl+S`. Call `preventDefault()` to save in the host page; otherwise the workbook is exported as `.xlsx`. |
 | `rs-save-warning` | Overwriting/exporting an `.xlsx` with unsupported features (`<controls>`, `<oleObjects>`, unshifted formulas). Call `preventDefault()` (and optional `respondWith(...)`) to handle in the host shell. |
 | `rs-paste-notice` | Pasting external workbook formulas from another workbook downgrades them to cached display values |
 | `rs-view-change` | `showGridlines` or `showFormulas` changes for the active sheet |
@@ -334,6 +337,8 @@ E2E_BROWSER=webkit pnpm --filter rspreadsheet-e2e run e2e  # user interface on W
 
 ## Documentation
 
+- [Help](docs/HELP.md): using the spreadsheet, keyboard shortcuts, embedding, troubleshooting
+- [Function reference](docs/FUNCTIONS.md): all 506 functions with their arguments
 - [Viewer migration guide](docs/MIGRATION-VIEWER.md) (migrating from `jsPreviewExcel` / `@vue-office/excel` to `@rspreadsheet/viewer`)
 - [Iframe + Vue 2.7 preview sample](examples/iframe-vue2-preview/)
 - [Architecture](docs/ARCHITECTURE.md) *(Vietnamese)*
