@@ -35,7 +35,7 @@ const keys = (text, ...modifiers) =>
   events(`keystroke "${text}"${modifiers.length ? ` using {${modifiers.map((m) => `${m} down`).join(', ')}}` : ''}`);
 const key = (code, ...modifiers) =>
   events(`key code ${code}${modifiers.length ? ` using {${modifiers.map((m) => `${m} down`).join(', ')}}` : ''}`);
-const [RETURN, HOME_CELL, END_CELL, UP, DOWN] = [36, 115, 119, 126, 125];
+const [RETURN, ESCAPE, HOME_CELL, END_CELL, UP, DOWN] = [36, 53, 115, 119, 126, 125];
 
 let shotCount = 0;
 function shot(name) {
@@ -194,6 +194,25 @@ test('the macOS application', async (t) => {
     const text = readFileSync(pdf, 'latin1');
     console.log('pdf', readFileSync(pdf).length, 'bytes; pages', info, text.match(/\/MediaBox\s*\[[^\]]*\]/g));
     assert.equal(text.match(/\/Type\s*\/Page\b(?!s)/g)?.length, 1);
+  });
+
+  await t.test('the print dialog of macOS opens, and closing it returns to the grid', async () => {
+    const dialogs = () => Number(events('count of (windows whose subrole is not "AXStandardWindow")')) + Number(events('count of sheets of window 1'));
+    assert.equal(dialogs(), 0);
+    keys('p', 'command');
+    await sleep(2000);
+    press('/^In hệ thống/');
+    await until('the print dialog', () => dialogs() > 0);
+    await sleep(2000);
+    shot('system-print');
+    key(ESCAPE);
+    await until('the print dialog to close', () => dialogs() === 0);
+    await sleep(1000);
+    shot('after-system-print');
+    execFileSync('pbcopy', { input: '' });
+    key(HOME_CELL, 'command');
+    keys('c', 'command');
+    await until('the grid to take the keys', () => run('pbpaste') === '42');
   });
 
   await t.test('a large file opens whole', async () => {
