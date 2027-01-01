@@ -873,6 +873,7 @@ function runScenario(isDesktop) {
     JSON,
     Math,
     queueMicrotask,
+    performance,
   });
 
   vm.runInContext(src, ctx);
