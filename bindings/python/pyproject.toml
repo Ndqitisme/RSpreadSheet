@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rspreadsheet"
-version = "0.1.3"
+version = "0.1.5"
 description = "Zero-dependency Python headless spreadsheet SDK backed by RSpreadsheet's native Rust engine (C-ABI ctypes)."
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

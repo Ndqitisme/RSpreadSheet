@@ -1,5 +1,11 @@
 # @rspreadsheet/server
 
+## 0.1.5
+
+### Patch Changes
+
+- Opening and editing workbooks with many formulas, merged cells, defined names, conditional formats, subtotals or spilled arrays no longer slows down with the square of their number.
+
 ## 0.1.3
 
 ## 0.1.2

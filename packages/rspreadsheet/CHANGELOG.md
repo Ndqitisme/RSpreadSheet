@@ -1,5 +1,14 @@
 # rspreadsheet
 
+## 0.1.5
+
+### Patch Changes
+
+- `Ctrl+S` in a web page raises `rs-save-request`. A page that saves the file itself calls `preventDefault()` on it; otherwise the workbook is exported as `.xlsx`.
+- The `ribbonBar` property of `<r-spreadsheet>` sets the order of the ribbon's tab row and adds buttons of the page to it.
+- Opening and editing workbooks with many formulas, merged cells, defined names, conditional formats, subtotals or spilled arrays no longer slows down with the square of their number.
+- In a low container the ribbon is no longer covered by the formula bar.
+
 ## 0.1.3
 
 ### Patch Changes

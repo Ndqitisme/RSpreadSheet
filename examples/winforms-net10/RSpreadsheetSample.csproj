@@ -20,7 +20,7 @@
 
     <!--
       When consuming from NuGet outside this repository, replace the ProjectReference above with:
-      <PackageReference Include="RSpreadsheet.WinForms" Version="0.1.3" />
+      <PackageReference Include="RSpreadsheet.WinForms" Version="0.1.5" />
     -->
   </ItemGroup>
 

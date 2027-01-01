@@ -1,5 +1,20 @@
 # @rspreadsheet/embed
 
+## 0.1.5
+
+### Patch Changes
+
+- `Ctrl+S` calls the new `onSave` option of `RSpreadsheetEditor.init`, or downloads the workbook without it.
+- The editor starts with the ribbon folded to its tabs, which leaves more rows visible. Pass `ribbonCollapsed: false` to start with it unfolded.
+- The `ribbonBar` option of `RSpreadsheetEditor.init` sets the order of the ribbon's tab row and adds buttons of the page to it, with or without a menu: `['undo', 'redo', 'locale', 'tabs', 'collapse', { label: 'Save', icon: 'save', run }]`. What comes before `'tabs'` is on the left.
+- Opening and editing workbooks with many formulas, merged cells, defined names, conditional formats, subtotals or spilled arrays no longer slows down with the square of their number.
+- In a low container the ribbon is no longer covered by the formula bar.
+- Updated dependencies
+  - @rspreadsheet/core@0.1.5
+  - @rspreadsheet/wasm-xls@0.1.5
+  - @rspreadsheet/viewer@0.1.5
+  - @rspreadsheet/wasm@0.1.5
+
 ## 0.1.3
 
 ### Patch Changes

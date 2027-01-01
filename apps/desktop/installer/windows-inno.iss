@@ -4,7 +4,7 @@
 ; Licensed under MIT OR Apache-2.0.
 
 #define MyAppName "RSpreadsheet"
-#define MyAppVersion "0.1.3"
+#define MyAppVersion "0.1.5"
 #define MyAppPublisher "RSpreadsheet Contributors"
 #define MyAppURL "https://github.com/Ndqitisme/RSpreadSheet"
 #define MyAppExeName "RSpreadsheet.exe"

@@ -1,5 +1,13 @@
 # @rspreadsheet/sdk
 
+## 0.1.5
+
+### Patch Changes
+
+- Opening and editing workbooks with many formulas, merged cells, defined names, conditional formats, subtotals or spilled arrays no longer slows down with the square of their number.
+- Updated dependencies
+  - @rspreadsheet/wasm@0.1.5
+
 ## 0.1.3
 
 ### Patch Changes

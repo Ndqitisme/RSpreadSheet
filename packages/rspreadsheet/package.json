@@ -1,6 +1,6 @@
 {
   "name": "rspreadsheet",
-  "version": "0.1.3",
+  "version": "0.1.5",
   "description": "Spreadsheet for the web: .xlsx editor (Web Component and React), read-only viewer (plain JavaScript and Vue), and a headless API for Node.js. Rust and WebAssembly, 506 functions.",
   "keywords": [
     "spreadsheet",

@@ -14,7 +14,7 @@
 
     <!-- NuGet Package Metadata -->
     <PackageId>RSpreadsheet.WinForms</PackageId>
-    <Version>0.1.3</Version>
+    <Version>0.1.5</Version>
     <Authors>RSpreadsheet Contributors</Authors>
     <Company>RSpreadsheet</Company>
     <Product>RSpreadsheet.WinForms</Product>

@@ -1,5 +1,14 @@
 # @rspreadsheet/react
 
+## 0.1.5
+
+### Patch Changes
+
+- Updated dependencies
+  - @rspreadsheet/core@0.1.5
+  - @rspreadsheet/collab@0.1.5
+  - @rspreadsheet/plugin-sdk@0.1.5
+
 ## 0.1.3
 
 ### Patch Changes
