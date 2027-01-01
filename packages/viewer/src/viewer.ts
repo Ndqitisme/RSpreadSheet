@@ -25,7 +25,7 @@ import type {
   ViewerSource,
   ViewerTheme,
 } from './types.js';
-import { getViewerStrings, resolveViewerLocale } from './i18n.js';
+import { getViewerStrings, resolveViewerLocale, shortcutText } from './i18n.js';
 import { resolveContainerElement } from './wasm-utils.js';
 import { CodedViewerError, normalizeViewerSource, sniffSpreadsheetBytes } from './sniff.js';
 import {
@@ -286,7 +286,7 @@ export function mount(
   const menuFindLabel = doc.createElement('span');
   const menuFindKbd = doc.createElement('span');
   menuFindKbd.className = 'rsv-menu-kbd';
-  menuFindKbd.textContent = 'Ctrl+F';
+  menuFindKbd.textContent = shortcutText('Ctrl+F');
   menuFindBtn.append(menuFindLabel, menuFindKbd);
   menu.append(menuCopyBtn, menuFindBtn);
   stage.appendChild(menu);
@@ -403,10 +403,10 @@ export function mount(
     findNextBtn.title = s.nextMatch;
     findCloseBtn.title = s.close;
     menuCopyLabel.textContent = s.copy;
-    menuCopyKbd.textContent = s.copyShortcut;
+    menuCopyKbd.textContent = shortcutText(s.copyShortcut);
     menuFindLabel.textContent = s.find;
     findToggleBtn.textContent = s.find;
-    findToggleBtn.title = `${s.find} (Ctrl+F)`;
+    findToggleBtn.title = `${s.find} (${shortcutText('Ctrl+F')})`;
     zoomOutBtn.title = s.zoomOut;
     zoomInBtn.title = s.zoomIn;
     zoomLabelBtn.title = s.zoomReset;
@@ -788,8 +788,8 @@ export function mount(
       showToast(strings.copiedToast, false);
       return true;
     }
-    showToast(strings.errors.COPY_FAILED, true);
-    emit('error', { code: 'COPY_FAILED', message: strings.errors.COPY_FAILED, cause: res.error });
+    showToast(shortcutText(strings.errors.COPY_FAILED), true);
+    emit('error', { code: 'COPY_FAILED', message: shortcutText(strings.errors.COPY_FAILED), cause: res.error });
     return false;
   }
 

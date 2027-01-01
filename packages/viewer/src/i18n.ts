@@ -1122,3 +1122,10 @@ export function getViewerStrings(locale?: ViewerLocale): ViewerStrings {
   if (resolved === 'en-US') return EN_US;
   return EXTRA_LOCALES[resolved] ?? EN_US;
 }
+
+const IS_APPLE = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform ?? '');
+
+/** Writes `Ctrl+C` as `⌘C` on Apple devices. */
+export function shortcutText(text: string): string {
+  return IS_APPLE ? text.replaceAll('Ctrl+', '⌘') : text;
+}
