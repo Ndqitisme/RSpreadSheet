@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { initWasm } from '@rspreadsheet/wasm';
 import { WasmBackendAdapter } from '../dist/index.js';
+import { localize } from '../dist/locales/loader.js';
 import { DialogForm } from '../dist/features/dialog.js';
 import { openPivot, openPivotEdit } from '../dist/features/pivot.js';
 import { MiniEl, MiniEvent, installMiniDom } from './_mini-dom.mjs';
@@ -56,7 +57,7 @@ function hostOf(backend, row = 1, col = 0) {
       return backend.getLocale();
     },
     told: [],
-    say: (text) => ({ 'vi-VN': text.vi, 'zh-CN': text.zh })[backend.getLocale()] ?? text.en,
+    say: (text) => localize(text, backend.getLocale()),
     notify: (text) => host.told.push(text),
     select: (range) => (host.activeCell = { row: range.startRow, col: range.startCol }),
     edit(change) {

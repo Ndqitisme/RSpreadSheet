@@ -386,9 +386,17 @@ for (const row of ROWS) {
   else for (const fn of functions!.split(',')) BY_KEY.set(`${fn}:${name}`, row);
 }
 
-/** What to enter for the argument `param` of the function `fn`, as `param` stands in its syntax. */
-export function describeFormulaParam(fn: string, param: string, localeId: SupportedLocaleId): string | undefined {
+/**
+ * What to enter for the argument `param` of the function `fn`, as `param` stands in its syntax. `translated` holds
+ * the texts of languages other than Vietnamese, English and Simplified Chinese.
+ */
+export function describeFormulaParam(
+  fn: string,
+  param: string,
+  localeId: SupportedLocaleId,
+  translated?: Readonly<Record<string, string>>,
+): string | undefined {
   const name = param.replace(/[[\]]/g, '').replace('’', '_').replace(/\d+$/, '');
   const row = BY_KEY.get(`${fn}:${name}`) ?? BY_KEY.get(name);
-  return row?.[localeId.startsWith('vi') ? 1 : localeId.startsWith('zh') ? 3 : 2];
+  return row && (translated?.[row[0]] ?? row[localeId.startsWith('vi') ? 1 : localeId.startsWith('zh') ? 3 : 2]);
 }

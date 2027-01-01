@@ -60,8 +60,8 @@ const AVERAGES: Options = [
   ['false,true,0', { vi: 'Bằng hoặc trên trung bình', en: 'Equal to or above average', zh: '大于或等于平均值' }],
   ['true,true,0', { vi: 'Bằng hoặc dưới trung bình', en: 'Equal to or below average', zh: '小于或等于平均值' }],
   ...[1, 2, 3].flatMap((n): Options => [
-    [`false,false,${n}`, { vi: `Trên trung bình ${n} độ lệch chuẩn`, en: `${n} std dev above average`, zh: `高于平均值 ${n} 个标准差` }],
-    [`true,false,${n}`, { vi: `Dưới trung bình ${n} độ lệch chuẩn`, en: `${n} std dev below average`, zh: `低于平均值 ${n} 个标准差` }],
+    [`false,false,${n}`, { vi: 'Trên trung bình {0} độ lệch chuẩn', en: '{0} std dev above average', zh: '高于平均值 {0} 个标准差', values: [n] }],
+    [`true,false,${n}`, { vi: 'Dưới trung bình {0} độ lệch chuẩn', en: '{0} std dev below average', zh: '低于平均值 {0} 个标准差', values: [n] }],
   ]),
 ];
 
@@ -315,7 +315,7 @@ function conditionFields(host: FeatureHost, form: DialogForm, kind: Kind, rule: 
             ];
             const orEqual = pick(
               row,
-              { vi: `Mức ${i + 2} khi giá trị`, en: `Level ${i + 2} when value is`, zh: `级别 ${i + 2}（当值）` },
+              { vi: 'Mức {0} khi giá trị', en: 'Level {0} when value is', zh: '级别 {0}（当值）', values: [i + 2] },
               comparisons,
               String(point.orEqual),
             );
@@ -464,8 +464,8 @@ export function describeRule(host: FeatureHost, rule: ConditionalFormatRule): st
       const count = `${rule.rank}${rule.percent ? '%' : ''}`;
       return host.say(
         rule.bottom
-          ? { vi: `${count} giá trị thấp nhất`, en: `Bottom ${count}`, zh: `后 ${count} 项` }
-          : { vi: `${count} giá trị cao nhất`, en: `Top ${count}`, zh: `前 ${count} 项` },
+          ? { vi: '{0} giá trị thấp nhất', en: 'Bottom {0}', zh: '后 {0} 项', values: [count] }
+          : { vi: '{0} giá trị cao nhất', en: 'Top {0}', zh: '前 {0} 项', values: [count] },
       );
     }
     case 'average':

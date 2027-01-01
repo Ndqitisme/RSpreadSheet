@@ -95,9 +95,10 @@ export interface TableFields {
 const columnName = (host: FeatureHost, col: number, title: string): string =>
   title ||
   host.say({
-    vi: `Cột ${colIndexToLetters(col)}`,
-    en: `Column ${colIndexToLetters(col)}`,
-    zh: `列 ${colIndexToLetters(col)}`,
+    vi: 'Cột {0}',
+    en: 'Column {0}',
+    zh: '列 {0}',
+    values: [colIndexToLetters(col)],
   });
 
 export function isHeaderRow(host: FeatureHost, range: CellRange, guess: boolean): boolean {

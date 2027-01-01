@@ -67,9 +67,10 @@ export function openGoalSeek(host: FeatureHost): void {
       const name = formatCellAddress(change.row, change.col);
       host.notify(
         host.say({
-          vi: `Đã đổi ${name} thành ${shown}.`,
-          en: `${name} was changed to ${shown}.`,
-          zh: `已将 ${name} 更改为 ${shown}。`,
+          vi: 'Đã đổi {0} thành {1}.',
+          en: '{0} was changed to {1}.',
+          zh: '已将 {0} 更改为 {1}。',
+          values: [name, shown],
         }),
       );
     },

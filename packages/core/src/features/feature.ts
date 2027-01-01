@@ -17,7 +17,15 @@ export interface Localized {
   readonly vi: string;
   readonly en: string;
   readonly zh?: string;
+  /** What `{0}`, `{1}`… in the texts stand for. */
+  readonly values?: readonly (string | number)[];
 }
+
+/** Says texts in the language of `host`; `values` stand for `{0}`, `{1}`… in them. */
+export const sayer =
+  (host: Pick<FeatureHost, 'say'>) =>
+  (vi: string, en: string, zh: string, ...values: (string | number)[]): string =>
+    host.say({ vi, en, zh, values });
 
 /** Toolbar menus, in the order they are shown. */
 export type FeatureMenu = 'data' | 'insert' | 'format' | 'view';

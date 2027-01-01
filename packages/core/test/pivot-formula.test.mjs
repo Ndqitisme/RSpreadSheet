@@ -5,7 +5,7 @@ import test from 'node:test';
 import { inflateRawSync } from 'node:zlib';
 import { initWasm } from '@rspreadsheet/wasm';
 import { WasmBackendAdapter } from '../dist/index.js';
-import { isTooLong, listKeys, localize, readPivot, writePivot } from '../dist/features/pivot-formula.js';
+import { isTooLong, listKeys, asTyped, readPivot, writePivot } from '../dist/features/pivot-formula.js';
 import { tableXlsx } from './_table-xlsx.mjs';
 
 const LOCALES = ['vi-VN', 'en-US', 'zh-CN'];
@@ -74,7 +74,7 @@ function result(b, sheet) {
 function calculate(b, spec) {
   const locale = b.getLocale();
   const sheet = b.addSheet();
-  b.setCellInput(sheet, 0, 0, `=${localize(writePivot(spec, locale), locale)}`);
+  b.setCellInput(sheet, 0, 0, `=${asTyped(writePivot(spec, locale), locale)}`);
   assert.deepEqual(readPivot(b.getCellSnapshot(sheet, 0, 0).formula, locale, workbookOf(b)), spec);
   return result(b, sheet);
 }

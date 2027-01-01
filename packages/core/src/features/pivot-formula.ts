@@ -1,6 +1,6 @@
 /**
  * The formula of a pivot table. It is the only place its settings are kept: `writePivot` makes it from
- * the settings and `readPivot` gets them back. Formulas here are written as in English; `localize` and
+ * the settings and `readPivot` gets them back. Formulas here are written as in English; `asTyped` and
  * `canonical` turn them into the language of the grid and back. Licensed under MIT OR Apache-2.0.
  */
 
@@ -136,7 +136,7 @@ const VIETNAMESE_TOKEN = tokensWith(',');
 const isNumber = (token: string): boolean => /^\d/.test(token);
 
 /** `formula` as the user of the grid types it. */
-export function localize(formula: string, locale: SupportedLocaleId): string {
+export function asTyped(formula: string, locale: SupportedLocaleId): string {
   if (locale !== 'vi-VN') return formula;
   let braces = 0;
   return formula.replace(TOKEN, (token) => {

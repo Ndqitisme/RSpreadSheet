@@ -99,9 +99,10 @@ function openValidationDialog(host: FeatureHost): void {
           });
           limits.note(
             host.say({
-              vi: `Nhập các mục cách nhau bằng dấu "${listSep}", hoặc nhập vùng ô chứa danh sách, ví dụ =$A$1:$A$10.`,
-              en: `Enter the items separated by "${listSep}", or the range that holds the list, such as =$A$1:$A$10.`,
-              zh: `输入以“${listSep}”分隔的选项，或输入包含列表的单元格区域，例如 =$A$1:$A$10。`,
+              vi: 'Nhập các mục cách nhau bằng dấu "{0}", hoặc nhập vùng ô chứa danh sách, ví dụ =$A$1:$A$10.',
+              en: 'Enter the items separated by "{0}", or the range that holds the list, such as =$A$1:$A$10.',
+              zh: '输入以“{0}”分隔的选项，或输入包含列表的单元格区域，例如 =$A$1:$A$10。',
+              values: [listSep],
             }),
           );
           dropdown = limits.check(

@@ -15,6 +15,7 @@
 import { argbToHex, cssColorToArgb } from '@rspreadsheet/theme';
 import type { CellCoord, CellRange } from '@rspreadsheet/plugin-sdk';
 import { escapeHtml } from './html-escape.js';
+import { localize } from './locales/loader.js';
 import {
   getLocaleMetadata,
   normalizeSupportedLocale,
@@ -76,6 +77,8 @@ export function lettersToColIndex(letters: string): number | null {
   return idx >= 0 && idx < EXCEL_MAX_COLS ? idx : null;
 }
 
+const noCell = (locale?: SupportedLocaleId): string => localize({ vi: 'Trống', en: 'Empty', zh: '空' }, locale || 'en-US');
+
 export function formatCellAddress(
   row: number,
   col: number,
@@ -84,8 +87,7 @@ export function formatCellAddress(
   locale?: SupportedLocaleId,
 ): string {
   if (row < 0 || col < 0) {
-    const low = locale?.toLowerCase() ?? '';
-    return low.startsWith('vi') ? 'Trống' : low.startsWith('zh') ? '空' : 'Empty';
+    return noCell(locale);
   }
   return `${absCol ? '$' : ''}${colIndexToLetters(col)}${absRow ? '$' : ''}${row + 1}`;
 }
@@ -235,8 +237,7 @@ export function normalizeRange(range: CellRange): CellRange {
 export function formatRangeAddress(range: CellRange, locale?: SupportedLocaleId): string {
   const norm = normalizeRange(range);
   if (norm.startRow < 0 || norm.startCol < 0) {
-    const low = locale?.toLowerCase() ?? '';
-    return low.startsWith('vi') ? 'Trống' : low.startsWith('zh') ? '空' : 'Empty';
+    return noCell(locale);
   }
   if (norm.startRow === norm.endRow && norm.startCol === norm.endCol) {
     return formatCellAddress(norm.startRow, norm.startCol, false, false, locale);

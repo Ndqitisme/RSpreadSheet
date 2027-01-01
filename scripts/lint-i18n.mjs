@@ -2,7 +2,7 @@
 /**
  * RSpreadsheet i18n Linter (`vi-VN` / `en-US` / `zh-CN`).
  * Checks key symmetry, unused `ChromeMessages` keys, inline `{ vi, en, zh }` blocks,
- * and Vietnamese copy rules (`Xoá` -> `Xóa`, spreadsheet-row `hàng` -> `dòng`).
+ * that every pack in `locales/packs` translates them, and Vietnamese copy rules (`Xoá` -> `Xóa`, spreadsheet-row `hàng` -> `dòng`).
  * Licensed under MIT OR Apache-2.0.
  */
 
@@ -306,11 +306,60 @@ function checkInlineFeatureObjects(rootDir, errors) {
   return checkedBlocks;
 }
 
+/** Packs find a text by its English, so each must hold all of them, and none may be put together at run time. */
+function checkPackCoverage(rootDir, errors) {
+  const srcDir = path.join(rootDir, 'packages', 'core', 'src');
+  const packsDir = path.join(srcDir, 'locales', 'packs');
+  if (!fs.existsSync(packsDir)) return 0;
+  const texts = new Map();
+  for (const filePath of collectFilesRecursive(srcDir, ['.ts'])) {
+    const rel = path.relative(rootDir, filePath).replaceAll('\\', '/');
+    // Engine errors are found by their code.
+    if (rel.includes('/locales/') || rel.endsWith('/engine-errors.ts')) continue;
+    const src = fs.readFileSync(filePath, 'utf8');
+    const pairRe = /(?:\bvi:|\bt\()\s*(?=['"`])/g;
+    let match;
+    while ((match = pairRe.exec(src)) !== null) {
+      const viEnd = skipString(src, pairRe.lastIndex);
+      const en = /^,\s*(?:en:\s*)?(?=['"`])/.exec(src.slice(viEnd, viEnd + 80));
+      if (!en) continue;
+      const start = viEnd + en[0].length;
+      const raw = src.slice(start, skipString(src, start));
+      const line = lineNumberAt(src, start);
+      if (raw.startsWith('`') && raw.includes('${')) {
+        errors.push({
+          severity: 'error',
+          rule: 'I18N-INTERPOLATED',
+          file: rel,
+          line,
+          message: `Use {0} and \`values\` instead of an interpolated text: ${raw}`,
+        });
+      } else if (!texts.has(unquoteSimpleLiteral(raw))) {
+        texts.set(unquoteSimpleLiteral(raw), { rel, line });
+      }
+    }
+  }
+  for (const filePath of collectFilesRecursive(packsDir, ['.ts'])) {
+    const features = extractConstObject(fs.readFileSync(filePath, 'utf8'), 'LOCALE_PACK')?.get('features')?.nested;
+    for (const [text, { rel, line }] of texts) {
+      if (features?.get(text)?.text) continue;
+      errors.push({
+        severity: 'error',
+        rule: 'I18N-PACK-MISSING',
+        file: rel,
+        line,
+        message: `${path.basename(filePath, '.ts')} does not translate ${JSON.stringify(text)}`,
+      });
+    }
+  }
+  return texts.size;
+}
+
 export function lintI18n({ rootDir, failOnUnused = false } = {}) {
   const resolvedRoot = path.resolve(rootDir ?? process.cwd());
   const errors = [];
   const warnings = [];
-  const stats = { tablesChecked: 0, keysChecked: 0, inlineBlocksChecked: 0 };
+  const stats = { tablesChecked: 0, keysChecked: 0, inlineBlocksChecked: 0, packTextsChecked: 0 };
   const tableSpecs = [
     {
       rel: 'packages/core/src/chrome.ts',
@@ -350,6 +399,7 @@ export function lintI18n({ rootDir, failOnUnused = false } = {}) {
     }
   }
   stats.inlineBlocksChecked = checkInlineFeatureObjects(resolvedRoot, errors);
+  stats.packTextsChecked = checkPackCoverage(resolvedRoot, errors);
   const effectiveErrors = failOnUnused ? [...errors, ...warnings] : errors;
   return { ok: effectiveErrors.length === 0, stats, errors, warnings };
 }
@@ -373,7 +423,7 @@ function main() {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(
-      `[lint-i18n] checked ${report.stats.tablesChecked} table set(s) (${report.stats.keysChecked} keys) + ${report.stats.inlineBlocksChecked} inline block(s) -> ${report.errors.length} error(s), ${report.warnings.length} warning(s)`,
+      `[lint-i18n] checked ${report.stats.tablesChecked} table set(s) (${report.stats.keysChecked} keys) + ${report.stats.inlineBlocksChecked} inline block(s) + ${report.stats.packTextsChecked} text(s) per language pack -> ${report.errors.length} error(s), ${report.warnings.length} warning(s)`,
     );
     for (const item of [...report.errors, ...report.warnings]) {
       console.log(`  [${item.severity.toUpperCase()}][${item.rule}] ${item.file}:${item.line} — ${item.message}`);

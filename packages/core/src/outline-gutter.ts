@@ -114,7 +114,7 @@ export class OutlineGutter {
       return;
     }
     const strips = (this.strips ??= [this.createStrip('row'), this.createStrip('col')]);
-    const language = this.host.say({ vi: 'vi', en: 'en', zh: 'zh' });
+    const language = this.host.say({ vi: 'Nhóm dòng', en: 'Row groups', zh: '行分组' });
     if (language !== this.language) {
       this.language = language;
       for (const strip of strips) {
@@ -295,8 +295,8 @@ export class OutlineGutter {
       const n = i + 1;
       const label = say(
         isRow
-          ? { vi: `Hiện dòng đến cấp ${n}`, en: `Show rows to level ${n}`, zh: `显示行至级别 ${n}` }
-          : { vi: `Hiện cột đến cấp ${n}`, en: `Show columns to level ${n}`, zh: `显示列至级别 ${n}` },
+          ? { vi: 'Hiện dòng đến cấp {0}', en: 'Show rows to level {0}', zh: '显示行至级别 {0}', values: [n] }
+          : { vi: 'Hiện cột đến cấp {0}', en: 'Show columns to level {0}', zh: '显示列至级别 {0}', values: [n] },
       );
       const button = this.button(label, () => this.host.act(strip.axis, 'levels', n, 0));
       button.textContent = String(n);
@@ -335,16 +335,12 @@ export class OutlineGutter {
       const lines = first === last ? name(first) : `${name(first)}–${name(last)}`;
       const label = this.host.say(
         shut
-          ? {
-              vi: `Hiện chi tiết ${isRow ? 'dòng' : 'cột'} ${lines}, cấp ${level}`,
-              en: `Show detail of ${isRow ? 'rows' : 'columns'} ${lines}, level ${level}`,
-              zh: `显示第 ${lines} ${isRow ? '行' : '列'}的明细，级别 ${level}`,
-            }
-          : {
-              vi: `Ẩn chi tiết ${isRow ? 'dòng' : 'cột'} ${lines}, cấp ${level}`,
-              en: `Hide detail of ${isRow ? 'rows' : 'columns'} ${lines}, level ${level}`,
-              zh: `隐藏第 ${lines} ${isRow ? '行' : '列'}的明细，级别 ${level}`,
-            },
+          ? isRow
+            ? { vi: 'Hiện chi tiết dòng {0}, cấp {1}', en: 'Show detail of rows {0}, level {1}', zh: '显示第 {0} 行的明细，级别 {1}', values: [lines, level] }
+            : { vi: 'Hiện chi tiết cột {0}, cấp {1}', en: 'Show detail of columns {0}, level {1}', zh: '显示第 {0} 列的明细，级别 {1}', values: [lines, level] }
+          : isRow
+            ? { vi: 'Ẩn chi tiết dòng {0}, cấp {1}', en: 'Hide detail of rows {0}, level {1}', zh: '隐藏第 {0} 行的明细，级别 {1}', values: [lines, level] }
+            : { vi: 'Ẩn chi tiết cột {0}, cấp {1}', en: 'Hide detail of columns {0}, level {1}', zh: '隐藏第 {0} 列的明细，级别 {1}', values: [lines, level] },
       );
       button = this.button(label, () => this.host.act(axis, shut ? 'open' : 'shut', level, first));
       button.setAttribute('aria-expanded', String(!shut));

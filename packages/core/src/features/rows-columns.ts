@@ -45,9 +45,10 @@ function openSizeDialog(host: FeatureHost, axis: Axis): void {
       const size = text === '' ? NaN : Number(text);
       if (!(size >= 0 && size <= unit.max)) {
         return host.say({
-          vi: `Nhập số từ 0 đến ${unit.max}.`,
-          en: `Enter a number from 0 to ${unit.max}.`,
-          zh: `请输入 0 到 ${unit.max} 之间的数值。`,
+          vi: 'Nhập số từ 0 đến {0}.',
+          en: 'Enter a number from 0 to {0}.',
+          zh: '请输入 0 到 {0} 之间的数值。',
+          values: [unit.max],
         });
       }
       const spans = spansOf(host, axis);

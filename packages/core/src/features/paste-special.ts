@@ -1,7 +1,7 @@
 /** Paste Special: which parts of the copied cells to paste, and how. Licensed under MIT OR Apache-2.0. */
 
 import type { PasteOptions } from '../backend.js';
-import type { Feature } from './feature.js';
+import { sayer, type Feature } from './feature.js';
 
 export const pasteSpecial: Feature = {
   id: 'paste-special',
@@ -13,7 +13,7 @@ export const pasteSpecial: Feature = {
   edits: true,
   isSupported: (backend) => backend.paste !== undefined,
   run(host) {
-    const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+    const t = sayer(host);
     let read: () => PasteOptions;
     host.openDialog({
       title: t('Dán đặc biệt', 'Paste Special', '选择性粘贴'),

@@ -54,6 +54,7 @@ import {
   type ParsedClipboardGrid,
   type SupportedLocaleId,
 } from './clipboard.js';
+import { localize } from './locales/loader.js';
 import { parseOutline, type AxisOutline } from './outline.js';
 import {
   encodeFields,
@@ -2152,16 +2153,17 @@ async function defaultLoadXlsChunk(
     mod = await import('@rspreadsheet/wasm-xls');
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    const lc = localeId.toLowerCase();
-    const isVi = lc.startsWith('vi');
-    const isZh = lc.startsWith('zh');
     throw new SheetBackendError(
       'XLS_LOADER_UNAVAILABLE',
-      isVi
-        ? `Không tải được mô-đun đọc file .xls cổ điển (@rspreadsheet/wasm-xls). Hãy lưu file sang .xlsx để mở. (${detail})`
-        : isZh
-          ? `无法加载旧版 .xls 解析模块（@rspreadsheet/wasm-xls），请另存为 .xlsx 后打开。（${detail}）`
-          : `Could not load the legacy .xls reader module (@rspreadsheet/wasm-xls). Save the file as .xlsx to open it. (${detail})`,
+      localize(
+        {
+          vi: 'Không tải được mô-đun đọc file .xls cổ điển (@rspreadsheet/wasm-xls). Lưu file sang .xlsx để mở. ({0})',
+          en: 'Could not load the legacy .xls reader module (@rspreadsheet/wasm-xls). Save the file as .xlsx to open it. ({0})',
+          zh: '无法加载旧版 .xls 解析模块（@rspreadsheet/wasm-xls），请另存为 .xlsx 后打开。（{0}）',
+          values: [detail],
+        },
+        localeId,
+      ),
     );
   }
   return { kind: 'xlsx-bytes', bytes: await mod.convertXlsToXlsx(ole2Bytes) };
@@ -2614,16 +2616,17 @@ export class WasmBackendAdapter implements SheetBackend {
       return await loadWasmModule();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      const lc = this.localeId.toLowerCase();
-      const isVi = lc.startsWith('vi');
-      const isZh = lc.startsWith('zh');
       throw new SheetBackendError(
         'WASM_LOAD_FAILED',
-        isVi
-          ? `Không nạp được lõi WASM. Kiểm tra máy chủ có trả về tệp .wasm, hoặc truyền tùy chọn wasmModule. (${detail})`
-          : isZh
-            ? `无法加载 WASM 引擎。请检查服务器是否正确提供 .wasm 文件，或传入 wasmModule 选项。（${detail}）`
-            : `Could not load the WASM engine. Check that the server serves the .wasm file, or pass the wasmModule option. (${detail})`,
+        localize(
+          {
+            vi: 'Không nạp được lõi WASM. Kiểm tra máy chủ có trả về tệp .wasm, hoặc truyền tùy chọn wasmModule. ({0})',
+            en: 'Could not load the WASM engine. Check that the server serves the .wasm file, or pass the wasmModule option. ({0})',
+            zh: '无法加载 WASM 引擎。请检查服务器是否正确提供 .wasm 文件，或传入 wasmModule 选项。（{0}）',
+            values: [detail],
+          },
+          this.localeId,
+        ),
       );
     }
   }
@@ -3723,16 +3726,16 @@ export class WasmBackendAdapter implements SheetBackend {
 
   private requireEngine(): WasmWorkbookEngineInstance {
     if (!this.engine) {
-      const lc = this.localeId.toLowerCase();
-      const isVi = lc.startsWith('vi');
-      const isZh = lc.startsWith('zh');
       throw new SheetBackendError(
         'WASM_NOT_READY',
-        isVi
-          ? 'Lõi WASM chưa sẵn sàng. Chờ whenReady() hoàn tất, sau đó kết nối cộng tác.'
-          : isZh
-            ? 'WASM 引擎尚未就绪。请等待 whenReady() 完成后再连接协作。'
-            : 'The WASM engine is not ready yet. Wait for whenReady() to complete before connecting collaboration.',
+        localize(
+          {
+            vi: 'Lõi WASM chưa sẵn sàng. Chờ whenReady() hoàn tất, sau đó kết nối cộng tác.',
+            en: 'The WASM engine is not ready yet. Wait for whenReady() to complete before connecting collaboration.',
+            zh: 'WASM 引擎尚未就绪。请等待 whenReady() 完成后再连接协作。',
+          },
+          this.localeId,
+        ),
       );
     }
     return this.engine;

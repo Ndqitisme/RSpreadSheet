@@ -34,6 +34,8 @@ import {
   type ClipboardSerializedPayload,
   type SupportedLocaleId,
 } from './clipboard.js';
+import { localize } from './locales/loader.js';
+import type { Localized } from './features/feature.js';
 import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend, type SheetDrawingItem } from './backend.js';
 import type { CanvasViewportRenderer, PageBreakGridOverlay } from './canvas-renderer.js';
 import {
@@ -4690,14 +4692,7 @@ export class SpreadsheetInputController {
         (this.hasActiveFilteredHiddenRowsInSpan(sheetIdx, src.startRow, src.endRow) ||
           this.hasActiveFilteredHiddenRowsInSpan(sheetIdx, dest.startRow, dest.endRow))
       ) {
-        const lc = b.getLocale().toLowerCase();
-        throw new Error(
-          lc.startsWith('vi')
-            ? 'Không thể di chuyển vùng cắt ngang các dòng đang bị ẩn bởi bộ lọc.'
-            : lc.startsWith('zh')
-              ? '无法移动跨越筛选隐藏行的区域。'
-              : 'Cannot move a selection across rows hidden by an active filter.',
-        );
+        throw new Error('[WASM_CUT_FILTERED_ROWS]');
       }
       if (b.copyRange && b.paste) {
         b.copyRange(sheetIdx, src, !isCopy);
@@ -5106,8 +5101,7 @@ export class SpreadsheetInputController {
     this.renderer?.invalidateOverlay();
 
     const locale = this.backend.getLocale();
-    const lowLocale = locale.toLowerCase();
-    let addressLabel = lowLocale.startsWith('vi') ? 'Trống' : lowLocale.startsWith('zh') ? '空' : 'Empty';
+    let addressLabel = formatCellAddress(-1, -1, false, false, locale);
     if (primary) {
       addressLabel =
         this.activeCell &&
@@ -5127,16 +5121,10 @@ export class SpreadsheetInputController {
   }
 
   private updateAriaAnnouncement(): void {
-    const lowLocale = this.backend.getLocale().toLowerCase();
-    const isVi = lowLocale.startsWith('vi');
-    const isZh = lowLocale.startsWith('zh');
+    const say = (text: Localized): string => localize(text, this.backend.getLocale());
     if (!this.activeCell) {
       if (this.ariaLive) {
-        this.ariaLive.textContent = isVi
-          ? 'Chưa chọn ô'
-          : isZh
-            ? '未选择单元格'
-            : 'No cell selected';
+        this.ariaLive.textContent = say({ vi: 'Chưa chọn ô', en: 'No cell selected', zh: '未选择单元格' });
       }
       return;
     }
@@ -5151,26 +5139,12 @@ export class SpreadsheetInputController {
 
     if (!this.ariaLive) return;
 
-    const valPart =
-      snap.displayText.length > 0
-        ? snap.displayText
-        : isVi
-          ? 'trống'
-          : isZh
-            ? '空白'
-            : 'blank';
-    const formulaSuffix = snap.formula
-      ? isVi
-        ? ', chứa công thức'
-        : isZh
-          ? '，含公式'
-          : ', has formula'
-      : '';
-    this.ariaLive.textContent = isVi
-      ? `Ô ${addr}, ${valPart}${formulaSuffix}`
-      : isZh
-        ? `单元格 ${addr}，${valPart}${formulaSuffix}`
-        : `Cell ${addr}, ${valPart}${formulaSuffix}`;
+    const content = snap.displayText || say({ vi: 'trống', en: 'blank', zh: '空白' });
+    this.ariaLive.textContent = say(
+      snap.formula
+        ? { vi: 'Ô {0}, {1}, chứa công thức', en: 'Cell {0}, {1}, has formula', zh: '单元格 {0}，{1}，含公式', values: [addr, content] }
+        : { vi: 'Ô {0}, {1}', en: 'Cell {0}, {1}', zh: '单元格 {0}，{1}', values: [addr, content] },
+    );
   }
 
   dispose(): void {

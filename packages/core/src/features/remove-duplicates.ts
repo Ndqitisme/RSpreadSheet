@@ -49,9 +49,10 @@ function openRemoveDuplicates(host: FeatureHost): void {
         removed === 0
           ? host.say({ vi: 'Không có dòng trùng lặp.', en: 'No duplicate rows found.', zh: '未发现重复行。' })
           : host.say({
-              vi: `Đã xóa ${removed} dòng trùng lặp, còn lại ${left} dòng.`,
-              en: `${removed} duplicate rows removed, ${left} rows remain.`,
-              zh: `已删除 ${removed} 个重复行，保留 ${left} 行。`,
+              vi: 'Đã xóa {0} dòng trùng lặp, còn lại {1} dòng.',
+              en: '{0} duplicate rows removed, {1} rows remain.',
+              zh: '已删除 {0} 个重复行，保留 {1} 行。',
+              values: [removed, left],
             }),
       );
     },

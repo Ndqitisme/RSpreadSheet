@@ -8,7 +8,7 @@ import type { ColumnKind, FormulaResult, SheetBackend } from '../backend.js';
 import { cellInRange, formatRangeAddress } from '../clipboard.js';
 import { requireTable } from './data-range.js';
 import { DialogForm } from './dialog.js';
-import { editOrThrow, type FeatureHost, type Localized } from './feature.js';
+import { editOrThrow, sayer, type FeatureHost, type Localized } from './feature.js';
 import {
   BLANK_KEY,
   LAST_ROW,
@@ -17,9 +17,9 @@ import {
   PIVOT_GROUPS,
   PIVOT_SHARES,
   SHAREABLE,
+  asTyped,
   isTooLong,
   listKeys,
-  localize,
   readPivot,
   valueCaption,
   writePivot,
@@ -263,9 +263,10 @@ function replace(host: FeatureHost, formula: string, data: PivotData, spec: Pivo
     if (filled(next) > filled(common)) {
       const place = formatRangeAddress(next);
       return host.say({
-        vi: `Kết quả cần vùng ${place}, nơi đang có dữ liệu khác. Dời dữ liệu đó sang chỗ khác, sau đó thử lại.`,
-        en: `The result needs the cells ${place}, where there is other data. Move that data, then try again.`,
-        zh: `结果需要占用 ${place}，但该区域已有其他数据。请移动这些数据，然后重试。`,
+        vi: 'Kết quả cần vùng {0}, nơi đang có dữ liệu khác. Dời dữ liệu đó sang chỗ khác, sau đó thử lại.',
+        en: 'The result needs the cells {0}, where there is other data. Move that data, then try again.',
+        zh: '结果需要占用 {0}，但该区域已有其他数据。请移动这些数据，然后重试。',
+        values: [place],
       });
     }
   }
@@ -320,7 +321,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
   const { say, backend } = host;
   const { columns, source } = data;
   const before = existing?.spec;
-  const t = (vi: string, en: string, zh: string): string => say({ vi, en, zh });
+  const t = sayer(host);
   const fields = columns.flatMap((c, i): [string, string][] => (c.title ? [[String(i), c.title]] : []));
   const none: [string, string] = [NONE, t('(Không chọn)', '(None)', '（无）')];
   const removeLabel = t('Xóa', 'Remove', '删除');
@@ -519,15 +520,15 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
       all.indeterminate = ticked > 0 && ticked < found.length;
       const hidden = found.length - KEYS_SHOWN;
       state.textContent = [
-        t(`Giữ ${kept.size} trong ${keys.length} giá trị.`, `Keeping ${kept.size} of ${keys.length} values.`, `保留 ${keys.length} 个值中的 ${kept.size} 个。`),
+        t('Giữ {0} trong {1} giá trị.', 'Keeping {0} of {1} values.', '保留 {1} 个值中的 {0} 个。', kept.size, keys.length),
         keep
           ? t('Giá trị mới trong dữ liệu không được tính.', 'New values in the data are left out.', '数据中的新值不计入。')
           : t('Giá trị mới trong dữ liệu được tính.', 'New values in the data are included.', '数据中的新值会计入。'),
         ...(hidden > 0
-          ? [t(`Còn ${hidden} giá trị chưa hiện, nhập vào ô tìm để thấy.`, `${hidden} more values are not shown; search to see them.`, `还有 ${hidden} 个值未显示，请搜索查看。`)]
+          ? [t('Còn {0} giá trị chưa hiện, nhập vào ô tìm để thấy.', '{0} more values are not shown; search to see them.', '还有 {0} 个值未显示，请搜索查看。', hidden)]
           : []),
         ...(more
-          ? [t(`Cột có nhiều hơn ${MAX_KEYS} giá trị, phần còn lại không liệt kê được.`, `The column has more than ${MAX_KEYS} values; the rest cannot be listed.`, `该列的值超过 ${MAX_KEYS} 个，其余的无法列出。`)]
+          ? [t('Cột có nhiều hơn {0} giá trị, phần còn lại không liệt kê được.', 'The column has more than {0} values; the rest cannot be listed.', '该列的值超过 {0} 个，其余的无法列出。', MAX_KEYS)]
           : []),
       ].join(' ');
     };
@@ -557,7 +558,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
       const field = picker.read();
       choices.element.hidden = !field;
       if (!field) return;
-      const result = backend.evaluate!(data.sheet, localize(listKeys(source, field, host.locale), host.locale), MAX_KEYS + 1);
+      const result = backend.evaluate!(data.sheet, asTyped(listKeys(source, field, host.locale), host.locale), MAX_KEYS + 1);
       keys = result.flatMap(([key]) => (key === null || key === undefined || typeof key === 'object' ? [] : [key]));
       more = keys.length > MAX_KEYS;
       keys.length = Math.min(keys.length, MAX_KEYS);
@@ -613,7 +614,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
     const { startRow, endRow } = cells.range;
     const sampled = endRow - startRow > SAMPLE_ROWS;
     const sample = { ...cells, grows: false, range: { ...cells.range, endRow: Math.min(endRow, startRow + SAMPLE_ROWS) } };
-    const formula = localize(writePivot({ ...spec, source: sample }, host.locale), host.locale);
+    const formula = asTyped(writePivot({ ...spec, source: sample }, host.locale), host.locale);
     const result = backend.evaluate!(data.sheet, formula, PREVIEW_ROWS + 1);
     // A formula that fails gives its error alone or below the titles.
     const failed = result.length <= 2 ? result.at(-1)?.[0] : null;
@@ -652,11 +653,12 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
     note.textContent = [
       sampled
         ? t(
-            `Tính trên ${SAMPLE_ROWS.toLocaleString(host.locale)} dòng đầu trong ${rows} dòng.`,
-            `Made from the first ${SAMPLE_ROWS.toLocaleString(host.locale)} of ${rows} rows.`,
-            `根据前 ${SAMPLE_ROWS.toLocaleString(host.locale)} 行计算，共 ${rows} 行。`,
+            'Tính trên {0} dòng đầu trong {1} dòng.',
+            'Made from the first {0} of {1} rows.',
+            '根据前 {0} 行计算，共 {1} 行。',
+            SAMPLE_ROWS.toLocaleString(host.locale), rows,
           )
-        : t(`Tính trên ${rows} dòng dữ liệu.`, `Made from ${rows} rows of data.`, `根据 ${rows} 行数据计算。`),
+        : t('Tính trên {0} dòng dữ liệu.', 'Made from {0} rows of data.', '根据 {0} 行数据计算。', rows),
       ...(result.length > PREVIEW_ROWS || width > PREVIEW_COLS
         ? [t('Chỉ hiện phần đầu của kết quả.', 'Only the beginning of the result is shown.', '仅显示结果的开头部分。')]
         : []),
@@ -690,9 +692,10 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
         const { name } = source.table;
         form.note(
           t(
-            `Dữ liệu: bảng ${name} (${address}). Chỉ tính các dòng thuộc bảng này; dòng nhập bên dưới cần được đưa vào bảng trước.`,
-            `Data: table ${name} (${address}). Only rows of this table count; rows typed below it must join the table first.`,
-            `数据：表 ${name}（${address}）。仅计入该表中的行；在下方输入的行须先加入该表。`,
+            'Dữ liệu: bảng {0} ({1}). Chỉ tính các dòng thuộc bảng này; dòng nhập bên dưới cần được đưa vào bảng trước.',
+            'Data: table {0} ({1}). Only rows of this table count; rows typed below it must join the table first.',
+            '数据：表 {0}（{1}）。仅计入该表中的行；在下方输入的行须先加入该表。',
+            name, address,
           ),
         );
       } else {
@@ -855,7 +858,7 @@ function openDialog(host: FeatureHost, data: PivotData, existing?: Existing): vo
           '公式超出 Excel 允许的长度。请减少筛选中的值。',
         );
       }
-      const formula = localize(written, host.locale);
+      const formula = asTyped(written, host.locale);
       if (existing) return replace(host, formula, data, spec, existing);
       create(host, formula, data, spec);
     },
@@ -890,16 +893,18 @@ function whatIsWrong({ rows, cols, values, filters, top }: PivotSpec): Localized
   }
   if (filters.some((f) => f.values.some((value) => typeof value === 'string' && value.length > MAX_TEXT))) {
     return {
-      vi: `Không lọc được giá trị dài hơn ${MAX_TEXT} ký tự.`,
-      en: `Values longer than ${MAX_TEXT} characters cannot be filtered.`,
-      zh: `无法筛选超过 ${MAX_TEXT} 个字符的值。`,
+      vi: 'Không lọc được giá trị dài hơn {0} ký tự.',
+      en: 'Values longer than {0} characters cannot be filtered.',
+      zh: '无法筛选超过 {0} 个字符的值。',
+      values: [MAX_TEXT],
     };
   }
   if (top && !(Number.isInteger(top.count) && top.count >= 1 && top.count <= MAX_TOP)) {
     return {
-      vi: `Số nhóm phải là số nguyên từ 1 đến ${MAX_TOP}.`,
-      en: `The number of groups must be a whole number from 1 to ${MAX_TOP}.`,
-      zh: `分组数量必须是 1 到 ${MAX_TOP} 之间的整数。`,
+      vi: 'Số nhóm phải là số nguyên từ 1 đến {0}.',
+      en: 'The number of groups must be a whole number from 1 to {0}.',
+      zh: '分组数量必须是 1 到 {0} 之间的整数。',
+      values: [MAX_TOP],
     };
   }
   return null;

@@ -181,9 +181,10 @@ export function openTextToColumns(host: FeatureHost): void {
       const warn = (replaced: number): void => {
         warning.hidden = replaced === 0;
         warning.textContent = host.say({
-          vi: `${replaced} ô đang có dữ liệu sẽ bị ghi đè. Đổi ô đích để giữ lại dữ liệu này.`,
-          en: `${replaced} cells that hold data will be replaced. Change the destination to keep them.`,
-          zh: `将覆盖 ${replaced} 个已有数据的单元格。请更改目标区域以保留原数据。`,
+          vi: '{0} ô đang có dữ liệu sẽ bị ghi đè. Đổi ô đích để giữ lại dữ liệu này.',
+          en: '{0} cells that hold data will be replaced. Change the destination to keep them.',
+          zh: '将覆盖 {0} 个已有数据的单元格。请更改目标区域以保留原数据。',
+          values: [replaced],
         });
       };
       const count = (): ReturnType<typeof preview> => {
@@ -201,7 +202,7 @@ export function openTextToColumns(host: FeatureHost): void {
         const heads = formats.map((format, i) => {
           const select = document.createElement('select');
           select.className = 'rs-select';
-          select.setAttribute('aria-label', host.say({ vi: `Định dạng cột ${i + 1}`, en: `Format of column ${i + 1}`, zh: `第 ${i + 1} 列格式` }));
+          select.setAttribute('aria-label', host.say({ vi: 'Định dạng cột {0}', en: 'Format of column {0}', zh: '第 {0} 列格式', values: [i + 1] }));
           for (const [id, name] of FORMATS) select.append(new Option(host.say(name), id, false, id === format));
           select.addEventListener('change', () => {
             formats[i] = select.value as SplitFormat;

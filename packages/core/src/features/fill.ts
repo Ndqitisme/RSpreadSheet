@@ -3,7 +3,7 @@
 import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import type { FillMode, FillSteps, SheetBackend } from '../backend.js';
 import { normalizeRange } from '../clipboard.js';
-import { editOrThrow, type Feature, type FeatureHost, type Localized } from './feature.js';
+import { editOrThrow, sayer, type Feature, type FeatureHost, type Localized } from './feature.js';
 
 /** Clamps whole-column / whole-row / whole-sheet selections to used bounds so Ctrl+Space -> Ctrl+D/R never OOMs. */
 function clampFullAxisFillRange(backend: SheetBackend, sheet: number, range: CellRange): CellRange {
@@ -57,7 +57,7 @@ const fillSeries: Feature = {
   edits: true,
   isSupported: (backend) => backend.fillSteps !== undefined,
   run(host) {
-    const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+    const t = sayer(host);
     const { startRow, startCol, endRow, endCol } = host.selection;
     let read: () => FillSteps;
     host.openDialog({

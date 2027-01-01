@@ -107,9 +107,10 @@ export function openNames(host: FeatureHost): void {
       const where = scope.value === WORKBOOK ? null : Number(scope.value);
       if (!current() && names.some((n) => n.sheet === where && n.name.toLowerCase() === word.toLowerCase())) {
         return host.say({
-          vi: `Tên "${word}" đã có. Chọn tên này trong danh sách để sửa, hoặc nhập tên khác.`,
-          en: `The name "${word}" is taken. Choose it from the list to change it, or enter another name.`,
-          zh: `名称“${word}”已存在。请在列表中选择以修改，或输入其他名称。`,
+          vi: 'Tên "{0}" đã có. Chọn tên này trong danh sách để sửa, hoặc nhập tên khác.',
+          en: 'The name "{0}" is taken. Choose it from the list to change it, or enter another name.',
+          zh: '名称“{0}”已存在。请在列表中选择以修改，或输入其他名称。',
+          values: [word],
         });
       }
       const text = formula.value.trim();

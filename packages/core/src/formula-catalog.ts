@@ -11,6 +11,7 @@
 
 import type { FunctionAutocompleteEntry, PluginRegistry } from '@rspreadsheet/plugin-sdk';
 import type { SupportedLocaleId } from './clipboard.js';
+import { getLoadedLocalePack } from './locales/loader.js';
 
 export interface BuiltinFormulaDoc {
   readonly name: string;
@@ -39,17 +40,23 @@ const CATEGORY_ZH: Readonly<Record<string, string>> = {
 
 const CATEGORY_VI: Readonly<Record<string, string>> = {
   Math: 'Toán học',
+  Bitwise: 'Phép toán bit',
+  Database: 'Cơ sở dữ liệu',
+  Engineering: 'Kỹ thuật',
   Statistical: 'Thống kê',
   Logical: 'Logic',
   Information: 'Thông tin',
   Lookup: 'Tra cứu',
   'Dynamic Array': 'Mảng động',
+  Lambda: 'Lambda',
   Text: 'Văn bản',
   'Date & Time': 'Ngày giờ',
   Financial: 'Tài chính',
 };
 
 function selectFormulaSummary(fn: BuiltinFormulaDoc, localeId: SupportedLocaleId): string {
+  const translated = getLoadedLocalePack(localeId)?.functions?.summaries[fn.name];
+  if (translated) return translated;
   const lower = localeId.toLowerCase();
   if (lower.startsWith('zh')) return fn.summaryZh;
   if (lower.startsWith('vi')) return fn.summaryVi;
@@ -59,7 +66,7 @@ function selectFormulaSummary(fn: BuiltinFormulaDoc, localeId: SupportedLocaleId
 function selectFormulaCategory(category: string, localeId: SupportedLocaleId): string {
   const lower = localeId.toLowerCase();
   const names = lower.startsWith('zh') ? CATEGORY_ZH : lower.startsWith('vi') ? CATEGORY_VI : {};
-  return names[category] ?? category;
+  return getLoadedLocalePack(localeId)?.functions?.categories[category] ?? names[category] ?? category;
 }
 
 type CompactFnTuple = readonly [

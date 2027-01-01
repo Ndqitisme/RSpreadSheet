@@ -37,7 +37,7 @@ test('a link is inserted with Ctrl+K, followed, edited and removed', async (t) =
   await s.keys.up('Control');
   assert.deepEqual(await opened(s), ['https://vidu.vn/bang-gia']);
   const note = s.host.locator('.rs-note');
-  assert.match(await note.innerText(), /vidu\.vn[^]*Ctrl \+ bấm/);
+  assert.match(await note.innerText(), /vidu\.vn[^]*Ctrl\+bấm/);
   await snap(s, 'link-hover');
 
   await s.click(1, 1);

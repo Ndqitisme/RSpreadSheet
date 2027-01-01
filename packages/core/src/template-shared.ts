@@ -7,7 +7,7 @@
 
 import type { CellStylePatch } from './backend.js';
 import type { SupportedLocaleId } from './clipboard.js';
-import { getLoadedLocalePack } from './locales/loader.js';
+import { localize } from './locales/loader.js';
 import { normalizeSupportedLocale } from './locales/registry.js';
 import type { ConditionalFormatRule } from './rules.js';
 
@@ -102,11 +102,7 @@ export function pickLocalizedTemplateText(
   localeId?: string,
 ): string {
   if (typeof copy === 'string') return copy;
-  const norm = normalizeTemplateLocale(localeId);
-  if (norm === 'vi-VN') return copy.vi;
-  if (norm === 'zh-CN') return copy.zh;
-  if (norm === 'en-US') return copy.en;
-  return getLoadedLocalePack(norm)?.features?.[copy.en] ?? copy.en;
+  return localize(copy, normalizeTemplateLocale(localeId));
 }
 
 const BORDER_THIN = { style: 'thin', color: '#D0D5DD' } as const;

@@ -33,9 +33,9 @@ export interface CellPromptHost {
   readonly texts: {
     readonly openList: string;
     readonly emptyList: string;
-    readonly searchList?: string;
-    readonly noListMatch?: string;
-    readonly clearSearch?: string;
+    readonly searchList: string;
+    readonly noListMatch: string;
+    readonly clearSearch: string;
   };
   /** Shows an element above the grid and closes what was open there. */
   openPopup(popup: HTMLElement): void;
@@ -130,24 +130,12 @@ export class CellPrompt {
 
   /** Opens the searchable colored-chip list of the active cell. `false` when it has none. */
   openList(): boolean {
-    const { backend, activeCell: cell } = this.host;
+    const { backend, activeCell: cell, texts } = this.host;
     if (!cell || !this.box || this.arrow.hidden) return false;
     const sheet = backend.getActiveSheetIndex();
     const items = backend.getValidationList?.(sheet, cell.row, cell.col) ?? [];
     const current = backend.getCellSnapshot(sheet, cell.row, cell.col).displayText;
-    const lowLocale = backend.getLocale().toLowerCase();
-    const isVi = lowLocale.startsWith('vi');
-    const isZh = lowLocale.startsWith('zh');
     const themeMode: ThemeMode = this.host.themeMode ?? 'light';
-
-    const searchPlaceholder =
-      this.host.texts.searchList ?? (isVi ? 'Tìm giá trị…' : isZh ? '搜索值…' : 'Search values…');
-    const noMatchText =
-      this.host.texts.noListMatch ??
-      (isVi ? 'Không có giá trị khớp.' : isZh ? '无匹配值。' : 'No matching values.');
-    const clearSearchText =
-      this.host.texts.clearSearch ?? (isVi ? 'Xóa từ khóa tìm kiếm' : isZh ? '清除搜索' : 'Clear search');
-
     const popup = document.createElement('div');
     popup.className = 'rs-list-popup';
     popup.setAttribute('role', 'dialog');
@@ -159,14 +147,14 @@ export class CellPrompt {
     const searchInput = document.createElement('input');
     searchInput.type = 'text';
     searchInput.className = 'rs-input rs-list-search';
-    searchInput.placeholder = searchPlaceholder;
-    searchInput.setAttribute('aria-label', searchPlaceholder);
+    searchInput.placeholder = texts.searchList;
+    searchInput.setAttribute('aria-label', texts.searchList);
 
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'rs-btn rs-list-clear-btn';
-    clearBtn.title = clearSearchText;
-    clearBtn.setAttribute('aria-label', clearSearchText);
+    clearBtn.title = texts.clearSearch;
+    clearBtn.setAttribute('aria-label', texts.clearSearch);
     clearBtn.innerHTML = renderIconSvg('x', { size: 12 });
     clearBtn.hidden = true;
     searchWrap.append(searchInput, clearBtn);
@@ -276,7 +264,7 @@ export class CellPrompt {
       if (rendered.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'rs-list-empty';
-        empty.textContent = noMatchText;
+        empty.textContent = texts.noListMatch;
         optionsBox.append(empty);
         activeIndex = -1;
         return;

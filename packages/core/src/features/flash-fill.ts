@@ -102,22 +102,25 @@ function describeDoubts(result: FlashFillResult, host: FeatureHost): string {
     const cell = `${column}${checkRow + 1}`;
     const isShort = uncertain > 1 && uncertain <= MAX_NAMED_CELLS && uncertainRows.length === uncertain;
     const cells = uncertainRows.slice(0, MAX_NAMED_CELLS).map((row) => `${column}${row + 1}`).join(', ');
-    text += isShort ? host.say({
-      vi: ` ${uncertain} ô chưa chắc (${cells}): nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.`,
-      en: ` ${uncertain} cells are uncertain (${cells}): if one is wrong, correct it and press Ctrl+E to fill again.`,
-      zh: ` ${uncertain} 个单元格不确定（${cells}）：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。`,
+    text += ` ${isShort ? host.say({
+      vi: '{0} ô chưa chắc ({1}): nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.',
+      en: '{0} cells are uncertain ({1}): if one is wrong, correct it and press Ctrl+E to fill again.',
+      zh: '{0} 个单元格不确定（{1}）：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。',
+      values: [uncertain, cells],
     }) : host.say({
-      vi: ` ${uncertain} ô chưa chắc, bắt đầu từ ${cell}: nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.`,
-      en: ` ${uncertain} cells are uncertain, starting at ${cell}: if one is wrong, correct it and press Ctrl+E to fill again.`,
-      zh: ` ${uncertain} 个单元格不确定，从 ${cell} 开始：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。`,
-    });
+      vi: '{0} ô chưa chắc, bắt đầu từ {1}: nếu sai, sửa một ô rồi nhấn Ctrl+E để điền lại.',
+      en: '{0} cells are uncertain, starting at {1}: if one is wrong, correct it and press Ctrl+E to fill again.',
+      zh: '{0} 个单元格不确定，从 {1} 开始：如有错误，请改正其中一个，再按 Ctrl+E 重新填充。',
+      values: [uncertain, cell],
+    })}`;
   }
   if (skipped > 0) {
-    text += host.say({
-      vi: ` Bỏ qua ${skipped} dòng không khớp mẫu.`,
-      en: ` Skipped ${skipped} rows that do not fit the pattern.`,
-      zh: ` 已跳过 ${skipped} 行不符合模式的数据。`,
-    });
+    text += ` ${host.say({
+      vi: 'Bỏ qua {0} dòng không khớp mẫu.',
+      en: 'Skipped {0} rows that do not fit the pattern.',
+      zh: '已跳过 {0} 行不符合模式的数据。',
+      values: [skipped],
+    })}`;
   }
   return text;
 }
@@ -134,9 +137,10 @@ export function runFlashFill(host: FeatureHost): void {
     const suffix = label ? ` (${label})` : '';
     host.notify(
       host.say({
-        vi: `Đã điền tự động ${result.filled} ô${suffix}.`,
-        en: `Flash Fill filled ${result.filled} cells${suffix}.`,
-        zh: `快速填充已完成 ${result.filled} 个单元格${suffix}。`,
+        vi: 'Đã điền tự động {0} ô{1}.',
+        en: 'Flash Fill filled {0} cells{1}.',
+        zh: '快速填充已完成 {0} 个单元格{1}。',
+        values: [result.filled, suffix],
       }) + describeDoubts(result, host),
     );
   } else {

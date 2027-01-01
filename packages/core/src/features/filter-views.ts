@@ -6,19 +6,19 @@
 
 import { colIndexToLetters, formatRangeAddress } from '../clipboard.js';
 import { resolveDataTargetRange } from './data-cleanup.js';
-import type { FeatureHost } from './feature.js';
+import { sayer, type FeatureHost } from './feature.js';
 import { FILTER_PERIODS } from './period-names.js';
 
 export function openFilterViewsDialog(host: FeatureHost): void {
   const { backend, sheet, locale } = host;
-  const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+  const t = sayer(host);
   const targetRange = resolveDataTargetRange(host);
 
   const colOptions: (readonly [string, string])[] = [];
   for (let c = targetRange.startCol; c <= targetRange.endCol; c++) {
     const header = backend.getCellSnapshot(sheet, targetRange.startRow, c).displayText;
     const letter = colIndexToLetters(c);
-    colOptions.push([String(c), header ? `${letter} — ${header}` : t(`Cột ${letter}`, `Column ${letter}`, `列 ${letter}`)]);
+    colOptions.push([String(c), header ? `${letter} — ${header}` : t('Cột {0}', 'Column {0}', '列 {0}', letter)]);
   }
 
   host.openDialog({
@@ -44,7 +44,7 @@ export function openFilterViewsDialog(host: FeatureHost): void {
       const existingCount = backend.listFilterViews!(sheet).length;
       const nameInput = createForm.form.text(
         t('Tên chế độ xem mới', 'New filter view name', '新筛选视图名称'),
-        t(`Chế độ xem ${existingCount + 1}`, `Filter view ${existingCount + 1}`, `筛选视图 ${existingCount + 1}`),
+        t('Chế độ xem {0}', 'Filter view {0}', '筛选视图 {0}', existingCount + 1),
         60,
       );
 
@@ -99,9 +99,10 @@ export function openFilterViewsDialog(host: FeatureHost): void {
       const rangeHint = document.createElement('div');
       rangeHint.className = 'rs-fv-range-hint rs-tabular-nums';
       rangeHint.textContent = t(
-        `Phạm vi: ${formatRangeAddress(targetRange, locale)}`,
-        `Range: ${formatRangeAddress(targetRange, locale)}`,
-        `范围：${formatRangeAddress(targetRange, locale)}`,
+        'Phạm vi: {0}',
+        'Range: {0}',
+        '范围：{0}',
+        formatRangeAddress(targetRange, locale),
       );
       createForm.element.append(rangeHint);
 
@@ -130,9 +131,10 @@ export function openFilterViewsDialog(host: FeatureHost): void {
         host.syncViewState?.();
         const nextViewIndex = (backend.listFilterViews?.(sheet).length ?? 0) + 1;
         nameInput.value = t(
-          `Chế độ xem ${nextViewIndex}`,
-          `Filter view ${nextViewIndex}`,
-          `筛选视图 ${nextViewIndex}`,
+          'Chế độ xem {0}',
+          'Filter view {0}',
+          '筛选视图 {0}',
+          nextViewIndex,
         );
         valueInput.value = '';
         redrawList();
@@ -144,9 +146,10 @@ export function openFilterViewsDialog(host: FeatureHost): void {
         const listHead = document.createElement('div');
         listHead.className = 'rs-stats-chart-head';
         listHead.textContent = t(
-          `Chế độ xem đã lưu (${views.length})`,
-          `Saved filter views (${views.length})`,
-          `已保存的筛选视图 (${views.length})`,
+          'Chế độ xem đã lưu ({0})',
+          'Saved filter views ({0})',
+          '已保存的筛选视图 ({0})',
+          views.length,
         );
         sec.body.append(listHead);
 
@@ -187,9 +190,10 @@ export function openFilterViewsDialog(host: FeatureHost): void {
           const meta = document.createElement('span');
           meta.className = 'rs-fv-meta rs-tabular-nums';
           meta.textContent = t(
-            `${view.criteriaCount} điều kiện · ẩn ${view.hiddenCount} dòng`,
-            `${view.criteriaCount} criteria · ${view.hiddenCount} rows hidden`,
-            `${view.criteriaCount} 个条件 · 已隐藏 ${view.hiddenCount} 行`,
+            '{0} điều kiện · ẩn {1} dòng',
+            '{0} criteria · {1} rows hidden',
+            '{0} 个条件 · 已隐藏 {1} 行',
+            view.criteriaCount, view.hiddenCount,
           );
           info.append(titleLine, meta);
 

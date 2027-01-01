@@ -25,7 +25,7 @@ export const noteFeatures: readonly Feature[] = [
         build(form) {
           text = form.multiline(host.say({ vi: 'Nội dung', en: 'Text', zh: '内容' }), comment, 6);
           if (commentAuthor) {
-            form.note(host.say({ vi: `Người viết: ${commentAuthor}`, en: `Author: ${commentAuthor}`, zh: `作者：${commentAuthor}` }));
+            form.note(host.say({ vi: 'Người viết: {0}', en: 'Author: {0}', zh: '作者：{0}', values: [commentAuthor] }));
           }
         },
         submit: () =>

@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  BUILTIN_FORMULA_CATALOG,
   DEFAULT_FALLBACK_LOCALE,
   EN_US_MESSAGES,
   RSpreadsheetController,
   SUPPORTED_LOCALES,
   detectBrowserLocale,
   getChromeMessages,
+  getFormulaParameterHint,
+  getLoadedLocalePack,
   getLocaleNativeName,
   loadLocalePack,
   matchSupportedLocale,
+  queryFormulaAutocomplete,
+  registerLocalePack,
   resolveInitialLocale,
 } from '../dist/index.js';
+import { describeFormulaParam } from '../dist/extras.js';
+import { localize } from '../dist/locales/loader.js';
 import { installMiniDom } from './_mini-dom.mjs';
 
 test('SUPPORTED_LOCALES exposes exactly 32 distinct world languages including vi-VN and en-US', () => {
@@ -136,4 +143,46 @@ test('Ribbon right cluster places [Globe + Language] left of [Share] and [Collap
     else delete globalThis.navigator;
     dom.restore();
   }
+});
+
+test('every language pack explains all functions and their arguments', async () => {
+  const keys = new Set();
+  const seen = new Proxy({}, { get: (_, key) => void keys.add(key) });
+  for (const fn of BUILTIN_FORMULA_CATALOG) {
+    for (const param of getFormulaParameterHint(`=${fn.name}(`, fn.name.length + 2, 'de-DE').params) describeFormulaParam(fn.name, param, 'de-DE', seen);
+  }
+  assert.ok(keys.size > 300);
+  const categories = new Set(BUILTIN_FORMULA_CATALOG.map((fn) => fn.category));
+  for (const { code } of SUPPORTED_LOCALES) {
+    const pack = await loadLocalePack(code);
+    if (!pack) continue;
+    const { functions } = pack;
+    const missing = [
+      ...[...categories].filter((name) => !functions.categories[name]),
+      ...BUILTIN_FORMULA_CATALOG.filter((fn) => !functions.summaries[fn.name]).map((fn) => fn.name),
+      ...[...keys].filter((key) => !functions.params[key]),
+    ];
+    assert.deepEqual(missing, [], code);
+  }
+});
+
+test('the hint of a formula speaks the language of the spreadsheet', async () => {
+  await loadLocalePack('de-DE');
+  await loadLocalePack('zh-TW');
+  const summary = (locale) => queryFormulaAutocomplete('SUM', locale).find((entry) => entry.name === 'SUM');
+  for (const locale of ['de-DE', 'zh-TW']) {
+    const pack = getLoadedLocalePack(locale).functions;
+    assert.equal(summary(locale).summary, pack.summaries.SUM);
+    assert.equal(summary(locale).category, pack.categories.Math);
+    assert.notEqual(pack.summaries.SUM, summary('en-US').summary);
+  }
+  assert.notEqual(summary('zh-TW').summary, summary('zh-CN').summary);
+});
+
+test('texts with values are put together in the order of the language', () => {
+  const text = { vi: 'Đã đổi {0} thành {1}.', en: '{0} was changed to {1}.', zh: '已将 {0} 更改为 {1}。', values: ['A1', 0] };
+  assert.equal(localize(text, 'vi-VN'), 'Đã đổi A1 thành 0.');
+  assert.equal(localize(text, 'en-US'), 'A1 was changed to 0.');
+  registerLocalePack({ code: 'ja-JP', messages: {}, features: { [text.en]: '{1} ← {0}' } });
+  assert.equal(localize(text, 'ja-JP'), '0 ← A1');
 });

@@ -7,7 +7,18 @@
  */
 
 import type { ChromeMessages } from '../chrome.js';
+import type { Localized } from '../features/feature.js';
 import { normalizeSupportedLocale, type SupportedLocaleCode } from './registry.js';
+
+/** The help of the built-in functions in one language. */
+export interface FunctionTexts {
+  /** By the English name of the category. */
+  readonly categories: Readonly<Record<string, string>>;
+  /** What each function does, by its name. */
+  readonly summaries: Readonly<Record<string, string>>;
+  /** What to enter for each argument, by the keys of the rows in `formula-params.ts`. */
+  readonly params: Readonly<Record<string, string>>;
+}
 
 export interface LocalePack {
   readonly code: SupportedLocaleCode;
@@ -19,6 +30,7 @@ export interface LocalePack {
   readonly errors?: Readonly<Record<string, string>>;
   /** Workbook template titles and descriptions keyed by template id. */
   readonly templates?: Readonly<Record<string, { readonly title: string; readonly summary: string }>>;
+  readonly functions?: FunctionTexts;
 }
 
 export type LocalePackLoader = (code: SupportedLocaleCode) => Promise<LocalePack | null>;
@@ -53,6 +65,18 @@ export function registerLocalePack(pack: LocalePack): void {
 /** Returns the synchronously available pack for `locale`, or `undefined` if not loaded yet. */
 export function getLoadedLocalePack(locale?: string | null): LocalePack | undefined {
   return loadedPacks.get(normalizeSupportedLocale(locale));
+}
+
+/** The text in the language of `locale`, or in English while its pack is not loaded. */
+export function localize(text: Localized, locale?: string | null): string {
+  const code = normalizeSupportedLocale(locale);
+  const words =
+    code === 'vi-VN'
+      ? text.vi
+      : code === 'zh-CN'
+        ? (text.zh ?? text.en)
+        : (loadedPacks.get(code)?.features?.[text.en] ?? text.en);
+  return text.values ? words.replace(/\{(\d)\}/g, (_, i: string) => String(text.values![Number(i)])) : words;
 }
 
 export function isLocalePackLoaded(locale?: string | null): boolean {

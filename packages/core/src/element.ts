@@ -55,6 +55,7 @@ import {
   getLoadedLocalePack,
   isLocalePackLoaded,
   loadLocalePack,
+  localize,
 } from './locales/loader.js';
 import { createLocalePickerPopover } from './locales/picker.js';
 import {
@@ -2642,11 +2643,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
           nameBox.value = this.lastAddressLabel;
           if (rawText.length > 0) {
             this.showNotice(
-              this.isVietnamese
-                ? `Tham chiếu "${rawText}" không hợp lệ.`
-                : this.isChinese
-                  ? `引用“${rawText}”无效。`
-                  : `Reference "${rawText}" is not valid.`,
+              this.sayLocalized({
+                vi: 'Tham chiếu "{0}" không hợp lệ.',
+                en: 'Reference "{0}" is not valid.',
+                zh: '引用“{0}”无效。',
+                values: [rawText],
+              }),
             );
           }
           this.mirrorEl?.focus({ preventScroll: true });
@@ -3627,7 +3629,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   /** Offers other ways to do the fill just made. Any later edit or selection takes the offer away. */
   private showFillOptions(fill: FillAction): void {
     if (!this.canvasStageEl) return;
-    const label = this.isVietnamese ? 'Tùy chọn điền' : this.isChinese ? '填充选项' : 'Fill options';
+    const label = this.sayLocalized({ vi: 'Tùy chọn điền', en: 'Fill options', zh: '填充选项' });
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'rs-btn rs-fill-options';
@@ -3638,7 +3640,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     button.addEventListener('click', () =>
       this.openMenu(
         FILL_OPTIONS.map(([mode, text]) => ({
-          label: this.isVietnamese ? text.vi : this.isChinese ? (text.zh ?? text.en) : text.en,
+          label: this.sayLocalized(text),
           run: () => {
             this.edit((b) => b.undo(Date.now()));
             this.edit((b) => b.fillRange(fill.sheet, fill.source, fill.target, Date.now(), mode));
@@ -3709,18 +3711,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private linkHint(): string {
-    if (this.readOnly) {
-      return this.isVietnamese
-        ? 'Bấm để mở liên kết'
-        : this.isChinese
-          ? '点击打开链接'
-          : 'Click to open the link';
-    }
-    return this.isVietnamese
-      ? 'Ctrl + bấm để mở liên kết'
-      : this.isChinese
-        ? '按住 Ctrl 并点击打开链接'
-        : 'Ctrl + click to open the link';
+    return shortcutText(
+      this.sayLocalized(
+        this.readOnly
+          ? { vi: 'Bấm để mở liên kết', en: 'Click to open the link', zh: '点击打开链接' }
+          : { vi: 'Ctrl+bấm để mở liên kết', en: 'Ctrl+click to open the link', zh: '按住 Ctrl+点击打开链接' },
+      ),
+    );
   }
 
   private stageToRootCoords(
@@ -3860,11 +3857,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   }
 
   private sayLocalized(text: Localized): string {
-    const code = normalizeSupportedLocale(this.controller.locale);
-    if (code === 'vi-VN') return text.vi;
-    if (code === 'zh-CN') return text.zh ?? text.en;
-    if (code === 'en-US') return text.en;
-    return getLoadedLocalePack(code)?.features?.[text.en] ?? text.en;
+    return localize(text, this.controller.locale);
   }
 
   private ensureLocalePackLoaded(locale: SupportedLocaleId): void {
@@ -6667,10 +6660,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     if (hint.params.length === 0) sigEl.append(')');
 
     const extras = loadedExtras();
+    const translated = getLoadedLocalePack(this.controller.locale)?.functions?.params;
     const listEl = piece('dl', 'rs-param-list');
     hint.params.forEach((param, idx) => {
       const name = param.replace(/[[\]]/g, '');
-      const text = hint.descriptions?.[name] ?? extras?.describeFormulaParam(hint.name, param, this.controller.locale);
+      const text =
+        hint.descriptions?.[name] ?? extras?.describeFormulaParam(hint.name, param, this.controller.locale, translated);
       if (!text) return;
       const nameEl = piece('dt', 'rs-param-row', name);
       const textEl = piece('dd', 'rs-param-row', text);
@@ -9207,11 +9202,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     }
     const shown = link.target || link.location || '';
     this.showNotice(
-      this.isVietnamese
-        ? `Không mở được liên kết "${shown}".`
-        : this.isChinese
-          ? `无法打开链接“${shown}”。`
-          : `The link "${shown}" cannot be opened.`,
+      this.sayLocalized({
+        vi: 'Không mở được liên kết "{0}".',
+        en: 'The link "{0}" cannot be opened.',
+        zh: '无法打开链接“{0}”。',
+        values: [shown],
+      }),
     );
   }
 

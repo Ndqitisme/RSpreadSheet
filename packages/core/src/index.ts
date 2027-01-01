@@ -404,6 +404,7 @@ export {
   loadLocalePack,
   registerLocalePack,
   setLocaleLoader,
+  type FunctionTexts,
   type LocalePack,
   type LocalePackLoader,
 } from './locales/loader.js';

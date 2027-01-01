@@ -10,11 +10,11 @@ import {
   normalizeRange,
   tryParseLocaleNumber,
 } from '../clipboard.js';
-import type { FeatureHost } from './feature.js';
+import { sayer, type FeatureHost } from './feature.js';
 
 export function openColumnStatsDialog(host: FeatureHost): void {
   const { backend, locale } = host;
-  const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+  const t = sayer(host);
   const isViLocale = locale.toLowerCase().startsWith('vi');
 
   const computeBounds = () => {
@@ -60,7 +60,7 @@ export function openColumnStatsDialog(host: FeatureHost): void {
   let unsubSelection: (() => void) | null = null;
 
   host.openDialog({
-    title: t(`Thống kê cột ${init.curLetter}`, `Column ${init.curLetter} stats`, `列 ${init.curLetter} 统计`),
+    title: t('Thống kê cột {0}', 'Column {0} stats', '列 {0} 统计', init.curLetter),
     literalTitle: true,
     okLabel: host.messages.close,
     cancel: false,
@@ -91,9 +91,10 @@ export function openColumnStatsDialog(host: FeatureHost): void {
           | HTMLElement
           | undefined;
         const nextTitle = t(
-          `Thống kê cột ${b.curLetter}`,
-          `Column ${b.curLetter} stats`,
-          `列 ${b.curLetter} 统计`,
+          'Thống kê cột {0}',
+          'Column {0} stats',
+          '列 {0} 统计',
+          b.curLetter,
         );
         if (dialogEl) dialogEl.setAttribute('aria-label', nextTitle);
         if (headTitleEl) headTitleEl.textContent = nextTitle;

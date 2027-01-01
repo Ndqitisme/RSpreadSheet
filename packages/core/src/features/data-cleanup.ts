@@ -14,7 +14,7 @@ import type { CellRange } from '@rspreadsheet/plugin-sdk';
 import type { ChangeCaseMode, SheetBackend } from '../backend.js';
 import { formatRangeAddress, normalizeRange } from '../clipboard.js';
 import { editFromDialog } from './data-range.js';
-import type { FeatureHost } from './feature.js';
+import { sayer, type FeatureHost } from './feature.js';
 
 /** Resolves the working range: multi-cell selection clipped to used bounds, or current region / used block for 1 cell. */
 export function resolveDataTargetRange(host: FeatureHost): CellRange {
@@ -58,9 +58,10 @@ export function runTrimWhitespace(host: FeatureHost): void {
   host.notify(
     res.trimmedCells > 0
       ? host.say({
-          vi: `Đã cắt khoảng trắng ở ${res.trimmedCells} ô.`,
-          en: `Trimmed whitespace in ${res.trimmedCells} cells.`,
-          zh: `已清除 ${res.trimmedCells} 个单元格的多余空格。`,
+          vi: 'Đã cắt khoảng trắng ở {0} ô.',
+          en: 'Trimmed whitespace in {0} cells.',
+          zh: '已清除 {0} 个单元格的多余空格。',
+          values: [res.trimmedCells],
         })
       : host.say({
           vi: 'Không có ô chứa khoảng trắng thừa trong phạm vi.',
@@ -77,9 +78,10 @@ export function runConvertTextToNumbers(host: FeatureHost): void {
   host.notify(
     res.convertedCells > 0
       ? host.say({
-          vi: `Đã chuyển ${res.convertedCells} ô văn bản thành số.`,
-          en: `Converted ${res.convertedCells} text cells to numbers.`,
-          zh: `已将 ${res.convertedCells} 个文本单元格转换为数值。`,
+          vi: 'Đã chuyển {0} ô văn bản thành số.',
+          en: 'Converted {0} text cells to numbers.',
+          zh: '已将 {0} 个文本单元格转换为数值。',
+          values: [res.convertedCells],
         })
       : host.say({
           vi: 'Không có số lưu dạng văn bản trong phạm vi.',
@@ -91,7 +93,7 @@ export function runConvertTextToNumbers(host: FeatureHost): void {
 
 export function openChangeCaseDialog(host: FeatureHost, explicitRange?: CellRange, onApplied?: () => void): void {
   const range = explicitRange ?? resolveDataTargetRange(host);
-  const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+  const t = sayer(host);
   let modeChoice!: { readonly value: string };
 
   host.openDialog({
@@ -100,9 +102,10 @@ export function openChangeCaseDialog(host: FeatureHost, explicitRange?: CellRang
     build(form) {
       form.note(
         t(
-          `Phạm vi áp dụng: ${formatRangeAddress(range, host.locale)}`,
-          `Target range: ${formatRangeAddress(range, host.locale)}`,
-          `目标范围：${formatRangeAddress(range, host.locale)}`,
+          'Phạm vi áp dụng: {0}',
+          'Target range: {0}',
+          '目标范围：{0}',
+          formatRangeAddress(range, host.locale),
         ),
       );
       modeChoice = form.choice(
@@ -124,9 +127,10 @@ export function openChangeCaseDialog(host: FeatureHost, explicitRange?: CellRang
       host.notify(
         res.changedCells > 0
           ? t(
-              `Đã đổi kiểu chữ ở ${res.changedCells} ô.`,
-              `Changed letter case in ${res.changedCells} cells.`,
-              `已更改 ${res.changedCells} 个单元格的大小写。`,
+              'Đã đổi kiểu chữ ở {0} ô.',
+              'Changed letter case in {0} cells.',
+              '已更改 {0} 个单元格的大小写。',
+              res.changedCells,
             )
           : t(
               'Không có ô văn bản cần đổi kiểu chữ.',
@@ -145,9 +149,10 @@ export function runRemoveBlankRows(host: FeatureHost): void {
   host.notify(
     res.removedRows > 0
       ? host.say({
-          vi: `Đã xóa ${res.removedRows} dòng trống.`,
-          en: `Removed ${res.removedRows} blank rows.`,
-          zh: `已删除 ${res.removedRows} 个空行。`,
+          vi: 'Đã xóa {0} dòng trống.',
+          en: 'Removed {0} blank rows.',
+          zh: '已删除 {0} 个空行。',
+          values: [res.removedRows],
         })
       : host.say({
           vi: 'Không có dòng trống trong phạm vi.',
@@ -175,9 +180,10 @@ export function runRandomizeRange(host: FeatureHost): void {
   host.notify(
     res.shuffledRows > 0
       ? host.say({
-          vi: `Đã xáo trộn ngẫu nhiên ${res.shuffledRows} dòng.`,
-          en: `Shuffled ${res.shuffledRows} rows randomly.`,
-          zh: `已随机打乱 ${res.shuffledRows} 行。`,
+          vi: 'Đã xáo trộn ngẫu nhiên {0} dòng.',
+          en: 'Shuffled {0} rows randomly.',
+          zh: '已随机打乱 {0} 行。',
+          values: [res.shuffledRows],
         })
       : host.say({
           vi: 'Không thể xáo trộn phạm vi đang chọn.',
@@ -239,7 +245,7 @@ function shouldSkipHeaderForCaseCleanup(
 
 export function openCleanupSuggestionsDialog(host: FeatureHost): void {
   let activeRange = resolveDataTargetRange(host);
-  const t = (vi: string, en: string, zh: string): string => host.say({ vi, en, zh });
+  const t = sayer(host);
   let statusBanner: HTMLParagraphElement | null = null;
 
   host.openDialog({
@@ -250,9 +256,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
     build(form) {
       form.note(
         t(
-          `Phạm vi quét: ${formatRangeAddress(activeRange, host.locale)}`,
-          `Scanned range: ${formatRangeAddress(activeRange, host.locale)}`,
-          `扫描范围：${formatRangeAddress(activeRange, host.locale)}`,
+          'Phạm vi quét: {0}',
+          'Scanned range: {0}',
+          '扫描范围：{0}',
+          formatRangeAddress(activeRange, host.locale),
         ),
       );
       statusBanner = document.createElement('p');
@@ -274,9 +281,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
         const meta = document.createElement('div');
         meta.className = 'rs-cleanup-meta rs-tabular-nums';
         meta.textContent = t(
-          `Đã quét ${stats.scannedRows} dòng × ${stats.scannedCols} cột`,
-          `Scanned ${stats.scannedRows} rows × ${stats.scannedCols} columns`,
-          `已扫描 ${stats.scannedRows} 行 × ${stats.scannedCols} 列`,
+          'Đã quét {0} dòng × {1} cột',
+          'Scanned {0} rows × {1} columns',
+          '已扫描 {0} 行 × {1} 列',
+          stats.scannedRows, stats.scannedCols,
         );
         sec.body.append(meta);
 
@@ -360,9 +368,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
           () => {
             const removed = host.edit((b) => b.removeDuplicates!(host.sheet, range, cols)) ?? 0;
             return t(
-              `Đã xóa ${removed} dòng trùng lặp.`,
-              `Removed ${removed} duplicate rows.`,
-              `已删除 ${removed} 个重复行。`,
+              'Đã xóa {0} dòng trùng lặp.',
+              'Removed {0} duplicate rows.',
+              '已删除 {0} 个重复行。',
+              removed,
             );
           },
         );
@@ -381,9 +390,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
             const res = host.edit((b) => b.trimWhitespace!(host.sheet, range));
             const n = res?.trimmedCells ?? 0;
             return t(
-              `Đã cắt khoảng trắng ở ${n} ô.`,
-              `Trimmed whitespace in ${n} cells.`,
-              `已清除 ${n} 个单元格的多余空格。`,
+              'Đã cắt khoảng trắng ở {0} ô.',
+              'Trimmed whitespace in {0} cells.',
+              '已清除 {0} 个单元格的多余空格。',
+              n,
             );
           },
         );
@@ -402,9 +412,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
             const res = host.edit((b) => b.convertTextToNumbers!(host.sheet, range));
             const n = res?.convertedCells ?? 0;
             return t(
-              `Đã chuyển ${n} ô văn bản thành số.`,
-              `Converted ${n} text cells to numbers.`,
-              `已将 ${n} 个文本单元格转换为数值。`,
+              'Đã chuyển {0} ô văn bản thành số.',
+              'Converted {0} text cells to numbers.',
+              '已将 {0} 个文本单元格转换为数值。',
+              n,
             );
           },
         );
@@ -429,20 +440,17 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
               };
             }
             return t(
-              `Đã xóa ${n} dòng trống.`,
-              `Removed ${n} blank rows.`,
-              `已删除 ${n} 个空行。`,
+              'Đã xóa {0} dòng trống.',
+              'Removed {0} blank rows.',
+              '已删除 {0} 个空行。',
+              n,
             );
           },
         );
 
         const caseColsLabel =
           stats.inconsistentCaseCols > 0
-            ? t(
-                `${stats.inconsistentCaseCols} cột`,
-                `${stats.inconsistentCaseCols} ${stats.inconsistentCaseCols === 1 ? 'col' : 'cols'}`,
-                `${stats.inconsistentCaseCols} 列`,
-              )
+            ? t('{0} cột', 'Columns: {0}', '{0} 列', stats.inconsistentCaseCols)
             : '0';
 
         addRow(
@@ -482,9 +490,10 @@ export function openCleanupSuggestionsDialog(host: FeatureHost): void {
                 return sum;
               }) ?? 0;
             return t(
-              `Đã chuẩn hóa kiểu chữ ở ${totalChanged} ô.`,
-              `Normalized letter case in ${totalChanged} cells.`,
-              `已规范 ${totalChanged} 个单元格的大小写。`,
+              'Đã chuẩn hóa kiểu chữ ở {0} ô.',
+              'Normalized letter case in {0} cells.',
+              '已规范 {0} 个单元格的大小写。',
+              totalChanged,
             );
           },
           caseColsLabel,

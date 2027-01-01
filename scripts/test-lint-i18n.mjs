@@ -99,3 +99,28 @@ export function refAll(m: ChromeMessages) {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('4. Finds texts that a language pack lacks or that are put together at run time', async () => {
+  const root = await createFixtureRepo(
+    '',
+    `
+export const SAME = { vi: 'Đóng', en: 'Close', zh: '关闭' };
+export const LACKING = { vi: 'Mở', en: "Open 'it'", zh: '打开' };
+export const count = (n) => ({ vi: \`\${n} ô\`, en: \`\${n} cells\`, zh: \`\${n}\` });
+`,
+  );
+  try {
+    const packs = path.join(root, 'packages', 'core', 'src', 'locales', 'packs');
+    await fs.mkdir(packs, { recursive: true });
+    await fs.writeFile(
+      path.join(packs, 'de-de.ts'),
+      "export const LOCALE_PACK: LocalePack = Object.freeze({ features: Object.freeze({ Close: 'Schließen' }) });",
+      'utf8',
+    );
+    const found = lintI18n({ rootDir: root }).errors.filter((e) => !e.rule.startsWith('I18N-TABLE'));
+    assert.deepEqual(found.map((e) => e.rule), ['I18N-INTERPOLATED', 'I18N-PACK-MISSING']);
+    assert.match(found[1].message, /de-de does not translate "Open 'it'"/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
