@@ -86,6 +86,34 @@ function act(role, name, action) {
 }
 const press = (name) => act('AXButton', name, `hit.actions['AXPress'].perform()`);
 
+/** Answers the question of macOS about devices on the local network, which the search for printers raises. */
+function refuseLocalNetwork() {
+  return run(
+    'osascript', '-l', 'JavaScript', '-e',
+    `const seen = [];
+     let answered = false;
+     for (const process of Application('System Events').processes()) {
+       const name = process.name();
+       if (name === 'rspreadsheet') continue;
+       let windows = [];
+       try { windows = process.windows(); } catch (e) {}
+       for (const window of windows) {
+         let parts = [];
+         try { parts = window.entireContents(); } catch (e) {}
+         for (const part of parts) {
+           try {
+             if (part.role() !== 'AXButton') continue;
+             const label = part.title() || part.description();
+             seen.push(name + ': ' + label);
+             if (/^Don.t Allow$/.test(label)) { part.actions['AXPress'].perform(); answered = true; }
+           } catch (e) {}
+         }
+       }
+     }
+     (answered ? 'refused' : 'no question') + '; ' + seen.join(', ')`,
+  );
+}
+
 const sheetXml = (file) => unzip(readFileSync(file))['xl/worksheets/sheet1.xml'].toString();
 const cell = (file, ref) => new RegExp(`<c r="${ref}"[^>]*>(.*?)</c>`).exec(sheetXml(file))?.[1] ?? '';
 
@@ -205,6 +233,8 @@ test('the macOS application', async (t) => {
     await until('the print dialog', () => dialogs() > 0);
     await sleep(2000);
     shot('system-print');
+    console.log('local network:', refuseLocalNetwork());
+    await sleep(1000);
     key(ESCAPE);
     await until('the print dialog to close', () => dialogs() === 0);
     await sleep(1000);
