@@ -35,7 +35,7 @@ const keys = (text, ...modifiers) =>
   events(`keystroke "${text}"${modifiers.length ? ` using {${modifiers.map((m) => `${m} down`).join(', ')}}` : ''}`);
 const key = (code, ...modifiers) =>
   events(`key code ${code}${modifiers.length ? ` using {${modifiers.map((m) => `${m} down`).join(', ')}}` : ''}`);
-const [RETURN, HOME_CELL, UP, DOWN] = [36, 115, 126, 125];
+const [RETURN, HOME_CELL, END_CELL, UP, DOWN] = [36, 115, 119, 126, 125];
 
 let shotCount = 0;
 function shot(name) {
@@ -60,26 +60,31 @@ async function until(what, check, timeout = 30_000) {
   assert.fail(`${what}: ${last}`);
 }
 
-/** Presses the first button of the page whose accessible name matches. */
-function press(name) {
+/** Runs `action` on the first element of the application with this role whose name or value matches. */
+function act(role, name, action) {
   return run(
     'osascript', '-l', 'JavaScript', '-e',
-    `const root = Application('System Events').processes['rspreadsheet'].windows[0];
-     const find = (el, depth) => {
+    `const find = (el, depth) => {
        if (depth > 40) return null;
-       let role = '', label = '';
-       try { role = el.role(); label = [el.title(), el.description()].filter(Boolean).join(' '); } catch (e) {}
-       if (role === 'AXButton' && ${name}.test(label)) return el;
+       let label = '';
+       try {
+         if (el.role() === '${role}') {
+           label = [el.title(), el.description(), el.value()].filter((text) => typeof text === 'string').join(' ').trim();
+           if (${name}.test(label)) return el;
+         }
+       } catch (e) {}
        let children = [];
        try { children = el.uiElements(); } catch (e) {}
        for (const child of children) { const hit = find(child, depth + 1); if (hit) return hit; }
        return null;
      };
-     const hit = find(root, 0);
-     if (!hit) throw new Error('no such button');
-     hit.actions['AXPress'].perform(); 'pressed'`,
+     let hit = null;
+     for (const top of Application('System Events').processes['rspreadsheet'].windows()) hit ??= find(top, 0);
+     if (!hit) throw new Error('no ${role} ' + ${name});
+     ${action}; 'done'`,
   );
 }
+const press = (name) => act('AXButton', name, `hit.actions['AXPress'].perform()`);
 
 const sheetXml = (file) => unzip(readFileSync(file))['xl/worksheets/sheet1.xml'].toString();
 const cell = (file, ref) => new RegExp(`<c r="${ref}"[^>]*>(.*?)</c>`).exec(sheetXml(file))?.[1] ?? '';
@@ -118,9 +123,7 @@ test('the macOS application', async (t) => {
     await sleep(1000);
   });
 
-  await t.test('typing, Undo, copying and pasting by key', async () => {
-    events('set frontmost to true');
-    key(HOME_CELL, 'command');
+  await t.test('typing without a click, Undo, copying and pasting by key', async () => {
     keys('=6*7');
     key(RETURN);
     keys('99');
@@ -155,6 +158,8 @@ test('the macOS application', async (t) => {
     await sleep(1000);
     keys('a', 'command');
     keys('saved');
+    act('AXPopUpButton', '/csv/', `hit.actions['AXPress'].perform(); delay(1); hit.menus[0].menuItems.whose({ name: { _contains: 'xlsx' } })[0].click()`);
+    await sleep(500);
     shot('save-dialog-filled');
     key(RETURN);
     await until('the saved workbook', () => existsSync(saved) || existsSync(join(work, 'saved.csv')));
@@ -191,6 +196,24 @@ test('the macOS application', async (t) => {
     assert.equal(text.match(/\/Type\s*\/Page\b(?!s)/g)?.length, 1);
   });
 
+  await t.test('a large file opens whole', async () => {
+    const rows = 300_000;
+    const big = join(work, 'big.csv');
+    writeFileSync(big, Array.from({ length: rows }, (_, i) => `${i + 1},row ${i + 1},${'x'.repeat(40)},${i * 2}`).join('\n'));
+    run('open', '-a', app, big);
+    await until('title of the large file', () => title().startsWith('big'), 60_000);
+    await until('its last cell', async () => {
+      key(END_CELL, 'command');
+      await sleep(500);
+      keys('c', 'command');
+      await sleep(500);
+      return run('pbpaste') === String((rows - 1) * 2);
+    });
+    shot('large-file');
+    keys('w', 'command');
+    await until('the tab to close', () => !title().startsWith('big'));
+  });
+
   await t.test('Quit asks about unsaved changes, then ends the application', async () => {
     key(UP);
     keys('chua luu');
@@ -200,7 +223,7 @@ test('the macOS application', async (t) => {
     await sleep(2500);
     shot('quit-question');
     assert.ok(running(), 'it quit without asking');
-    press('/Đóng|Không lưu|Thoát/');
+    press('/^Đóng ứng dụng/');
     await until('the end of the process', () => !running());
   });
 });

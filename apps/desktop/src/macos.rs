@@ -65,6 +65,45 @@ const fn menu_labels(locale: LocaleId) -> [&'static str; 19] {
     }
 }
 
+/// The label of the list of file types in the save dialog.
+#[rustfmt::skip]
+const fn file_type_label(locale: LocaleId) -> &'static str {
+    match locale {
+        LocaleId::EnUs => "File Format:",
+        LocaleId::ViVn => "Định dạng tệp:",
+        LocaleId::ZhCn => "文件格式：",
+        LocaleId::ZhTw => "檔案格式：",
+        LocaleId::JaJp => "ファイル形式：",
+        LocaleId::KoKr => "파일 형식:",
+        LocaleId::EsEs => "Formato de archivo:",
+        LocaleId::FrFr => "Format de fichier :",
+        LocaleId::DeDe => "Dateiformat:",
+        LocaleId::PtBr => "Formato do arquivo:",
+        LocaleId::RuRu => "Формат файла:",
+        LocaleId::ItIt => "Formato file:",
+        LocaleId::ArSa => "تنسيق الملف:",
+        LocaleId::HiIn => "फ़ाइल प्रारूप:",
+        LocaleId::IdId => "Format File:",
+        LocaleId::TrTr => "Dosya Biçimi:",
+        LocaleId::ThTh => "รูปแบบไฟล์:",
+        LocaleId::PlPl => "Format pliku:",
+        LocaleId::UkUa => "Формат файлу:",
+        LocaleId::NlNl => "Bestandsindeling:",
+        LocaleId::BnBd => "ফাইল ফরম্যাট:",
+        LocaleId::UrPk => "فائل فارمیٹ:",
+        LocaleId::FaIr => "قالب فایل:",
+        LocaleId::MsMy => "Format Fail:",
+        LocaleId::FilPh => "Format ng File:",
+        LocaleId::RoRo => "Format fișier:",
+        LocaleId::CsCz => "Formát souboru:",
+        LocaleId::ElGr => "Μορφή αρχείου:",
+        LocaleId::SvSe => "Filformat:",
+        LocaleId::HuHu => "Fájlformátum:",
+        LocaleId::HeIl => "תבנית קובץ:",
+        LocaleId::DaDk => "Filformat:",
+    }
+}
+
 thread_local! {
     /// The items stop working when the menu is dropped.
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
@@ -294,6 +333,7 @@ pub(crate) fn save_file_dialog(suggested_file_name: &str, pdf_mode: bool, locale
         .into_iter()
         .fold(FileDialog::new(), |dialog, (name, extension)| dialog.add_filter(name, &[extension]))
         .set_title(title)
+        .set_format_label(file_type_label(LocaleId::from_locale_tag(locale).unwrap_or(LocaleId::EnUs)))
         .set_file_name(suggested_file_name)
         .save_file()
 }
