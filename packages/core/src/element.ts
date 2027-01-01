@@ -177,7 +177,9 @@ import { loadCollab, loadedExtras, loadExtras, withExtras } from './lazy-extras.
 import type { OutlineGutter } from './outline-gutter.js';
 import {
   FONT_SIZE_STEPS,
+  RIBBON_BAR_PARTS,
   type HostFileMenuItem,
+  type RibbonBarItem,
 } from './ribbon-dom.js';
 import {
   stepExcelFontSizePt,
@@ -1170,6 +1172,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
   private ribbonCollapseChosen = false;
   private hostLanState: HostLanState = { active: false, peers: 0 };
   private customHostFileMenuItems: readonly HostFileMenuItem[] = [];
+  private ribbonBarItems: readonly RibbonBarItem[] | null = null;
   private lastRenderedHideAppActions = false;
   private lastRenderedHostActions = false;
   private lastRenderedIsShareLan = false;
@@ -1830,6 +1833,23 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
   set hostFileMenuItems(items: readonly HostFileMenuItem[]) {
     this.customHostFileMenuItems = Array.isArray(items) ? [...items] : [];
+  }
+
+  /**
+   * Order of the tab row, with buttons of the page among the parts of the editor. What comes before `tabs` is on
+   * the side where the row starts, and a part that is not listed is not drawn. `null` brings back the usual row.
+   */
+  get ribbonBar(): readonly RibbonBarItem[] | null {
+    return this.ribbonBarItems;
+  }
+
+  set ribbonBar(items: readonly RibbonBarItem[] | null) {
+    const unknown = items?.find((item) => typeof item === 'string' && !RIBBON_BAR_PARTS.includes(item));
+    if (unknown) {
+      throw new RangeError(`Unknown ribbonBar item "${String(unknown)}". Use ${RIBBON_BAR_PARTS.join(', ')} or a button.`);
+    }
+    this.ribbonBarItems = items ? [...items] : null;
+    this.rebuildToolbarDom();
   }
 
   /** Host LAN collaboration state, shown by the LAN entry of the File menu. */
@@ -4369,6 +4389,12 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       }
       const ctrl = Boolean(e.ctrlKey || e.metaKey);
       const alt = Boolean(e.altKey);
+      // A host with its own file commands has its own Ctrl+S.
+      if (ctrl && !alt && !e.shiftKey && e.key.toLowerCase() === 's' && !this.readOnly && !this.hostActions) {
+        e.preventDefault();
+        if (!e.repeat && !this.overlayLayerEl?.querySelector('.rs-modal-scrim')) this.requestSave();
+        return;
+      }
       if ((ctrl !== alt) && !e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
         if (this.overlayLayerEl && this.overlayLayerEl.querySelector('.rs-modal-scrim')) {
           return;
@@ -5157,6 +5183,8 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       toolbarCmdSelects: this.toolbarCmdSelects,
       editControls: this.editControls,
       pluginItems: pluginSpecs,
+      ribbonBar: this.ribbonBarItems,
+      onOpenHostMenu: (btn, items) => this.openMenu(items, btn),
       onSelectRibbonTab: (tab) => {
         const wasCollapsed = this.ribbonCollapsedState;
         this.ribbonActiveTab = tab;
@@ -9602,6 +9630,13 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       cancelable: true,
     });
     if (this.dispatchEvent(event)) downloadFile(this.ownerDocument, bytes, format, suggestedFileName);
+  }
+
+  /** Emits a cancelable `rs-save-request`; unless the host handles it, the workbook is exported as `.xlsx`. */
+  private requestSave(): void {
+    if (!this.commitActiveEdit()) return;
+    const event = new CustomEvent('rs-save-request', { bubbles: true, composed: true, cancelable: true });
+    if (this.dispatchEvent(event)) void this.exportWorkbookBytes('xlsx');
   }
 
   private async exportWorkbookBytes(format: ExportFormat): Promise<void> {

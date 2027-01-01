@@ -351,7 +351,13 @@ export type {
   RibbonTabId,
 } from './ribbon-builder.js';
 
-export type { HostFileMenuItem } from './ribbon-dom.js';
+export type {
+  HostButton,
+  HostButtonMenuItem,
+  HostFileMenuItem,
+  RibbonBarItem,
+  RibbonBarPart,
+} from './ribbon-dom.js';
 
 export type {
   CellHyperlink,

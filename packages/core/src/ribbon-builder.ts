@@ -15,8 +15,10 @@ import {
   RIBBON_TAB_ORDER,
   createRibbonDomHelpers,
   type HostActionId,
+  type HostButton,
   type HostLanState,
   type PluginToolbarButtonSpec,
+  type RibbonBarItem,
   type RibbonDomHelpers,
   type RibbonRenderContext,
   type RibbonTabId,
@@ -134,43 +136,55 @@ function makeCollapseToggleNode(
   return toggle;
 }
 
-function buildRibbonQuickAccess(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
-  const msg = ctx.messages;
-  const qat = document.createElement('div');
-  qat.className = 'rs-qat';
-  if (!ctx.hideAppActions || ctx.hostActions) {
-    const fileBtn = document.createElement('button');
-    fileBtn.type = 'button';
-    fileBtn.className = 'rs-btn rs-qat-file-btn';
-    fileBtn.dataset['cmd'] = 'file-menu';
-    fileBtn.title = msg.fileMenuTitle;
-    fileBtn.setAttribute('aria-label', msg.fileMenu);
-    fileBtn.setAttribute('aria-haspopup', 'menu');
-    ctx.toolbarCmdButtons.set('file-menu', fileBtn);
-    const ic = document.createElement('span');
-    ic.setAttribute('aria-hidden', 'true');
-    ic.innerHTML = renderIconSvg('menu', { size: 15, strokeWidth: 1.5 });
-    const txt = document.createElement('span');
-    txt.textContent = msg.fileMenu;
-    fileBtn.append(ic, txt);
-    fileBtn.addEventListener('click', () => ctx.onOpenFileMenu(fileBtn));
-
-    const qSep = document.createElement('span');
-    qSep.className = 'rs-qat-sep';
-    qSep.setAttribute('aria-hidden', 'true');
-    const saveAsTitle = ctx.hostActions ? msg.saveAsFile : msg.exportXlsx;
-
-    const saveBtn = h.iconBtn('save', msg.saveFile, (btn) => ctx.onHostOrFallbackAction('save-file', btn), 'save-file');
-    const saveAsBtn = h.iconBtn('download', saveAsTitle, (btn) => ctx.onHostOrFallbackAction('save-as', btn), 'save-as', 'rs-qat-secondary');
-    const printBtn = h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn), 'print', 'rs-qat-secondary');
-
-    qat.append(fileBtn, qSep, saveBtn, saveAsBtn, printBtn);
+function makeHostButtonNode(ctx: RibbonRenderContext, item: HostButton): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'rs-btn rs-ribbon-host';
+  btn.title = item.label;
+  btn.setAttribute('aria-label', item.label);
+  btn.innerHTML = safeRenderIcon(item.icon, 16);
+  const label = document.createElement('span');
+  label.className = 'rs-ribbon-host-label';
+  label.textContent = item.label;
+  btn.append(label);
+  if ('menu' in item) {
+    btn.setAttribute('aria-haspopup', 'menu');
+    btn.insertAdjacentHTML('beforeend', renderIconSvg('chevron-down', { size: 11, strokeWidth: 1.75 }));
+    btn.addEventListener('click', () => ctx.onOpenHostMenu(btn, item.menu));
+  } else {
+    btn.addEventListener('click', () => item.run());
   }
-  qat.append(
-    h.edits(h.iconBtn('undo', msg.undo, () => ctx.onUndo(), 'undo')),
-    h.edits(h.iconBtn('redo', msg.redo, () => ctx.onRedo(), 'redo')),
-  );
-  return qat;
+  return btn;
+}
+
+function makeFileNodes(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLElement[] {
+  const msg = ctx.messages;
+  const fileBtn = document.createElement('button');
+  fileBtn.type = 'button';
+  fileBtn.className = 'rs-btn rs-qat-file-btn';
+  fileBtn.dataset['cmd'] = 'file-menu';
+  fileBtn.title = msg.fileMenuTitle;
+  fileBtn.setAttribute('aria-label', msg.fileMenu);
+  fileBtn.setAttribute('aria-haspopup', 'menu');
+  ctx.toolbarCmdButtons.set('file-menu', fileBtn);
+  const ic = document.createElement('span');
+  ic.setAttribute('aria-hidden', 'true');
+  ic.innerHTML = renderIconSvg('menu', { size: 15, strokeWidth: 1.5 });
+  const txt = document.createElement('span');
+  txt.textContent = msg.fileMenu;
+  fileBtn.append(ic, txt);
+  fileBtn.addEventListener('click', () => ctx.onOpenFileMenu(fileBtn));
+
+  const qSep = document.createElement('span');
+  qSep.className = 'rs-qat-sep';
+  qSep.setAttribute('aria-hidden', 'true');
+  const saveAsTitle = ctx.hostActions ? msg.saveAsFile : msg.exportXlsx;
+
+  const saveBtn = h.iconBtn('save', msg.saveFile, (btn) => ctx.onHostOrFallbackAction('save-file', btn), 'save-file');
+  const saveAsBtn = h.iconBtn('download', saveAsTitle, (btn) => ctx.onHostOrFallbackAction('save-as', btn), 'save-as', 'rs-qat-secondary');
+  const printBtn = h.iconBtn('print', msg.printPdf, (btn) => ctx.onHostOrFallbackAction('print', btn), 'print', 'rs-qat-secondary');
+
+  return [fileBtn, qSep, saveBtn, saveAsBtn, printBtn];
 }
 
 function buildRibbonCategoryTabs(ctx: RibbonRenderContext, h: RibbonDomHelpers): {
@@ -280,32 +294,59 @@ function makeLocaleSwitcherNode(ctx: RibbonRenderContext): HTMLDivElement {
   return btn;
 }
 
-function buildRibbonRightCluster(ctx: RibbonRenderContext, h: RibbonDomHelpers): HTMLDivElement {
+function defaultRibbonBar(ctx: RibbonRenderContext): readonly RibbonBarItem[] {
+  const items: RibbonBarItem[] = ['undo', 'redo', 'tabs'];
+  if (!ctx.hideAppActions || ctx.hostActions) items.unshift('file');
+  if (!ctx.hideAppActions) items.push('theme');
+  items.push('locale');
+  if (ctx.isShareLan) items.push('share');
+  items.push('collapse');
+  return items;
+}
+
+function makeRibbonBarNodes(ctx: RibbonRenderContext, h: RibbonDomHelpers, item: RibbonBarItem): HTMLElement[] {
   const msg = ctx.messages;
-  const right = document.createElement('div');
-  right.className = 'rs-ribbon-right';
-
-  if (!ctx.hideAppActions) {
-    const isDark = ctx.themeMode === 'dark';
-    const themeBtn = h.iconBtn(isDark ? 'sun' : 'moon', msg.toggleTheme, () => ctx.onToggleTheme(), 'toggle-theme');
-    themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
-    right.appendChild(themeBtn);
+  if (typeof item === 'object') return [makeHostButtonNode(ctx, item)];
+  switch (item) {
+    case 'file':
+      return makeFileNodes(ctx, h);
+    case 'undo':
+      return [h.edits(h.iconBtn('undo', msg.undo, () => ctx.onUndo(), 'undo'))];
+    case 'redo':
+      return [h.edits(h.iconBtn('redo', msg.redo, () => ctx.onRedo(), 'redo'))];
+    case 'theme': {
+      const isDark = ctx.themeMode === 'dark';
+      const themeBtn = h.iconBtn(isDark ? 'sun' : 'moon', msg.toggleTheme, () => ctx.onToggleTheme(), 'toggle-theme');
+      themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+      return [themeBtn];
+    }
+    case 'locale':
+      return [makeLocaleSwitcherNode(ctx)];
+    case 'share': {
+      const share = h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan', 'rs-ribbon-share'));
+      const label = document.createElement('span');
+      label.textContent = msg.shareShort;
+      share.append(label);
+      return [share];
+    }
+    case 'collapse':
+      return [makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next))];
+    case 'tabs':
+      return [];
   }
+}
 
-  right.appendChild(makeLocaleSwitcherNode(ctx));
-
-  if (ctx.isShareLan) {
-    const share = h.edits(h.iconBtn('share-lan', msg.shareLan, (btn) => ctx.onHostOrFallbackAction('share-lan', btn), 'share-lan', 'rs-ribbon-share'));
-    const label = document.createElement('span');
-    label.textContent = msg.shareShort;
-    share.append(label);
-    right.append(share);
-  }
-
-  right.appendChild(
-    makeCollapseToggleNode(ctx.ribbonCollapsed, msg, (next) => ctx.onToggleRibbonCollapsed(next)),
-  );
-  return right;
+/** The two sides of the tab row: what comes before the tabs, and what comes after. */
+function buildRibbonBarSides(ctx: RibbonRenderContext, h: RibbonDomHelpers): readonly [HTMLDivElement, HTMLDivElement] {
+  const items = ctx.ribbonBar ?? defaultRibbonBar(ctx);
+  const tabsAt = items.includes('tabs') ? items.indexOf('tabs') : items.length;
+  const side = (className: string, part: readonly RibbonBarItem[]): HTMLDivElement => {
+    const el = document.createElement('div');
+    el.className = className;
+    el.append(...part.flatMap((item) => makeRibbonBarNodes(ctx, h, item)));
+    return el;
+  };
+  return [side('rs-qat', items.slice(0, tabsAt)), side('rs-ribbon-right', items.slice(tabsAt))];
 }
 
 function appendCompactHistoryAndFont(
@@ -461,7 +502,11 @@ function buildCompactSingleRowToolbar(ctx: RibbonRenderContext, h: RibbonDomHelp
   const spacer = document.createElement('span');
   spacer.className = 'rs-compact-spacer';
   spacer.setAttribute('aria-hidden', 'true');
-  tb.append(spacer, makeCollapseToggleNode(true, msg, (next) => ctx.onToggleCompact(next)));
+  tb.append(
+    spacer,
+    makeCollapseToggleNode(true, msg, (next) => ctx.onToggleCompact(next)),
+    ...(ctx.ribbonBar ?? []).flatMap((item) => (typeof item === 'object' ? [makeHostButtonNode(ctx, item)] : [])),
+  );
 }
 
 export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStripBinding {
@@ -484,11 +529,8 @@ export function renderSpreadsheetRibbon(ctx: RibbonRenderContext): ScrollableStr
   const bar = document.createElement('div');
   bar.className = 'rs-ribbon-bar';
   const tabsBundle = buildRibbonCategoryTabs(ctx, helpers);
-  bar.append(
-    buildRibbonQuickAccess(ctx, helpers),
-    tabsBundle.shell,
-    buildRibbonRightCluster(ctx, helpers),
-  );
+  const [beforeTabs, afterTabs] = buildRibbonBarSides(ctx, helpers);
+  bar.append(beforeTabs, tabsBundle.shell, afterTabs);
   const tabsBinding = bindRibbonScrollableStrip(
     tabsBundle.viewport,
     tabsBundle.prevBtn,

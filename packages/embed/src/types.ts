@@ -4,7 +4,7 @@
  * Licensed under MIT OR Apache-2.0.
  */
 
-import type { RSpreadsheetElement, UnsupportedContentReport } from '@rspreadsheet/core';
+import type { RSpreadsheetElement, RibbonBarItem, UnsupportedContentReport } from '@rspreadsheet/core';
 
 export type EditorLocale = string;
 
@@ -95,6 +95,13 @@ export interface EditorOptions {
   readonly theme?: EditorTheme;
   /** Shows the LAN Share button, which connects to an `rspreadsheet-server` room. Default: `false`. */
   readonly isShareLan?: boolean;
+  /** Starts with the ribbon folded to its tabs; choosing a tab unfolds it. Default: `true`. */
+  readonly ribbonCollapsed?: boolean;
+  /**
+   * Order of the ribbon's tab row, with buttons of the page, such as Save, among the parts of the editor.
+   * Default: `['undo', 'redo', 'tabs', 'locale', 'collapse']`, and `'share'` before the last with `isShareLan`.
+   */
+  readonly ribbonBar?: readonly RibbonBarItem[];
   /** Optional base URL override for sibling `.wasm.gz` and lazy `.xls` loader scripts. */
   readonly baseUrl?: string;
   /** Optional explicit URL or binary for `rspreadsheet_wasm_bg.wasm(.gz)`. */
@@ -106,6 +113,8 @@ export interface EditorOptions {
   /** Optional custom `fetch` implementation for URL loading and asset fetches. */
   readonly fetch?: typeof fetch;
   readonly onChange?: (event: EditorChangeEvent) => void;
+  /** Called on Ctrl+S, for example to upload `saveBlob()`. When omitted, Ctrl+S downloads the workbook. */
+  readonly onSave?: () => void;
   readonly onError?: (error: EditorError) => void;
   readonly onSaveWarning?: (event: EditorSaveWarningEvent) => void;
   /**

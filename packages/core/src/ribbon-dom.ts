@@ -39,6 +39,26 @@ export interface HostFileMenuItem {
   readonly shortcut?: string;
 }
 
+/** Parts of the ribbon's tab row. `file` is the File menu with its Save and Print buttons. */
+export const RIBBON_BAR_PARTS = ['file', 'undo', 'redo', 'tabs', 'theme', 'locale', 'share', 'collapse'] as const;
+
+export type RibbonBarPart = (typeof RIBBON_BAR_PARTS)[number];
+
+/** One place of the tab row: a part of the editor, or a button of the page around it. */
+export type RibbonBarItem = RibbonBarPart | HostButton;
+
+/** A button of the page around the editor. */
+export type HostButton = {
+  readonly label: string;
+  readonly icon: IconName;
+} & ({ readonly run: () => void } | { readonly menu: readonly HostButtonMenuItem[] });
+
+export interface HostButtonMenuItem {
+  readonly label: string;
+  readonly icon?: IconName;
+  readonly run: () => void;
+}
+
 export interface PluginToolbarButtonSpec {
   readonly id: string;
   readonly label: string;
@@ -93,6 +113,9 @@ export interface RibbonRenderContext {
   readonly toolbarCmdSelects: Map<string, HTMLSelectElement>;
   readonly editControls: (HTMLButtonElement | HTMLSelectElement)[];
   readonly pluginItems: readonly PluginToolbarButtonSpec[];
+  /** Order of the tab row, or `null` for the usual one. */
+  readonly ribbonBar: readonly RibbonBarItem[] | null;
+  onOpenHostMenu(anchorBtn: HTMLButtonElement, items: readonly HostButtonMenuItem[]): void;
   onSelectRibbonTab(tab: RibbonTabId): void;
   onToggleRibbonCollapsed(collapsed: boolean): void;
   onToggleCompact(compact: boolean): void;

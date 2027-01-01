@@ -2140,10 +2140,10 @@ export function buildSpreadsheetShadowCss(): string {
 /* Toolbar: Full 2-tier Ribbon (Tier 2 .rs-ribbon-bar + Tier 3 .rs-ribbon-card) or 1-row 40px compact mode */
 .rs-toolbar {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   align-items: stretch;
   gap: 0;
-  min-height: 0;
   padding: 0;
   background: var(--rs-bar);
   border-bottom: none;
@@ -2320,7 +2320,7 @@ export function buildSpreadsheetShadowCss(): string {
   flex: 0 0 auto;
 }
 
-.rs-btn.rs-ribbon-locale-btn {
+.rs-btn:is(.rs-ribbon-locale-btn, .rs-ribbon-host) {
   height: 28px;
   padding: 0 9px 0 8px;
   gap: 5px;
@@ -2843,7 +2843,7 @@ export function buildSpreadsheetShadowCss(): string {
   padding: 0;
 }
 
-.rs-toolbar[data-ribbon-snug="true"] .rs-ribbon-share > span {
+.rs-toolbar[data-ribbon-snug="true"] :is(.rs-ribbon-share > span, .rs-ribbon-host-label) {
   display: none;
 }
 
@@ -3848,7 +3848,7 @@ dt.rs-param-row[data-active] {
   display: flex;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 160px;
+  min-height: 96px;
   overflow: hidden;
 }
 

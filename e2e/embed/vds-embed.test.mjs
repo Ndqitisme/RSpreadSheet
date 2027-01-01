@@ -241,18 +241,19 @@ describe('VDS embed artifact hygiene', () => {
       'README.zh-CN.md must NOT reset loading: 0 at end of initSpreadsheet (v-show="file.loading === 1" hides editor!)',
     );
     const loadPos = readme.indexOf('await editor.load(arrayBuffer)');
-    const setPos = readme.indexOf('self.activeEditors.set(index, editor)');
+    const setPos = readme.indexOf('this.activeEditors.set(index, editor)');
     assert.ok(
       loadPos > 0 && setPos > loadPos,
       'L3-1c: README.zh-CN.md must register activeEditors.set(index, editor) ONLY AFTER await editor.load(arrayBuffer)',
     );
     assert.ok(
-      readme.includes('if (!file || file.loading !== 1 || !editor) return null;'),
-      'L3-1c: README.zh-CN.md getExcelBlob must guard file.loading === 1 before calling saveBlob()',
+      /const editor = this\.activeEditors\.get\(index\);\s+if \(!editor\) \{/.test(readme),
+      'L3-1c: README.zh-CN.md uploadToVds must stop before saveBlob() while no loaded editor is registered',
     );
-    assert.ok(
-      readme.includes('self.activeEditors.get(index) === editor'),
-      'L3-2: README.zh-CN.md editor.on("error") must NOT flip loading: 2 after workbook has finished loading',
+    assert.deepEqual(
+      [readme.split('{ loading: 2').length - 1, /editor\.destroy\(\);\s+this\.updateFileState\(index, \{ loading: 2/.test(readme)],
+      [1, true],
+      'L3-2: README.zh-CN.md must flip loading: 2 only when load() fails, never after the workbook has loaded',
     );
     for (const token of [
       'wwwroot/lib/rspreadsheet/',

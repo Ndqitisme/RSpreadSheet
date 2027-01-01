@@ -330,6 +330,8 @@ export function init(
   el.setAttribute('hide-app-actions', '');
   if (options.isShareLan === true) el.setAttribute('is-share-lan', '');
   el.setAttribute('flat', '');
+  el.ribbonCollapsed = options.ribbonCollapsed !== false;
+  if (options.ribbonBar) el.ribbonBar = options.ribbonBar;
   // Explicit inline resets prevent inherited Bootstrap 3 / legacy page body styles from bleeding into Shadow DOM.
   el.style.display = 'block';
   el.style.width = '100%';
@@ -472,6 +474,12 @@ export function init(
     emit('error', classified);
   };
 
+  const onSaveRequest = (ev: Event): void => {
+    if (!options.onSave) return;
+    ev.preventDefault();
+    options.onSave();
+  };
+
   const onSaveWarning = (ev: Event): void => {
     if (destroyed || internalSavePromptActive) return;
     const detail = (
@@ -495,6 +503,7 @@ export function init(
   el.addEventListener('rs-view-change', onViewChange);
   el.addEventListener('rs-error', onError);
   el.addEventListener('rs-save-warning', onSaveWarning);
+  el.addEventListener('rs-save-request', onSaveRequest);
 
   hostContainer.appendChild(el);
 
@@ -787,6 +796,7 @@ export function init(
       el.removeEventListener('rs-view-change', onViewChange);
       el.removeEventListener('rs-error', onError);
       el.removeEventListener('rs-save-warning', onSaveWarning);
+      el.removeEventListener('rs-save-request', onSaveRequest);
       listeners.change.clear();
       listeners.error.clear();
       listeners.saveWarning.clear();
