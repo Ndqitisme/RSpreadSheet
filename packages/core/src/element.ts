@@ -43,6 +43,8 @@ import {
   colIndexToLetters,
   detectBrowserLocale,
   formatNumberForLocale,
+  getLocaleMetadata,
+  getNumberCulture,
   normalizeRange,
   normalizeSupportedLocale,
   resolveInitialLocale,
@@ -6646,7 +6648,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
     };
 
     const sigEl = piece('div', 'rs-param-sig');
-    const separator = this.isVietnamese ? '; ' : ', ';
+    const separator = `${getNumberCulture(this.controller.locale).listSep} `;
     sigEl.append(`${hint.name}(`);
     hint.params.forEach((param, idx) => {
       const part = piece('span', 'rs-param-part');
@@ -6661,6 +6663,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const extras = loadedExtras();
     const translated = getLoadedLocalePack(this.controller.locale)?.functions?.params;
+    const textDirection = getLocaleMetadata(this.controller.locale).rtl ? 'rtl' : 'ltr';
     const listEl = piece('dl', 'rs-param-list');
     hint.params.forEach((param, idx) => {
       const name = param.replace(/[[\]]/g, '');
@@ -6669,6 +6672,7 @@ export class RSpreadsheetElement extends SafeHTMLElement {
       if (!text) return;
       const nameEl = piece('dt', 'rs-param-row', name);
       const textEl = piece('dd', 'rs-param-row', text);
+      textEl.dir = textDirection;
       if (param !== name) {
         textEl.append(' ', piece('span', 'rs-param-optional', host.say({ vi: 'Tùy chọn', en: 'Optional', zh: '可选' })));
       }
@@ -6705,7 +6709,9 @@ export class RSpreadsheetElement extends SafeHTMLElement {
 
     const headEl = piece('div', 'rs-param-head');
     headEl.append(sigEl, foldBtn);
-    setChildren(box, headEl, piece('div', 'rs-param-desc', hint.summary), listEl);
+    const summaryEl = piece('div', 'rs-param-desc', hint.summary);
+    summaryEl.dir = textDirection;
+    setChildren(box, headEl, summaryEl, listEl);
 
     if (!extras && !hint.descriptions) {
       const key = this.lastParamHintKey;

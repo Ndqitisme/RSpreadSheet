@@ -100,6 +100,25 @@ test('the hint has a line for each argument and marks the one being typed', asyn
   await s.keys.press('Escape');
 });
 
+for (const { locale, syntax, says, direction } of [
+  { locale: 'de-DE', syntax: '(lookup_value; table_array; ', says: /^Gesuchter Wert$/, direction: 'ltr' },
+  { locale: 'ar-SA', syntax: '(lookup_value, table_array, ', says: /البحث عنها/, direction: 'rtl' },
+]) {
+  test(`the hint in ${locale} is translated, with the separator and the direction of the language`, async (t) => {
+    const s = await open(t, { grid: { locale } });
+    await s.click(1, 1);
+    await s.keys.type('=VLOOKUP(');
+    await s.page.waitForFunction(() => {
+      const box = document.querySelector('r-spreadsheet').shadowRoot.querySelector('.rs-param-hint');
+      return box?.querySelector('dd') && !box.textContent.includes('Value to search for');
+    });
+    const shown = await hint(s);
+    assert.ok(shown.syntax.startsWith(`VLOOKUP${syntax}`), shown.syntax);
+    assert.match(shown.says, says);
+    assert.equal(await s.host.locator('.rs-param-hint dd').first().evaluate((el) => getComputedStyle(el).direction), direction);
+  });
+}
+
 test('repeated arguments go round: the fourth of SUMIFS is a range again, the fifth its criteria', async (t) => {
   const s = await open(t, { grid: { locale: 'en-US' } });
   await s.click(1, 1);

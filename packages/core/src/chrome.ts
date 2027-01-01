@@ -3630,6 +3630,16 @@ dt.rs-param-row[data-active] {
   display: none;
 }
 
+/* The layout stays left to right; a sentence in Arabic, Hebrew, Persian or Urdu keeps its own order of words and punctuation. */
+:where(.rs-dialog) :where(p, label, span) {
+  unicode-bidi: plaintext;
+  text-align: left;
+}
+
+.rs-param-hint [dir="rtl"] {
+  text-align: left;
+}
+
 .rs-param-optional {
   margin-left: 4px;
   font-size: 11px;
