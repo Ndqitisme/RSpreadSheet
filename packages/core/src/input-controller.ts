@@ -37,7 +37,7 @@ import {
 import { localize } from './locales/loader.js';
 import type { Localized } from './features/feature.js';
 import { PASTE_ALL, type Axis, type AxisSpan, type FillMode, type PasteNotice, type PasteOptions, type SheetBackend, type SheetDrawingItem } from './backend.js';
-import type { CanvasViewportRenderer, PageBreakGridOverlay } from './canvas-renderer.js';
+import type { CanvasViewportRenderer, PageBreakGridOverlay, ViewportScrollState } from './canvas-renderer.js';
 import {
   drawingAt,
   drawingFrame,
@@ -511,6 +511,9 @@ function edgeScrollKind(
   return drag.kind === 'ref-edit' || drag.kind === 'drawing' ? 'cells' : drag.kind;
 }
 
+/** Stands in for the viewport while no grid is drawn. */
+const NO_GRID_VIEWPORT: ViewportScrollState = { scrollX: 0, scrollY: 0, viewportWidth: 800, viewportHeight: 500, dpr: 1, zoom: 1 };
+
 const MIN_COL_PX = 36;
 const MIN_ROW_PX = 20;
 
@@ -796,6 +799,10 @@ export class SpreadsheetInputController {
     this.syncSelectionToBackend();
     this.repositionTextareaMirror();
     this.updateAriaAnnouncement();
+  }
+
+  private get viewport(): ViewportScrollState {
+    return this.renderer?.viewport ?? NO_GRID_VIEWPORT;
   }
 
   get isEditing(): boolean {
@@ -1309,20 +1316,7 @@ export class SpreadsheetInputController {
 
   /** Whether Point Mode can insert or replace a cell/range reference at the current edit caret. */
   canPointModeAcceptReference(): boolean {
-    if (!this.editing) return false;
-    const fbState = this.callbacks.getFormulaBarState?.() ?? null;
-    const source = this.resolveActiveEditSource(fbState);
-    const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
-    const selStart =
-      source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
-    const selEnd =
-      source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
-    const continuingSpan =
-      this.pointModeSpan !== null &&
-      selStart === this.pointModeSpan.end &&
-      selEnd === this.pointModeSpan.end &&
-      this.pointModeSpan.end <= draft.length;
-    return canInsertFormulaReferenceAt(draft, selStart) || continuingSpan;
+    return this.editing && this.pickingState().picks;
   }
 
   /** Replaces inline mirror text & caret position (used by inline formula autocomplete & AutoSum). */
@@ -1786,14 +1780,7 @@ export class SpreadsheetInputController {
 
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const vp = this.renderer?.viewport ?? {
-      scrollX: 0,
-      scrollY: 0,
-      viewportWidth: 800,
-      viewportHeight: 500,
-      dpr: 1,
-      zoom: 1,
-    };
+    const vp = this.viewport;
     const zoom = vp.zoom ?? 1;
 
     const ac = this.activeCell;
@@ -2280,14 +2267,7 @@ export class SpreadsheetInputController {
       ) {
         ev.preventDefault?.();
         const metrics = this.backend.getSheetMetrics(sheetIdx);
-        const vp = this.renderer?.viewport ?? {
-          scrollX: 0,
-          scrollY: 0,
-          viewportWidth: 800,
-          viewportHeight: 500,
-          dpr: 1,
-          zoom: 1,
-        };
+        const vp = this.viewport;
         const zoom = vp.zoom ?? 1;
         const anchorRow = filterRange.startRow;
         const offX = targetCol < metrics.frozenCols ? 0 : vp.scrollX;
@@ -2390,14 +2370,7 @@ export class SpreadsheetInputController {
       ev.preventDefault?.();
       const sheetIdx = this.backend.getActiveSheetIndex();
       const metrics = this.backend.getSheetMetrics(sheetIdx);
-      const vp = this.renderer?.viewport ?? {
-        scrollX: 0,
-        scrollY: 0,
-        viewportWidth: 800,
-        viewportHeight: 500,
-        dpr: 1,
-        zoom: 1,
-      };
+      const vp = this.viewport;
       const zoom = vp.zoom ?? 1;
       const offX = this.activeCell.col < metrics.frozenCols ? 0 : vp.scrollX;
       const offY = this.activeCell.row < metrics.frozenRows ? 0 : vp.scrollY;
@@ -2663,22 +2636,7 @@ export class SpreadsheetInputController {
     shift: boolean,
     ctrl: boolean,
   ): boolean {
-    const fbState = this.callbacks.getFormulaBarState?.() ?? null;
-    const source: 'mirror' | 'formula-bar' =
-      fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
-        ? 'formula-bar'
-        : 'mirror';
-    const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
-    const selStart =
-      source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
-    const selEnd =
-      source === 'formula-bar' && fbState ? fbState.selectionEnd : this.textarea.selectionEnd;
-
-    const continuingSpan =
-      this.pointModeSpan !== null &&
-      selStart === this.pointModeSpan.end &&
-      selEnd === this.pointModeSpan.end &&
-      this.pointModeSpan.end <= draft.length;
+    const { source, draft, selStart, selEnd, continuingSpan } = this.pickingState();
 
     if (
       draft.trimStart().startsWith('=') &&
@@ -3196,7 +3154,7 @@ export class SpreadsheetInputController {
     const m = this.backend.getSheetMetrics(sheetIdx);
     const sb = this.getCurrentScrollbarLayout(m);
     if (x >= sb.gridLogicalW || y >= sb.gridLogicalH) return null;
-    const { scrollX, scrollY } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const { scrollX, scrollY } = this.viewport;
     const headerW = m.rowHeaderWidthPx;
     const headerH = m.colHeaderHeightPx;
     if (y < headerH && x >= headerW) {
@@ -3251,11 +3209,11 @@ export class SpreadsheetInputController {
   ): { readonly dx: number; readonly dy: number; readonly extends: boolean } | null {
     const whereItIs = { dx: 0, dy: 0, extends: false };
     if (hitTestDockedScrollbar(this.getCurrentScrollbarLayout(), offsetX, offsetY)) return whereItIs;
-    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const { scrollX, scrollY, zoom = 1 } = this.viewport;
     const [x, y] = [offsetX / zoom, offsetY / zoom];
     const m = this.backend.getSheetMetrics(this.backend.getActiveSheetIndex());
     const inCells = x >= m.rowHeaderWidthPx && y >= m.colHeaderHeightPx;
-    if (inCells && (picksRange || this.isPickingReference())) return whereItIs;
+    if (inCells && (picksRange || this.canPointModeAcceptReference())) return whereItIs;
     if (this.editing) return null;
     const drawing = this.drawingUnder({ offsetX, offsetY });
     if (drawing) return drawing.item.id === this.currentDrawing?.id ? whereItIs : null;
@@ -3398,7 +3356,7 @@ export class SpreadsheetInputController {
     const drawings = this.backend.getSheetDrawings?.(sheetIdx) ?? [];
     if (drawings.length === 0) return null;
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const { scrollX, scrollY, zoom = 1 } = this.viewport;
     const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
     if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
     const at = this.sheetPointAt(metrics, x, y, scrollX, scrollY);
@@ -3501,7 +3459,7 @@ export class SpreadsheetInputController {
     const metrics = this.backend.getSheetMetrics(sheetIdx);
     const sb = this.getCurrentScrollbarLayout(metrics);
     if (ev.offsetX >= sb.gridVwCss || ev.offsetY >= sb.gridVhCss) return null;
-    const { scrollX, scrollY, zoom = 1 } = this.renderer?.viewport ?? { scrollX: 0, scrollY: 0 };
+    const { scrollX, scrollY, zoom = 1 } = this.viewport;
     const [x, y] = [ev.offsetX / zoom, ev.offsetY / zoom];
     if (x < metrics.rowHeaderWidthPx || y < metrics.colHeaderHeightPx) return null;
     if (this.drawingUnder(ev)) return null;
@@ -3573,10 +3531,7 @@ export class SpreadsheetInputController {
   /** The formula being typed and whether a cell pressed now becomes a reference in it. */
   private pickingState() {
     const fbState = this.callbacks.getFormulaBarState?.() ?? null;
-    const source: 'mirror' | 'formula-bar' =
-      fbState?.focused || (this.lastEditSource === 'formula-bar' && fbState !== null)
-        ? 'formula-bar'
-        : 'mirror';
+    const source = this.resolveActiveEditSource(fbState);
     const draft = source === 'formula-bar' && fbState ? fbState.value : this.textarea.value;
     const selStart =
       source === 'formula-bar' && fbState ? fbState.selectionStart : this.textarea.selectionStart;
@@ -3589,10 +3544,6 @@ export class SpreadsheetInputController {
       this.pointModeSpan.end <= draft.length;
     const picks = canInsertFormulaReferenceAt(draft, selStart) || continuingSpan;
     return { source, draft, selStart, selEnd, continuingSpan, picks };
-  }
-
-  private isPickingReference(): boolean {
-    return this.editing && this.pickingState().picks;
   }
 
   handlePointerDown(ev: GridPointerEventLike): void {
@@ -3657,14 +3608,7 @@ export class SpreadsheetInputController {
     if ((button ?? 0) === 0 && this.callbacks.onRefEditPointerRange) {
       const sheetIdxForRef = this.backend.getActiveSheetIndex();
       const mForRef = this.backend.getSheetMetrics(sheetIdxForRef);
-      const vpForRef = this.renderer?.viewport ?? {
-        scrollX: 0,
-        scrollY: 0,
-        viewportWidth: 800,
-        viewportHeight: 500,
-        dpr: 1,
-        zoom: 1,
-      };
+      const vpForRef = this.viewport;
       const rx = offsetX / (vpForRef.zoom ?? 1);
       const ry = offsetY / (vpForRef.zoom ?? 1);
       if (rx >= mForRef.rowHeaderWidthPx && ry >= mForRef.colHeaderHeightPx) {
@@ -3700,14 +3644,7 @@ export class SpreadsheetInputController {
       const { source, draft, selStart, selEnd, continuingSpan, picks } = this.pickingState();
       const sheetIdx = this.backend.getActiveSheetIndex();
       const metrics = this.backend.getSheetMetrics(sheetIdx);
-      const vp = this.renderer?.viewport ?? {
-        scrollX: 0,
-        scrollY: 0,
-        viewportWidth: 800,
-        viewportHeight: 500,
-        dpr: 1,
-        zoom: 1,
-      };
+      const vp = this.viewport;
       const x = offsetX / (vp.zoom ?? 1);
       const y = offsetY / (vp.zoom ?? 1);
       const inCellBody = x >= metrics.rowHeaderWidthPx && y >= metrics.colHeaderHeightPx;
@@ -3754,14 +3691,7 @@ export class SpreadsheetInputController {
     if (!this.leaveEdit(pressAgain)) return;
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const vp = this.renderer?.viewport ?? {
-      scrollX: 0,
-      scrollY: 0,
-      viewportWidth: 800,
-      viewportHeight: 500,
-      dpr: 1,
-      zoom: 1,
-    };
+    const vp = this.viewport;
     const x = ev.offsetX / (vp.zoom ?? 1);
     const y = ev.offsetY / (vp.zoom ?? 1);
     const headerW = metrics.rowHeaderWidthPx;
@@ -4452,14 +4382,7 @@ export class SpreadsheetInputController {
 
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const vp = this.renderer?.viewport ?? {
-      scrollX: 0,
-      scrollY: 0,
-      viewportWidth: 800,
-      viewportHeight: 500,
-      dpr: 1,
-      zoom: 1,
-    };
+    const vp = this.viewport;
     const x = ev.offsetX / (vp.zoom ?? 1);
     const y = ev.offsetY / (vp.zoom ?? 1);
     if (Math.abs(x - this.lastPrimaryDownX) > 6 || Math.abs(y - this.lastPrimaryDownY) > 6) {
@@ -5003,13 +4926,7 @@ export class SpreadsheetInputController {
   private getTopLeftVisibleCell(): CellCoord {
     const sheetIdx = this.backend.getActiveSheetIndex();
     const metrics = this.backend.getSheetMetrics(sheetIdx);
-    const vp = this.renderer?.viewport ?? {
-      scrollX: 0,
-      scrollY: 0,
-      viewportWidth: 800,
-      viewportHeight: 500,
-      dpr: 1,
-    };
+    const vp = this.viewport;
     const row =
       metrics.frozenRows > 0
         ? 0

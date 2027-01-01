@@ -6120,9 +6120,9 @@ export class StandaloneLightBackend implements SheetBackend {
     }
   }
 
-  private createEmptySheet(name: string, rowCount: number, colCount: number): LightSheetData {
+  private createEmptySheet(name: string, rowCount: number, colCount: number, id = this.nextSheetId++): LightSheetData {
     return {
-      id: this.nextSheetId++,
+      id,
       name,
       rowCount,
       colCount,
@@ -6272,30 +6272,16 @@ export class StandaloneLightBackend implements SheetBackend {
     };
     this.activeSheetIdx = Math.min(parsed.sheets.length - 1, Math.max(0, parsed.activeSheetIdx));
     this.sheets = parsed.sheets.map((s) => ({
-      id: s.id,
-      name: s.name,
-      rowCount: s.rowCount,
-      colCount: s.colCount,
+      ...this.createEmptySheet(s.name, s.rowCount, s.colCount, s.id),
       rowHeights: new Map(s.rowHeights),
       colWidths: new Map(s.colWidths),
-      hiddenRows: new Set(),
-      hiddenCols: new Set(),
       frozenRows: s.frozenRows,
       frozenCols: s.frozenCols,
       merges: s.merges,
       cells: new Map(s.cells),
       maxUsedRow: s.maxUsedRow,
       maxUsedCol: s.maxUsedCol,
-      hasUsedContent: false,
       usedBoundsDirty: true,
-      autoFilterRange: null,
-      columnFilters: new Map(),
-      columnColorFilters: new Map(),
-      columnSort: null,
-      showGridlines: true,
-      showFormulas: false,
-      filterViews: [],
-      activeFilterViewId: null,
     }));
     this.recalculateAll();
   }
